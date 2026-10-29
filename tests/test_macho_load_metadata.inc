@@ -193,8 +193,18 @@ int macho_load_metadata_main() {
                  "LC_SOURCE_VERSION cmdsize below source_version_command is rejected");
     expect_error([](Bytes& b) { meta_put_u32(b, kMetaDataInCode + 4, 8); }, m::ErrorCode::malformed_linkedit_data,
                  "LC_DATA_IN_CODE cmdsize below linkedit_data_command is rejected");
-    expect_error([](Bytes& b) { meta_put_u32(b, kMetaDysymtab, m::kLcSymtab); }, m::ErrorCode::duplicate_load_command,
+    // LC_SYMTAB must be exactly 24 bytes, so the second copy reuses the 24-byte LC_UUID slot, where only the
+    // duplicate rule can reject it.
+    expect_error([](Bytes& b) { meta_put_u32(b, kMetaUuid, m::kLcSymtab); }, m::ErrorCode::duplicate_load_command,
                  "a second LC_SYMTAB is rejected");
+    // A 104-byte LC_SYMTAB over the LC_DYSYMTAB slot leaves nine load commands that still end exactly at
+    // sizeofcmds, so only the exact-size rule can reject the oversized cmdsize.
+    expect_error(
+        [](Bytes& b) {
+            meta_put_u32(b, 16, 9U);
+            meta_put_u32(b, kMetaSymtab + 4, 104);
+        },
+        m::ErrorCode::malformed_symbol_table, "LC_SYMTAB cmdsize above symtab_command is rejected");
     expect_error([](Bytes& b) { meta_put_u32(b, kMetaStarts, m::kLcCodeSignature); }, m::ErrorCode::duplicate_load_command,
                  "a second LC_CODE_SIGNATURE is rejected");
 

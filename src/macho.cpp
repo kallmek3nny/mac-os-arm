@@ -382,8 +382,10 @@ ParseResult parse(std::span<const std::byte> bytes) {
         } else if (command == kLcSymtab) {
             constexpr std::size_t kSymtabCommandSize = 24;
             constexpr std::uint64_t kNlist64Size = 16;
-            if (command_size < kSymtabCommandSize) {
-                return fail(ErrorCode::malformed_symbol_table, "LC_SYMTAB is too small");
+            // symtab_command is cmd, cmdsize, symoff, nsyms, stroff and strsize. dyld's load-command structure check
+            // rejects any cmdsize other than sizeof(symtab_command), so a larger command cannot carry trailing bytes.
+            if (command_size != kSymtabCommandSize) {
+                return fail(ErrorCode::malformed_symbol_table, "LC_SYMTAB cmdsize is not 24");
             }
             if (result.image.symbol_table.present) {
                 return fail(ErrorCode::duplicate_load_command, "multiple LC_SYMTAB commands are not supported");
