@@ -91,6 +91,10 @@ void print_load_metadata(const macosarm::macho::Image& image) {
     print_range("code_signature", image.code_signature);
     print_range("function_starts", image.function_starts);
     print_range("data_in_code", image.data_in_code);
+    print_range("segment_split_info", image.segment_split_info);
+    print_range("dylib_code_sign_drs", image.dylib_code_sign_drs);
+    print_range("linker_optimization_hint", image.linker_optimization_hint);
+    print_range("atom_info", image.atom_info);
     // LC_DYLD_INFO and LC_DYLD_INFO_ONLY carry the rebase, bind, weak-bind and lazy-bind opcode streams and the export
     // trie that predate chained fixups. parse() marks only nonzero-size streams present, matching the streams dyld
     // walks, so an empty stream prints no line.

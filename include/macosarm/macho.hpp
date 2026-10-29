@@ -28,6 +28,7 @@ constexpr std::uint32_t kLcSegment64 = 0x19;
 constexpr std::uint32_t kLcUuid = 0x1b;
 constexpr std::uint32_t kLcRpath = 0x1cU | kLcReqDyld;
 constexpr std::uint32_t kLcCodeSignature = 0x1d;
+constexpr std::uint32_t kLcSegmentSplitInfo = 0x1e;
 constexpr std::uint32_t kLcReexportDylib = 0x1fU | kLcReqDyld;
 constexpr std::uint32_t kLcLazyLoadDylib = 0x20;
 constexpr std::uint32_t kLcDyldInfo = 0x22;
@@ -39,12 +40,15 @@ constexpr std::uint32_t kLcFunctionStarts = 0x26;
 constexpr std::uint32_t kLcMain = 0x80000028U;
 constexpr std::uint32_t kLcDataInCode = 0x29;
 constexpr std::uint32_t kLcSourceVersion = 0x2a;
+constexpr std::uint32_t kLcDylibCodeSignDrs = 0x2b;
 constexpr std::uint32_t kLcEncryptionInfo64 = 0x2c;
+constexpr std::uint32_t kLcLinkerOptimizationHint = 0x2e;
 constexpr std::uint32_t kLcVersionMinTvos = 0x2f;
 constexpr std::uint32_t kLcVersionMinWatchos = 0x30;
 constexpr std::uint32_t kLcBuildVersion = 0x32;
 constexpr std::uint32_t kLcDyldExportsTrie = 0x33U | kLcReqDyld;
 constexpr std::uint32_t kLcDyldChainedFixups = 0x34U | kLcReqDyld;
+constexpr std::uint32_t kLcAtomInfo = 0x36;
 
 struct Segment {
     std::string name;
@@ -180,6 +184,10 @@ struct Image {
     FileRange code_signature;
     FileRange function_starts;
     FileRange data_in_code;
+    FileRange segment_split_info;
+    FileRange dylib_code_sign_drs;
+    FileRange linker_optimization_hint;
+    FileRange atom_info;
 };
 
 enum class ErrorCode {

@@ -588,7 +588,9 @@ ParseResult parse(std::span<const std::byte> bytes) {
             }
             info.present = true;
         } else if (command == kLcDyldExportsTrie || command == kLcDyldChainedFixups || command == kLcCodeSignature ||
-                   command == kLcFunctionStarts || command == kLcDataInCode) {
+                   command == kLcFunctionStarts || command == kLcDataInCode || command == kLcSegmentSplitInfo ||
+                   command == kLcDylibCodeSignDrs || command == kLcLinkerOptimizationHint ||
+                   command == kLcAtomInfo) {
             if (command_size < kLinkeditDataCommandSize) {
                 return fail(ErrorCode::malformed_linkedit_data, "dyld linkedit command is too small");
             }
@@ -612,8 +614,16 @@ ParseResult parse(std::span<const std::byte> bytes) {
                 destination = &result.image.code_signature;
             } else if (command == kLcFunctionStarts) {
                 destination = &result.image.function_starts;
-            } else {
+            } else if (command == kLcDataInCode) {
                 destination = &result.image.data_in_code;
+            } else if (command == kLcSegmentSplitInfo) {
+                destination = &result.image.segment_split_info;
+            } else if (command == kLcDylibCodeSignDrs) {
+                destination = &result.image.dylib_code_sign_drs;
+            } else if (command == kLcLinkerOptimizationHint) {
+                destination = &result.image.linker_optimization_hint;
+            } else {
+                destination = &result.image.atom_info;
             }
             if (destination->present) {
                 return fail(duplicate_error, "duplicate dyld linkedit command");

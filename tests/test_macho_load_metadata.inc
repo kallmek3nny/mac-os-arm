@@ -750,6 +750,63 @@ int macho_load_metadata_main() {
                         "a second LC_ENCRYPTION_INFO_64 is rejected as a duplicate");
     }
 
+    // LC_SEGMENT_SPLIT_INFO, LC_DYLIB_CODE_SIGN_DRS, LC_LINKER_OPTIMIZATION_HINT and LC_ATOM_INFO are 16-byte
+    // linkedit_data_commands. Each layout rewrites the cmd of the LC_DATA_IN_CODE slot, so ncmds, sizeofcmds and the
+    // [0x3b0, 0x3b8) range stay unchanged and only the destination field differs.
+    {
+        struct LinkeditCase {
+            std::uint32_t command;
+            m::FileRange m::Image::*range;
+            const char* name;
+        };
+        const LinkeditCase cases[] = {
+            {m::kLcSegmentSplitInfo, &m::Image::segment_split_info, "LC_SEGMENT_SPLIT_INFO"},
+            {m::kLcDylibCodeSignDrs, &m::Image::dylib_code_sign_drs, "LC_DYLIB_CODE_SIGN_DRS"},
+            {m::kLcLinkerOptimizationHint, &m::Image::linker_optimization_hint, "LC_LINKER_OPTIMIZATION_HINT"},
+            {m::kLcAtomInfo, &m::Image::atom_info, "LC_ATOM_INFO"},
+        };
+        const auto linkedit_image = [](std::uint32_t command) {
+            Bytes b = load_metadata_image();
+            meta_put_u32(b, kMetaDataInCode, command);
+            return b;
+        };
+        const auto expect_rejected = [](const Bytes& bytes, m::ErrorCode expected, const std::string& message,
+                                        const std::string& label) {
+            const auto result = m::parse(bytes);
+            const std::string reported(result.message);
+            meta_expect(!result && result.error == expected && reported.find(message) != std::string::npos,
+                        label + " (got " + std::string(m::error_name(result.error)) + ": " + reported + ")");
+        };
+
+        const auto baseline = m::parse(load_metadata_image());
+        meta_expect(!baseline.image.segment_split_info.present && !baseline.image.dylib_code_sign_drs.present &&
+                        !baseline.image.linker_optimization_hint.present && !baseline.image.atom_info.present,
+                    "an image without the newer linkedit commands reports none of their ranges");
+        for (const LinkeditCase& entry : cases) {
+            const std::string name(entry.name);
+            const auto parsed = m::parse(linkedit_image(entry.command));
+            const m::FileRange& range = parsed.image.*(entry.range);
+            meta_expect(static_cast<bool>(parsed) && range.present && range.offset == 0x3b0 && range.size == 8 &&
+                            !parsed.image.data_in_code.present,
+                        name + " range is preserved in its own field (got " +
+                            std::string(m::error_name(parsed.error)) + ")");
+
+            // The LC_FUNCTION_STARTS slot becomes the first copy, so the LC_DATA_IN_CODE slot is the duplicate.
+            Bytes duplicate = linkedit_image(entry.command);
+            meta_put_u32(duplicate, kMetaStarts, entry.command);
+            expect_rejected(duplicate, m::ErrorCode::duplicate_load_command, "duplicate dyld linkedit command",
+                            "a second " + name + " is rejected as a duplicate");
+            Bytes past = linkedit_image(entry.command);
+            meta_put_u32(past, kMetaDataInCode + 12, 0x100);
+            expect_rejected(past, m::ErrorCode::malformed_linkedit_data, "dyld linkedit range exceeds image size",
+                            name + " range past the image is rejected");
+            Bytes undersized = linkedit_image(entry.command);
+            meta_put_u32(undersized, kMetaDataInCode + 4, 8);
+            expect_rejected(undersized, m::ErrorCode::malformed_linkedit_data, "dyld linkedit command is too small",
+                            name + " cmdsize below linkedit_data_command is rejected");
+        }
+    }
+
     if (meta_failures != 0) {
         std::cerr << meta_failures << " Mach-O load-command metadata test(s) failed\n";
         return EXIT_FAILURE;
