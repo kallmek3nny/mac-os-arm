@@ -157,7 +157,9 @@ int macho_load_metadata_main() {
                  "LC_BUILD_VERSION tool table past its command is rejected");
     expect_error([](Bytes& b) { meta_put_u32(b, kMetaSignature + 12, 0x100); }, m::ErrorCode::malformed_linkedit_data,
                  "LC_CODE_SIGNATURE range past the image is rejected");
-    expect_error([](Bytes& b) { meta_put_u32(b, kMetaBuild, m::kLcUuid); }, m::ErrorCode::duplicate_load_command,
+    // LC_UUID must be exactly 24 bytes, so the second copy reuses the 24-byte LC_MAIN at offset 104, ahead of the
+    // original LC_UUID, where only the duplicate rule can reject it.
+    expect_error([](Bytes& b) { meta_put_u32(b, 104, m::kLcUuid); }, m::ErrorCode::duplicate_load_command,
                  "a second LC_UUID is rejected");
     expect_error([](Bytes& b) { meta_put_u32(b, kMetaSignature, m::kLcSourceVersion); },
                  m::ErrorCode::duplicate_load_command, "a second LC_SOURCE_VERSION is rejected");
@@ -213,6 +215,14 @@ int macho_load_metadata_main() {
             meta_put_u32(b, kMetaDysymtab + 4, 104);
         },
         m::ErrorCode::malformed_dynamic_symbol_table, "LC_DYSYMTAB cmdsize above dysymtab_command is rejected");
+    // A 56-byte LC_UUID over the LC_BUILD_VERSION slot leaves nine load commands that still end exactly at
+    // sizeofcmds, so only the exact-size rule can reject the oversized cmdsize.
+    expect_error(
+        [](Bytes& b) {
+            meta_put_u32(b, 16, 9U);
+            meta_put_u32(b, kMetaUuid + 4, 56);
+        },
+        m::ErrorCode::malformed_uuid, "LC_UUID cmdsize above uuid_command is rejected");
     expect_error([](Bytes& b) { meta_put_u32(b, kMetaStarts, m::kLcCodeSignature); }, m::ErrorCode::duplicate_load_command,
                  "a second LC_CODE_SIGNATURE is rejected");
 

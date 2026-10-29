@@ -458,8 +458,10 @@ ParseResult parse(std::span<const std::byte> bytes) {
             table.present = true;
         } else if (command == kLcUuid) {
             constexpr std::size_t kUuidCommandSize = 24;
-            if (command_size < kUuidCommandSize) {
-                return fail(ErrorCode::malformed_uuid, "LC_UUID is too small");
+            // uuid_command is cmd, cmdsize and a 16-byte uuid. dyld's load-command structure check rejects any cmdsize
+            // other than sizeof(uuid_command), so a larger command cannot carry trailing bytes past the uuid.
+            if (command_size != kUuidCommandSize) {
+                return fail(ErrorCode::malformed_uuid, "LC_UUID cmdsize is not 24");
             }
             if (result.image.has_uuid) {
                 return fail(ErrorCode::duplicate_load_command, "multiple LC_UUID commands are not supported");
