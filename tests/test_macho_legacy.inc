@@ -539,6 +539,20 @@ int main() {
     }
 
     {
+        // dyld rejects an LC_MAIN whose cmdsize is not exactly sizeof(entry_point_command), so a truncated and a
+        // padded command both fail even when sizeofcmds changes with them and keeps the command region consistent.
+        for (const std::uint32_t main_size : {16U, 32U}) {
+            auto bytes = valid_image();
+            put_u32(bytes, 20, 72U + main_size);
+            put_u32(bytes, 32 + 72 + 4, main_size);
+            const auto result = macosarm::macho::parse(bytes);
+            expect(result.error == macosarm::macho::ErrorCode::malformed_load_commands &&
+                       result.message == "LC_MAIN cmdsize is not sizeof(entry_point_command)",
+                   "LC_MAIN cmdsize " + std::to_string(main_size) + " rejected");
+        }
+    }
+
+    {
         auto bytes = metadata_image();
         put_u32(bytes, 128 + 8, 32);
         const auto result = macosarm::macho::parse(bytes);

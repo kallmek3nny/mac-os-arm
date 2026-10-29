@@ -316,8 +316,10 @@ ParseResult parse(std::span<const std::byte> bytes) {
             }
             result.image.segments.push_back(std::move(segment));
         } else if (command == kLcMain) {
-            if (command_size < kEntryPointSize) {
-                return fail(ErrorCode::malformed_load_commands, "LC_MAIN is smaller than entry_point_command");
+            // dyld requires cmdsize to equal sizeof(entry_point_command) exactly, so padded or oversized LC_MAIN
+            // commands are rejected rather than silently accepted with trailing bytes.
+            if (command_size != kEntryPointSize) {
+                return fail(ErrorCode::malformed_load_commands, "LC_MAIN cmdsize is not sizeof(entry_point_command)");
             }
             if (result.image.has_entry_point) {
                 return fail(ErrorCode::duplicate_entry_point, "multiple LC_MAIN commands are not supported");
