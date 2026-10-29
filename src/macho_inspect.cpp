@@ -91,6 +91,19 @@ void print_load_metadata(const macosarm::macho::Image& image) {
     print_range("code_signature", image.code_signature);
     print_range("function_starts", image.function_starts);
     print_range("data_in_code", image.data_in_code);
+    // LC_DYLD_INFO and LC_DYLD_INFO_ONLY carry the rebase, bind, weak-bind and lazy-bind opcode streams and the export
+    // trie that predate chained fixups. parse() marks only nonzero-size streams present, matching the streams dyld
+    // walks, so an empty stream prints no line.
+    if (image.dyld_info.present) {
+        const auto& info = image.dyld_info;
+        std::cout << "dyld_info command="
+                  << (info.command == macosarm::macho::kLcDyldInfoOnly ? "LC_DYLD_INFO_ONLY" : "LC_DYLD_INFO") << '\n';
+        print_range("dyld_info_rebase", info.rebase);
+        print_range("dyld_info_bind", info.bind);
+        print_range("dyld_info_weak_bind", info.weak_bind);
+        print_range("dyld_info_lazy_bind", info.lazy_bind);
+        print_range("dyld_info_export_trie", info.export_trie);
+    }
 }
 
 } // namespace
