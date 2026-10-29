@@ -155,6 +155,10 @@ int macho_load_metadata_main() {
                  m::ErrorCode::malformed_dynamic_symbol_table, "LC_DYSYMTAB indirect table past the image is rejected");
     expect_error([](Bytes& b) { meta_put_u32(b, kMetaBuild + 20, 2); }, m::ErrorCode::malformed_build_version,
                  "LC_BUILD_VERSION tool table past its command is rejected");
+    // cmdsize must equal build_version_command plus the tool table, so ntools = 0 leaves the 8-byte tool entry
+    // as trailing bytes that dyld's load-command structure check rejects.
+    expect_error([](Bytes& b) { meta_put_u32(b, kMetaBuild + 20, 0); }, m::ErrorCode::malformed_build_version,
+                 "LC_BUILD_VERSION cmdsize past its tool table is rejected");
     expect_error([](Bytes& b) { meta_put_u32(b, kMetaSignature + 12, 0x100); }, m::ErrorCode::malformed_linkedit_data,
                  "LC_CODE_SIGNATURE range past the image is rejected");
     // LC_UUID must be exactly 24 bytes, so the second copy reuses the 24-byte LC_MAIN at offset 104, ahead of the

@@ -492,8 +492,11 @@ ParseResult parse(std::span<const std::byte> bytes) {
                 !reader.read_u32(cursor + 20, tool_count)) {
                 return fail(ErrorCode::malformed_build_version, "truncated LC_BUILD_VERSION");
             }
-            if (kBuildVersionCommandSize + static_cast<std::uint64_t>(tool_count) * kBuildToolVersionSize > command_size) {
-                return fail(ErrorCode::malformed_build_version, "LC_BUILD_VERSION tool table exceeds command size");
+            // dyld's load-command structure check requires cmdsize to equal sizeof(build_version_command) plus
+            // ntools * sizeof(build_tool_version), so a command can neither cut its tool table short nor carry
+            // trailing bytes past it. dyld sums in size_t, so no ntools value wraps the total onto cmdsize.
+            if (kBuildVersionCommandSize + static_cast<std::uint64_t>(tool_count) * kBuildToolVersionSize != command_size) {
+                return fail(ErrorCode::malformed_build_version, "LC_BUILD_VERSION size does not match its tool table");
             }
             for (const auto& existing : result.image.build_versions) {
                 if (existing.platform == build.platform) {
