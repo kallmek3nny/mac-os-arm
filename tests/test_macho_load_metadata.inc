@@ -802,8 +802,17 @@ int macho_load_metadata_main() {
                             name + " range past the image is rejected");
             Bytes undersized = linkedit_image(entry.command);
             meta_put_u32(undersized, kMetaDataInCode + 4, 8);
-            expect_rejected(undersized, m::ErrorCode::malformed_linkedit_data, "dyld linkedit command is too small",
+            expect_rejected(undersized, m::ErrorCode::malformed_linkedit_data,
+                            "dyld linkedit command cmdsize is not 16",
                             name + " cmdsize below linkedit_data_command is rejected");
+            // A 32-byte command over the LC_FUNCTION_STARTS and LC_DATA_IN_CODE slots leaves nine load commands that
+            // still end exactly at sizeofcmds, so only the exact-size rule can reject the oversized cmdsize.
+            Bytes oversized = load_metadata_image();
+            meta_put_u32(oversized, 16, 9U);
+            meta_command(oversized, kMetaStarts, entry.command, 32, 0x3b0, 8);
+            expect_rejected(oversized, m::ErrorCode::malformed_linkedit_data,
+                            "dyld linkedit command cmdsize is not 16",
+                            name + " cmdsize above linkedit_data_command is rejected");
         }
     }
 

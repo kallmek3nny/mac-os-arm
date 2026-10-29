@@ -596,8 +596,11 @@ ParseResult parse(std::span<const std::byte> bytes) {
                    command == kLcFunctionStarts || command == kLcDataInCode || command == kLcSegmentSplitInfo ||
                    command == kLcDylibCodeSignDrs || command == kLcLinkerOptimizationHint ||
                    command == kLcAtomInfo) {
-            if (command_size < kLinkeditDataCommandSize) {
-                return fail(ErrorCode::malformed_linkedit_data, "dyld linkedit command is too small");
+            // linkedit_data_command is cmd, cmdsize, dataoff and datasize. dyld's load-command structure check rejects
+            // any cmdsize other than sizeof(linkedit_data_command) for every command in this group, so a larger
+            // command cannot carry trailing bytes past datasize.
+            if (command_size != kLinkeditDataCommandSize) {
+                return fail(ErrorCode::malformed_linkedit_data, "dyld linkedit command cmdsize is not 16");
             }
             std::uint32_t data_offset = 0;
             std::uint32_t data_size = 0;
