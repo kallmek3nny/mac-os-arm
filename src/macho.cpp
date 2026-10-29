@@ -407,8 +407,11 @@ ParseResult parse(std::span<const std::byte> bytes) {
         } else if (command == kLcDysymtab) {
             constexpr std::size_t kDysymtabCommandSize = 80;
             constexpr std::uint64_t kIndirectSymbolSize = 4;
-            if (command_size < kDysymtabCommandSize) {
-                return fail(ErrorCode::malformed_dynamic_symbol_table, "LC_DYSYMTAB is too small");
+            // dysymtab_command is cmd, cmdsize and eighteen uint32_t index, offset and count fields. dyld's load-command
+            // structure check rejects any cmdsize other than sizeof(dysymtab_command), so a larger command cannot carry
+            // trailing bytes.
+            if (command_size != kDysymtabCommandSize) {
+                return fail(ErrorCode::malformed_dynamic_symbol_table, "LC_DYSYMTAB cmdsize is not 80");
             }
             if (result.image.dynamic_symbol_table.present) {
                 return fail(ErrorCode::duplicate_load_command, "multiple LC_DYSYMTAB commands are not supported");

@@ -205,6 +205,14 @@ int macho_load_metadata_main() {
             meta_put_u32(b, kMetaSymtab + 4, 104);
         },
         m::ErrorCode::malformed_symbol_table, "LC_SYMTAB cmdsize above symtab_command is rejected");
+    // A 104-byte LC_DYSYMTAB over the LC_UUID slot leaves nine load commands that still end exactly at
+    // sizeofcmds, so only the exact-size rule can reject the oversized cmdsize.
+    expect_error(
+        [](Bytes& b) {
+            meta_put_u32(b, 16, 9U);
+            meta_put_u32(b, kMetaDysymtab + 4, 104);
+        },
+        m::ErrorCode::malformed_dynamic_symbol_table, "LC_DYSYMTAB cmdsize above dysymtab_command is rejected");
     expect_error([](Bytes& b) { meta_put_u32(b, kMetaStarts, m::kLcCodeSignature); }, m::ErrorCode::duplicate_load_command,
                  "a second LC_CODE_SIGNATURE is rejected");
 
