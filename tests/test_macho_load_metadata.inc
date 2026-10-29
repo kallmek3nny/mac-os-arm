@@ -686,6 +686,70 @@ int macho_load_metadata_main() {
         }
     }
 
+    // LC_ENCRYPTION_INFO_64 is one 24-byte encryption_info_command_64: cmd, cmdsize, cryptoff, cryptsize, cryptid and
+    // pad. Each layout writes it over the 24-byte LC_UUID, so ncmds and sizeofcmds stay unchanged, and its
+    // [0x200, 0x300) range sits inside the single segment's file range.
+    {
+        const auto put_encryption = [](Bytes& b, std::size_t at, std::uint32_t crypt_id) {
+            meta_command(b, at, m::kLcEncryptionInfo64, 24, 0x200, 0x100);
+            meta_put_u32(b, at + 16, crypt_id);
+            meta_put_u32(b, at + 20, 0);
+        };
+        const auto encryption_image = [&](std::uint32_t crypt_id) {
+            Bytes b = load_metadata_image();
+            put_encryption(b, kMetaUuid, crypt_id);
+            return b;
+        };
+
+        meta_expect(!m::parse(load_metadata_image()).image.encryption_info.present,
+                    "an image without LC_ENCRYPTION_INFO_64 reports no encryption info");
+        {
+            const auto parsed = m::parse(encryption_image(0));
+            const auto& encryption = parsed.image.encryption_info;
+            meta_expect(static_cast<bool>(parsed) && encryption.present && encryption.crypt_offset == 0x200 &&
+                            encryption.crypt_size == 0x100 && encryption.crypt_id == 0,
+                        "LC_ENCRYPTION_INFO_64 range and plaintext cryptid are preserved (got " +
+                            std::string(m::error_name(parsed.error)) + ")");
+        }
+        // xnu decrypts cryptid 1 (com.apple.unfree) and 0x10 (com.apple.null) and rejects every other nonzero id.
+        constexpr std::uint32_t decrypted_ids[] = {1U, 0x10U};
+        for (const std::uint32_t crypt_id : decrypted_ids) {
+            const auto parsed = m::parse(encryption_image(crypt_id));
+            meta_expect(static_cast<bool>(parsed) && parsed.image.encryption_info.present &&
+                            parsed.image.encryption_info.crypt_id == crypt_id,
+                        "LC_ENCRYPTION_INFO_64 cryptid " + std::to_string(crypt_id) + " parses (got " +
+                            std::string(m::error_name(parsed.error)) + ")");
+        }
+
+        // Each case mutates the plaintext layout and must stop with that rule's own error and message.
+        const auto expect_rejected = [&](auto mutate, m::ErrorCode expected, const std::string& message,
+                                         const std::string& label) {
+            Bytes bytes = encryption_image(0);
+            mutate(bytes);
+            const auto result = m::parse(bytes);
+            const std::string reported(result.message);
+            meta_expect(!result && result.error == expected && reported.find(message) != std::string::npos,
+                        label + " (got " + std::string(m::error_name(result.error)) + ": " + reported + ")");
+        };
+        const auto malformed = m::ErrorCode::malformed_encryption_info;
+        const std::string size_error = "LC_ENCRYPTION_INFO_64 cmdsize is not 24";
+        const std::string id_error = "LC_ENCRYPTION_INFO_64 cryptid is not 0, 1 or 0x10";
+
+        // Both wrong sizes still end inside sizeofcmds, so only the encryption rule can reject them.
+        expect_rejected([](Bytes& b) { meta_put_u32(b, kMetaUuid + 4, 16); }, malformed, size_error,
+                        "LC_ENCRYPTION_INFO_64 cmdsize below encryption_info_command_64 is rejected");
+        expect_rejected([](Bytes& b) { meta_put_u32(b, kMetaUuid + 4, 32); }, malformed, size_error,
+                        "LC_ENCRYPTION_INFO_64 cmdsize above encryption_info_command_64 is rejected");
+        expect_rejected([](Bytes& b) { meta_put_u32(b, kMetaUuid + 16, 2); }, malformed, id_error,
+                        "LC_ENCRYPTION_INFO_64 cryptid 2 is rejected");
+        expect_rejected([](Bytes& b) { meta_put_u32(b, kMetaUuid + 16, 0x11); }, malformed, id_error,
+                        "LC_ENCRYPTION_INFO_64 cryptid 0x11 is rejected");
+        // Writing a second command over the 24-byte LC_MAIN at offset 104 makes the LC_UUID slot the duplicate.
+        expect_rejected([&](Bytes& b) { put_encryption(b, 104, 0); }, m::ErrorCode::duplicate_load_command,
+                        "multiple LC_ENCRYPTION_INFO_64 load commands",
+                        "a second LC_ENCRYPTION_INFO_64 is rejected as a duplicate");
+    }
+
     if (meta_failures != 0) {
         std::cerr << meta_failures << " Mach-O load-command metadata test(s) failed\n";
         return EXIT_FAILURE;

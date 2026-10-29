@@ -530,6 +530,31 @@ ParseResult parse(std::span<const std::byte> bytes) {
                 return fail(ErrorCode::malformed_source_version, "truncated LC_SOURCE_VERSION");
             }
             result.image.has_source_version = true;
+        } else if (command == kLcEncryptionInfo64) {
+            // encryption_info_command_64 is cmd, cmdsize, cryptoff, cryptsize, cryptid and pad. dyld's load-command
+            // structure check rejects any cmdsize other than sizeof(encryption_info_command_64) and a second
+            // encryption command. xnu's set_code_unprotect treats cryptid 0 as plaintext, maps cryptid 1
+            // (com.apple.unfree) and 0x10 (com.apple.null) through a decrypter, and rejects every other cryptid.
+            constexpr std::size_t kEncryptionInfo64CommandSize = 24;
+            constexpr std::uint32_t kCryptIdUnfree = 1;
+            constexpr std::uint32_t kCryptIdNull = 0x10;
+            if (command_size != kEncryptionInfo64CommandSize) {
+                return fail(ErrorCode::malformed_encryption_info, "LC_ENCRYPTION_INFO_64 cmdsize is not 24");
+            }
+            if (result.image.encryption_info.present) {
+                return fail(ErrorCode::duplicate_load_command, "multiple LC_ENCRYPTION_INFO_64 load commands");
+            }
+            EncryptionInfo& encryption = result.image.encryption_info;
+            if (!reader.read_u32(cursor + 8, encryption.crypt_offset) ||
+                !reader.read_u32(cursor + 12, encryption.crypt_size) ||
+                !reader.read_u32(cursor + 16, encryption.crypt_id)) {
+                return fail(ErrorCode::malformed_encryption_info, "truncated LC_ENCRYPTION_INFO_64");
+            }
+            if (encryption.crypt_id != 0 && encryption.crypt_id != kCryptIdUnfree &&
+                encryption.crypt_id != kCryptIdNull) {
+                return fail(ErrorCode::malformed_encryption_info, "LC_ENCRYPTION_INFO_64 cryptid is not 0, 1 or 0x10");
+            }
+            encryption.present = true;
         } else if (command == kLcDyldInfo || command == kLcDyldInfoOnly) {
             // dyld_info_command is cmd, cmdsize and five (offset, size) pairs: rebase, bind, weak bind, lazy bind and
             // export trie. dyld's load-command structure check rejects any cmdsize other than sizeof(dyld_info_command)
@@ -780,6 +805,7 @@ std::string_view error_name(ErrorCode error) noexcept {
     case ErrorCode::duplicate_load_command: return "duplicate_load_command";
     case ErrorCode::malformed_version_min: return "malformed_version_min";
     case ErrorCode::incompatible_platforms: return "incompatible_platforms";
+    case ErrorCode::malformed_encryption_info: return "malformed_encryption_info";
     }
     return "unknown";
 }

@@ -39,6 +39,7 @@ constexpr std::uint32_t kLcFunctionStarts = 0x26;
 constexpr std::uint32_t kLcMain = 0x80000028U;
 constexpr std::uint32_t kLcDataInCode = 0x29;
 constexpr std::uint32_t kLcSourceVersion = 0x2a;
+constexpr std::uint32_t kLcEncryptionInfo64 = 0x2c;
 constexpr std::uint32_t kLcVersionMinTvos = 0x2f;
 constexpr std::uint32_t kLcVersionMinWatchos = 0x30;
 constexpr std::uint32_t kLcBuildVersion = 0x32;
@@ -139,11 +140,23 @@ struct DyldInfo {
     bool present{};
 };
 
+// One LC_ENCRYPTION_INFO_64 command: the [cryptoff, cryptoff + cryptsize) file range that the kernel's decryption
+// pager maps and the cryptid naming the encryption system. cryptid 0 means the range is stored in plaintext, as in
+// builds Apple has not encrypted or images that were already decrypted. A nonzero cryptid marks FairPlay-encrypted
+// pages that only the kernel can decrypt, so this runtime cannot translate their instructions.
+struct EncryptionInfo {
+    std::uint32_t crypt_offset{};
+    std::uint32_t crypt_size{};
+    std::uint32_t crypt_id{};
+    bool present{};
+};
+
 struct Image {
     std::int32_t cpu_type{};
     std::int32_t cpu_subtype{};
     std::uint32_t file_type{};
     std::uint32_t flags{};
+    EncryptionInfo encryption_info;
     std::uint64_t entry_file_offset{};
     bool has_entry_point{};
     std::string dynamic_linker;
@@ -196,6 +209,7 @@ enum class ErrorCode {
     duplicate_load_command,
     malformed_version_min,
     incompatible_platforms,
+    malformed_encryption_info,
 };
 
 struct ParseResult {

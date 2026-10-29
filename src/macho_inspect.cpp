@@ -104,6 +104,13 @@ void print_load_metadata(const macosarm::macho::Image& image) {
         print_range("dyld_info_lazy_bind", info.lazy_bind);
         print_range("dyld_info_export_trie", info.export_trie);
     }
+    // LC_ENCRYPTION_INFO_64 marks the file range [cryptoff, cryptoff + cryptsize) that cryptid protects; parse()
+    // accepts only cryptid 0 (plaintext), 1 (com.apple.unfree) and 0x10 (com.apple.null).
+    if (image.encryption_info.present) {
+        const auto& encryption = image.encryption_info;
+        std::cout << "encryption_info file=0x" << std::hex << encryption.crypt_offset << "+0x" << encryption.crypt_size
+                  << " cryptid=0x" << encryption.crypt_id << std::dec << '\n';
+    }
 }
 
 } // namespace
