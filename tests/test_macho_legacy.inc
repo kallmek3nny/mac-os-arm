@@ -344,6 +344,26 @@ int main() {
     }
 
     {
+        // dyld's forEachLoadCommand rejects a cmdsize that is not a multiple of 4. The appended command uses an
+        // unrecognized cmd that the parser skips, so the aligned control parses and only the misaligned size fails.
+        auto bytes = valid_image();
+        constexpr std::size_t extra = 32 + 72 + 24;
+        put_u32(bytes, 16, 3);
+        put_u32(bytes, 20, 72 + 24 + 12);
+        put_u32(bytes, extra, 0x7fffU);
+        put_u32(bytes, extra + 4, 12);
+        expect(macosarm::macho::parse(bytes).error == macosarm::macho::ErrorCode::none,
+               "4-byte-aligned unrecognized load command accepted");
+
+        put_u32(bytes, 20, 72 + 24 + 10);
+        put_u32(bytes, extra + 4, 10);
+        const auto result = macosarm::macho::parse(bytes);
+        expect(result.error == macosarm::macho::ErrorCode::malformed_load_commands &&
+                   result.message == "load-command size is not a multiple of 4",
+               "load command with cmdsize not a multiple of 4 rejected");
+    }
+
+    {
         auto bytes = valid_image();
         put_u64(bytes, 32 + 40, 0x1f0);
         put_u64(bytes, 32 + 48, 0x40);

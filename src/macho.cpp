@@ -208,6 +208,11 @@ ParseResult parse(std::span<const std::byte> bytes) {
         if (command_size < kLoadCommandHeaderSize || command_size > commands_end - cursor) {
             return fail(ErrorCode::malformed_load_commands, "invalid load-command size");
         }
+        // dyld's forEachLoadCommand rejects any cmdsize that is not a multiple of 4 before it dispatches the command,
+        // so a misaligned size fails even for load commands this parser otherwise skips.
+        if (command_size % 4 != 0) {
+            return fail(ErrorCode::malformed_load_commands, "load-command size is not a multiple of 4");
+        }
 
         if (command == kLcSegment64) {
             if (command_size < kSegment64Size) {
