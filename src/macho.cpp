@@ -673,6 +673,11 @@ ParseResult parse(std::span<const std::byte> bytes) {
                     return fail(ErrorCode::malformed_dylib, "invalid dylib load command");
                 }
                 result.image.dependencies.push_back(std::move(dependency));
+            } else if ((command & kLcReqDyld) != 0 && command != (0x35U | kLcReqDyld)) {
+                // dyld's validStructureLoadCommands rejects any command carrying LC_REQ_DYLD that its checker does not
+                // recognize. Every required command it accepts is handled above except LC_FILESET_ENTRY (0x35), which
+                // it only string-checks, so an image cannot demand loader behavior this parser would silently skip.
+                return fail(ErrorCode::malformed_load_commands, "unknown required load command");
             }
         }
 

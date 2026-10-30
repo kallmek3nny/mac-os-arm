@@ -375,6 +375,26 @@ int main() {
     }
 
     {
+        // dyld's validStructureLoadCommands rejects any load command carrying LC_REQ_DYLD that it does not recognize.
+        // The control uses the same unrecognized cmd without the required bit, which the parser skips, so only the
+        // required bit makes the second parse fail.
+        auto bytes = valid_image();
+        constexpr std::size_t extra = 32 + 72 + 24;
+        put_u32(bytes, 16, 3);
+        put_u32(bytes, 20, 72 + 24 + 16);
+        put_u32(bytes, extra, 0x7fffU);
+        put_u32(bytes, extra + 4, 16);
+        expect(macosarm::macho::parse(bytes).error == macosarm::macho::ErrorCode::none,
+               "unrecognized optional load command skipped");
+
+        put_u32(bytes, extra, 0x7fffU | macosarm::macho::kLcReqDyld);
+        const auto result = macosarm::macho::parse(bytes);
+        expect(result.error == macosarm::macho::ErrorCode::malformed_load_commands &&
+                   result.message == "unknown required load command",
+               "unrecognized LC_REQ_DYLD load command rejected");
+    }
+
+    {
         auto bytes = valid_image();
         put_u64(bytes, 32 + 40, 0x1f0);
         put_u64(bytes, 32 + 48, 0x40);
