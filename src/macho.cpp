@@ -239,11 +239,13 @@ ParseResult parse(std::span<const std::byte> bytes) {
             segment.max_protection = max_protection;
             segment.initial_protection = initial_protection;
 
-            // dyld rejects a segment that maps more file bytes than it reserves in memory. The only exception is a
-            // non-allocated SG_NORELOC segment with vmsize 0, such as the __LLVM bitcode segment.
-            constexpr std::uint32_t kSgNoReloc = 0x4;
-            if (segment.file_size > segment.vm_size &&
-                (segment.vm_size != 0 || (segment_flags & kSgNoReloc) == 0)) {
+            // dyld rejects a segment that maps more file bytes than it reserves in memory. Its only exception is a
+            // non-mapped segment, such as an __LLVM bitcode or Go __DWARF segment, that has both vmsize 0 and
+            // initprot 0. Older dyld exempted any vmsize-0 SG_NORELOC segment instead, but current dyld ignores the
+            // segment flags here, so a vmsize-0 segment with file bytes and any initprot bit set is rejected.
+            const bool unmapped_file_content =
+                segment.file_size > segment.vm_size && segment.vm_size == 0 && initial_protection == 0;
+            if (segment.file_size > segment.vm_size && !unmapped_file_content) {
                 return fail(ErrorCode::malformed_segment, "LC_SEGMENT_64 filesize exceeds vmsize");
             }
             // dyld rejects a segment whose initprot sets bits outside VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE.

@@ -514,10 +514,11 @@ int main() {
     }
 
     {
-        // A non-allocated SG_NORELOC segment with vmsize 0, such as the __LLVM bitcode segment, may still carry
-        // file bytes. The same segment without SG_NORELOC is rejected. It follows LC_MAIN at offset 128 and maps
-        // file bytes 0x200-0x240 appended past the 0x200-byte image, as its file content may not overlap __TEXT's.
-        const auto parse_with_unallocated_segment = [](std::uint32_t flags) {
+        // A non-mapped segment with vmsize 0 and initprot 0, such as the __LLVM bitcode segment, may still carry
+        // file bytes whatever its flags. Current dyld rejects the same segment once any initprot bit is set, even
+        // with the SG_NORELOC flag older dyld exempted. It follows LC_MAIN at offset 128 and maps file bytes
+        // 0x200-0x240 appended past the 0x200-byte image, as its file content may not overlap __TEXT's.
+        const auto parse_with_unallocated_segment = [](std::uint32_t initial_protection, std::uint32_t flags) {
             auto bytes = valid_image();
             bytes.resize(0x240, std::byte{0});
             put_u32(bytes, 16, 3);
@@ -531,19 +532,28 @@ int main() {
             put_u64(bytes, extra + 40, 0x200ULL);
             put_u64(bytes, extra + 48, 0x40ULL);
             put_u32(bytes, extra + 56, 3);
-            put_u32(bytes, extra + 60, 3);
+            put_u32(bytes, extra + 60, initial_protection);
             put_u32(bytes, extra + 64, 0);
             put_u32(bytes, extra + 68, flags);
             return macosarm::macho::parse(bytes);
         };
         constexpr std::uint32_t kSgNoReloc = 0x4U;
-        const auto accepted = parse_with_unallocated_segment(kSgNoReloc);
-        expect(static_cast<bool>(accepted), "SG_NORELOC segment with vmsize 0 may carry file bytes");
-        expect(accepted.image.segments.size() == 2 && accepted.image.segments[1].name == "__LLVM" &&
-                   accepted.image.segments[1].vm_size == 0 && accepted.image.segments[1].file_size == 0x40ULL,
-               "unallocated SG_NORELOC segment keeps its parsed sizes");
-        expect(parse_with_unallocated_segment(0U).error == macosarm::macho::ErrorCode::malformed_segment,
-               "vmsize 0 segment with file bytes but no SG_NORELOC rejected");
+        for (const std::uint32_t flags : {0U, kSgNoReloc}) {
+            const auto accepted = parse_with_unallocated_segment(0U, flags);
+            const std::string label = "vmsize 0, initprot 0 segment with flags " + std::to_string(flags);
+            expect(static_cast<bool>(accepted), label + " may carry file bytes");
+            expect(accepted.image.segments.size() == 2 && accepted.image.segments[1].name == "__LLVM" &&
+                       accepted.image.segments[1].vm_size == 0 &&
+                       accepted.image.segments[1].file_size == 0x40ULL,
+                   label + " keeps its parsed sizes");
+            for (const std::uint32_t initial_protection : {1U, 3U}) {
+                const auto rejected = parse_with_unallocated_segment(initial_protection, flags);
+                expect(rejected.error == macosarm::macho::ErrorCode::malformed_segment &&
+                           rejected.message == "LC_SEGMENT_64 filesize exceeds vmsize",
+                       "vmsize 0 segment with file bytes, initprot " + std::to_string(initial_protection) +
+                           " and flags " + std::to_string(flags) + " is rejected");
+            }
+        }
     }
 
     {
