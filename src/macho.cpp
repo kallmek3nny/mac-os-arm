@@ -746,6 +746,11 @@ ParseResult parse(std::span<const std::byte> bytes) {
         // load-command order.
         std::uint32_t zipped_platform = 0;
         bool platforms_incompatible = false;
+        // dyld's Policy takes its enforcement epoch from the SDK of the one platform the image zips into. Naming a
+        // platform again replaces its SDK, and a zippered macOS and Mac Catalyst image keeps the macOS SDK, so once
+        // macOS is named a Mac Catalyst SDK no longer counts.
+        std::uint32_t policy_platform = 0;
+        std::uint32_t policy_sdk = 0;
         const auto apply_platform = [&](std::uint32_t platform, std::uint32_t sdk) {
             if (platform != 0 && platform != zipped_platform) {
                 if (zipped_platform == 0) {
@@ -754,6 +759,10 @@ ParseResult parse(std::span<const std::byte> bytes) {
                            (platform != kPlatformMacOs && platform != kPlatformMacCatalyst)) {
                     platforms_incompatible = true;
                 }
+            }
+            if (platform != 0 && (platform != kPlatformMacCatalyst || policy_platform != kPlatformMacOs)) {
+                policy_platform = platform;
+                policy_sdk = sdk;
             }
             switch (platform) {
             case 0:
@@ -803,6 +812,118 @@ ParseResult parse(std::span<const std::byte> bytes) {
         }
         if (platforms_incompatible) {
             return fail(ErrorCode::incompatible_platforms, "image names incompatible platforms");
+        }
+        // dyld's Platform::epoch turns that SDK into a release epoch valued year * 10, plus 5 for a fall release,
+        // keeping the year in a uint16_t. macOS before 11.0 counts years from 2004 by minor version and takes a .4 or
+        // later patch as the spring before that year. Later releases add the major version to the year 1.0 shipped,
+        // except that platforms moved to version 26 in fall 2025 count 26 on from 2025 and cap older majors at 2026.
+        // A minor version at or past the platform's spring minor is the spring release of the following year.
+        // firmware and sepOS always count as fall 2020 and unknown platforms have no epoch, so neither gets there.
+        const auto policy_epoch = [&](std::uint32_t platform, std::uint32_t sdk) -> std::uint32_t {
+            const std::uint32_t sdk_major = sdk >> 16;
+            const std::uint32_t sdk_minor = (sdk >> 8) & 0xffU;
+            std::uint32_t base_year = 0;
+            bool aligned_in_2025 = true;
+            std::uint32_t spring_minor = 4;
+            switch (platform) {
+            case kPlatformMacOs:
+            case 15U:         // PLATFORM_MACOS_EXCLAVECORE
+            case 16U:         // PLATFORM_MACOS_EXCLAVEKIT
+            case 0xff000001U: // PLATFORM_ZIPPERED
+                if (sdk < 0x000b0000U) {
+                    auto ten_year = static_cast<std::uint16_t>(2004U + ((sdk - 0x000a0000U) >> 8));
+                    const bool ten_spring = (sdk & 0xffU) >= 4U;
+                    if (ten_spring) {
+                        --ten_year;
+                    }
+                    return static_cast<std::uint32_t>(ten_year) * 10U + (ten_spring ? 0U : 5U);
+                }
+                base_year = 2009;
+                spring_minor = sdk_major <= 13U ? 3U : 4U;
+                break;
+            case kPlatformIos:
+            case kPlatformTvOs:
+            case kPlatformMacCatalyst:
+            case 7U:  // PLATFORM_IOSSIMULATOR
+            case 8U:  // PLATFORM_TVOSSIMULATOR
+            case 17U: // PLATFORM_IOS_EXCLAVECORE
+            case 18U: // PLATFORM_IOS_EXCLAVEKIT
+            case 19U: // PLATFORM_TVOS_EXCLAVECORE
+            case 20U: // PLATFORM_TVOS_EXCLAVEKIT
+                base_year = 2006;
+                break;
+            case kPlatformWatchOs:
+            case 9U:  // PLATFORM_WATCHOSSIMULATOR
+            case 21U: // PLATFORM_WATCHOS_EXCLAVECORE
+            case 22U: // PLATFORM_WATCHOS_EXCLAVEKIT
+                base_year = 2013;
+                break;
+            case 11U: // PLATFORM_VISIONOS
+            case 12U: // PLATFORM_VISIONOSSIMULATOR
+            case 23U: // PLATFORM_VISIONOS_EXCLAVECORE
+            case 24U: // PLATFORM_VISIONOS_EXCLAVEKIT
+                base_year = 2022;
+                spring_minor = sdk_major == 1U ? 1U : 4U;
+                break;
+            case 5U: // PLATFORM_BRIDGEOS
+                base_year = 2015;
+                aligned_in_2025 = false;
+                spring_minor = sdk_major <= 8U ? 3U : 4U;
+                break;
+            case 10U: // PLATFORM_DRIVERKIT
+                base_year = 2000;
+                aligned_in_2025 = false;
+                break;
+            default:
+                return 0;
+            }
+            std::uint16_t year = 0;
+            if (aligned_in_2025 && sdk_major >= 26U) {
+                year = static_cast<std::uint16_t>(2000U + (sdk_major - 1U));
+            } else {
+                year = static_cast<std::uint16_t>(base_year + sdk_major);
+                if (aligned_in_2025 && year > 2026) {
+                    year = 2026;
+                }
+            }
+            const bool spring = sdk_minor >= spring_minor;
+            if (spring) {
+                ++year;
+            }
+            return static_cast<std::uint32_t>(year) * 10U + (spring ? 0U : 5U);
+        };
+        // From the fall 2025 epoch, dyld's validSemanticsLinkedDylibs and validSemanticsRPath, which run before its
+        // segment rules, reject a dylib or LC_RPATH path that repeats an earlier one. The dylib check compares
+        // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB and LC_LOAD_UPWARD_DYLIB paths and leaves
+        // LC_LAZY_LOAD_DYLIB out. dyld only remembers the first 256 dylib paths and the first 64 LC_RPATH paths,
+        // so a repeat after those is not caught.
+        constexpr std::uint32_t kFall2025Epoch = 2025U * 10U + 5U;
+        if (policy_epoch(policy_platform, policy_sdk) >= kFall2025Epoch) {
+            std::vector<const std::string*> linked_paths;
+            for (const DylibDependency& dependency : result.image.dependencies) {
+                if (dependency.kind == DylibLoadKind::lazy) {
+                    continue;
+                }
+                if (linked_paths.size() == 256) {
+                    break;
+                }
+                for (const std::string* earlier : linked_paths) {
+                    if (*earlier == dependency.path) {
+                        return fail(ErrorCode::duplicate_load_command,
+                                    "duplicate linked dylib '" + dependency.path + "'");
+                    }
+                }
+                linked_paths.push_back(&dependency.path);
+            }
+            const std::vector<std::string>& image_runpaths = result.image.runpaths;
+            for (std::size_t index = 0; index < image_runpaths.size() && index < 64; ++index) {
+                for (std::size_t earlier = 0; earlier < index; ++earlier) {
+                    if (image_runpaths[earlier] == image_runpaths[index]) {
+                        return fail(ErrorCode::duplicate_load_command,
+                                    "duplicate LC_RPATH '" + image_runpaths[index] + "'");
+                    }
+                }
+            }
         }
         for (const Segment& segment : result.image.segments) {
             if (exact_text_protection && segment.name == "__TEXT" &&

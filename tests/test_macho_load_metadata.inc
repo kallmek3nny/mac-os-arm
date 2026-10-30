@@ -848,6 +848,93 @@ int macho_load_metadata_main() {
         }
     }
 
+    {
+        // From the fall 2025 epoch, a linked dylib or LC_RPATH path may not repeat an earlier one. path_image appends
+        // the commands after LC_DATA_IN_CODE, in the free bytes ahead of the entry point, and sets the macOS
+        // LC_BUILD_VERSION minimum OS and SDK to one version.
+        struct PathCommand {
+            std::uint32_t command;
+            std::string path;
+        };
+        const auto path_image = [](const std::vector<PathCommand>& commands, std::uint32_t sdk) {
+            std::vector<std::byte> bytes = load_metadata_image();
+            meta_put_u32(bytes, kMetaBuild + 12, sdk);
+            meta_put_u32(bytes, kMetaBuild + 16, sdk);
+            std::size_t at = 352;
+            for (const PathCommand& entry : commands) {
+                const std::size_t fixed = entry.command == m::kLcRpath ? 12U : 24U;
+                const std::size_t size = (fixed + entry.path.size() + 8U) & ~static_cast<std::size_t>(7);
+                meta_command(bytes, at, entry.command, static_cast<std::uint32_t>(size),
+                             static_cast<std::uint32_t>(fixed), 0);
+                for (std::size_t i = 0; i < entry.path.size(); ++i) {
+                    bytes.at(at + fixed + i) = static_cast<std::byte>(entry.path[i]);
+                }
+                at += size;
+            }
+            meta_put_u32(bytes, 16, static_cast<std::uint32_t>(10U + commands.size()));
+            meta_put_u32(bytes, 20, static_cast<std::uint32_t>(at - 32U));
+            return bytes;
+        };
+        const auto expect_duplicate = [](const std::vector<std::byte>& bytes, const std::string& message,
+                                         const std::string& label) {
+            const auto parsed = m::parse(bytes);
+            meta_expect(!static_cast<bool>(parsed) && parsed.error == m::ErrorCode::duplicate_load_command &&
+                            parsed.message == message,
+                        label + " (got " + std::string(m::error_name(parsed.error)) + ": " +
+                            std::string(parsed.message) + ")");
+        };
+        const auto expect_parses = [](const std::vector<std::byte>& bytes, std::size_t dependencies,
+                                      std::size_t runpaths, const std::string& label) {
+            const auto parsed = m::parse(bytes);
+            meta_expect(static_cast<bool>(parsed) && parsed.image.dependencies.size() == dependencies &&
+                            parsed.image.runpaths.size() == runpaths,
+                        label + " (got " + std::string(m::error_name(parsed.error)) + ": " +
+                            std::string(parsed.message) + ")");
+        };
+        constexpr std::uint32_t kMacOs15 = 0x000f0000U;
+        constexpr std::uint32_t kMacOs15_4 = 0x000f0400U;
+        constexpr std::uint32_t kMacOs26 = 0x001a0000U;
+        constexpr std::uint32_t kMacOs27_1 = 0x001b0100U;
+        const std::string dylib_a = "@rpath/a.dylib";
+        const std::string dylib_b = "@rpath/b.dylib";
+        const std::string runpath = "@loader_path/a";
+        const std::string dylib_error = "duplicate linked dylib '" + dylib_a + "'";
+        const std::string runpath_error = "duplicate LC_RPATH '" + runpath + "'";
+        expect_duplicate(path_image({{m::kLcLoadDylib, dylib_a}, {m::kLcLoadDylib, dylib_a}}, kMacOs27_1), dylib_error,
+                         "a repeated LC_LOAD_DYLIB path is rejected");
+        expect_duplicate(path_image({{m::kLcLoadDylib, dylib_a}, {m::kLcLoadWeakDylib, dylib_a}}, kMacOs27_1),
+                         dylib_error, "an LC_LOAD_WEAK_DYLIB repeating an LC_LOAD_DYLIB path is rejected");
+        expect_duplicate(path_image({{m::kLcReexportDylib, dylib_a}, {m::kLcLoadUpwardDylib, dylib_a}}, kMacOs27_1),
+                         dylib_error, "an LC_LOAD_UPWARD_DYLIB repeating an LC_REEXPORT_DYLIB path is rejected");
+        expect_duplicate(path_image({{m::kLcLoadDylib, dylib_a}, {m::kLcLoadDylib, dylib_b},
+                                     {m::kLcLoadDylib, dylib_a}},
+                                    kMacOs27_1),
+                         dylib_error, "a dylib path repeated after a different one is rejected");
+        expect_duplicate(path_image({{m::kLcRpath, runpath}, {m::kLcRpath, runpath}}, kMacOs27_1), runpath_error,
+                         "a repeated LC_RPATH path is rejected");
+        expect_duplicate(path_image({{m::kLcLoadDylib, dylib_a}, {m::kLcLoadDylib, dylib_a}}, kMacOs26), dylib_error,
+                         "the macOS 26.0 SDK, the fall 2025 release, rejects a repeated dylib path");
+        expect_parses(path_image({{m::kLcLoadDylib, dylib_a}, {m::kLcLoadDylib, dylib_b}, {m::kLcRpath, runpath}},
+                                 kMacOs27_1),
+                      2, 1, "distinct dylib and LC_RPATH paths parse");
+        expect_parses(path_image({{m::kLcLoadDylib, dylib_a}, {m::kLcLazyLoadDylib, dylib_a},
+                                  {m::kLcLazyLoadDylib, dylib_a}},
+                                 kMacOs27_1),
+                      3, 0, "LC_LAZY_LOAD_DYLIB paths are left out of the duplicate check");
+        expect_parses(path_image({{m::kLcLoadDylib, dylib_a}, {m::kLcLoadDylib, dylib_a}, {m::kLcRpath, runpath},
+                                  {m::kLcRpath, runpath}},
+                                 kMacOs15_4),
+                      2, 2, "the macOS 15.4 SDK, a spring 2025 release, still allows repeated paths");
+        // A Mac Catalyst LC_BUILD_VERSION over the LC_UUID slot zips with the macOS one, and the zippered image keeps
+        // the macOS SDK, so a Mac Catalyst 26 SDK does not bring in the rule.
+        std::vector<std::byte> zippered =
+            path_image({{m::kLcLoadDylib, dylib_a}, {m::kLcLoadDylib, dylib_a}}, kMacOs15);
+        meta_command(zippered, kMetaUuid, m::kLcBuildVersion, 24, 6, kMacOs26);
+        meta_put_u32(zippered, kMetaUuid + 16, kMacOs26);
+        meta_put_u32(zippered, kMetaUuid + 20, 0);
+        expect_parses(zippered, 2, 0, "a zippered macOS 15 image ignores its Mac Catalyst 26 SDK");
+    }
+
     if (meta_failures != 0) {
         std::cerr << meta_failures << " Mach-O load-command metadata test(s) failed\n";
         return EXIT_FAILURE;
