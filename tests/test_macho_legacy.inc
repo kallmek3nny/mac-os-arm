@@ -608,6 +608,36 @@ int main() {
     }
 
     {
+        // dyld's stringOverflow also rejects a path with no NUL before the end of its load command. Each case fills
+        // everything from the minimum path offset to cmdsize with non-NUL bytes, so the path cannot terminate.
+        struct UnterminatedPathCase {
+            std::vector<std::byte> (*image)();
+            std::size_t command;
+            std::size_t path_offset;
+            std::size_t command_size;
+            macosarm::macho::ErrorCode error;
+            const char* label;
+        };
+        const UnterminatedPathCase cases[] = {
+            {metadata_image, 128, 12, 32, macosarm::macho::ErrorCode::malformed_dynamic_linker,
+             "unterminated dynamic linker path rejected"},
+            {metadata_image, 160, 24, 56, macosarm::macho::ErrorCode::malformed_dylib,
+             "unterminated dylib path rejected"},
+            {metadata_image, 216, 12, 40, macosarm::macho::ErrorCode::malformed_runpath,
+             "unterminated runpath rejected"},
+            {dylib_image, 104, 24, 56, macosarm::macho::ErrorCode::malformed_dylib_identity,
+             "unterminated dylib identity path rejected"},
+        };
+        for (const auto& item : cases) {
+            auto bytes = item.image();
+            for (std::size_t i = item.command + item.path_offset; i < item.command + item.command_size; ++i) {
+                bytes.at(i) = std::byte{0x61};
+            }
+            expect(macosarm::macho::parse(bytes).error == item.error, item.label);
+        }
+    }
+
+    {
         auto bytes = metadata_image();
         put_u32(bytes, 256 + 8, 0x3f0);
         put_u32(bytes, 256 + 12, 0x40);
