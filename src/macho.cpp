@@ -264,8 +264,11 @@ ParseResult parse(std::span<const std::byte> bytes) {
             constexpr std::uint64_t kSection64Size = 80;
             const std::uint64_t required_size =
                 kSegment64Size + static_cast<std::uint64_t>(section_count) * kSection64Size;
-            if (required_size > command_size) {
-                return fail(ErrorCode::malformed_segment, "LC_SEGMENT_64 section table exceeds command size");
+            // dyld's segment validation rejects an LC_SEGMENT_64 whose cmdsize is not sizeof(segment_command_64) plus
+            // nsects * sizeof(section_64), so a padded command cannot carry bytes past its section table. The sum is
+            // taken in 64 bits, so no nsects value wraps the total onto cmdsize.
+            if (required_size != command_size) {
+                return fail(ErrorCode::malformed_segment, "LC_SEGMENT_64 cmdsize does not match its section table");
             }
             // dyld rejects a section_64 whose size sets the sign bit or whose [addr, addr + size) range leaves its
             // segment's [vmaddr, vmaddr + vmsize) range. The section table already fits inside command_size.

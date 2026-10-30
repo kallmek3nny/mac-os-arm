@@ -202,10 +202,13 @@ private:
 
             const std::uint64_t section_bytes =
                 static_cast<std::uint64_t>(section_count) * kSection64Size;
+            // dyld's validSegments rejects an LC_SEGMENT_64 whose cmdsize is not exactly sizeof(segment_command_64)
+            // plus nsects * sizeof(section_64), so initializer parsing matches macho::parse and refuses padding past
+            // the section table as well as a table that overruns the command.
             if (section_bytes > std::numeric_limits<std::uint64_t>::max() - kSegment64Size ||
-                kSegment64Size + section_bytes > command_size) {
+                kSegment64Size + section_bytes != command_size) {
                 return fail(InitializerMetadataError::malformed_segment,
-                            "LC_SEGMENT_64 section table exceeds command size");
+                            "LC_SEGMENT_64 cmdsize does not match its section table");
             }
             if (add_overflows(segment_address, segment_size) ||
                 add_overflows(segment_file_offset, segment_file_size) ||

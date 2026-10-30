@@ -297,6 +297,17 @@ int main() {
         expect(rejected(macosarm::macho::parse(section_image(0x100000000ULL, 0x8000000000000000ULL)),
                         "section_64 size is too large"),
                "section_64 size with the sign bit set rejected");
+
+        // dyld's validSegments requires cmdsize == 72 + nsects * 80. Clearing nsects leaves 80 bytes of padding past
+        // an empty section table, and raising it to 2 overruns the unchanged 152-byte command.
+        auto padded = section_image(0x100000100ULL, 0x100ULL);
+        put_u32(padded, 32 + 64, 0);
+        expect(rejected(macosarm::macho::parse(padded), "LC_SEGMENT_64 cmdsize does not match its section table"),
+               "segment command padded past its section table rejected");
+        auto overrun = section_image(0x100000100ULL, 0x100ULL);
+        put_u32(overrun, 32 + 64, 2);
+        expect(rejected(macosarm::macho::parse(overrun), "LC_SEGMENT_64 cmdsize does not match its section table"),
+               "segment command too small for its section table rejected");
     }
 
     {

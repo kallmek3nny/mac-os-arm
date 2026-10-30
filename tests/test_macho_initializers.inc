@@ -147,6 +147,16 @@ int macho_initializers_main() {
     }
 
     {
+        // dyld's validSegments also rejects a cmdsize larger than the section table: with nsects lowered to 0 the
+        // unchanged 152-byte command carries 80 bytes of padding past its now empty section table.
+        auto bytes = initializer_image();
+        init_put_u32(bytes, 32 + 64, 0);
+        const auto result = macosarm::macho::parse_initializer_metadata(bytes);
+        init_expect(result.error == InitializerMetadataError::malformed_segment,
+                    "segment command padded past its section table is rejected");
+    }
+
+    {
         auto bytes = initializer_image();
         constexpr std::size_t routines = 32 + 152;
         init_put_u32(bytes, routines + 4, 16);
