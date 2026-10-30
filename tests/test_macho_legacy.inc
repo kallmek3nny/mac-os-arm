@@ -779,6 +779,73 @@ int main() {
                "LC_ID_DYLIB in executable rejected");
     }
 
+    {
+        // dyld's validStructureLoadCommands holds LC_SEGMENT to a 56-byte segment_command plus 68 bytes per 32-bit
+        // section, LC_ENCRYPTION_INFO to its 20-byte encryption_info_command, and LC_FUNCTION_VARIANTS and
+        // LC_FUNCTION_VARIANT_FIXUPS to a 16-byte linkedit_data_command. The parser models none of them, so each is
+        // appended after LC_MAIN at offset 128 and ends before the 0x100 entry point, leaving its cmdsize and nsects
+        // as the only fields that decide whether the image parses.
+        using macosarm::macho::ErrorCode;
+        constexpr std::uint32_t kLcSegment = 0x01U;
+        constexpr std::uint32_t kLcEncryptionInfo = 0x21U;
+        constexpr std::uint32_t kLcFunctionVariants = 0x37U;
+        constexpr std::uint32_t kLcFunctionVariantFixups = 0x38U;
+        const auto parse_with_extra_command = [](std::uint32_t command, std::uint32_t command_size,
+                                                 std::uint32_t section_count = 0) {
+            auto bytes = valid_image();
+            put_u32(bytes, 16, 3);
+            put_u32(bytes, 20, 72 + 24 + command_size);
+            constexpr std::size_t extra = 32 + 72 + 24;
+            put_u32(bytes, extra, command);
+            put_u32(bytes, extra + 4, command_size);
+            if (section_count != 0) {
+                put_u32(bytes, extra + 48, section_count);
+            }
+            return macosarm::macho::parse(bytes);
+        };
+        const auto rejected = [](const macosarm::macho::ParseResult& result, ErrorCode error,
+                                 const std::string& message) {
+            return result.error == error && result.message == message;
+        };
+        const std::string segment_error = "LC_SEGMENT size does not match number of sections";
+        const std::string encryption_error = "LC_ENCRYPTION_INFO cmdsize is not 20";
+        const std::string variant_error = "function-variant command cmdsize is not 16";
+
+        expect(static_cast<bool>(parse_with_extra_command(kLcSegment, 56)),
+               "LC_SEGMENT with no sections and a 56-byte cmdsize parses");
+        expect(static_cast<bool>(parse_with_extra_command(kLcSegment, 56 + 68, 1)),
+               "LC_SEGMENT with one section and a 124-byte cmdsize parses");
+        expect(rejected(parse_with_extra_command(kLcSegment, 56 + 68), ErrorCode::malformed_segment, segment_error),
+               "LC_SEGMENT cmdsize larger than its sections rejected");
+        expect(rejected(parse_with_extra_command(kLcSegment, 56, 1), ErrorCode::malformed_segment, segment_error),
+               "LC_SEGMENT cmdsize smaller than its sections rejected");
+        expect(rejected(parse_with_extra_command(kLcSegment, 52), ErrorCode::malformed_segment, segment_error),
+               "LC_SEGMENT cmdsize below segment_command rejected");
+        // 0x40000000 sections of 68 bytes total 0x1100000000 bytes, which wraps to 0 in 32 bits and would match 56.
+        expect(rejected(parse_with_extra_command(kLcSegment, 56, 0x40000000U), ErrorCode::malformed_segment,
+                        segment_error),
+               "LC_SEGMENT nsects whose section bytes wrap 32 bits rejected");
+
+        expect(static_cast<bool>(parse_with_extra_command(kLcEncryptionInfo, 20)),
+               "LC_ENCRYPTION_INFO with a 20-byte cmdsize parses");
+        expect(rejected(parse_with_extra_command(kLcEncryptionInfo, 16), ErrorCode::malformed_encryption_info,
+                        encryption_error),
+               "LC_ENCRYPTION_INFO cmdsize below encryption_info_command rejected");
+        expect(rejected(parse_with_extra_command(kLcEncryptionInfo, 24), ErrorCode::malformed_encryption_info,
+                        encryption_error),
+               "LC_ENCRYPTION_INFO cmdsize above encryption_info_command rejected");
+
+        for (const std::uint32_t command : {kLcFunctionVariants, kLcFunctionVariantFixups}) {
+            const std::string name =
+                command == kLcFunctionVariants ? "LC_FUNCTION_VARIANTS" : "LC_FUNCTION_VARIANT_FIXUPS";
+            expect(static_cast<bool>(parse_with_extra_command(command, 16)), name + " with a 16-byte cmdsize parses");
+            expect(rejected(parse_with_extra_command(command, 8), ErrorCode::malformed_linkedit_data, variant_error),
+                   name + " cmdsize below linkedit_data_command rejected");
+            expect(rejected(parse_with_extra_command(command, 24), ErrorCode::malformed_linkedit_data, variant_error),
+                   name + " cmdsize above linkedit_data_command rejected");
+        }
+    }
+
     expect(macosarm::macho::error_name(macosarm::macho::ErrorCode::malformed_dynamic_linker) ==
                "malformed_dynamic_linker",
            "dyld parser errors have stable names");

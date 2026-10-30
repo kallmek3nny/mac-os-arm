@@ -687,6 +687,26 @@ ParseResult parse(std::span<const std::byte> bytes) {
                     !command_string(reader, cursor, command_size, string_offset, fixed_size, ignored)) {
                     return fail(ErrorCode::malformed_load_commands, "load-command string extends past its command");
                 }
+            } else if (command == 0x01U) {
+                // LC_SEGMENT is a 56-byte segment_command followed by nsects 68-byte 32-bit sections, and dyld's
+                // validStructureLoadCommands requires cmdsize to equal exactly that total. The total is formed in 64
+                // bits so a huge nsects cannot wrap around to a matching size.
+                std::uint32_t section_count = 0;
+                if (command_size < 56U || !reader.read_u32(cursor + 48, section_count) ||
+                    command_size != 56ULL + static_cast<std::uint64_t>(section_count) * 68ULL) {
+                    return fail(ErrorCode::malformed_segment, "LC_SEGMENT size does not match number of sections");
+                }
+            } else if (command == 0x21U) {
+                // dyld requires LC_ENCRYPTION_INFO's cmdsize to equal sizeof(encryption_info_command), which is 20.
+                if (command_size != 20U) {
+                    return fail(ErrorCode::malformed_encryption_info, "LC_ENCRYPTION_INFO cmdsize is not 20");
+                }
+            } else if (command == 0x37U || command == 0x38U) {
+                // LC_FUNCTION_VARIANTS and LC_FUNCTION_VARIANT_FIXUPS use linkedit_data_command, and dyld requires
+                // their cmdsize to equal its 16 bytes. Their tables are not parsed here.
+                if (command_size != kLinkeditDataCommandSize) {
+                    return fail(ErrorCode::malformed_linkedit_data, "function-variant command cmdsize is not 16");
+                }
             } else if ((command & kLcReqDyld) != 0) {
                 // dyld's validStructureLoadCommands rejects any command carrying LC_REQ_DYLD that its checker does not
                 // recognize. Every required command it accepts is handled above, so an image cannot demand loader
