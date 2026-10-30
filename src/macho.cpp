@@ -673,10 +673,24 @@ ParseResult parse(std::span<const std::byte> bytes) {
                     return fail(ErrorCode::malformed_dylib, "invalid dylib load command");
                 }
                 result.image.dependencies.push_back(std::move(dependency));
-            } else if ((command & kLcReqDyld) != 0 && command != (0x35U | kLcReqDyld)) {
+            } else if (command == 0x13U || command == 0x14U || command == 0x15U || command == (0x35U | kLcReqDyld)) {
+                // LC_SUB_UMBRELLA, LC_SUB_CLIENT and LC_SUB_LIBRARY carry one lc_str right after the load-command
+                // header, and LC_FILESET_ENTRY carries its entry_id after vmaddr and fileoff. dyld's
+                // validStructureLoadCommands runs stringOverflow on each, so the string must start inside the command
+                // and end with a NUL before cmdsize.
+                const bool fileset_entry = command == (0x35U | kLcReqDyld);
+                const std::uint32_t string_field = fileset_entry ? 24U : 8U;
+                const std::uint32_t fixed_size = fileset_entry ? 32U : 12U;
+                std::uint32_t string_offset = 0;
+                std::string ignored;
+                if (command_size < fixed_size || !reader.read_u32(cursor + string_field, string_offset) ||
+                    !command_string(reader, cursor, command_size, string_offset, fixed_size, ignored)) {
+                    return fail(ErrorCode::malformed_load_commands, "load-command string extends past its command");
+                }
+            } else if ((command & kLcReqDyld) != 0) {
                 // dyld's validStructureLoadCommands rejects any command carrying LC_REQ_DYLD that its checker does not
-                // recognize. Every required command it accepts is handled above except LC_FILESET_ENTRY (0x35), which
-                // it only string-checks, so an image cannot demand loader behavior this parser would silently skip.
+                // recognize. Every required command it accepts is handled above, so an image cannot demand loader
+                // behavior this parser would silently skip.
                 return fail(ErrorCode::malformed_load_commands, "unknown required load command");
             }
         }

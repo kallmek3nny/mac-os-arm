@@ -395,6 +395,85 @@ int main() {
     }
 
     {
+        // LC_SUB_UMBRELLA, LC_SUB_CLIENT and LC_SUB_LIBRARY carry one lc_str right after the load-command header, and
+        // dyld's validStructureLoadCommands runs stringOverflow on it. The parser accepts a NUL-terminated string inside
+        // the command and rejects a command too short for the offset, an offset at or past cmdsize and a string whose
+        // only NUL lies past cmdsize, even when that NUL is still inside the file.
+        constexpr std::size_t extra = 32 + 72 + 24;
+        constexpr std::uint32_t sub_commands[] = {0x13U, 0x14U, 0x15U};
+        for (const std::uint32_t command : sub_commands) {
+            const std::string label = "LC_SUB command " + std::to_string(command);
+            auto bytes = valid_image();
+            const auto rejected = [&bytes]() {
+                const auto result = macosarm::macho::parse(bytes);
+                return result.error == macosarm::macho::ErrorCode::malformed_load_commands &&
+                       result.message == "load-command string extends past its command";
+            };
+            put_u32(bytes, 16, 3);
+            put_u32(bytes, 20, 72 + 24 + 24);
+            put_u32(bytes, extra, command);
+            put_u32(bytes, extra + 4, 24);
+            put_u32(bytes, extra + 8, 12);
+            put_string(bytes, extra + 12, "Umbrella");
+            expect(macosarm::macho::parse(bytes).error == macosarm::macho::ErrorCode::none,
+                   label + " with a terminated string accepted");
+
+            // "Umbrella" fills bytes 12 to 19, so a 16-byte command cuts it before its NUL at byte 20.
+            put_u32(bytes, 20, 72 + 24 + 16);
+            put_u32(bytes, extra + 4, 16);
+            expect(rejected(), label + " string running past cmdsize rejected");
+
+            put_u32(bytes, 20, 72 + 24 + 24);
+            put_u32(bytes, extra + 4, 24);
+            put_u32(bytes, extra + 8, 24);
+            expect(rejected(), label + " string offset at cmdsize rejected");
+
+            put_u32(bytes, extra + 8, 0xffffffffU);
+            expect(rejected(), label + " string offset past the image rejected");
+
+            put_u32(bytes, 20, 72 + 24 + 8);
+            put_u32(bytes, extra + 4, 8);
+            expect(rejected(), label + " command without room for its string offset rejected");
+        }
+    }
+
+    {
+        // LC_FILESET_ENTRY carries its entry_id lc_str after vmaddr and fileoff, behind a 32-byte fixed part. The parser
+        // used to skip it unchecked; dyld string-checks it like the LC_SUB_* commands.
+        constexpr std::size_t extra = 32 + 72 + 24;
+        auto bytes = valid_image();
+        const auto rejected = [&bytes]() {
+            const auto result = macosarm::macho::parse(bytes);
+            return result.error == macosarm::macho::ErrorCode::malformed_load_commands &&
+                   result.message == "load-command string extends past its command";
+        };
+        put_u32(bytes, 16, 3);
+        put_u32(bytes, 20, 72 + 24 + 48);
+        put_u32(bytes, extra, 0x35U | macosarm::macho::kLcReqDyld);
+        put_u32(bytes, extra + 4, 48);
+        put_u64(bytes, extra + 8, 0x100000000ULL);
+        put_u64(bytes, extra + 16, 0);
+        put_u32(bytes, extra + 24, 32);
+        put_string(bytes, extra + 32, "com.example");
+        expect(macosarm::macho::parse(bytes).error == macosarm::macho::ErrorCode::none,
+               "LC_FILESET_ENTRY with a terminated entry_id accepted");
+
+        // "com.example" fills bytes 32 to 42, so a 40-byte command cuts it before its NUL at byte 43.
+        put_u32(bytes, 20, 72 + 24 + 40);
+        put_u32(bytes, extra + 4, 40);
+        expect(rejected(), "LC_FILESET_ENTRY entry_id running past cmdsize rejected");
+
+        put_u32(bytes, 20, 72 + 24 + 48);
+        put_u32(bytes, extra + 4, 48);
+        put_u32(bytes, extra + 24, 48);
+        expect(rejected(), "LC_FILESET_ENTRY entry_id offset at cmdsize rejected");
+
+        put_u32(bytes, 20, 72 + 24 + 24);
+        put_u32(bytes, extra + 4, 24);
+        expect(rejected(), "LC_FILESET_ENTRY without room for its entry_id offset rejected");
+    }
+
+    {
         auto bytes = valid_image();
         put_u64(bytes, 32 + 40, 0x1f0);
         put_u64(bytes, 32 + 48, 0x40);
