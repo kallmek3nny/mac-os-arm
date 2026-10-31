@@ -935,6 +935,92 @@ int macho_load_metadata_main() {
         expect_parses(zippered, 2, 0, "a zippered macOS 15 image ignores its Mac Catalyst 26 SDK");
     }
 
+    {
+        // dyld's validSemanticsSegments requires a dyld-managed image, an MH_DYLIB or an MH_EXECUTE with MH_DYLDLINK
+        // set, to map its mach_header_64 and load commands through its __TEXT segment. Each case starts from the
+        // metadata image, whose only segment covers file and vm bytes 0-0x400 with initprot r-x and whose header plus
+        // sizeofcmds ends at 0x160. It names that segment, sets the file type and header flags and rewrites the
+        // segment's vmsize, fileoff and filesize.
+        constexpr std::uint32_t kMhDyldLink = 0x4U;
+        constexpr std::uint32_t kMhDylibInCache = 0x80000000U;
+        constexpr std::uint64_t kHeaderAndCommands = 0x160U;
+        const auto placement_image = [](const std::string& name, std::uint32_t file_type, std::uint32_t flags,
+                                        std::uint64_t file_offset, std::uint64_t file_size, std::uint64_t vm_size) {
+            std::vector<std::byte> bytes = load_metadata_image();
+            for (std::size_t i = 0; i < name.size(); ++i) {
+                bytes.at(32 + 8 + i) = static_cast<std::byte>(name[i]);
+            }
+            meta_put_u32(bytes, 12, file_type);
+            meta_put_u32(bytes, 24, flags);
+            meta_put_u64(bytes, 32 + 32, vm_size);
+            meta_put_u64(bytes, 32 + 40, file_offset);
+            meta_put_u64(bytes, 32 + 48, file_size);
+            return bytes;
+        };
+        const auto expect_placement = [](const std::vector<std::byte>& bytes, const std::string& error,
+                                         const std::string& label) {
+            const auto result = m::parse(bytes);
+            const bool matched = error.empty() ? static_cast<bool>(result)
+                                               : (!result && result.error == m::ErrorCode::malformed_segment &&
+                                                  result.message == error);
+            meta_expect(matched, label + " (got " + std::string(m::error_name(result.error)) + ": " +
+                                     std::string(result.message) + ")");
+        };
+        const std::string missing_error = "missing __TEXT segment";
+        const std::string offset_error = "__TEXT segment fileoffset is not zero";
+        const std::string file_size_error = "load commands do not fit in __TEXT segment filesize";
+        const std::string vm_size_error = "load commands do not fit in __TEXT segment vmsize";
+
+        expect_placement(placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0U, 0x400U, 0x400U), "",
+                         "an MH_DYLDLINK MH_EXECUTE whose __TEXT maps its load commands parses");
+        expect_placement(placement_image("", m::kMhExecute, kMhDyldLink, 0U, 0x400U, 0x400U), missing_error,
+                         "an MH_DYLDLINK MH_EXECUTE without a __TEXT segment is rejected");
+        // Only the exact segment name counts as __TEXT.
+        expect_placement(placement_image("__TEXT_EXEC", m::kMhExecute, kMhDyldLink, 0U, 0x400U, 0x400U),
+                         missing_error, "an MH_DYLDLINK MH_EXECUTE with only __TEXT_EXEC is rejected");
+        expect_placement(placement_image("", m::kMhDylib, 0U, 0U, 0x400U, 0x400U), missing_error,
+                         "an MH_DYLIB without a __TEXT segment is rejected even without MH_DYLDLINK");
+        {
+            // An MH_DYLIB whose __TEXT maps its load commands passes and reaches the later LC_ID_DYLIB rule.
+            const auto dylib = m::parse(placement_image("__TEXT", m::kMhDylib, 0U, 0U, 0x400U, 0x400U));
+            meta_expect(!dylib && dylib.error == m::ErrorCode::missing_dylib_identity,
+                        "an MH_DYLIB whose __TEXT maps its load commands reaches the LC_ID_DYLIB check (got " +
+                            std::string(m::error_name(dylib.error)) + ")");
+        }
+        // Static executables and MH_DYLINKER images are not dyld-managed, so neither needs a __TEXT at offset 0.
+        expect_placement(placement_image("", m::kMhExecute, 0U, 0U, 0x400U, 0x400U), "",
+                         "a static MH_EXECUTE without a __TEXT segment parses");
+        expect_placement(placement_image("__TEXT", m::kMhExecute, 0U, 0x10U, 0x3f0U, 0x400U), "",
+                         "a static MH_EXECUTE with a __TEXT at file offset 0x10 parses");
+        expect_placement(placement_image("", m::kMhDylinker, kMhDyldLink, 0U, 0x400U, 0x400U), "",
+                         "an MH_DYLINKER without a __TEXT segment parses even with MH_DYLDLINK");
+
+        expect_placement(placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0x10U, 0x3f0U, 0x400U), offset_error,
+                         "an MH_DYLDLINK MH_EXECUTE with __TEXT at file offset 0x10 is rejected");
+        // A shared-cache image's __TEXT may start past file offset 0.
+        expect_placement(
+            placement_image("__TEXT", m::kMhExecute, kMhDyldLink | kMhDylibInCache, 0x10U, 0x3f0U, 0x400U), "",
+            "an MH_DYLIB_IN_CACHE image with __TEXT at file offset 0x10 parses");
+
+        expect_placement(placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0U, kHeaderAndCommands, 0x400U), "",
+                         "a __TEXT filesize exactly covering the header and load commands parses");
+        expect_placement(placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0U, kHeaderAndCommands - 1U, 0x400U),
+                         file_size_error, "a __TEXT filesize one byte short of the load commands is rejected");
+        expect_placement(placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0U, kHeaderAndCommands,
+                                         kHeaderAndCommands),
+                         "", "a __TEXT vmsize exactly covering the header and load commands parses");
+        {
+            // filesize may only exceed vmsize in a vmsize 0, initprot 0 segment, and only an image without
+            // LC_BUILD_VERSION may give __TEXT that initprot, so this is the one way vmsize alone falls short.
+            // LC_SYMSEG (0x3) replaces LC_BUILD_VERSION and is skipped.
+            std::vector<std::byte> unmapped = placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0U, 0x400U, 0U);
+            meta_put_u32(unmapped, 32 + 60, 0U);
+            meta_put_u32(unmapped, kMetaBuild, 0x3U);
+            expect_placement(unmapped, vm_size_error,
+                             "an unmapped __TEXT whose vmsize misses the load commands is rejected");
+        }
+    }
+
     if (meta_failures != 0) {
         std::cerr << meta_failures << " Mach-O load-command metadata test(s) failed\n";
         return EXIT_FAILURE;

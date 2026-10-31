@@ -937,6 +937,36 @@ ParseResult parse(std::span<const std::byte> bytes) {
                 return fail(ErrorCode::malformed_segment, "__LINKEDIT segment initprot is not r--");
             }
         }
+        // dyld's validSemanticsSegments then requires every dyld-managed image to have a __TEXT segment that maps the
+        // mach_header_64 and its load commands. MH_DYLIB images, and MH_EXECUTE images with MH_DYLDLINK set, are
+        // dyld-managed. MH_DYLINKER images and static executables are not. dyld checks the last segment named __TEXT.
+        // That segment must start at file offset 0 unless MH_DYLIB_IN_CACHE marks a shared-cache image, and its
+        // filesize and vmsize must each cover the header plus sizeofcmds. This parser records only LC_SEGMENT_64
+        // segments, so a 32-bit LC_SEGMENT named __TEXT is not considered.
+        constexpr std::uint32_t kMhDyldLink = 0x4U;
+        constexpr std::uint32_t kMhDylibInCache = 0x80000000U;
+        const bool dyld_managed = file_type == kMhDylib || (file_type == kMhExecute && (flags & kMhDyldLink) != 0);
+        if (dyld_managed) {
+            const Segment* text = nullptr;
+            for (const Segment& segment : result.image.segments) {
+                if (segment.name == "__TEXT") {
+                    text = &segment;
+                }
+            }
+            if (text == nullptr) {
+                return fail(ErrorCode::malformed_segment, "missing __TEXT segment");
+            }
+            if ((flags & kMhDylibInCache) == 0 && text->file_offset != 0) {
+                return fail(ErrorCode::malformed_segment, "__TEXT segment fileoffset is not zero");
+            }
+            const auto header_and_commands_size = static_cast<std::uint64_t>(commands_end);
+            if (text->file_size < header_and_commands_size) {
+                return fail(ErrorCode::malformed_segment, "load commands do not fit in __TEXT segment filesize");
+            }
+            if (text->vm_size < header_and_commands_size) {
+                return fail(ErrorCode::malformed_segment, "load commands do not fit in __TEXT segment vmsize");
+            }
+        }
     }
     // dyld's linkedit check rejects an image whose fixups are encoded both as LC_DYLD_INFO_ONLY opcodes and as
     // LC_DYLD_CHAINED_FIXUPS, whichever command comes first and even when either payload is empty. A plain
