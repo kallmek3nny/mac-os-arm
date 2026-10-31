@@ -87,7 +87,10 @@ if(MACOSARM_ENABLE_DYNARMIC)
     # STATUS_ENTRYPOINT_NOT_FOUND (0xc0000139) under CTest. INTERFACE link
     # options carry over to the link step of each consumer.
     if(MINGW)
-        target_link_options(macosarm_dynarmic INTERFACE -static-libstdc++ -static-libgcc)
+        # -static also links libwinpthread statically. Without it, macho-run
+        # imports libwinpthread-1.dll, and PATH can resolve an older copy
+        # (for example Tesseract-OCR's) that fails with 0xc0000139.
+        target_link_options(macosarm_dynarmic INTERFACE -static -static-libstdc++ -static-libgcc)
     endif()
 endif()
 
