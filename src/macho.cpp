@@ -713,6 +713,29 @@ ParseResult parse(std::span<const std::byte> bytes) {
                 if (command_size != kLinkeditDataCommandSize) {
                     return fail(ErrorCode::malformed_linkedit_data, "function-variant command cmdsize is not 16");
                 }
+            } else if (command == 0x2dU) {
+                // LC_LINKER_OPTION is a 12-byte linker_option_command of cmd, cmdsize and count, followed by count
+                // NUL-terminated option strings. dyld's validSemanticsLinkerOptions walks those strings from the
+                // header's end and rejects the command once a string's NUL would land past cmdsize. An empty string
+                // is still one option, and bytes after the last counted string are padding. A command too small to
+                // hold count is rejected instead of reading count from the bytes that follow it.
+                constexpr std::uint32_t kLinkerOptionHeaderSize = 12U;
+                std::uint32_t option_count = 0;
+                if (command_size < kLinkerOptionHeaderSize || !reader.read_u32(cursor + 8, option_count)) {
+                    return fail(ErrorCode::malformed_load_commands, "malformed LC_LINKER_OPTION command");
+                }
+                // Each counted option moves past its NUL, so even a huge count stops within cmdsize bytes.
+                const std::size_t options_end = cursor + static_cast<std::size_t>(command_size);
+                std::size_t option = cursor + kLinkerOptionHeaderSize;
+                for (std::uint32_t remaining = option_count; remaining != 0; --remaining) {
+                    while (option < options_end && bytes[option] != std::byte{0}) {
+                        ++option;
+                    }
+                    if (option >= options_end) {
+                        return fail(ErrorCode::malformed_load_commands, "malformed LC_LINKER_OPTION command");
+                    }
+                    ++option;
+                }
             } else if ((command & kLcReqDyld) != 0) {
                 // dyld's validStructureLoadCommands rejects any command carrying LC_REQ_DYLD that its checker does not
                 // recognize. Every required command it accepts is handled above, so an image cannot demand loader

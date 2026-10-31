@@ -438,6 +438,54 @@ int main() {
     }
 
     {
+        // LC_LINKER_OPTION is a 12-byte linker_option_command of cmd, cmdsize and count, followed by count
+        // NUL-terminated strings. dyld's validSemanticsLinkerOptions walks those strings from the header's end
+        // and rejects the command once a string's NUL would land past cmdsize. Empty strings still count, so
+        // "-lz", its NUL and eight zero padding bytes hold nine options in a 24-byte command, and a tenth
+        // would start at cmdsize. A command too small to hold count is rejected even when the bytes after it
+        // read as a zero count.
+        constexpr std::size_t extra = 32 + 72 + 24;
+        constexpr std::uint32_t kDashLz = 0x007a6c2dU;  // "-lz" and its NUL, little-endian
+        constexpr std::uint32_t kDashLzz = 0x7a7a6c2dU; // "-lzz" with no NUL
+        struct LinkerOptionCase {
+            std::uint32_t command_size;
+            std::uint32_t count;
+            std::uint32_t first_option_bytes;
+            bool accepted;
+            const char* label;
+        };
+        const LinkerOptionCase cases[] = {
+            {24, 0, kDashLz, true, "LC_LINKER_OPTION with no options accepted"},
+            {24, 1, kDashLz, true, "LC_LINKER_OPTION with one terminated option accepted"},
+            {24, 9, kDashLz, true, "LC_LINKER_OPTION whose empty padding options end at cmdsize accepted"},
+            {24, 10, kDashLz, false, "LC_LINKER_OPTION with an option starting at cmdsize rejected"},
+            {24, 0xffffffffU, kDashLz, false, "LC_LINKER_OPTION with a huge option count rejected"},
+            {16, 1, kDashLz, true, "LC_LINKER_OPTION option ending on its last byte accepted"},
+            {16, 1, kDashLzz, false, "LC_LINKER_OPTION option whose NUL lies past cmdsize rejected"},
+            {8, 0, kDashLz, false, "LC_LINKER_OPTION too small for its count rejected"},
+        };
+        auto bytes = valid_image();
+        put_u32(bytes, 16, 3);
+        put_u32(bytes, extra, 0x2dU);
+        put_u32(bytes, extra + 16, 0);
+        put_u32(bytes, extra + 20, 0);
+        for (const LinkerOptionCase& test_case : cases) {
+            put_u32(bytes, 20, 72 + 24 + test_case.command_size);
+            put_u32(bytes, extra + 4, test_case.command_size);
+            put_u32(bytes, extra + 8, test_case.count);
+            put_u32(bytes, extra + 12, test_case.first_option_bytes);
+            const auto result = macosarm::macho::parse(bytes);
+            if (test_case.accepted) {
+                expect(result.error == macosarm::macho::ErrorCode::none, test_case.label);
+            } else {
+                expect(result.error == macosarm::macho::ErrorCode::malformed_load_commands &&
+                           result.message == "malformed LC_LINKER_OPTION command",
+                       test_case.label);
+            }
+        }
+    }
+
+    {
         // LC_FILESET_ENTRY carries its entry_id lc_str after vmaddr and fileoff, behind a 32-byte fixed part. The parser
         // used to skip it unchecked; dyld string-checks it like the LC_SUB_* commands.
         constexpr std::size_t extra = 32 + 72 + 24;
