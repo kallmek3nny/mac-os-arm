@@ -967,6 +967,43 @@ ParseResult parse(std::span<const std::byte> bytes) {
                 return fail(ErrorCode::malformed_segment, "load commands do not fit in __TEXT segment vmsize");
             }
         }
+        // validSemanticsSegments goes on to reject, from the fall 2025 epoch, a dyld-managed image that gives two
+        // segments the same name. The vm and file overlap checks dyld makes in that pass already ran as each segment
+        // was parsed. Its segment-order rule then covers every image outside the shared cache, from the fall 2025
+        // epoch for MH_EXECUTE and from the fall 2019 epoch for MH_DYLIB and MH_DYLINKER, dyld-managed or not.
+        // That rule walks neighbouring segments in load-command order but stops before the final pair, so it
+        // compares nothing until an image has three segments and never compares the last segment with the one
+        // before it. A segment holding file bytes may not start before the previous segment's file offset, and no
+        // segment may start below the previous segment's vm address. dyld's exemptions for an MH_FILESET
+        // __PRELINK_INFO and for legacy x86_64 executables cannot reach an ARM64 image this parser accepts.
+        constexpr std::uint32_t kFall2019Epoch = 2019U * 10U + 5U;
+        const std::uint32_t enforcement_epoch = policy_epoch(policy_platform, policy_sdk);
+        const std::vector<Segment>& image_segments = result.image.segments;
+        if (dyld_managed && enforcement_epoch >= kFall2025Epoch) {
+            for (std::size_t index = 1; index < image_segments.size(); ++index) {
+                for (std::size_t earlier = 0; earlier < index; ++earlier) {
+                    if (image_segments[earlier].name == image_segments[index].name) {
+                        return fail(ErrorCode::malformed_segment,
+                                    "duplicate segment name '" + std::string(image_segments[index].name) + "'");
+                    }
+                }
+            }
+        }
+        const std::uint32_t order_epoch = file_type == kMhExecute ? kFall2025Epoch : kFall2019Epoch;
+        if (enforcement_epoch >= order_epoch && (flags & kMhDylibInCache) == 0) {
+            for (std::size_t index = 1; index + 1 < image_segments.size(); ++index) {
+                const Segment& previous = image_segments[index - 1];
+                const Segment& current = image_segments[index];
+                if (current.file_size != 0 && current.file_offset < previous.file_offset) {
+                    return fail(ErrorCode::malformed_segment,
+                                "segment '" + std::string(previous.name) + "' file offset out of order");
+                }
+                if (current.vm_address < previous.vm_address) {
+                    return fail(ErrorCode::malformed_segment,
+                                "segment '" + std::string(current.name) + "' vm address out of order");
+                }
+            }
+        }
     }
     // dyld's linkedit check rejects an image whose fixups are encoded both as LC_DYLD_INFO_ONLY opcodes and as
     // LC_DYLD_CHAINED_FIXUPS, whichever command comes first and even when either payload is empty. A plain

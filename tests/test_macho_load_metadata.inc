@@ -1021,6 +1021,137 @@ int macho_load_metadata_main() {
         }
     }
 
+    {
+        // From the fall 2025 epoch, dyld's validSemanticsSegments rejects a dyld-managed image that names two
+        // segments alike. Its segment-order rule covers every image outside the shared cache, from the fall 2025
+        // epoch for MH_EXECUTE and from the fall 2019 epoch for MH_DYLIB and MH_DYLINKER, but never compares the
+        // last segment with the one before it. Each case starts from the metadata image, names its segment __TEXT,
+        // sets the file type, header flags and macOS minimum OS and SDK, and appends a 72-byte LC_SEGMENT_64
+        // without sections for each extra segment after LC_DATA_IN_CODE, ahead of the entry point. Each extra
+        // segment is rw- and reserves 0x4000 vm bytes. The image grows to 0x500 bytes so an extra segment may map
+        // file bytes past __TEXT's 0x400.
+        constexpr std::uint32_t kMhDyldLink = 0x4U;
+        constexpr std::uint32_t kMhDylibInCache = 0x80000000U;
+        constexpr std::uint32_t kMacOs10_14 = 0x000a0e00U;
+        constexpr std::uint32_t kMacOs10_15 = 0x000a0f00U;
+        constexpr std::uint32_t kMacOs15_4 = 0x000f0400U;
+        constexpr std::uint32_t kMacOs26 = 0x001a0000U;
+        constexpr std::uint32_t kMacOs27_1 = 0x001b0100U;
+        constexpr m::ErrorCode kParses = m::ErrorCode::none;
+        constexpr m::ErrorCode kMalformed = m::ErrorCode::malformed_segment;
+        struct ExtraSegment {
+            std::string name;
+            std::uint64_t vm_address;
+            std::uint64_t file_offset;
+            std::uint64_t file_size;
+        };
+        const auto segment_image = [](std::uint32_t file_type, std::uint32_t flags, std::uint32_t sdk,
+                                      const std::vector<ExtraSegment>& extras) {
+            std::vector<std::byte> bytes = load_metadata_image();
+            bytes.resize(0x500, std::byte{0});
+            const std::string text = "__TEXT";
+            for (std::size_t i = 0; i < text.size(); ++i) {
+                bytes.at(32 + 8 + i) = static_cast<std::byte>(text[i]);
+            }
+            meta_put_u32(bytes, 12, file_type);
+            meta_put_u32(bytes, 24, flags);
+            meta_put_u32(bytes, kMetaBuild + 12, sdk);
+            meta_put_u32(bytes, kMetaBuild + 16, sdk);
+            std::size_t at = 352;
+            for (const ExtraSegment& extra : extras) {
+                meta_command(bytes, at, m::kLcSegment64, 72, 0, 0);
+                for (std::size_t i = 0; i < extra.name.size(); ++i) {
+                    bytes.at(at + 8 + i) = static_cast<std::byte>(extra.name[i]);
+                }
+                meta_put_u64(bytes, at + 24, extra.vm_address);
+                meta_put_u64(bytes, at + 32, 0x4000U);
+                meta_put_u64(bytes, at + 40, extra.file_offset);
+                meta_put_u64(bytes, at + 48, extra.file_size);
+                meta_put_u32(bytes, at + 56, 3);
+                meta_put_u32(bytes, at + 60, 3);
+                at += 72;
+            }
+            meta_put_u32(bytes, 16, static_cast<std::uint32_t>(10U + extras.size()));
+            meta_put_u32(bytes, 20, static_cast<std::uint32_t>(at - 32U));
+            return bytes;
+        };
+        const auto expect_segments = [](const std::vector<std::byte>& bytes, m::ErrorCode expected,
+                                        const std::string& message, const std::string& label) {
+            const auto result = m::parse(bytes);
+            const bool matched = expected == m::ErrorCode::none
+                                     ? static_cast<bool>(result)
+                                     : (!result && result.error == expected && result.message == message);
+            meta_expect(matched, label + " (got " + std::string(m::error_name(result.error)) + ": " +
+                                     std::string(result.message) + ")");
+        };
+        const std::string duplicate_error = "duplicate segment name '__SEG_A'";
+        const std::string vm_order_error = "segment '__SEG_B' vm address out of order";
+        const std::string file_order_error = "segment '__SEG_A' file offset out of order";
+        const std::vector<ExtraSegment> repeated = {{"__SEG_A", 0x100004000ULL, 0U, 0U},
+                                                    {"__SEG_A", 0x100008000ULL, 0U, 0U}};
+        const std::vector<ExtraSegment> vm_reversed = {{"__SEG_A", 0x100008000ULL, 0U, 0U},
+                                                       {"__SEG_B", 0x100004000ULL, 0U, 0U},
+                                                       {"__SEG_C", 0x10000c000ULL, 0U, 0U}};
+
+        expect_segments(segment_image(m::kMhExecute, kMhDyldLink, kMacOs27_1, repeated), kMalformed, duplicate_error,
+                        "an MH_DYLDLINK MH_EXECUTE that repeats a segment name is rejected");
+        expect_segments(segment_image(m::kMhDylib, 0U, kMacOs27_1, repeated), kMalformed, duplicate_error,
+                        "an MH_DYLIB that repeats a segment name is rejected even without MH_DYLDLINK");
+        expect_segments(segment_image(m::kMhExecute, kMhDyldLink, kMacOs26, repeated), kMalformed, duplicate_error,
+                        "the macOS 26.0 SDK, the fall 2025 release, rejects a repeated segment name");
+        expect_segments(segment_image(m::kMhExecute, kMhDyldLink, kMacOs15_4, repeated), kParses, "",
+                        "the macOS 15.4 SDK, a spring 2025 release, still allows a repeated segment name");
+        // Static executables and MH_DYLINKER images are not dyld-managed, so either may repeat a segment name.
+        expect_segments(segment_image(m::kMhExecute, 0U, kMacOs27_1, repeated), kParses, "",
+                        "a static MH_EXECUTE may repeat a segment name");
+        expect_segments(segment_image(m::kMhDylinker, 0U, kMacOs27_1, repeated), kParses, "",
+                        "an MH_DYLINKER may repeat a segment name");
+
+        // In vm_reversed, __SEG_B starts below __SEG_A's vm address, so the order rule names __SEG_B. The rule holds
+        // static and dyld-managed images alike.
+        expect_segments(segment_image(m::kMhExecute, 0U, kMacOs27_1, vm_reversed), kMalformed, vm_order_error,
+                        "a static MH_EXECUTE segment below the previous segment's vm address is rejected");
+        expect_segments(segment_image(m::kMhExecute, kMhDyldLink, kMacOs26, vm_reversed), kMalformed, vm_order_error,
+                        "the macOS 26.0 SDK holds an MH_DYLDLINK MH_EXECUTE to segment order");
+        expect_segments(segment_image(m::kMhExecute, kMhDyldLink, kMacOs15_4, vm_reversed), kParses, "",
+                        "the macOS 15.4 SDK leaves an MH_EXECUTE's segment order unchecked");
+        expect_segments(segment_image(m::kMhDylinker, 0U, kMacOs10_15, vm_reversed), kMalformed, vm_order_error,
+                        "the macOS 10.15 SDK, the fall 2019 release, holds an MH_DYLINKER to segment order");
+        expect_segments(segment_image(m::kMhDylinker, 0U, kMacOs10_14, vm_reversed), kParses, "",
+                        "the macOS 10.14 SDK leaves an MH_DYLINKER's segment order unchecked");
+        expect_segments(segment_image(m::kMhDylib, 0U, kMacOs15_4, vm_reversed), kMalformed, vm_order_error,
+                        "the macOS 15.4 SDK holds an MH_DYLIB to segment order");
+        // A shared-cache image skips the order rule, so this MH_DYLIB goes on to fail the later LC_ID_DYLIB check.
+        expect_segments(segment_image(m::kMhDylib, kMhDylibInCache, kMacOs27_1, vm_reversed),
+                        m::ErrorCode::missing_dylib_identity, "MH_DYLIB image is missing LC_ID_DYLIB",
+                        "an MH_DYLIB_IN_CACHE MH_DYLIB skips the segment-order rule");
+
+        // The rule never compares the last segment with the one before it, so with two segments past __TEXT only
+        // __TEXT and the first of them are compared.
+        expect_segments(segment_image(m::kMhExecute, 0U, kMacOs27_1,
+                                      {{"__SEG_A", 0x100004000ULL, 0U, 0U},
+                                       {"__SEG_B", 0x10000c000ULL, 0U, 0U},
+                                       {"__SEG_C", 0x100008000ULL, 0U, 0U}}),
+                        kParses, "", "a last segment below its predecessor's vm address parses");
+        expect_segments(segment_image(m::kMhExecute, 0U, kMacOs27_1,
+                                      {{"__SEG_A", 0x100008000ULL, 0U, 0U}, {"__SEG_B", 0x100004000ULL, 0U, 0U}}),
+                        kParses, "", "a three-segment image compares only __TEXT and the segment after it");
+
+        // A segment that maps file bytes may not start before the previous segment's file offset, which the rule
+        // reports against that previous segment. A zero-fill segment's file offset is not compared.
+        expect_segments(segment_image(m::kMhExecute, 0U, kMacOs27_1,
+                                      {{"__SEG_A", 0x100004000ULL, 0x480U, 0x40U},
+                                       {"__SEG_B", 0x100008000ULL, 0x400U, 0x40U},
+                                       {"__SEG_C", 0x10000c000ULL, 0U, 0U}}),
+                        kMalformed, file_order_error,
+                        "a segment that starts before the previous segment's file offset is rejected");
+        expect_segments(segment_image(m::kMhExecute, 0U, kMacOs27_1,
+                                      {{"__SEG_A", 0x100004000ULL, 0x400U, 0x40U},
+                                       {"__SEG_B", 0x100008000ULL, 0U, 0U},
+                                       {"__SEG_C", 0x10000c000ULL, 0U, 0U}}),
+                        kParses, "", "a zero-fill segment's file offset is left out of the order check");
+    }
+
     if (meta_failures != 0) {
         std::cerr << meta_failures << " Mach-O load-command metadata test(s) failed\n";
         return EXIT_FAILURE;
