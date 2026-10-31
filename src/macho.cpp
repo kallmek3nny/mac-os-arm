@@ -1070,6 +1070,62 @@ ParseResult parse(std::span<const std::byte> bytes) {
                 }
             }
         }
+        // dyld's validSemantics ends with validSemanticsMain, which only an MH_EXECUTE reaches. From the fall 2021
+        // epoch its Policy rejects a main executable that MH_DYLIB_IN_CACHE marks as already in the shared cache.
+        // It then walks the load commands for an entry point. A second LC_MAIN was already rejected as each load
+        // command was parsed. A second LC_UNIXTHREAD is an error, and so is one dyld takes no pc from, which on ARM64
+        // is any thread-state flavor but ARM_THREAD_STATE64. Each error replaces the one before it, so the last
+        // LC_UNIXTHREAD at fault picks the message. dyld reads the flavor without checking cmdsize, so an 8-byte
+        // LC_UNIXTHREAD is rejected here instead of reading its flavor from the bytes after it. An image may not
+        // carry both LC_MAIN and LC_UNIXTHREAD, a DriverKit image may carry neither, and every other main executable
+        // needs one. Only LC_MAIN sets the entry point, because LC_UNIXTHREAD gives its pc as a vm address rather
+        // than a file offset.
+        if (file_type == kMhExecute) {
+            constexpr std::uint32_t kArmThreadState64 = 6U;
+            constexpr std::uint32_t kPlatformDriverKit = 10U;
+            if ((flags & kMhDylibInCache) != 0 && enforcement_epoch >= kFall2021Epoch) {
+                return fail(ErrorCode::malformed_header_flags, "MH_EXECUTE has MH_DYLIB_IN_CACHE bit set");
+            }
+            bool has_unix_thread = false;
+            ErrorCode thread_error = ErrorCode::none;
+            const char* thread_message = "";
+            for (std::size_t thread_cursor = kHeaderSize; thread_cursor < commands_end;) {
+                std::uint32_t entry_command = 0;
+                std::uint32_t entry_command_size = 0;
+                if (!reader.read_u32(thread_cursor, entry_command) ||
+                    !reader.read_u32(thread_cursor + 4, entry_command_size) || entry_command_size < 8U) {
+                    break;
+                }
+                if (entry_command == kLcUnixThread) {
+                    if (has_unix_thread) {
+                        thread_error = ErrorCode::duplicate_entry_point;
+                        thread_message = "multiple LC_UNIXTHREAD load commands";
+                    }
+                    has_unix_thread = true;
+                    std::uint32_t flavor = 0;
+                    if (entry_command_size < 12U || !reader.read_u32(thread_cursor + 8, flavor) ||
+                        flavor != kArmThreadState64) {
+                        thread_error = ErrorCode::malformed_entry_point;
+                        thread_message = "invalid LC_UNIXTHREAD";
+                    }
+                }
+                thread_cursor += entry_command_size;
+            }
+            if (thread_error != ErrorCode::none) {
+                return fail(thread_error, thread_message);
+            }
+            if (result.image.has_entry_point && has_unix_thread) {
+                return fail(ErrorCode::duplicate_entry_point, "can't have LC_MAIN and LC_UNIXTHREAD load commands");
+            }
+            const bool has_entry_command = result.image.has_entry_point || has_unix_thread;
+            if (zipped_platform == kPlatformDriverKit) {
+                if (has_entry_command) {
+                    return fail(ErrorCode::malformed_entry_point, "LC_MAIN not allowed for driverkit");
+                }
+            } else if (!has_entry_command) {
+                return fail(ErrorCode::missing_entry_point, "missing LC_MAIN or LC_UNIXTHREAD in main executable");
+            }
+        }
     }
     // dyld's linkedit check rejects an image whose fixups are encoded both as LC_DYLD_INFO_ONLY opcodes and as
     // LC_DYLD_CHAINED_FIXUPS, whichever command comes first and even when either payload is empty. A plain
@@ -1135,6 +1191,9 @@ std::string_view error_name(ErrorCode error) noexcept {
     case ErrorCode::incompatible_platforms: return "incompatible_platforms";
     case ErrorCode::malformed_encryption_info: return "malformed_encryption_info";
     case ErrorCode::missing_uuid: return "missing_uuid";
+    case ErrorCode::malformed_header_flags: return "malformed_header_flags";
+    case ErrorCode::malformed_entry_point: return "malformed_entry_point";
+    case ErrorCode::missing_entry_point: return "missing_entry_point";
     }
     return "unknown";
 }

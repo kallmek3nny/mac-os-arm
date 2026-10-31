@@ -580,8 +580,18 @@ int macho_load_metadata_main() {
                           "macOS 26.0 SDK dynamic executable __DATA_CONST without SG_READ_ONLY is rejected");
         expect_protection(data_const_image(0U, 0U, true, 0x000f0400U), "",
                           "macOS 15.4 SDK dynamic executable __DATA_CONST without SG_READ_ONLY parses");
-        expect_protection(data_const_image(0U, kDylibInCacheFlag, true, kMacOsSdk), "",
-                          "MH_DYLIB_IN_CACHE waives SG_READ_ONLY on a dynamic executable's __DATA_CONST");
+        {
+            // MH_DYLIB_IN_CACHE waives SG_READ_ONLY, so this dynamic executable passes every __DATA_CONST rule. From
+            // the fall 2021 epoch dyld's validSemanticsMain, which runs after the segment rules, then rejects a main
+            // executable that sets MH_DYLIB_IN_CACHE, so the image fails there rather than on SG_READ_ONLY.
+            const auto in_cache_data_const = m::parse(data_const_image(0U, kDylibInCacheFlag, true, kMacOsSdk));
+            meta_expect(!in_cache_data_const &&
+                            in_cache_data_const.error == m::ErrorCode::malformed_header_flags &&
+                            in_cache_data_const.message == "MH_EXECUTE has MH_DYLIB_IN_CACHE bit set",
+                        "MH_DYLIB_IN_CACHE waives SG_READ_ONLY on a dynamic executable's __DATA_CONST (got " +
+                            std::string(m::error_name(in_cache_data_const.error)) + ": " +
+                            in_cache_data_const.message + ")");
+        }
         {
             // The LC_LOAD_DYLINKER fixture parses and records the path that removes the static-executable waiver.
             const auto parsed = m::parse(data_const_image(kSgReadOnlyFlag, 0U, true, kMacOsSdk));
@@ -1201,10 +1211,17 @@ int macho_load_metadata_main() {
 
         expect_placement(placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0x10U, 0x3f0U, 0x400U), offset_error,
                          "an MH_DYLDLINK MH_EXECUTE with __TEXT at file offset 0x10 is rejected");
-        // A shared-cache image's __TEXT may start past file offset 0.
-        expect_placement(
-            placement_image("__TEXT", m::kMhExecute, kMhDyldLink | kMhDylibInCache, 0x10U, 0x3f0U, 0x400U), "",
-            "an MH_DYLIB_IN_CACHE image with __TEXT at file offset 0x10 parses");
+        {
+            // A shared-cache image's __TEXT may start past file offset 0, so this MH_EXECUTE passes every
+            // validSemanticsSegments rule. validSemanticsMain runs after them and, from the fall 2021 epoch, rejects
+            // a main executable that sets MH_DYLIB_IN_CACHE, so the image fails there instead of on its __TEXT offset.
+            const auto in_cache_text = m::parse(
+                placement_image("__TEXT", m::kMhExecute, kMhDyldLink | kMhDylibInCache, 0x10U, 0x3f0U, 0x400U));
+            meta_expect(!in_cache_text && in_cache_text.error == m::ErrorCode::malformed_header_flags &&
+                            in_cache_text.message == "MH_EXECUTE has MH_DYLIB_IN_CACHE bit set",
+                        "an MH_DYLIB_IN_CACHE MH_EXECUTE passes the __TEXT file offset rule (got " +
+                            std::string(m::error_name(in_cache_text.error)) + ": " + in_cache_text.message + ")");
+        }
 
         expect_placement(placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0U, kHeaderAndCommands, 0x400U), "",
                          "a __TEXT filesize exactly covering the header and load commands parses");
@@ -1354,6 +1371,159 @@ int macho_load_metadata_main() {
                                        {"__SEG_B", 0x100008000ULL, 0U, 0U},
                                        {"__SEG_C", 0x10000c000ULL, 0U, 0U}}),
                         kParses, "", "a zero-fill segment's file offset is left out of the order check");
+    }
+
+    {
+        // dyld's validSemanticsMain checks a main executable's entry-point commands after every segment rule. Each
+        // case edits the metadata image, whose 24-byte LC_MAIN sits at offset 104 and whose 16-byte
+        // LC_SOURCE_VERSION sits at kMetaSource. A thread_command holds cmd, cmdsize, flavor and count. Only its
+        // flavor is read, so a 16- or 24-byte LC_UNIXTHREAD stands in for a full ARM_THREAD_STATE64 register set.
+        constexpr std::size_t kEntryMain = 104;
+        constexpr std::uint32_t kEntrySymseg = 0x3U;
+        constexpr std::uint32_t kEntryLoadFvmlib = 0x6U;
+        constexpr std::uint32_t kEntryThreadState32 = 1U;
+        constexpr std::uint32_t kEntryThreadState32Count = 17U;
+        constexpr std::uint32_t kEntryThreadState64 = 6U;
+        constexpr std::uint32_t kEntryThreadState64Count = 68U;
+        static_assert(kEntryLoadFvmlib == kEntryThreadState64, "LC_LOADFVMLIB's cmd reads as ARM_THREAD_STATE64");
+        constexpr std::uint32_t kEntryMacOs = 1U;
+        constexpr std::uint32_t kEntryDriverKit = 10U;
+        constexpr std::uint32_t kEntryMacOs11_3 = 0x000b0300U;
+        constexpr std::uint32_t kEntryMacOs12 = 0x000c0000U;
+        constexpr std::uint32_t kEntryMacOs27_1 = 0x001b0100U;
+        constexpr std::uint32_t kEntryDriverKit26 = 0x001a0000U;
+        constexpr std::uint32_t kEntryDylibInCache = 0x80000000U;
+        const std::string invalid_thread = "invalid LC_UNIXTHREAD";
+        const std::string multiple_threads = "multiple LC_UNIXTHREAD load commands";
+        const std::string main_and_thread = "can't have LC_MAIN and LC_UNIXTHREAD load commands";
+        const std::string missing_entry = "missing LC_MAIN or LC_UNIXTHREAD in main executable";
+        const std::string driverkit_entry = "LC_MAIN not allowed for driverkit";
+        const std::string dylib_in_cache = "MH_EXECUTE has MH_DYLIB_IN_CACHE bit set";
+
+        // The metadata image, with its LC_BUILD_VERSION naming one platform and the same minimum OS and SDK.
+        const auto entry_image = [](std::uint32_t platform, std::uint32_t sdk) {
+            std::vector<std::byte> bytes = load_metadata_image();
+            meta_put_u32(bytes, kMetaBuild + 8, platform);
+            meta_put_u32(bytes, kMetaBuild + 12, sdk);
+            meta_put_u32(bytes, kMetaBuild + 16, sdk);
+            return bytes;
+        };
+        // Writes an LC_UNIXTHREAD whose count matches its ARM_THREAD_STATE64 or ARM_THREAD_STATE flavor.
+        const auto put_entry_thread = [&](std::vector<std::byte>& bytes, std::size_t at, std::uint32_t size,
+                                          std::uint32_t flavor) {
+            const std::uint32_t count =
+                flavor == kEntryThreadState64 ? kEntryThreadState64Count : kEntryThreadState32Count;
+            meta_command(bytes, at, m::kLcUnixThread, size, flavor, count);
+        };
+        // ErrorCode::none expects the image to parse; any other code also expects dyld's message.
+        const auto expect_entry = [](const std::vector<std::byte>& bytes, m::ErrorCode error,
+                                     const std::string& message, const std::string& label) {
+            const auto result = m::parse(bytes);
+            const bool matched = error == m::ErrorCode::none
+                                     ? static_cast<bool>(result)
+                                     : !result && result.error == error && result.message == message;
+            meta_expect(matched, label + " (got " + std::string(m::error_name(result.error)) + ": " +
+                                     result.message + ")");
+        };
+
+        // A valid LC_UNIXTHREAD may replace LC_MAIN. Only LC_MAIN records an entry point, because LC_UNIXTHREAD
+        // gives its pc as a vm address rather than a file offset.
+        expect_entry(entry_image(kEntryMacOs, kEntryMacOs27_1), m::ErrorCode::none, "",
+                     "a main executable with LC_MAIN parses");
+        {
+            std::vector<std::byte> bytes = entry_image(kEntryMacOs, kEntryMacOs27_1);
+            put_entry_thread(bytes, kEntryMain, 24U, kEntryThreadState64);
+            const auto parsed = m::parse(bytes);
+            meta_expect(static_cast<bool>(parsed) && !parsed.image.has_entry_point,
+                        "an ARM_THREAD_STATE64 LC_UNIXTHREAD replaces LC_MAIN without an entry point (got " +
+                            std::string(m::error_name(parsed.error)) + ": " + parsed.message + ")");
+        }
+        // Any thread-state flavor but ARM_THREAD_STATE64 gives dyld no pc on ARM64.
+        {
+            std::vector<std::byte> bytes = entry_image(kEntryMacOs, kEntryMacOs27_1);
+            put_entry_thread(bytes, kEntryMain, 24U, kEntryThreadState32);
+            expect_entry(bytes, m::ErrorCode::malformed_entry_point, invalid_thread,
+                         "an ARM_THREAD_STATE LC_UNIXTHREAD is rejected");
+        }
+        // An 8-byte LC_UNIXTHREAD has no flavor, so it is rejected rather than taking one from the next command,
+        // here a 16-byte LC_LOADFVMLIB whose cmd equals ARM_THREAD_STATE64. ncmds counts the extra command.
+        {
+            std::vector<std::byte> bytes = entry_image(kEntryMacOs, kEntryMacOs27_1);
+            meta_put_u32(bytes, kEntryMain, m::kLcUnixThread);
+            meta_put_u32(bytes, kEntryMain + 4, 8U);
+            meta_command(bytes, kEntryMain + 8, kEntryLoadFvmlib, 16U, 0U, 0U);
+            meta_put_u32(bytes, 16, 11U);
+            expect_entry(bytes, m::ErrorCode::malformed_entry_point, invalid_thread,
+                         "an 8-byte LC_UNIXTHREAD is rejected without reading the next command");
+        }
+
+        // A second LC_UNIXTHREAD, written over LC_SOURCE_VERSION, is an error. Each fault replaces the one before
+        // it, so the last faulty LC_UNIXTHREAD picks the message.
+        const auto two_threads = [&](std::uint32_t first_flavor, std::uint32_t second_flavor) {
+            std::vector<std::byte> bytes = entry_image(kEntryMacOs, kEntryMacOs27_1);
+            put_entry_thread(bytes, kEntryMain, 24U, first_flavor);
+            put_entry_thread(bytes, kMetaSource, 16U, second_flavor);
+            return bytes;
+        };
+        expect_entry(two_threads(kEntryThreadState64, kEntryThreadState64), m::ErrorCode::duplicate_entry_point,
+                     multiple_threads, "two valid LC_UNIXTHREAD commands are rejected");
+        expect_entry(two_threads(kEntryThreadState32, kEntryThreadState64), m::ErrorCode::duplicate_entry_point,
+                     multiple_threads, "a valid second LC_UNIXTHREAD replaces the first one's flavor error");
+        expect_entry(two_threads(kEntryThreadState64, kEntryThreadState32), m::ErrorCode::malformed_entry_point,
+                     invalid_thread, "an invalid second LC_UNIXTHREAD replaces the repeat error");
+
+        // LC_MAIN may not sit beside LC_UNIXTHREAD, though an invalid LC_UNIXTHREAD is reported first.
+        {
+            std::vector<std::byte> bytes = entry_image(kEntryMacOs, kEntryMacOs27_1);
+            put_entry_thread(bytes, kMetaSource, 16U, kEntryThreadState64);
+            expect_entry(bytes, m::ErrorCode::duplicate_entry_point, main_and_thread,
+                         "LC_MAIN beside a valid LC_UNIXTHREAD is rejected");
+            put_entry_thread(bytes, kMetaSource, 16U, kEntryThreadState32);
+            expect_entry(bytes, m::ErrorCode::malformed_entry_point, invalid_thread,
+                         "LC_MAIN beside an invalid LC_UNIXTHREAD reports the invalid flavor");
+        }
+
+        // Every main executable but a DriverKit one needs LC_MAIN or LC_UNIXTHREAD, and the rule has no epoch.
+        // LC_SYMSEG, which the parser skips, replaces LC_MAIN.
+        const auto without_entry = [&](std::uint32_t platform, std::uint32_t sdk) {
+            std::vector<std::byte> bytes = entry_image(platform, sdk);
+            meta_command(bytes, kEntryMain, kEntrySymseg, 24U, 0U, 0U);
+            return bytes;
+        };
+        expect_entry(without_entry(kEntryMacOs, kEntryMacOs27_1), m::ErrorCode::missing_entry_point, missing_entry,
+                     "a macOS 27.1 SDK main executable without an entry-point command is rejected");
+        expect_entry(without_entry(kEntryMacOs, kEntryMacOs11_3), m::ErrorCode::missing_entry_point, missing_entry,
+                     "a macOS 11.3 SDK main executable without an entry-point command is rejected");
+
+        // A DriverKit main executable may carry neither command, and dyld's message names LC_MAIN for either one.
+        expect_entry(without_entry(kEntryDriverKit, kEntryDriverKit26), m::ErrorCode::none, "",
+                     "a DriverKit main executable without an entry-point command parses");
+        expect_entry(entry_image(kEntryDriverKit, kEntryDriverKit26), m::ErrorCode::malformed_entry_point,
+                     driverkit_entry, "a DriverKit main executable with LC_MAIN is rejected");
+        {
+            std::vector<std::byte> bytes = entry_image(kEntryDriverKit, kEntryDriverKit26);
+            put_entry_thread(bytes, kEntryMain, 24U, kEntryThreadState64);
+            expect_entry(bytes, m::ErrorCode::malformed_entry_point, driverkit_entry,
+                         "a DriverKit main executable with LC_UNIXTHREAD is rejected");
+        }
+
+        // From the fall 2021 epoch a main executable may not set MH_DYLIB_IN_CACHE, which is checked before its
+        // entry-point commands. The macOS 11.3 SDK is the spring 2021 release and macOS 12.0 the fall 2021 one.
+        const auto in_cache = [&](std::uint32_t sdk) {
+            std::vector<std::byte> bytes = entry_image(kEntryMacOs, sdk);
+            meta_put_u32(bytes, 24, kEntryDylibInCache);
+            return bytes;
+        };
+        expect_entry(in_cache(kEntryMacOs11_3), m::ErrorCode::none, "",
+                     "a macOS 11.3 SDK main executable may set MH_DYLIB_IN_CACHE");
+        expect_entry(in_cache(kEntryMacOs12), m::ErrorCode::malformed_header_flags, dylib_in_cache,
+                     "a macOS 12.0 SDK main executable may not set MH_DYLIB_IN_CACHE");
+        {
+            std::vector<std::byte> bytes = in_cache(kEntryMacOs27_1);
+            meta_command(bytes, kEntryMain, kEntrySymseg, 24U, 0U, 0U);
+            expect_entry(bytes, m::ErrorCode::malformed_header_flags, dylib_in_cache,
+                         "MH_DYLIB_IN_CACHE is reported before a missing entry-point command");
+        }
     }
 
     if (meta_failures != 0) {

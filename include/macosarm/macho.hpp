@@ -19,6 +19,7 @@ constexpr std::uint32_t kMhDylib = 6;
 constexpr std::uint32_t kMhDylinker = 7;
 constexpr std::uint32_t kLcReqDyld = 0x80000000U;
 constexpr std::uint32_t kLcSymtab = 0x02;
+constexpr std::uint32_t kLcUnixThread = 0x05;
 constexpr std::uint32_t kLcDysymtab = 0x0b;
 constexpr std::uint32_t kLcLoadDylib = 0x0c;
 constexpr std::uint32_t kLcIdDylib = 0x0d;
@@ -219,6 +220,9 @@ enum class ErrorCode {
     incompatible_platforms,
     malformed_encryption_info,
     missing_uuid,
+    malformed_header_flags,
+    malformed_entry_point,
+    missing_entry_point,
 };
 
 struct ParseResult {
