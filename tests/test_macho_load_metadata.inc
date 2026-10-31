@@ -338,6 +338,48 @@ int macho_load_metadata_main() {
         meta_put_u32(bytes, kMetaDysymtab + 76, 0x80);
         meta_expect(static_cast<bool>(m::parse(bytes)), "LC_DYSYMTAB file tables ending at the image end parse");
     }
+    {
+        // dyld counts the dynamic symbol table as iundefsym + nundefsym and rejects an image whose LC_SYMTAB nsyms
+        // differs. An empty external partition with the undefined partition moved down to index 1 keeps every
+        // partition contiguous and inside nsyms = 2, so only that count rule can reject it.
+        Bytes bytes = load_metadata_image();
+        meta_put_u32(bytes, kMetaDysymtab + 20, 0);
+        meta_put_u32(bytes, kMetaDysymtab + 24, 1);
+        const auto result = m::parse(bytes);
+        const std::string reported(result.message);
+        meta_expect(!result && result.error == m::ErrorCode::malformed_dynamic_symbol_table &&
+                        reported.find("LC_DYSYMTAB symbol count differs from LC_SYMTAB nsyms") != std::string::npos,
+                    "LC_DYSYMTAB whose undefined partition ends before nsyms is rejected (got " +
+                        std::string(m::error_name(result.error)) + ": " + reported + ")");
+    }
+    {
+        // dyld rejects LC_DYSYMTAB local or external relocations beside LC_DYLD_CHAINED_FIXUPS at every SDK epoch.
+        // LC_DYLD_CHAINED_FIXUPS reuses the LC_DATA_IN_CODE slot and range, and one 8-byte relocation entry at
+        // offset 0 stays inside the image, so only the fixup-encoding conflict can reject it.
+        const auto chained_image = [](std::size_t count_field, std::uint32_t relocation_count) {
+            Bytes bytes = load_metadata_image();
+            meta_command(bytes, kMetaDataInCode, m::kLcDyldChainedFixups, 16, 0x3b0, 8);
+            meta_put_u32(bytes, kMetaDysymtab + count_field, relocation_count);
+            return bytes;
+        };
+        // nextrel sits at LC_DYSYMTAB +68 and nlocrel at +76.
+        const auto plain = m::parse(chained_image(76, 0));
+        meta_expect(static_cast<bool>(plain),
+                    "LC_DYLD_CHAINED_FIXUPS beside empty LC_DYSYMTAB relocation tables parses (got " +
+                        std::string(m::error_name(plain.error)) + ")");
+        const auto expect_conflict = [&](std::size_t count_field, const std::string& message,
+                                         const std::string& label) {
+            const auto result = m::parse(chained_image(count_field, 1));
+            const std::string reported(result.message);
+            meta_expect(!result && result.error == m::ErrorCode::malformed_linkedit_data &&
+                            reported.find(message) != std::string::npos,
+                        label + " (got " + std::string(m::error_name(result.error)) + ": " + reported + ")");
+        };
+        expect_conflict(76, "image contains both LC_DYLD_CHAINED_FIXUPS and local relocations",
+                        "LC_DYLD_CHAINED_FIXUPS beside a local relocation is rejected");
+        expect_conflict(68, "image contains both LC_DYLD_CHAINED_FIXUPS and external relocations",
+                        "LC_DYLD_CHAINED_FIXUPS beside an external relocation is rejected");
+    }
 
     {
         // Zippered images carry one LC_BUILD_VERSION per platform, so only a repeated platform is a duplicate.
@@ -945,6 +987,42 @@ int macho_load_metadata_main() {
             },
             m::ErrorCode::duplicate_load_command, "multiple LC_DYLD_INFO commands",
             "LC_DYLD_INFO then LC_DYLD_INFO_ONLY is rejected as a duplicate");
+
+        {
+            // From the fall 2018 epoch, LC_DYSYMTAB local or external relocations beside LC_DYLD_INFO_ONLY encode the
+            // fixups twice. One 8-byte relocation entry at offset 0 stays inside the image, so only that rule can
+            // reject it. nextrel sits at LC_DYSYMTAB +68 and nlocrel at +76. set_sdk sets the macOS LC_BUILD_VERSION
+            // minimum OS and SDK to one version, and the macOS 10.14 SDK opens the fall 2018 epoch.
+            const auto set_sdk = [](Bytes& b, std::uint32_t sdk) {
+                meta_put_u32(b, kMetaBuild + 12, sdk);
+                meta_put_u32(b, kMetaBuild + 16, sdk);
+            };
+            const std::string local_error = "image contains both LC_DYLD_INFO_ONLY and local relocations";
+            const std::string external_error = "image contains both LC_DYLD_INFO_ONLY and external relocations";
+            expect_rejected([](Bytes& b) { meta_put_u32(b, kMetaDysymtab + 76, 1); }, malformed, local_error,
+                            "LC_DYLD_INFO_ONLY beside a local relocation is rejected");
+            expect_rejected([](Bytes& b) { meta_put_u32(b, kMetaDysymtab + 68, 1); }, malformed, external_error,
+                            "LC_DYLD_INFO_ONLY beside an external relocation is rejected");
+            expect_rejected(
+                [&](Bytes& b) {
+                    set_sdk(b, 0x000a0e00U);
+                    meta_put_u32(b, kMetaDysymtab + 76, 1);
+                },
+                malformed, local_error, "a macOS 10.14 SDK rejects LC_DYLD_INFO_ONLY beside a local relocation");
+            const auto expect_relocations_parse = [](const Bytes& bytes, const std::string& label) {
+                const auto parsed = m::parse(bytes);
+                meta_expect(static_cast<bool>(parsed), label + " (got " + std::string(m::error_name(parsed.error)) +
+                                                           ": " + std::string(parsed.message) + ")");
+            };
+            Bytes older_sdk = dyld_info_image(m::kLcDyldInfoOnly);
+            set_sdk(older_sdk, 0x000a0d00U);
+            meta_put_u32(older_sdk, kMetaDysymtab + 76, 1);
+            expect_relocations_parse(older_sdk,
+                                     "a macOS 10.13 SDK keeps LC_DYLD_INFO_ONLY beside a local relocation");
+            Bytes plain_info = dyld_info_image(m::kLcDyldInfo);
+            meta_put_u32(plain_info, kMetaDysymtab + 68, 1);
+            expect_relocations_parse(plain_info, "plain LC_DYLD_INFO beside an external relocation parses");
+        }
 
         // LC_DYLD_INFO_ONLY opcodes beside LC_DYLD_CHAINED_FIXUPS encode the fixups twice, whichever command
         // comes first and even when every opcode stream is empty. The chained-fixups payload reuses the

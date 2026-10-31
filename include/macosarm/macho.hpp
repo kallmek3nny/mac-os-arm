@@ -107,6 +107,12 @@ struct DynamicSymbolTable {
     std::uint32_t undefined_symbol_count{};
     std::uint32_t indirect_symbol_offset{};
     std::uint32_t indirect_symbol_count{};
+    // extreloff/nextrel and locreloff/nlocrel: the classic relocation_info tables that dyld refuses to combine with
+    // LC_DYLD_CHAINED_FIXUPS, or with LC_DYLD_INFO_ONLY opcodes from the fall 2018 epoch.
+    std::uint32_t external_relocation_offset{};
+    std::uint32_t external_relocation_count{};
+    std::uint32_t local_relocation_offset{};
+    std::uint32_t local_relocation_count{};
     bool present{};
 };
 

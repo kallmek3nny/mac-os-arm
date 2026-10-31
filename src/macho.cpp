@@ -435,7 +435,11 @@ ParseResult parse(std::span<const std::byte> bytes) {
                 !reader.read_u32(cursor + 24, table.undefined_symbol_index) ||
                 !reader.read_u32(cursor + 28, table.undefined_symbol_count) ||
                 !reader.read_u32(cursor + 56, table.indirect_symbol_offset) ||
-                !reader.read_u32(cursor + 60, table.indirect_symbol_count)) {
+                !reader.read_u32(cursor + 60, table.indirect_symbol_count) ||
+                !reader.read_u32(cursor + 64, table.external_relocation_offset) ||
+                !reader.read_u32(cursor + 68, table.external_relocation_count) ||
+                !reader.read_u32(cursor + 72, table.local_relocation_offset) ||
+                !reader.read_u32(cursor + 76, table.local_relocation_count)) {
                 return fail(ErrorCode::malformed_dynamic_symbol_table, "truncated LC_DYSYMTAB");
             }
             // Each LC_DYSYMTAB file table is an (offset, count) pair of fixed-size entries, summed in 64 bits so
@@ -750,6 +754,9 @@ ParseResult parse(std::span<const std::byte> bytes) {
     if (cursor != commands_end) {
         return fail(ErrorCode::malformed_load_commands, "load-command count does not consume declared command region");
     }
+    // The linkedit checks after the platform block below need the enforcement epoch dyld's Policy takes from the
+    // image's platform and SDK, so that block records it here. It starts at 0, below every epoch.
+    std::uint32_t linkedit_policy_epoch = 0;
     // dyld holds __TEXT to exactly r-x and __LINKEDIT to exactly r-- once any platform the image names opts it into
     // those format rules, following its enforceFormat thresholds. macOS opts in to both from the 10.15 SDK. iOS,
     // tvOS, Mac Catalyst and watchOS always opt in for __TEXT, and opt in for __LINKEDIT from the iOS/tvOS 13 and
@@ -1095,6 +1102,7 @@ ParseResult parse(std::span<const std::byte> bytes) {
         // __PRELINK_INFO and for legacy x86_64 executables cannot reach an ARM64 image this parser accepts.
         constexpr std::uint32_t kFall2019Epoch = 2019U * 10U + 5U;
         const std::uint32_t enforcement_epoch = policy_epoch(policy_platform, policy_sdk);
+        linkedit_policy_epoch = enforcement_epoch;
         const std::vector<Segment>& image_segments = result.image.segments;
         if (dyld_managed && enforcement_epoch >= kFall2025Epoch) {
             for (std::size_t index = 1; index < image_segments.size(); ++index) {
@@ -1178,14 +1186,6 @@ ParseResult parse(std::span<const std::byte> bytes) {
             }
         }
     }
-    // dyld's linkedit check rejects an image whose fixups are encoded both as LC_DYLD_INFO_ONLY opcodes and as
-    // LC_DYLD_CHAINED_FIXUPS, whichever command comes first and even when either payload is empty. A plain
-    // LC_DYLD_INFO does not count, so it may sit beside chained fixups.
-    if (result.image.dyld_info.present && result.image.dyld_info.command == kLcDyldInfoOnly &&
-        result.image.chained_fixups.present) {
-        return fail(ErrorCode::malformed_linkedit_data,
-                    "image contains both LC_DYLD_INFO_ONLY and LC_DYLD_CHAINED_FIXUPS");
-    }
     // LC_DYSYMTAB only partitions the LC_SYMTAB nlist array, so it needs that
     // table, and its local, external and undefined ranges must stay inside the
     // declared symbol count.
@@ -1204,6 +1204,53 @@ ParseResult parse(std::span<const std::byte> bytes) {
             return fail(ErrorCode::malformed_dynamic_symbol_table,
                         "LC_DYSYMTAB symbol partition exceeds LC_SYMTAB symbol count");
         }
+        // dyld's validStructureLinkedit counts the dynamic symbol table as iundefsym + nundefsym and rejects an
+        // image whose LC_SYMTAB nsyms differs, so the undefined partition must end exactly at nsyms. The partition
+        // check above already keeps that sum inside 32 bits.
+        if (static_cast<std::uint64_t>(dynamic.undefined_symbol_index) + dynamic.undefined_symbol_count !=
+            symbol_count) {
+            return fail(ErrorCode::malformed_dynamic_symbol_table,
+                        "LC_DYSYMTAB symbol count differs from LC_SYMTAB nsyms");
+        }
+    }
+    // From the fall 2018 epoch, dyld's enforceOneFixupEncoding policy makes validStructureLinkedit reject LC_DYSYMTAB
+    // local or external relocations beside LC_DYLD_INFO_ONLY, which would encode the fixups twice. dyld checks this
+    // after the symbol count and before the chained-fixups conflicts, and ignores empty relocation tables. Only
+    // LC_DYLD_INFO_ONLY sets dyld's hasDyldInfo, so relocations beside a plain LC_DYLD_INFO stay legal.
+    constexpr std::uint32_t kFall2018Epoch = 2018U * 10U + 5U;
+    if (linkedit_policy_epoch >= kFall2018Epoch && result.image.dyld_info.present &&
+        result.image.dyld_info.command == kLcDyldInfoOnly && result.image.dynamic_symbol_table.present) {
+        const DynamicSymbolTable& dynamic = result.image.dynamic_symbol_table;
+        if (dynamic.local_relocation_count != 0) {
+            return fail(ErrorCode::malformed_linkedit_data,
+                        "image contains both LC_DYLD_INFO_ONLY and local relocations");
+        }
+        if (dynamic.external_relocation_count != 0) {
+            return fail(ErrorCode::malformed_linkedit_data,
+                        "image contains both LC_DYLD_INFO_ONLY and external relocations");
+        }
+    }
+    // dyld's validStructureLinkedit also rejects LC_DYSYMTAB local or external relocations beside
+    // LC_DYLD_CHAINED_FIXUPS, which would encode the fixups twice. It ignores empty relocation tables and, unlike
+    // dyld's LC_DYLD_INFO_ONLY relocation rule, which waits for the fall 2018 SDK epoch, applies at every epoch.
+    if (result.image.chained_fixups.present && result.image.dynamic_symbol_table.present) {
+        const DynamicSymbolTable& dynamic = result.image.dynamic_symbol_table;
+        if (dynamic.local_relocation_count != 0) {
+            return fail(ErrorCode::malformed_linkedit_data,
+                        "image contains both LC_DYLD_CHAINED_FIXUPS and local relocations");
+        }
+        if (dynamic.external_relocation_count != 0) {
+            return fail(ErrorCode::malformed_linkedit_data,
+                        "image contains both LC_DYLD_CHAINED_FIXUPS and external relocations");
+        }
+    }
+    // dyld's linkedit check rejects an image whose fixups are encoded both as LC_DYLD_INFO_ONLY opcodes and as
+    // LC_DYLD_CHAINED_FIXUPS, whichever command comes first and even when either payload is empty. A plain
+    // LC_DYLD_INFO does not count, so it may sit beside chained fixups.
+    if (result.image.dyld_info.present && result.image.dyld_info.command == kLcDyldInfoOnly &&
+        result.image.chained_fixups.present) {
+        return fail(ErrorCode::malformed_linkedit_data,
+                    "image contains both LC_DYLD_INFO_ONLY and LC_DYLD_CHAINED_FIXUPS");
     }
 
     return result;
