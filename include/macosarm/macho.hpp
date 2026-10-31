@@ -223,6 +223,7 @@ enum class ErrorCode {
     malformed_header_flags,
     malformed_entry_point,
     missing_entry_point,
+    missing_linked_dylib,
 };
 
 struct ParseResult {

@@ -122,6 +122,52 @@ void meta_append_uuid(std::vector<std::byte>& bytes) {
     meta_put_u32(bytes, 20, commands_size + 24U);
 }
 
+std::uint32_t meta_get_u32(const std::vector<std::byte>& bytes, std::size_t offset) {
+    std::uint32_t value = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        value |= static_cast<std::uint32_t>(bytes.at(offset + i)) << (8U * i);
+    }
+    return value;
+}
+
+// Appends a dylib_command naming path after an image's last load command and counts it in ncmds and sizeofcmds.
+// The name starts straight after the 24-byte dylib_command, whose timestamp and versions stay 0, and cmdsize rounds
+// the command up to a multiple of 8 that leaves at least one NUL after the name.
+void meta_append_dylib(std::vector<std::byte>& bytes, std::uint32_t command, const std::string& path) {
+    const std::uint32_t command_count = meta_get_u32(bytes, 16);
+    const std::uint32_t commands_size = meta_get_u32(bytes, 20);
+    const std::size_t at = 32U + commands_size;
+    const std::size_t size = (24U + path.size() + 8U) & ~static_cast<std::size_t>(7);
+    meta_command(bytes, at, command, static_cast<std::uint32_t>(size), 24U, 0U);
+    for (std::size_t i = 16; i < size; ++i) {
+        bytes.at(at + i) = std::byte{0};
+    }
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        bytes.at(at + 24 + i) = static_cast<std::byte>(path[i]);
+    }
+    meta_put_u32(bytes, 16, command_count + 1U);
+    meta_put_u32(bytes, 20, commands_size + static_cast<std::uint32_t>(size));
+}
+
+// MH_DYLDLINK, and the install names meta_link_dyld_managed gives a libSystem dylib and links an executable against.
+constexpr std::uint32_t kMetaDyldLinkFlag = 0x4U;
+const char* const kMetaLibSystemComponent = "/usr/lib/system/libmeta.dylib";
+const char* const kMetaLibSystem = "/usr/lib/libSystem.B.dylib";
+
+// Gives a dyld-managed image the dylib commands that dyld's validSemanticsInstallName and validSemanticsLinkedDylibs
+// check before any segment rule. An MH_DYLIB gets an LC_ID_DYLIB in /usr/lib/system/, the libSystem directory whose
+// dylibs may link nothing even from the spring 2025 epoch, and an MH_EXECUTE with MH_DYLDLINK set links libSystem.
+// Either command is 56 bytes. Static executables and MH_DYLINKER images are not dyld-managed and are left alone.
+void meta_link_dyld_managed(std::vector<std::byte>& bytes) {
+    using namespace macosarm::macho;
+    const std::uint32_t file_type = meta_get_u32(bytes, 12);
+    if (file_type == kMhDylib) {
+        meta_append_dylib(bytes, kLcIdDylib, kMetaLibSystemComponent);
+    } else if (file_type == kMhExecute && (meta_get_u32(bytes, 24) & kMetaDyldLinkFlag) != 0) {
+        meta_append_dylib(bytes, kLcLoadDylib, kMetaLibSystem);
+    }
+}
+
 } // namespace
 
 int macho_load_metadata_main() {
@@ -367,6 +413,9 @@ int macho_load_metadata_main() {
             if (!rule_case.with_uuid) {
                 meta_put_u32(uuid_bytes, kMetaUuid, 0x3U);
             }
+            // dyld's install-name rule runs straight after the LC_UUID rule, so each MH_DYLIB gets the LC_ID_DYLIB it
+            // needs to reach the missing-__TEXT check.
+            meta_link_dyld_managed(uuid_bytes);
             const auto uuid_result = m::parse(uuid_bytes);
             const std::string reported(uuid_result.message);
             const bool matched =
@@ -613,6 +662,8 @@ int macho_load_metadata_main() {
                     meta_put_u32(bytes, kMetaDataInCode, m::kLcSegmentSplitInfo);
                     meta_put_u32(bytes, kMetaDataInCode + 12, split_info_size);
                 }
+                // dyld checks the LC_ID_DYLIB and linked dylibs before any segment rule.
+                meta_link_dyld_managed(bytes);
                 return bytes;
             };
             expect_protection(dylib_image(0U, false, 0U), read_only_error,
@@ -1150,6 +1201,148 @@ int macho_load_metadata_main() {
     }
 
     {
+        // From the spring 2025 epoch, dyld's validSemanticsLinkedDylibs requires a dyld-managed image to link at least
+        // one dylib through LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB or LC_LOAD_UPWARD_DYLIB, unless its
+        // install name starts with its platform's libSystem directory. Each case starts from the metadata image, names
+        // its only segment __TEXT so the later segment rules hold, and sets the file type, header flags and the
+        // LC_BUILD_VERSION platform, minimum OS and SDK. It then appends an LC_ID_DYLIB when given an install name,
+        // followed by the listed dylib commands, after LC_DATA_IN_CODE and ahead of the entry point.
+        constexpr std::uint32_t kMhDyldLink = 0x4U;
+        constexpr std::uint32_t kMacOs = 1U;
+        constexpr std::uint32_t kDriverKit = 10U;
+        constexpr std::uint32_t kMacOsExclaveCore = 15U;
+        constexpr std::uint32_t kMacOsExclaveKit = 16U;
+        constexpr std::uint32_t kMacOs15_3 = 0x000f0300U;
+        constexpr std::uint32_t kMacOs15_4 = 0x000f0400U;
+        constexpr std::uint32_t kMacOs27_1 = 0x001b0100U;
+        constexpr std::uint32_t kDriverKit24 = 0x00180000U;
+        constexpr std::uint32_t kDriverKit24_4 = 0x00180400U;
+        struct LinkRuleDylib {
+            std::uint32_t command;
+            std::string path;
+        };
+        const auto link_rule_image = [](std::uint32_t file_type, std::uint32_t flags, std::uint32_t platform,
+                                        std::uint32_t sdk, const std::string& install_name,
+                                        const std::vector<LinkRuleDylib>& dylibs) {
+            Bytes bytes = load_metadata_image();
+            const std::string text = "__TEXT";
+            for (std::size_t i = 0; i < text.size(); ++i) {
+                bytes.at(32 + 8 + i) = static_cast<std::byte>(text[i]);
+            }
+            meta_put_u32(bytes, 12, file_type);
+            meta_put_u32(bytes, 24, flags);
+            meta_put_u32(bytes, kMetaBuild + 8, platform);
+            meta_put_u32(bytes, kMetaBuild + 12, sdk);
+            meta_put_u32(bytes, kMetaBuild + 16, sdk);
+            if (!install_name.empty()) {
+                meta_append_dylib(bytes, m::kLcIdDylib, install_name);
+            }
+            for (const LinkRuleDylib& entry : dylibs) {
+                meta_append_dylib(bytes, entry.command, entry.path);
+            }
+            return bytes;
+        };
+        const std::string link_rule_error = "missing LC_LOAD_DYLIB (must link with at least libSystem.dylib)";
+        const auto expect_link_rejected = [&link_rule_error](const Bytes& bytes, const std::string& label) {
+            const auto result = m::parse(bytes);
+            meta_expect(!result && result.error == m::ErrorCode::missing_linked_dylib &&
+                            result.message == link_rule_error,
+                        label + " (got " + std::string(m::error_name(result.error)) + ": " +
+                            std::string(result.message) + ")");
+        };
+        const auto expect_link_parses = [](const Bytes& bytes, std::size_t dependencies, const std::string& label) {
+            const auto result = m::parse(bytes);
+            meta_expect(static_cast<bool>(result) && result.image.dependencies.size() == dependencies,
+                        label + " (got " + std::string(m::error_name(result.error)) + ": " +
+                            std::string(result.message) + ")");
+        };
+        const std::string libsystem = kMetaLibSystem;
+        const std::string outside = "/usr/lib/libmeta.dylib";
+
+        // An MH_EXECUTE has no install name, so on macOS a dyld-managed one must link a dylib from the spring 2025
+        // epoch. The macOS 15.4 SDK is that release and the macOS 15.3 SDK is the fall 2024 one before it.
+        expect_link_rejected(link_rule_image(m::kMhExecute, kMhDyldLink, kMacOs, kMacOs27_1, "", {}),
+                             "a macOS 27.1 SDK MH_DYLDLINK MH_EXECUTE that links no dylib is rejected");
+        expect_link_rejected(link_rule_image(m::kMhExecute, kMhDyldLink, kMacOs, kMacOs15_4, "", {}),
+                             "the macOS 15.4 SDK, the spring 2025 release, requires a linked dylib");
+        expect_link_parses(link_rule_image(m::kMhExecute, kMhDyldLink, kMacOs, kMacOs15_3, "", {}), 0,
+                           "the macOS 15.3 SDK, a fall 2024 release, lets an executable link no dylib");
+        // Static executables and MH_DYLINKER images are not dyld-managed, so neither needs a linked dylib.
+        expect_link_parses(link_rule_image(m::kMhExecute, 0U, kMacOs, kMacOs27_1, "", {}), 0,
+                           "a static MH_EXECUTE need not link a dylib");
+        expect_link_parses(link_rule_image(m::kMhDylinker, kMhDyldLink, kMacOs, kMacOs27_1, "", {}), 0,
+                           "an MH_DYLINKER need not link a dylib even with MH_DYLDLINK");
+
+        // Each of the four counted commands satisfies the rule on its own, here in a dylib outside /usr/lib/system/.
+        struct LinkRuleKind {
+            std::uint32_t command;
+            const char* name;
+        };
+        const std::vector<LinkRuleKind> counted = {{m::kLcLoadDylib, "LC_LOAD_DYLIB"},
+                                                   {m::kLcLoadWeakDylib, "LC_LOAD_WEAK_DYLIB"},
+                                                   {m::kLcReexportDylib, "LC_REEXPORT_DYLIB"},
+                                                   {m::kLcLoadUpwardDylib, "LC_LOAD_UPWARD_DYLIB"}};
+        for (const LinkRuleKind& kind : counted) {
+            const Bytes linked =
+                link_rule_image(m::kMhDylib, 0U, kMacOs, kMacOs27_1, outside, {{kind.command, libsystem}});
+            expect_link_parses(linked, 1,
+                               std::string("a dylib that links libSystem only through ") + kind.name + " parses");
+        }
+
+        // LC_LAZY_LOAD_DYLIB is not counted, so a lazy link alone leaves an image without a linked dylib.
+        expect_link_rejected(
+            link_rule_image(m::kMhExecute, kMhDyldLink, kMacOs, kMacOs27_1, "", {{m::kLcLazyLoadDylib, libsystem}}),
+            "an MH_DYLDLINK MH_EXECUTE linked only through LC_LAZY_LOAD_DYLIB is rejected");
+        expect_link_rejected(
+            link_rule_image(m::kMhDylib, 0U, kMacOs, kMacOs27_1, outside, {{m::kLcLazyLoadDylib, libsystem}}),
+            "a dylib linked only through LC_LAZY_LOAD_DYLIB is rejected");
+        expect_link_parses(link_rule_image(m::kMhExecute, kMhDyldLink, kMacOs, kMacOs27_1, "",
+                                           {{m::kLcLazyLoadDylib, "/usr/lib/liblazy.dylib"},
+                                            {m::kLcLoadDylib, libsystem}}),
+                           2, "a lazy link ahead of an LC_LOAD_DYLIB parses");
+
+        // On macOS, a dylib whose install name starts with /usr/lib/system/ may link nothing, at any depth below it.
+        expect_link_parses(link_rule_image(m::kMhDylib, 0U, kMacOs, kMacOs27_1, kMetaLibSystemComponent, {}), 0,
+                           "a macOS dylib in /usr/lib/system/ may link nothing");
+        expect_link_parses(
+            link_rule_image(m::kMhDylib, 0U, kMacOs, kMacOs27_1, "/usr/lib/system/introspection/libmeta.dylib", {}), 0,
+            "a macOS dylib below /usr/lib/system/ may link nothing");
+        expect_link_rejected(link_rule_image(m::kMhDylib, 0U, kMacOs, kMacOs27_1, outside, {}),
+                             "a macOS dylib outside /usr/lib/system/ that links nothing is rejected");
+        expect_link_rejected(
+            link_rule_image(m::kMhDylib, 0U, kMacOs, kMacOs27_1, "/usr/lib/systemx/libmeta.dylib", {}),
+            "the libSystem directory prefix includes its trailing slash");
+        expect_link_parses(link_rule_image(m::kMhDylib, 0U, kMacOs, kMacOs15_3, outside, {}), 0,
+                           "the macOS 15.3 SDK lets a dylib outside /usr/lib/system/ link nothing");
+
+        // DriverKit keeps its libSystem under /System/DriverKit, so only that directory exempts a DriverKit dylib.
+        // The DriverKit 24.4 SDK is the spring 2025 release and the DriverKit 24.0 SDK the fall 2024 one.
+        const std::string driverkit_component = "/System/DriverKit/usr/lib/system/libmeta.dylib";
+        expect_link_parses(link_rule_image(m::kMhDylib, 0U, kDriverKit, kDriverKit24_4, driverkit_component, {}), 0,
+                           "a DriverKit dylib in /System/DriverKit/usr/lib/system/ may link nothing");
+        expect_link_rejected(
+            link_rule_image(m::kMhDylib, 0U, kDriverKit, kDriverKit24_4, kMetaLibSystemComponent, {}),
+            "a DriverKit dylib in /usr/lib/system/ that links nothing is rejected");
+        expect_link_parses(link_rule_image(m::kMhDylib, 0U, kDriverKit, kDriverKit24, kMetaLibSystemComponent, {}), 0,
+                           "the DriverKit 24.0 SDK lets a dylib outside its libSystem directory link nothing");
+
+        // The ExclaveKit platforms keep libSystem under /System/ExclaveKit.
+        const std::string exclavekit_component = "/System/ExclaveKit/usr/lib/system/libmeta.dylib";
+        expect_link_parses(
+            link_rule_image(m::kMhDylib, 0U, kMacOsExclaveKit, kMacOs27_1, exclavekit_component, {}), 0,
+            "a macOS ExclaveKit dylib in /System/ExclaveKit/usr/lib/system/ may link nothing");
+        expect_link_rejected(
+            link_rule_image(m::kMhDylib, 0U, kMacOsExclaveKit, kMacOs27_1, kMetaLibSystemComponent, {}),
+            "a macOS ExclaveKit dylib in /usr/lib/system/ that links nothing is rejected");
+        // The ExclaveCore platforms have an empty libSystem directory, which every install name starts with, even the
+        // empty one an MH_EXECUTE has.
+        expect_link_parses(link_rule_image(m::kMhExecute, kMhDyldLink, kMacOsExclaveCore, kMacOs27_1, "", {}), 0,
+                           "a macOS ExclaveCore MH_DYLDLINK MH_EXECUTE may link nothing");
+        expect_link_parses(link_rule_image(m::kMhDylib, 0U, kMacOsExclaveCore, kMacOs27_1, outside, {}), 0,
+                           "a macOS ExclaveCore dylib outside /usr/lib/system/ may link nothing");
+    }
+
+    {
         // dyld's validSemanticsSegments requires a dyld-managed image, an MH_DYLIB or an MH_EXECUTE with MH_DYLDLINK
         // set, to map its mach_header_64 and load commands through its __TEXT segment. Each case starts from the
         // metadata image, whose only segment covers file and vm bytes 0-0x400 with initprot r-x and whose header plus
@@ -1157,7 +1350,9 @@ int macho_load_metadata_main() {
         // segment's vmsize, fileoff and filesize.
         constexpr std::uint32_t kMhDyldLink = 0x4U;
         constexpr std::uint32_t kMhDylibInCache = 0x80000000U;
-        constexpr std::uint64_t kHeaderAndCommands = 0x160U;
+        // placement_image appends meta_link_dyld_managed's 56-byte dylib command to each dyld-managed image, so
+        // the header plus sizeofcmds of each MH_DYLDLINK MH_EXECUTE below ends at 0x198.
+        constexpr std::uint64_t kHeaderAndCommands = 0x198U;
         const auto placement_image = [](const std::string& name, std::uint32_t file_type, std::uint32_t flags,
                                         std::uint64_t file_offset, std::uint64_t file_size, std::uint64_t vm_size) {
             std::vector<std::byte> bytes = load_metadata_image();
@@ -1169,6 +1364,8 @@ int macho_load_metadata_main() {
             meta_put_u64(bytes, 32 + 32, vm_size);
             meta_put_u64(bytes, 32 + 40, file_offset);
             meta_put_u64(bytes, 32 + 48, file_size);
+            // dyld checks the LC_ID_DYLIB and linked dylibs before any segment rule.
+            meta_link_dyld_managed(bytes);
             return bytes;
         };
         const auto expect_placement = [](const std::vector<std::byte>& bytes, const std::string& error,
@@ -1195,10 +1392,22 @@ int macho_load_metadata_main() {
         expect_placement(placement_image("", m::kMhDylib, 0U, 0U, 0x400U, 0x400U), missing_error,
                          "an MH_DYLIB without a __TEXT segment is rejected even without MH_DYLDLINK");
         {
-            // An MH_DYLIB whose __TEXT maps its load commands passes and reaches the later LC_ID_DYLIB rule.
-            const auto dylib = m::parse(placement_image("__TEXT", m::kMhDylib, 0U, 0U, 0x400U, 0x400U));
+            // With its LC_ID_DYLIB, an MH_DYLIB whose __TEXT maps its load commands parses.
+            expect_placement(placement_image("__TEXT", m::kMhDylib, 0U, 0U, 0x400U, 0x400U), "",
+                             "an MH_DYLIB whose __TEXT maps its load commands parses");
+            // dyld checks the install name and linked dylibs before the __TEXT rule, so without the dylib command
+            // meta_link_dyld_managed adds, a dyld-managed image fails on those rules even when it has no __TEXT.
+            std::vector<std::byte> unlinked_bytes = load_metadata_image();
+            meta_put_u32(unlinked_bytes, 24, kMhDyldLink);
+            const auto unlinked = m::parse(unlinked_bytes);
+            meta_expect(!unlinked && unlinked.error == m::ErrorCode::missing_linked_dylib,
+                        "an MH_DYLDLINK MH_EXECUTE that links no dylib fails before the __TEXT check (got " +
+                            std::string(m::error_name(unlinked.error)) + ")");
+            std::vector<std::byte> unnamed_bytes = load_metadata_image();
+            meta_put_u32(unnamed_bytes, 12, m::kMhDylib);
+            const auto dylib = m::parse(unnamed_bytes);
             meta_expect(!dylib && dylib.error == m::ErrorCode::missing_dylib_identity,
-                        "an MH_DYLIB whose __TEXT maps its load commands reaches the LC_ID_DYLIB check (got " +
+                        "an MH_DYLIB without LC_ID_DYLIB fails before the __TEXT check (got " +
                             std::string(m::error_name(dylib.error)) + ")");
         }
         // Static executables and MH_DYLINKER images are not dyld-managed, so neither needs a __TEXT at offset 0.
@@ -1294,6 +1503,8 @@ int macho_load_metadata_main() {
             }
             meta_put_u32(bytes, 16, static_cast<std::uint32_t>(10U + extras.size()));
             meta_put_u32(bytes, 20, static_cast<std::uint32_t>(at - 32U));
+            // dyld checks the LC_ID_DYLIB and linked dylibs before any segment rule.
+            meta_link_dyld_managed(bytes);
             return bytes;
         };
         const auto expect_segments = [](const std::vector<std::byte>& bytes, m::ErrorCode expected,
@@ -1342,9 +1553,8 @@ int macho_load_metadata_main() {
                         "the macOS 10.14 SDK leaves an MH_DYLINKER's segment order unchecked");
         expect_segments(segment_image(m::kMhDylib, 0U, kMacOs15_4, vm_reversed), kMalformed, vm_order_error,
                         "the macOS 15.4 SDK holds an MH_DYLIB to segment order");
-        // A shared-cache image skips the order rule, so this MH_DYLIB goes on to fail the later LC_ID_DYLIB check.
-        expect_segments(segment_image(m::kMhDylib, kMhDylibInCache, kMacOs27_1, vm_reversed),
-                        m::ErrorCode::missing_dylib_identity, "MH_DYLIB image is missing LC_ID_DYLIB",
+        // A shared-cache image skips the order rule, so with its LC_ID_DYLIB this MH_DYLIB parses.
+        expect_segments(segment_image(m::kMhDylib, kMhDylibInCache, kMacOs27_1, vm_reversed), kParses, "",
                         "an MH_DYLIB_IN_CACHE MH_DYLIB skips the segment-order rule");
 
         // The rule never compares the last segment with the one before it, so with two segments past __TEXT only

@@ -932,28 +932,82 @@ ParseResult parse(std::span<const std::byte> bytes) {
         if (!result.image.has_uuid && policy_epoch(policy_platform, policy_sdk) >= uuid_epoch) {
             return fail(ErrorCode::missing_uuid, "missing LC_UUID load command");
         }
-        // From the fall 2025 epoch, dyld's validSemanticsLinkedDylibs and validSemanticsRPath, which run before its
-        // segment rules, reject a dylib or LC_RPATH path that repeats an earlier one. The dylib check compares
-        // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB and LC_LOAD_UPWARD_DYLIB paths and leaves
-        // LC_LAZY_LOAD_DYLIB out. dyld only remembers the first 256 dylib paths and the first 64 LC_RPATH paths,
-        // so a repeat after those is not caught.
-        if (policy_epoch(policy_platform, policy_sdk) >= kFall2025Epoch) {
-            std::vector<const std::string*> linked_paths;
-            for (const DylibDependency& dependency : result.image.dependencies) {
-                if (dependency.kind == DylibLoadKind::lazy) {
-                    continue;
-                }
-                if (linked_paths.size() == 256) {
-                    break;
-                }
-                for (const std::string* earlier : linked_paths) {
-                    if (*earlier == dependency.path) {
-                        return fail(ErrorCode::duplicate_load_command,
-                                    "duplicate linked dylib '" + dependency.path + "'");
-                    }
-                }
-                linked_paths.push_back(&dependency.path);
+        // dyld's validSemanticsInstallName runs next. A second LC_ID_DYLIB, and an LC_ID_DYLIB outside an MH_DYLIB,
+        // were already rejected as each load command was parsed, so all that is left is that every MH_DYLIB needs
+        // one. That rule has no epoch, and dyld applies it before any linked-dylib, LC_RPATH or segment rule.
+        if (file_type == kMhDylib && !result.image.has_dylib_identity) {
+            return fail(ErrorCode::missing_dylib_identity, "MH_DYLIB image is missing LC_ID_DYLIB");
+        }
+        // MH_DYLIB images, and MH_EXECUTE images with MH_DYLDLINK set, are dyld-managed. MH_DYLINKER images and
+        // static executables are not. Only dyld-managed images must link a dylib or map their load commands in
+        // __TEXT.
+        constexpr std::uint32_t kMhDyldLink = 0x4U;
+        const bool dyld_managed = file_type == kMhDylib || (file_type == kMhExecute && (flags & kMhDyldLink) != 0);
+        // From the fall 2025 epoch, dyld's validSemanticsLinkedDylibs, which runs before its segment rules, rejects a
+        // dylib path that repeats an earlier one. It compares LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB
+        // and LC_LOAD_UPWARD_DYLIB paths and leaves LC_LAZY_LOAD_DYLIB out. dyld only remembers the first 256 dylib
+        // paths, so a repeat after those is not caught, but it still counts every one of those commands.
+        const bool unique_linked_paths = policy_epoch(policy_platform, policy_sdk) >= kFall2025Epoch;
+        std::size_t linked_dylib_count = 0;
+        std::vector<const std::string*> linked_paths;
+        for (const DylibDependency& dependency : result.image.dependencies) {
+            if (dependency.kind == DylibLoadKind::lazy) {
+                continue;
             }
+            ++linked_dylib_count;
+            if (!unique_linked_paths || linked_paths.size() == 256) {
+                continue;
+            }
+            for (const std::string* earlier : linked_paths) {
+                if (*earlier == dependency.path) {
+                    return fail(ErrorCode::duplicate_load_command, "duplicate linked dylib '" + dependency.path + "'");
+                }
+            }
+            linked_paths.push_back(&dependency.path);
+        }
+        // validSemanticsLinkedDylibs then requires, from the spring 2025 epoch, a dyld-managed image to link at least
+        // one dylib through those four commands, so an image linked only through LC_LAZY_LOAD_DYLIB fails too. The
+        // dylibs that make up libSystem sit at the bottom of the graph and may link nothing, so an image whose install
+        // name starts with its platform's libSystem directory is exempt: /System/DriverKit/usr/lib/system/ for
+        // DriverKit, /System/ExclaveKit/usr/lib/system/ for the ExclaveKit platforms and /usr/lib/system/ for the
+        // rest, including a zippered macOS and Mac Catalyst image. The ExclaveCore platforms have an empty libSystem
+        // directory, which every install name starts with, even the empty one an MH_EXECUTE has, so they are always
+        // exempt. dyld's empty firmware and sepOS directories never matter, as neither platform reaches the epoch.
+        constexpr std::uint32_t kSpring2025Epoch = 2025U * 10U;
+        if (dyld_managed && linked_dylib_count == 0 && policy_epoch(policy_platform, policy_sdk) >= kSpring2025Epoch) {
+            std::string_view libsystem_directory = "/usr/lib/system/";
+            switch (zipped_platform) {
+            case 10U: // PLATFORM_DRIVERKIT
+                libsystem_directory = "/System/DriverKit/usr/lib/system/";
+                break;
+            case 15U: // PLATFORM_MACOS_EXCLAVECORE
+            case 17U: // PLATFORM_IOS_EXCLAVECORE
+            case 19U: // PLATFORM_TVOS_EXCLAVECORE
+            case 21U: // PLATFORM_WATCHOS_EXCLAVECORE
+            case 23U: // PLATFORM_VISIONOS_EXCLAVECORE
+                libsystem_directory = std::string_view();
+                break;
+            case 16U: // PLATFORM_MACOS_EXCLAVEKIT
+            case 18U: // PLATFORM_IOS_EXCLAVEKIT
+            case 20U: // PLATFORM_TVOS_EXCLAVEKIT
+            case 22U: // PLATFORM_WATCHOS_EXCLAVEKIT
+            case 24U: // PLATFORM_VISIONOS_EXCLAVEKIT
+                libsystem_directory = "/System/ExclaveKit/usr/lib/system/";
+                break;
+            default:
+                break;
+            }
+            const std::string_view install_name = result.image.has_dylib_identity
+                                                      ? std::string_view(result.image.dylib_identity.install_name)
+                                                      : std::string_view();
+            if (!install_name.starts_with(libsystem_directory)) {
+                return fail(ErrorCode::missing_linked_dylib,
+                            "missing LC_LOAD_DYLIB (must link with at least libSystem.dylib)");
+            }
+        }
+        // From the fall 2025 epoch, dyld's validSemanticsRPath then rejects an LC_RPATH path that repeats an earlier
+        // one. dyld only remembers the first 64 LC_RPATH paths, so a repeat after those is not caught.
+        if (policy_epoch(policy_platform, policy_sdk) >= kFall2025Epoch) {
             const std::vector<std::string>& image_runpaths = result.image.runpaths;
             for (std::size_t index = 0; index < image_runpaths.size() && index < 64; ++index) {
                 for (std::size_t earlier = 0; earlier < index; ++earlier) {
@@ -972,7 +1026,6 @@ ParseResult parse(std::span<const std::byte> bytes) {
         // a static executable that no dynamic linker makes read-only. Its MH_DSYM waiver cannot reach an image this
         // parser accepts. The flag's own spring 2025 threshold never applies alone, because dyld only checks it
         // inside the fall 2025 rule and validates with a Policy whose image path is never a shared-cache path.
-        constexpr std::uint32_t kMhDyldLink = 0x4U;
         constexpr std::uint32_t kMhDylibInCache = 0x80000000U;
         constexpr std::uint32_t kVmProtWrite = 0x2;
         constexpr std::uint32_t kSgReadOnly = 0x10U;
@@ -1006,12 +1059,10 @@ ParseResult parse(std::span<const std::byte> bytes) {
             }
         }
         // dyld's validSemanticsSegments then requires every dyld-managed image to have a __TEXT segment that maps the
-        // mach_header_64 and its load commands. MH_DYLIB images, and MH_EXECUTE images with MH_DYLDLINK set, are
-        // dyld-managed. MH_DYLINKER images and static executables are not. dyld checks the last segment named __TEXT.
-        // That segment must start at file offset 0 unless MH_DYLIB_IN_CACHE marks a shared-cache image, and its
-        // filesize and vmsize must each cover the header plus sizeofcmds. This parser records only LC_SEGMENT_64
-        // segments, so a 32-bit LC_SEGMENT named __TEXT is not considered.
-        const bool dyld_managed = file_type == kMhDylib || (file_type == kMhExecute && (flags & kMhDyldLink) != 0);
+        // mach_header_64 and its load commands. dyld checks the last segment named __TEXT. That segment must start at
+        // file offset 0 unless MH_DYLIB_IN_CACHE marks a shared-cache image, and its filesize and vmsize must each
+        // cover the header plus sizeofcmds. This parser records only LC_SEGMENT_64 segments, so a 32-bit LC_SEGMENT
+        // named __TEXT is not considered.
         if (dyld_managed) {
             const Segment* text = nullptr;
             for (const Segment& segment : result.image.segments) {
@@ -1154,9 +1205,6 @@ ParseResult parse(std::span<const std::byte> bytes) {
                         "LC_DYSYMTAB symbol partition exceeds LC_SYMTAB symbol count");
         }
     }
-    if (result.image.file_type == kMhDylib && !result.image.has_dylib_identity) {
-        return fail(ErrorCode::missing_dylib_identity, "MH_DYLIB image is missing LC_ID_DYLIB");
-    }
 
     return result;
 }
@@ -1194,6 +1242,7 @@ std::string_view error_name(ErrorCode error) noexcept {
     case ErrorCode::malformed_header_flags: return "malformed_header_flags";
     case ErrorCode::malformed_entry_point: return "malformed_entry_point";
     case ErrorCode::missing_entry_point: return "missing_entry_point";
+    case ErrorCode::missing_linked_dylib: return "missing_linked_dylib";
     }
     return "unknown";
 }

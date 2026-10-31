@@ -910,6 +910,9 @@ int main() {
     expect(macosarm::macho::error_name(macosarm::macho::ErrorCode::missing_dylib_identity) ==
                "missing_dylib_identity",
            "dylib identity errors have stable names");
+    expect(macosarm::macho::error_name(macosarm::macho::ErrorCode::missing_linked_dylib) ==
+               "missing_linked_dylib",
+           "linked dylib errors have stable names");
 
     if (failures != 0) {
         std::cerr << failures << " test(s) failed\n";
