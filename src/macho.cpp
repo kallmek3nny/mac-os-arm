@@ -190,6 +190,9 @@ ParseResult parse(std::span<const std::byte> bytes) {
     result.image.cpu_type = cpu_type;
     result.image.cpu_subtype = cpu_subtype;
     result.image.file_type = file_type;
+    // LC_SEGMENT_64 flags, one entry per result.image.segments entry, for the format rules that run once every
+    // load command has been parsed.
+    std::vector<std::uint32_t> segment_flag_values;
     result.image.flags = flags;
 
     std::size_t cursor = kHeaderSize;
@@ -319,6 +322,7 @@ ParseResult parse(std::span<const std::byte> bytes) {
                     return fail(ErrorCode::malformed_segment, "LC_SEGMENT_64 file range overlaps an earlier segment");
                 }
             }
+            segment_flag_values.push_back(segment_flags);
             result.image.segments.push_back(std::move(segment));
         } else if (command == kLcMain) {
             // dyld requires cmdsize to equal sizeof(entry_point_command) exactly, so padded or oversized LC_MAIN
@@ -927,7 +931,26 @@ ParseResult parse(std::span<const std::byte> bytes) {
                 }
             }
         }
-        for (const Segment& segment : result.image.segments) {
+        // In the same per-segment pass, dyld's validSegment holds __DATA and __DATA_CONST to exactly rw- from the
+        // fall 2025 epoch in every image but a dylib stub, which this parser never accepts. A __DATA_CONST segment
+        // must also set SG_READ_ONLY so dyld can make it read-only once fixups are applied. dyld waives the flag for
+        // an MH_DYLIB whose LC_SEGMENT_SPLIT_INFO holds data, as built for the shared cache, for any image that
+        // MH_DYLIB_IN_CACHE marks as already in the shared cache, and for an MH_EXECUTE without LC_LOAD_DYLINKER,
+        // a static executable that no dynamic linker makes read-only. Its MH_DSYM waiver cannot reach an image this
+        // parser accepts. The flag's own spring 2025 threshold never applies alone, because dyld only checks it
+        // inside the fall 2025 rule and validates with a Policy whose image path is never a shared-cache path.
+        constexpr std::uint32_t kMhDyldLink = 0x4U;
+        constexpr std::uint32_t kMhDylibInCache = 0x80000000U;
+        constexpr std::uint32_t kVmProtWrite = 0x2;
+        constexpr std::uint32_t kSgReadOnly = 0x10U;
+        const bool exact_data_protection = policy_epoch(policy_platform, policy_sdk) >= kFall2025Epoch;
+        const bool data_const_read_only_waived =
+            (file_type == kMhDylib && result.image.segment_split_info.present &&
+             result.image.segment_split_info.size != 0) ||
+            (flags & kMhDylibInCache) != 0 || (file_type == kMhExecute && !result.image.has_dynamic_linker);
+        const std::vector<Segment>& parsed_segments = result.image.segments;
+        for (std::size_t index = 0; index < parsed_segments.size(); ++index) {
+            const Segment& segment = parsed_segments[index];
             if (exact_text_protection && segment.name == "__TEXT" &&
                 segment.initial_protection != (kVmProtRead | kVmProtExecute)) {
                 return fail(ErrorCode::malformed_segment, "__TEXT segment initprot is not r-x");
@@ -936,6 +959,18 @@ ParseResult parse(std::span<const std::byte> bytes) {
                 segment.initial_protection != kVmProtRead) {
                 return fail(ErrorCode::malformed_segment, "__LINKEDIT segment initprot is not r--");
             }
+            if (exact_data_protection && segment.name == "__DATA" &&
+                segment.initial_protection != (kVmProtRead | kVmProtWrite)) {
+                return fail(ErrorCode::malformed_segment, "__DATA segment initprot is not rw-");
+            }
+            if (exact_data_protection && segment.name == "__DATA_CONST") {
+                if (segment.initial_protection != (kVmProtRead | kVmProtWrite)) {
+                    return fail(ErrorCode::malformed_segment, "__DATA_CONST segment initprot is not rw-");
+                }
+                if ((segment_flag_values[index] & kSgReadOnly) == 0 && !data_const_read_only_waived) {
+                    return fail(ErrorCode::malformed_segment, "__DATA_CONST segment is missing SG_READ_ONLY");
+                }
+            }
         }
         // dyld's validSemanticsSegments then requires every dyld-managed image to have a __TEXT segment that maps the
         // mach_header_64 and its load commands. MH_DYLIB images, and MH_EXECUTE images with MH_DYLDLINK set, are
@@ -943,8 +978,6 @@ ParseResult parse(std::span<const std::byte> bytes) {
         // That segment must start at file offset 0 unless MH_DYLIB_IN_CACHE marks a shared-cache image, and its
         // filesize and vmsize must each cover the header plus sizeofcmds. This parser records only LC_SEGMENT_64
         // segments, so a 32-bit LC_SEGMENT named __TEXT is not considered.
-        constexpr std::uint32_t kMhDyldLink = 0x4U;
-        constexpr std::uint32_t kMhDylibInCache = 0x80000000U;
         const bool dyld_managed = file_type == kMhDylib || (file_type == kMhExecute && (flags & kMhDyldLink) != 0);
         if (dyld_managed) {
             const Segment* text = nullptr;

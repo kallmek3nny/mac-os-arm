@@ -416,10 +416,117 @@ int macho_load_metadata_main() {
         expect_protection(protection_image("__LINKEDIT", 0x9U, kMacOs, kMacOsSdk), linkedit_error,
                           "macOS 27 SDK __LINKEDIT r-- plus an invalid bit is rejected");
         // Only the exact segment names are held to these protections.
-        expect_protection(protection_image("__DATA", kRwx, kMacOs, kMacOsSdk), "",
-                          "macOS 27 SDK __DATA rwx parses");
+        expect_protection(protection_image("__DATA_DIRTY", kRwx, kMacOs, kMacOsSdk), "",
+                          "macOS 27 SDK __DATA_DIRTY rwx parses");
         expect_protection(protection_image("__TEXT_EXEC", kRwx, kMacOs, kMacOsSdk), "",
                           "macOS 27 SDK __TEXT_EXEC rwx parses");
+
+        // From the fall 2025 epoch dyld also holds __DATA and __DATA_CONST to exactly rw-. The macOS 26.0 SDK opens
+        // that epoch, while the macOS 15.4 SDK only reaches spring 2025 and skips the rule. Each __DATA_CONST case
+        // here sets SG_READ_ONLY, so only its initprot decides the result.
+        constexpr std::uint32_t kSgReadOnlyFlag = 0x10U;
+        const std::string data_error = "__DATA segment initprot is not rw-";
+        const std::string data_const_error = "__DATA_CONST segment initprot is not rw-";
+        const auto read_only_data_const = [&](std::uint32_t initial_protection, std::uint32_t sdk) {
+            Bytes bytes = protection_image("__DATA_CONST", initial_protection, kMacOs, sdk);
+            meta_put_u32(bytes, 32 + 68, kSgReadOnlyFlag);
+            return bytes;
+        };
+        expect_protection(protection_image("__DATA", kRw, kMacOs, kMacOsSdk), "",
+                          "macOS 27 SDK __DATA rw- parses");
+        expect_protection(protection_image("__DATA", kRwx, kMacOs, kMacOsSdk), data_error,
+                          "macOS 27 SDK __DATA rwx is rejected");
+        expect_protection(protection_image("__DATA", kR, kMacOs, kMacOsSdk), data_error,
+                          "macOS 27 SDK __DATA r-- is rejected");
+        expect_protection(protection_image("__DATA", kRwx, kMacOs, 0x001a0000U), data_error,
+                          "macOS 26.0 SDK __DATA rwx is rejected");
+        expect_protection(protection_image("__DATA", kRwx, kMacOs, 0x000f0400U), "",
+                          "macOS 15.4 SDK __DATA rwx parses");
+        expect_protection(read_only_data_const(kRw, kMacOsSdk), "",
+                          "macOS 27 SDK __DATA_CONST rw- with SG_READ_ONLY parses");
+        expect_protection(read_only_data_const(kRwx, kMacOsSdk), data_const_error,
+                          "macOS 27 SDK __DATA_CONST rwx is rejected");
+        expect_protection(read_only_data_const(kR, kMacOsSdk), data_const_error,
+                          "macOS 27 SDK __DATA_CONST r-- is rejected");
+        expect_protection(read_only_data_const(kRwx, 0x001a0000U), data_const_error,
+                          "macOS 26.0 SDK __DATA_CONST rwx is rejected");
+        expect_protection(read_only_data_const(kRwx, 0x000f0400U), "",
+                          "macOS 15.4 SDK __DATA_CONST rwx parses");
+
+        // The fall 2025 rule also requires SG_READ_ONLY on __DATA_CONST unless dyld waives it. The metadata image
+        // is an MH_EXECUTE without LC_LOAD_DYLINKER, a static executable that dyld waives. Replacing its LC_UUID
+        // with an LC_LOAD_DYLINKER makes it a dynamic executable, which must set the flag unless the header also
+        // sets MH_DYLIB_IN_CACHE.
+        constexpr std::uint32_t kDylibInCacheFlag = 0x80000000U;
+        const std::string read_only_error = "__DATA_CONST segment is missing SG_READ_ONLY";
+        const auto data_const_image = [&](std::uint32_t segment_flags, std::uint32_t header_flags, bool dynamic,
+                                          std::uint32_t sdk) {
+            Bytes bytes = protection_image("__DATA_CONST", kRw, kMacOs, sdk);
+            meta_put_u32(bytes, 24, header_flags);
+            meta_put_u32(bytes, 32 + 68, segment_flags);
+            if (dynamic) {
+                meta_command(bytes, kMetaUuid, m::kLcLoadDylinker, 24, 12, 0);
+                for (std::size_t i = 16; i < 24; ++i) {
+                    bytes.at(kMetaUuid + i) = std::byte{0};
+                }
+                const std::string path = "/usr/dyld";
+                for (std::size_t i = 0; i < path.size(); ++i) {
+                    bytes.at(kMetaUuid + 12 + i) = static_cast<std::byte>(path[i]);
+                }
+            }
+            return bytes;
+        };
+        expect_protection(data_const_image(0U, 0U, false, kMacOsSdk), "",
+                          "macOS 27 SDK static executable __DATA_CONST without SG_READ_ONLY parses");
+        expect_protection(data_const_image(0U, 0U, true, kMacOsSdk), read_only_error,
+                          "macOS 27 SDK dynamic executable __DATA_CONST without SG_READ_ONLY is rejected");
+        expect_protection(data_const_image(kSgReadOnlyFlag, 0U, true, kMacOsSdk), "",
+                          "macOS 27 SDK dynamic executable __DATA_CONST with SG_READ_ONLY parses");
+        expect_protection(data_const_image(0U, 0U, true, 0x001a0000U), read_only_error,
+                          "macOS 26.0 SDK dynamic executable __DATA_CONST without SG_READ_ONLY is rejected");
+        expect_protection(data_const_image(0U, 0U, true, 0x000f0400U), "",
+                          "macOS 15.4 SDK dynamic executable __DATA_CONST without SG_READ_ONLY parses");
+        expect_protection(data_const_image(0U, kDylibInCacheFlag, true, kMacOsSdk), "",
+                          "MH_DYLIB_IN_CACHE waives SG_READ_ONLY on a dynamic executable's __DATA_CONST");
+        {
+            // The LC_LOAD_DYLINKER fixture parses and records the path that removes the static-executable waiver.
+            const auto parsed = m::parse(data_const_image(kSgReadOnlyFlag, 0U, true, kMacOsSdk));
+            meta_expect(parsed && parsed.image.has_dynamic_linker && parsed.image.dynamic_linker == "/usr/dyld",
+                        "dynamic executable fixture records its LC_LOAD_DYLINKER path");
+        }
+        {
+            // The static-executable waiver never covers an MH_DYLIB, so only an LC_SEGMENT_SPLIT_INFO holding data,
+            // as built for the shared cache, waives SG_READ_ONLY on its __DATA_CONST. The metadata image's only
+            // segment is now __DATA_CONST, so a dylib that passes the __DATA_CONST rules stops at the later
+            // missing-__TEXT check. Retagging LC_DATA_IN_CODE as LC_SEGMENT_SPLIT_INFO keeps its 8-byte linkedit
+            // payload at 0x3b0, and a split-info size of 0 empties it.
+            const std::string missing_text_error = "missing __TEXT segment";
+            const auto dylib_image = [&](std::uint32_t segment_flags, bool split_info, std::uint32_t split_info_size) {
+                Bytes bytes = protection_image("__DATA_CONST", kRw, kMacOs, kMacOsSdk);
+                meta_put_u32(bytes, 12, m::kMhDylib);
+                meta_put_u32(bytes, 32 + 68, segment_flags);
+                if (split_info) {
+                    meta_put_u32(bytes, kMetaDataInCode, m::kLcSegmentSplitInfo);
+                    meta_put_u32(bytes, kMetaDataInCode + 12, split_info_size);
+                }
+                return bytes;
+            };
+            expect_protection(dylib_image(0U, false, 0U), read_only_error,
+                              "macOS 27 SDK MH_DYLIB __DATA_CONST without SG_READ_ONLY is rejected");
+            expect_protection(dylib_image(kSgReadOnlyFlag, false, 0U), missing_text_error,
+                              "macOS 27 SDK MH_DYLIB __DATA_CONST with SG_READ_ONLY passes the __DATA_CONST rules");
+            expect_protection(dylib_image(0U, true, 8U), missing_text_error,
+                              "LC_SEGMENT_SPLIT_INFO data waives SG_READ_ONLY on an MH_DYLIB's __DATA_CONST");
+            expect_protection(dylib_image(0U, true, 0U), read_only_error,
+                              "an empty LC_SEGMENT_SPLIT_INFO does not waive SG_READ_ONLY on an MH_DYLIB");
+            {
+                // Split info never waives the flag on an MH_EXECUTE, so a dynamic executable still needs it.
+                Bytes executable = data_const_image(0U, 0U, true, kMacOsSdk);
+                meta_put_u32(executable, kMetaDataInCode, m::kLcSegmentSplitInfo);
+                expect_protection(executable, read_only_error,
+                                  "LC_SEGMENT_SPLIT_INFO does not waive SG_READ_ONLY on a dynamic executable");
+            }
+        }
 
         // Older macOS SDKs skip both rules.
         expect_protection(protection_image("__TEXT", kRwx, kMacOs, 0x000a0e00U), "",
