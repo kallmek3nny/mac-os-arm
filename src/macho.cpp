@@ -408,6 +408,12 @@ ParseResult parse(std::span<const std::byte> bytes) {
                 !reader.read_u32(cursor + 20, table.string_size)) {
                 return fail(ErrorCode::malformed_symbol_table, "truncated LC_SYMTAB");
             }
+            // dyld's validStructureLinkedit rejects an LC_SYMTAB with more than 0x10000000 symbols. The range check
+            // below already rejects any larger count unless the file is over 4 GiB.
+            constexpr std::uint32_t kDyldMaxSymbolCount = 0x10000000U;
+            if (table.symbol_count > kDyldMaxSymbolCount) {
+                return fail(ErrorCode::malformed_symbol_table, "LC_SYMTAB symbol table too large");
+            }
             const std::uint64_t symbols_end = static_cast<std::uint64_t>(table.symbol_offset) +
                                               static_cast<std::uint64_t>(table.symbol_count) * kNlist64Size;
             if (symbols_end > bytes.size() ||
@@ -1203,6 +1209,26 @@ ParseResult parse(std::span<const std::byte> bytes) {
             !partition_fits(dynamic.undefined_symbol_index, dynamic.undefined_symbol_count)) {
             return fail(ErrorCode::malformed_dynamic_symbol_table,
                         "LC_DYSYMTAB symbol partition exceeds LC_SYMTAB symbol count");
+        }
+        // dyld's validStructureLinkedit also rejects more than 0x10000000 indirect symbols. The indirect table's
+        // range check already rejects any larger count unless the file is over 1 GiB. dyld then requires the three
+        // partitions to sit back to back from index 0, checked in this order: ilocalsym must be 0, iextdefsym must
+        // equal nlocalsym and iundefsym must equal iextdefsym + nextdefsym. These rules apply at every epoch. The
+        // partition check above keeps the sum inside 32 bits.
+        constexpr std::uint32_t kDyldMaxIndirectSymbolCount = 0x10000000U;
+        if (dynamic.indirect_symbol_count > kDyldMaxIndirectSymbolCount) {
+            return fail(ErrorCode::malformed_dynamic_symbol_table, "LC_DYSYMTAB indirect symbol table too large");
+        }
+        if (dynamic.local_symbol_index != 0) {
+            return fail(ErrorCode::malformed_dynamic_symbol_table, "LC_DYSYMTAB ilocalsym is not 0");
+        }
+        if (dynamic.external_symbol_index != dynamic.local_symbol_count) {
+            return fail(ErrorCode::malformed_dynamic_symbol_table, "LC_DYSYMTAB iextdefsym is not nlocalsym");
+        }
+        if (static_cast<std::uint64_t>(dynamic.external_symbol_index) + dynamic.external_symbol_count !=
+            dynamic.undefined_symbol_index) {
+            return fail(ErrorCode::malformed_dynamic_symbol_table,
+                        "LC_DYSYMTAB iundefsym is not iextdefsym + nextdefsym");
         }
         // dyld's validStructureLinkedit counts the dynamic symbol table as iundefsym + nundefsym and rejects an
         // image whose LC_SYMTAB nsyms differs, so the undefined partition must end exactly at nsyms. The partition

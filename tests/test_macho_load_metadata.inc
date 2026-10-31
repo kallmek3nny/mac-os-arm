@@ -312,6 +312,17 @@ int macho_load_metadata_main() {
     expect_error([](Bytes& b) { meta_put_u32(b, kMetaDysymtab + 16, 0xffffffffU); },
                  m::ErrorCode::malformed_dynamic_symbol_table, "LC_DYSYMTAB iextdefsym wrapping 32 bits is rejected");
 
+    // dyld also needs the partitions back to back from index 0. Each image below keeps every partition inside
+    // nsyms = 2 and still ends the undefined partition at nsyms, so only one of those ordering rules can reject it.
+    expect_error([](Bytes& b) { meta_put_u32(b, kMetaDysymtab + 8, 1); },
+                 m::ErrorCode::malformed_dynamic_symbol_table, "LC_DYSYMTAB ilocalsym other than 0 is rejected");
+    expect_error([](Bytes& b) { meta_put_u32(b, kMetaDysymtab + 12, 0); },
+                 m::ErrorCode::malformed_dynamic_symbol_table,
+                 "LC_DYSYMTAB iextdefsym other than nlocalsym is rejected");
+    expect_error([](Bytes& b) { meta_put_u32(b, kMetaDysymtab + 20, 0); },
+                 m::ErrorCode::malformed_dynamic_symbol_table,
+                 "LC_DYSYMTAB iundefsym other than iextdefsym + nextdefsym is rejected");
+
     // The other LC_DYSYMTAB file tables hold 8-byte table-of-contents and relocation entries, 56-byte modules and
     // 4-byte external references. Each table below starts at offset 0 and each count is the smallest past 0x400.
     expect_error([](Bytes& b) { meta_put_u32(b, kMetaDysymtab + 36, 0x81); },
