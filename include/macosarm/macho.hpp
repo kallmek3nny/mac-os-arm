@@ -218,6 +218,7 @@ enum class ErrorCode {
     malformed_version_min,
     incompatible_platforms,
     malformed_encryption_info,
+    missing_uuid,
 };
 
 struct ParseResult {

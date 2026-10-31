@@ -898,12 +898,22 @@ ParseResult parse(std::span<const std::byte> bytes) {
             }
             return static_cast<std::uint32_t>(year) * 10U + (spring ? 0U : 5U);
         };
+        // dyld's validSemanticsUUID runs next, straight after its platform check. A second LC_UUID was already
+        // rejected as each load command was parsed, and from here dyld's Policy requires an image to carry one.
+        // It enforces that from the fall 2021 epoch for MH_DYLIB and MH_DYLINKER images, but only from the fall
+        // 2025 epoch for MH_EXECUTE, because dyld did not validate main executables until then. An image that
+        // names no platform has no epoch, so it is never required to carry an LC_UUID.
+        constexpr std::uint32_t kFall2021Epoch = 2021U * 10U + 5U;
+        constexpr std::uint32_t kFall2025Epoch = 2025U * 10U + 5U;
+        const std::uint32_t uuid_epoch = file_type == kMhExecute ? kFall2025Epoch : kFall2021Epoch;
+        if (!result.image.has_uuid && policy_epoch(policy_platform, policy_sdk) >= uuid_epoch) {
+            return fail(ErrorCode::missing_uuid, "missing LC_UUID load command");
+        }
         // From the fall 2025 epoch, dyld's validSemanticsLinkedDylibs and validSemanticsRPath, which run before its
         // segment rules, reject a dylib or LC_RPATH path that repeats an earlier one. The dylib check compares
         // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB and LC_LOAD_UPWARD_DYLIB paths and leaves
         // LC_LAZY_LOAD_DYLIB out. dyld only remembers the first 256 dylib paths and the first 64 LC_RPATH paths,
         // so a repeat after those is not caught.
-        constexpr std::uint32_t kFall2025Epoch = 2025U * 10U + 5U;
         if (policy_epoch(policy_platform, policy_sdk) >= kFall2025Epoch) {
             std::vector<const std::string*> linked_paths;
             for (const DylibDependency& dependency : result.image.dependencies) {
@@ -1101,6 +1111,7 @@ std::string_view error_name(ErrorCode error) noexcept {
     case ErrorCode::malformed_version_min: return "malformed_version_min";
     case ErrorCode::incompatible_platforms: return "incompatible_platforms";
     case ErrorCode::malformed_encryption_info: return "malformed_encryption_info";
+    case ErrorCode::missing_uuid: return "missing_uuid";
     }
     return "unknown";
 }

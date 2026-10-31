@@ -97,6 +97,31 @@ std::vector<std::byte> load_metadata_image() {
     return bytes;
 }
 
+// Appends a 24-byte LC_UUID after an image's last load command and counts it in ncmds and sizeofcmds. The
+// metadata image's load commands end at 0x160, well below its 0x360 linkedit payloads. A fixture that writes
+// another command over the LC_UUID at kMetaUuid calls this to keep the LC_UUID dyld requires, from the fall 2025
+// epoch for MH_EXECUTE and from the fall 2021 epoch for MH_DYLIB and MH_DYLINKER.
+void meta_append_uuid(std::vector<std::byte>& bytes) {
+    using namespace macosarm::macho;
+    const auto read_header_word = [&bytes](std::size_t at) {
+        std::uint32_t value = 0;
+        for (std::size_t i = 0; i < 4; ++i) {
+            value |= static_cast<std::uint32_t>(bytes.at(at + i)) << (8U * i);
+        }
+        return value;
+    };
+    const std::uint32_t command_count = read_header_word(16);
+    const std::uint32_t commands_size = read_header_word(20);
+    const std::size_t at = 32U + commands_size;
+    meta_put_u32(bytes, at, kLcUuid);
+    meta_put_u32(bytes, at + 4, 24);
+    for (std::size_t i = 0; i < 16; ++i) {
+        bytes.at(at + 8 + i) = static_cast<std::byte>(0xb0U + i);
+    }
+    meta_put_u32(bytes, 16, command_count + 1U);
+    meta_put_u32(bytes, 20, commands_size + 24U);
+}
+
 } // namespace
 
 int macho_load_metadata_main() {
@@ -274,8 +299,10 @@ int macho_load_metadata_main() {
         meta_command(bytes, kMetaUuid, m::kLcBuildVersion, 24, 6, 0x000e0000U);
         meta_put_u32(bytes, kMetaUuid + 16, 0x000e0000U);
         meta_put_u32(bytes, kMetaUuid + 20, 0);
+        // The replaced LC_UUID moves after the last load command, as a macOS 27 SDK MH_EXECUTE needs one.
+        meta_append_uuid(bytes);
         const auto zippered = m::parse(bytes);
-        meta_expect(static_cast<bool>(zippered) && !zippered.image.has_uuid &&
+        meta_expect(static_cast<bool>(zippered) && zippered.image.has_uuid &&
                         zippered.image.build_versions.size() == 2 && zippered.image.build_versions[0].platform == 6 &&
                         zippered.image.build_versions[0].tools.empty() &&
                         zippered.image.build_versions[1].platform == 1,
@@ -285,6 +312,70 @@ int macho_load_metadata_main() {
         meta_expect(!repeated && repeated.error == m::ErrorCode::duplicate_load_command,
                     "LC_BUILD_VERSION repeating a platform is rejected (got " +
                         std::string(m::error_name(repeated.error)) + ")");
+    }
+
+    {
+        // dyld's validSemanticsUUID requires an LC_UUID from the fall 2025 epoch for MH_EXECUTE but from the fall
+        // 2021 epoch for MH_DYLIB, and an image naming no platform has no epoch. Each case starts from the macOS
+        // metadata image, sets its file type and its LC_BUILD_VERSION minos and sdk, and may retag its LC_UUID as
+        // LC_SYMSEG (0x3), which the parser skips, so ncmds and sizeofcmds stay unchanged. An sdk of 0 retags the
+        // LC_BUILD_VERSION the same way. The image's only segment is unnamed, so a dyld-managed MH_DYLIB that passes
+        // the LC_UUID rule stops at the later missing-__TEXT check, which shows the LC_UUID rule did not reject it.
+        struct UuidRuleCase {
+            std::uint32_t file_type;
+            std::uint32_t sdk;
+            bool with_uuid;
+            m::ErrorCode error;
+            const char* message;
+            const char* label;
+        };
+        const char* const missing_uuid_message = "missing LC_UUID load command";
+        const char* const missing_text_message = "missing __TEXT segment";
+        const UuidRuleCase uuid_rule_cases[] = {
+            {m::kMhExecute, 0x001b0100U, false, m::ErrorCode::missing_uuid, missing_uuid_message,
+             "macOS 27.1 SDK MH_EXECUTE without LC_UUID is rejected"},
+            {m::kMhExecute, 0x001a0000U, false, m::ErrorCode::missing_uuid, missing_uuid_message,
+             "macOS 26.0 SDK, the fall 2025 epoch, rejects an MH_EXECUTE without LC_UUID"},
+            {m::kMhExecute, 0x000f0400U, false, m::ErrorCode::none, "",
+             "macOS 15.4 SDK, a spring 2025 release, accepts an MH_EXECUTE without LC_UUID"},
+            {m::kMhExecute, 0x000c0000U, false, m::ErrorCode::none, "",
+             "macOS 12.0 SDK, the fall 2021 dylib epoch, accepts an MH_EXECUTE without LC_UUID"},
+            {m::kMhExecute, 0U, false, m::ErrorCode::none, "",
+             "an MH_EXECUTE naming no platform needs no LC_UUID"},
+            {m::kMhExecute, 0x001b0100U, true, m::ErrorCode::none, "",
+             "macOS 27.1 SDK MH_EXECUTE with LC_UUID parses"},
+            {m::kMhDylib, 0x000c0000U, false, m::ErrorCode::missing_uuid, missing_uuid_message,
+             "macOS 12.0 SDK, the fall 2021 epoch, rejects an MH_DYLIB without LC_UUID"},
+            {m::kMhDylib, 0x001b0100U, false, m::ErrorCode::missing_uuid, missing_uuid_message,
+             "macOS 27.1 SDK MH_DYLIB without LC_UUID is rejected"},
+            {m::kMhDylib, 0x000b0300U, false, m::ErrorCode::malformed_segment, missing_text_message,
+             "macOS 11.3 SDK, a spring 2021 release, lets an MH_DYLIB without LC_UUID reach the __TEXT check"},
+            {m::kMhDylib, 0x000c0000U, true, m::ErrorCode::malformed_segment, missing_text_message,
+             "a macOS 12.0 SDK MH_DYLIB with LC_UUID reaches the __TEXT check"},
+            {m::kMhDylib, 0U, false, m::ErrorCode::malformed_segment, missing_text_message,
+             "an MH_DYLIB naming no platform reaches the __TEXT check without LC_UUID"},
+        };
+        for (const UuidRuleCase& rule_case : uuid_rule_cases) {
+            Bytes uuid_bytes = load_metadata_image();
+            meta_put_u32(uuid_bytes, 12, rule_case.file_type);
+            if (rule_case.sdk == 0U) {
+                meta_put_u32(uuid_bytes, kMetaBuild, 0x3U);
+            } else {
+                meta_put_u32(uuid_bytes, kMetaBuild + 12, rule_case.sdk);
+                meta_put_u32(uuid_bytes, kMetaBuild + 16, rule_case.sdk);
+            }
+            if (!rule_case.with_uuid) {
+                meta_put_u32(uuid_bytes, kMetaUuid, 0x3U);
+            }
+            const auto uuid_result = m::parse(uuid_bytes);
+            const std::string reported(uuid_result.message);
+            const bool matched =
+                rule_case.error == m::ErrorCode::none
+                    ? (static_cast<bool>(uuid_result) && uuid_result.image.has_uuid == rule_case.with_uuid)
+                    : (!uuid_result && uuid_result.error == rule_case.error && reported == rule_case.message);
+            meta_expect(matched, std::string(rule_case.label) + " (got " +
+                                     std::string(m::error_name(uuid_result.error)) + ": " + reported + ")");
+        }
     }
 
     {
@@ -473,6 +564,9 @@ int macho_load_metadata_main() {
                 for (std::size_t i = 0; i < path.size(); ++i) {
                     bytes.at(kMetaUuid + 12 + i) = static_cast<std::byte>(path[i]);
                 }
+                // From the fall 2025 epoch dyld rejects an MH_EXECUTE without LC_UUID before any segment rule,
+                // so the replaced LC_UUID moves after the last load command.
+                meta_append_uuid(bytes);
             }
             return bytes;
         };
@@ -584,6 +678,8 @@ int macho_load_metadata_main() {
             meta_command(bytes, kMetaUuid, m::kLcBuildVersion, 24, first, first_sdk);
             meta_put_u32(bytes, kMetaUuid + 16, first_sdk);
             meta_put_u32(bytes, kMetaUuid + 20, 0);
+            // The replaced LC_UUID moves after the last load command, as a macOS 27 SDK MH_EXECUTE needs one.
+            meta_append_uuid(bytes);
             return bytes;
         };
         expect_protection(zippered("__TEXT", kRwx, kMacCatalyst, 0x000d0000U, kMacOs, 0x000a0e00U), text_error,
@@ -826,8 +922,8 @@ int macho_load_metadata_main() {
     }
 
     // LC_ENCRYPTION_INFO_64 is one 24-byte encryption_info_command_64: cmd, cmdsize, cryptoff, cryptsize, cryptid and
-    // pad. Each layout writes it over the 24-byte LC_UUID, so ncmds and sizeofcmds stay unchanged, and its
-    // [0x200, 0x300) range sits inside the single segment's file range.
+    // pad. Each layout writes it over the 24-byte LC_UUID and appends that LC_UUID after the last load command,
+    // as a macOS 27 SDK MH_EXECUTE needs one. Its [0x200, 0x300) range sits inside the single segment's file range.
     {
         const auto put_encryption = [](Bytes& b, std::size_t at, std::uint32_t crypt_id) {
             meta_command(b, at, m::kLcEncryptionInfo64, 24, 0x200, 0x100);
@@ -837,6 +933,7 @@ int macho_load_metadata_main() {
         const auto encryption_image = [&](std::uint32_t crypt_id) {
             Bytes b = load_metadata_image();
             put_encryption(b, kMetaUuid, crypt_id);
+            meta_append_uuid(b);
             return b;
         };
 
