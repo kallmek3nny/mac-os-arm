@@ -1252,6 +1252,135 @@ ParseResult parse(std::span<const std::byte> bytes) {
         return fail(ErrorCode::malformed_linkedit_data,
                     "image contains both LC_DYLD_INFO_ONLY and LC_DYLD_CHAINED_FIXUPS");
     }
+    // validStructureLinkedit ends by gathering every non-empty LINKEDIT blob in load-command order, sorting the blobs
+    // by file offset and walking them from the start of the __LINKEDIT segment. A blob may not start before the end
+    // of the blob before it, or before the segment, may not run past the end of the segment's file range, and must
+    // sit on its alignment: 1 for the string table, 4 for the indirect symbol table and 8 for every other blob. The
+    // overlap and end rules apply at every epoch. Alignment applies from the fall 2018 epoch, but a code signature
+    // only has to be aligned from the fall 2019 epoch. LC_DYLIB_CODE_SIGN_DRS and LC_LINKER_OPTIMIZATION_HINT
+    // payloads are not part of the walk. dyld also rejects an image with no __LINKEDIT segment, a __LINKEDIT segment
+    // at file offset 0, and an image with no LINKEDIT blobs. This parser does not enforce those three rules yet, so
+    // without a __LINKEDIT segment it walks the blobs across the whole file, where every payload already fits.
+    {
+        struct LinkeditBlob {
+            const char* name;
+            std::uint32_t alignment;
+            std::uint64_t offset;
+            std::uint64_t size;
+        };
+        constexpr std::uint32_t kBlobPointerAlignment = 8;
+        constexpr std::uint64_t kBlobNlist64Size = 16;
+        constexpr std::uint64_t kBlobRelocationSize = 8;
+        constexpr std::uint64_t kBlobIndirectEntrySize = 4;
+        constexpr std::uint32_t kCodeSignatureAlignmentEpoch = 2019U * 10U + 5U;
+        std::vector<LinkeditBlob> blobs;
+        const auto add_blob = [&blobs](const char* blob_name, std::uint32_t blob_alignment, std::uint64_t blob_offset,
+                                       std::uint64_t blob_size) {
+            if (blob_size != 0) {
+                blobs.push_back({blob_name, blob_alignment, blob_offset, blob_size});
+            }
+        };
+        std::size_t blob_cursor = kHeaderSize;
+        for (std::uint32_t blob_index = 0; blob_index < command_count; ++blob_index) {
+            std::uint32_t blob_command = 0;
+            std::uint32_t blob_command_size = 0;
+            if (!reader.read_u32(blob_cursor, blob_command) || !reader.read_u32(blob_cursor + 4, blob_command_size) ||
+                blob_command_size < 8U) {
+                break;
+            }
+            const auto field = [&reader, blob_cursor](std::size_t field_offset) {
+                std::uint32_t value = 0;
+                return reader.read_u32(blob_cursor + field_offset, value) ? value : 0U;
+            };
+            switch (blob_command) {
+            case kLcSymtab:
+                add_blob("symbol table", kBlobPointerAlignment, field(8), field(12) * kBlobNlist64Size);
+                add_blob("symbol table strings", 1, field(16), field(20));
+                break;
+            case kLcDysymtab:
+                add_blob("local relocations", kBlobPointerAlignment, field(72), field(76) * kBlobRelocationSize);
+                add_blob("external relocations", kBlobPointerAlignment, field(64), field(68) * kBlobRelocationSize);
+                add_blob("indirect symbol table", 4, field(56), field(60) * kBlobIndirectEntrySize);
+                break;
+            case kLcDyldInfo:
+            case kLcDyldInfoOnly:
+                add_blob("rebase opcodes", kBlobPointerAlignment, field(8), field(12));
+                add_blob("bind opcodes", kBlobPointerAlignment, field(16), field(20));
+                add_blob("weak bind opcodes", kBlobPointerAlignment, field(24), field(28));
+                add_blob("lazy bind opcodes", kBlobPointerAlignment, field(32), field(36));
+                add_blob("exports trie", kBlobPointerAlignment, field(40), field(44));
+                break;
+            case kLcSegmentSplitInfo:
+                add_blob("shared cache info", kBlobPointerAlignment, field(8), field(12));
+                break;
+            case kLcAtomInfo:
+                add_blob("atom info", kBlobPointerAlignment, field(8), field(12));
+                break;
+            case kLcFunctionStarts:
+                add_blob("function starts", kBlobPointerAlignment, field(8), field(12));
+                break;
+            case kLcDataInCode:
+                add_blob("data in code", kBlobPointerAlignment, field(8), field(12));
+                break;
+            case kLcCodeSignature:
+                add_blob("code signature", kBlobPointerAlignment, field(8), field(12));
+                break;
+            case kLcDyldExportsTrie:
+                add_blob("exports trie", kBlobPointerAlignment, field(8), field(12));
+                break;
+            case kLcDyldChainedFixups:
+                add_blob("chained fixups", kBlobPointerAlignment, field(8), field(12));
+                break;
+            default:
+                break;
+            }
+            blob_cursor += blob_command_size;
+        }
+        // A stable insertion sort keeps blobs that share a file offset in load-command order, as dyld's bubble sort
+        // does, so an overlap names the same two blobs dyld names.
+        for (std::size_t index = 1; index < blobs.size(); ++index) {
+            const LinkeditBlob blob = blobs[index];
+            std::size_t slot = index;
+            while (slot > 0 && blobs[slot - 1].offset > blob.offset) {
+                blobs[slot] = blobs[slot - 1];
+                --slot;
+            }
+            blobs[slot] = blob;
+        }
+        std::uint64_t linkedit_start = 0;
+        std::uint64_t linkedit_end = bytes.size();
+        for (const Segment& linkedit_segment : result.image.segments) {
+            if (linkedit_segment.name == "__LINKEDIT") {
+                linkedit_start = linkedit_segment.file_offset;
+                linkedit_end = linkedit_segment.file_offset + linkedit_segment.file_size;
+                break;
+            }
+        }
+        std::uint64_t previous_end = linkedit_start;
+        const char* previous_name = "start of LINKEDIT";
+        for (const LinkeditBlob& blob : blobs) {
+            if (blob.offset < previous_end) {
+                return fail(ErrorCode::malformed_linkedit_data,
+                            "LINKEDIT overlap of " + std::string(previous_name) + " and " + blob.name);
+            }
+            if (add_overflows(blob.offset, blob.size) || blob.offset + blob.size > linkedit_end) {
+                return fail(ErrorCode::malformed_linkedit_data,
+                            "LINKEDIT content '" + std::string(blob.name) + "' extends beyond end of segment");
+            }
+            if (blob.offset % blob.alignment != 0) {
+                if (std::string_view(blob.name) == "code signature") {
+                    if (linkedit_policy_epoch >= kCodeSignatureAlignmentEpoch) {
+                        return fail(ErrorCode::malformed_linkedit_data, "mis-aligned code signature");
+                    }
+                } else if (linkedit_policy_epoch >= kFall2018Epoch) {
+                    return fail(ErrorCode::malformed_linkedit_data,
+                                "mis-aligned LINKEDIT content '" + std::string(blob.name) + "'");
+                }
+            }
+            previous_end = blob.offset + blob.size;
+            previous_name = blob.name;
+        }
+    }
 
     return result;
 }

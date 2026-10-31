@@ -328,15 +328,29 @@ int macho_load_metadata_main() {
     expect_error([](Bytes& b) { meta_put_u32(b, kMetaDysymtab + 36, 0x20000000U); },
                  m::ErrorCode::malformed_dynamic_symbol_table, "LC_DYSYMTAB ntoc wrapping 32 bits is rejected");
     {
-        // Tables that end exactly at the end of the file are still inside it.
-        Bytes bytes = load_metadata_image();
-        meta_put_u32(bytes, kMetaDysymtab + 36, 0x80);
-        meta_put_u32(bytes, kMetaDysymtab + 40, 0x3c8);
-        meta_put_u32(bytes, kMetaDysymtab + 44, 1);
-        meta_put_u32(bytes, kMetaDysymtab + 52, 0x100);
-        meta_put_u32(bytes, kMetaDysymtab + 68, 0x80);
-        meta_put_u32(bytes, kMetaDysymtab + 76, 0x80);
-        meta_expect(static_cast<bool>(m::parse(bytes)), "LC_DYSYMTAB file tables ending at the image end parse");
+        // Tables that end exactly at the end of the file are still inside it. The table of contents, module table
+        // and external references sit outside dyld's LINKEDIT blob walk, so all three may end at 0x400 even where
+        // they overlap other tables. Local and external relocations are LINKEDIT blobs, which may not overlap, so
+        // the code signature shrinks into the 8-byte gap at 0x3b8 and frees 0x3c0-0x400 for two 0x20-byte
+        // relocation tables. Each case ends one of them at the image end, with the other just below it.
+        for (const bool local_last : {false, true}) {
+            Bytes bytes = load_metadata_image();
+            meta_put_u32(bytes, kMetaDysymtab + 36, 0x80);
+            meta_put_u32(bytes, kMetaDysymtab + 40, 0x3c8);
+            meta_put_u32(bytes, kMetaDysymtab + 44, 1);
+            meta_put_u32(bytes, kMetaDysymtab + 52, 0x100);
+            meta_put_u32(bytes, kMetaSignature + 8, 0x3b8U);
+            meta_put_u32(bytes, kMetaSignature + 12, 8U);
+            meta_put_u32(bytes, kMetaDysymtab + 64, local_last ? 0x3c0U : 0x3e0U);
+            meta_put_u32(bytes, kMetaDysymtab + 68, 4);
+            meta_put_u32(bytes, kMetaDysymtab + 72, local_last ? 0x3e0U : 0x3c0U);
+            meta_put_u32(bytes, kMetaDysymtab + 76, 4);
+            const auto result = m::parse(bytes);
+            meta_expect(static_cast<bool>(result),
+                        std::string("LC_DYSYMTAB file tables ending at the image end parse with ") +
+                            (local_last ? "local" : "external") + " relocations last (got " +
+                            std::string(m::error_name(result.error)) + ": " + result.message + ")");
+        }
     }
     {
         // dyld counts the dynamic symbol table as iundefsym + nundefsym and rejects an image whose LC_SYMTAB nsyms
@@ -543,6 +557,106 @@ int macho_load_metadata_main() {
         // Summing addr + size here wraps to 0x100, so only a subtraction-based bound rejects this range.
         expect_section(kConst, 0xffffffffffffff00ULL, 0x200ULL, false,
                        "a section_64 whose addr + size wraps 64 bits is rejected");
+    }
+
+    {
+        // dyld's validStructureLinkedit sorts the LINKEDIT blobs by file offset and rejects a blob that overlaps the
+        // blob or __LINKEDIT start before it, runs past the end of __LINKEDIT, or sits off its alignment. The metadata
+        // image packs 0x360-0x400 with a 0x20-byte symbol table, 0x20 bytes of strings, an 8-byte indirect symbol
+        // table, 8 bytes each of function starts and data in code and, after an 8-byte gap, a 0x40-byte code
+        // signature. linkedit_size 0 keeps its single unnamed segment. Otherwise that segment shrinks to [0, 0x360) and
+        // an r-- __LINKEDIT segment maps linkedit_size bytes from linkedit_offset. mutate then moves blobs, and sdk
+        // sets the minimum OS and SDK of the macOS LC_BUILD_VERSION.
+        struct LinkeditCase {
+            std::uint32_t linkedit_offset;
+            std::uint32_t linkedit_size;
+            void (*mutate)(Bytes&);
+            std::uint32_t sdk;
+            const char* error;
+            const char* label;
+        };
+        constexpr std::uint32_t kLinkeditMacOs1013Sdk = 0x000a0d00U;
+        constexpr std::uint32_t kLinkeditMacOs1014Sdk = 0x000a0e00U;
+        constexpr std::uint32_t kLinkeditMacOs1015Sdk = 0x000a0f00U;
+        constexpr std::uint32_t kLinkeditMacOs27Sdk = 0x001b0100U;
+        void (*const misalign_starts)(Bytes&) = [](Bytes& b) {
+            meta_put_u32(b, kMetaStarts + 8, 0x3acU);
+            meta_put_u32(b, kMetaStarts + 12, 4U);
+        };
+        void (*const misalign_signature)(Bytes&) = [](Bytes& b) {
+            meta_put_u32(b, kMetaSignature + 8, 0x3c4U);
+            meta_put_u32(b, kMetaSignature + 12, 0x3cU);
+        };
+        const LinkeditCase linkedit_cases[] = {
+            {0, 0, nullptr, kLinkeditMacOs27Sdk, "", "LINKEDIT blobs packed in file-offset order parse"},
+            {0x360, 0xa0, nullptr, kLinkeditMacOs27Sdk, "", "a __LINKEDIT segment holding every blob parses"},
+            {0x370, 0x90, nullptr, kLinkeditMacOs27Sdk, "LINKEDIT overlap of start of LINKEDIT and symbol table",
+             "a symbol table before the start of __LINKEDIT is rejected"},
+            {0x360, 0x54, nullptr, kLinkeditMacOs27Sdk,
+             "LINKEDIT content 'data in code' extends beyond end of segment",
+             "data in code past the end of __LINKEDIT is rejected"},
+            {0, 0, [](Bytes& b) { meta_put_u32(b, kMetaSymtab + 20, 0x24U); }, kLinkeditMacOs27Sdk,
+             "LINKEDIT overlap of symbol table strings and indirect symbol table",
+             "strings running into the indirect symbol table are rejected"},
+            {0, 0, [](Bytes& b) { meta_put_u32(b, kMetaDataInCode + 8, 0x3a8U); }, kLinkeditMacOs27Sdk,
+             "LINKEDIT overlap of function starts and data in code",
+             "data in code at the function starts offset is rejected"},
+            {0, 0, [](Bytes& b) { meta_put_u32(b, kMetaSignature + 8, 0x3a8U); }, kLinkeditMacOs27Sdk,
+             "LINKEDIT overlap of code signature and function starts",
+             "blobs at one offset keep load-command order, so the earlier code signature is named first"},
+            {0, 0,
+             [](Bytes& b) {
+                 meta_put_u32(b, kMetaSymtab + 16, 0x381U);
+                 meta_put_u32(b, kMetaSymtab + 20, 0x1fU);
+             },
+             kLinkeditMacOs27Sdk, "", "a string table at an odd offset parses"},
+            {0, 0, misalign_starts, kLinkeditMacOs27Sdk, "mis-aligned LINKEDIT content 'function starts'",
+             "macOS 27 SDK function starts off 8-byte alignment are rejected"},
+            {0, 0, misalign_starts, kLinkeditMacOs1014Sdk, "mis-aligned LINKEDIT content 'function starts'",
+             "macOS 10.14 SDK function starts off 8-byte alignment are rejected"},
+            {0, 0, misalign_starts, kLinkeditMacOs1013Sdk, "",
+             "macOS 10.13 SDK function starts off 8-byte alignment parse"},
+            {0, 0, misalign_signature, kLinkeditMacOs1014Sdk, "", "macOS 10.14 SDK accepts a misaligned code signature"},
+            {0, 0, misalign_signature, kLinkeditMacOs1015Sdk, "mis-aligned code signature",
+             "macOS 10.15 SDK rejects a misaligned code signature"},
+        };
+        for (const LinkeditCase& linkedit_case : linkedit_cases) {
+            Bytes linkedit_bytes = load_metadata_image();
+            if (linkedit_case.linkedit_size != 0) {
+                meta_put_u64(linkedit_bytes, 32 + 48, 0x360ULL);
+                const std::uint32_t base_command_count = meta_get_u32(linkedit_bytes, 16);
+                const std::uint32_t base_commands_size = meta_get_u32(linkedit_bytes, 20);
+                const std::size_t segment_at = 32U + base_commands_size;
+                meta_command(linkedit_bytes, segment_at, m::kLcSegment64, 72U, 0U, 0U);
+                const std::string segment_name = "__LINKEDIT";
+                for (std::size_t i = 0; i < segment_name.size(); ++i) {
+                    linkedit_bytes.at(segment_at + 8 + i) = static_cast<std::byte>(segment_name[i]);
+                }
+                meta_put_u64(linkedit_bytes, segment_at + 24, 0x100004000ULL);
+                meta_put_u64(linkedit_bytes, segment_at + 32, 0x4000ULL);
+                meta_put_u64(linkedit_bytes, segment_at + 40, linkedit_case.linkedit_offset);
+                meta_put_u64(linkedit_bytes, segment_at + 48, linkedit_case.linkedit_size);
+                meta_put_u32(linkedit_bytes, segment_at + 56, 1U);
+                meta_put_u32(linkedit_bytes, segment_at + 60, 1U);
+                meta_put_u32(linkedit_bytes, 16, base_command_count + 1U);
+                meta_put_u32(linkedit_bytes, 20, base_commands_size + 72U);
+            }
+            if (linkedit_case.mutate != nullptr) {
+                linkedit_case.mutate(linkedit_bytes);
+            }
+            meta_put_u32(linkedit_bytes, kMetaBuild + 12, linkedit_case.sdk);
+            meta_put_u32(linkedit_bytes, kMetaBuild + 16, linkedit_case.sdk);
+            const auto linkedit_result = m::parse(linkedit_bytes);
+            const std::string linkedit_expected = linkedit_case.error;
+            const bool linkedit_matched =
+                linkedit_expected.empty()
+                    ? static_cast<bool>(linkedit_result)
+                    : (!linkedit_result && linkedit_result.error == m::ErrorCode::malformed_linkedit_data &&
+                       linkedit_result.message == linkedit_expected);
+            meta_expect(linkedit_matched, std::string(linkedit_case.label) + " (got " +
+                                              std::string(m::error_name(linkedit_result.error)) + ": " +
+                                              linkedit_result.message + ")");
+        }
     }
 
     {
