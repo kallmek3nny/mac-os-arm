@@ -27,6 +27,10 @@ public:
         GuestAddressSpace& address_space,
         std::uint64_t instruction_budget) override;
 
+    [[nodiscard]] ExecutionResult run_with_counter(
+        CpuState& state, GuestAddressSpace& address_space,
+        std::uint64_t instruction_budget, CpuCounterSource& counter) override;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

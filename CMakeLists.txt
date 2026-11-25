@@ -14,6 +14,7 @@ endfunction()
 
 add_library(macosarm_macho
     src/macho.cpp
+    src/macho_container.cpp
     src/address_space.cpp
     src/image_loader.cpp
     src/dyld_paths.cpp
@@ -27,8 +28,16 @@ add_library(macosarm_macho
     src/pointer_auth.cpp
     src/execution.cpp
     src/darwin_syscall.cpp
+    src/darwin_sysctl.cpp
+    src/darwin_time.cpp
+    src/darwin_commpage.cpp
     src/mach_trap.cpp
+    src/mach_port.cpp
+    src/mach_wait.cpp
+    src/mach_continuation.cpp
+    src/mach_semaphore.cpp
     src/process.cpp
+    src/guest_scheduler.cpp
     src/session.cpp
 )
 target_include_directories(macosarm_macho PUBLIC include)
@@ -46,6 +55,7 @@ if(MINGW)
 endif()
 
 option(MACOSARM_ENABLE_DYNARMIC "Build the pinned Dynarmic ARM64 JIT backend" OFF)
+option(MACOSARM_ENABLE_COMPILED_GUEST_TESTS "Build independent ARM64 Mach-O tests with Clang/LLD" OFF)
 
 if(MACOSARM_ENABLE_DYNARMIC)
     include(FetchContent)
@@ -70,14 +80,15 @@ if(MACOSARM_ENABLE_DYNARMIC)
     target_link_libraries(macosarm_dynarmic PUBLIC macosarm_macho PRIVATE dynarmic)
     macosarm_enable_warnings(macosarm_dynarmic)
 
-    # Runs a raw ARM64 Mach-O through the Dynarmic session. Only guest stdout
-    # and stderr reach the host; every other descriptor reports EBADF.
+    # Runs supported ARM64 Mach-O images with byte stdio and optional sysroot files.
     add_executable(macho-run src/macho_run.cpp)
     target_link_libraries(macho-run PRIVATE macosarm_dynarmic)
     # The console host serves guest getentropy(2) from BCryptGenRandom on
     # Windows; other hosts use libc getentropy and need no extra library.
     if(WIN32)
-        target_link_libraries(macho-run PRIVATE bcrypt)
+        # Precise active-time sampling is imported by the Windows SDK's mincore library.
+        target_link_libraries(macho-run PRIVATE bcrypt mincore)
+        target_compile_definitions(macho-run PRIVATE _WIN32_WINNT=0x0A00)
     endif()
     macosarm_enable_warnings(macho-run)
     # MinGW: no executable that links the JIT backend (macho-run and every
@@ -87,6 +98,8 @@ if(MACOSARM_ENABLE_DYNARMIC)
     # STATUS_ENTRYPOINT_NOT_FOUND (0xc0000139) under CTest. INTERFACE link
     # options carry over to the link step of each consumer.
     if(MINGW)
+        # macho-run consumes UTF-16 command-line arguments through wmain.
+        target_link_options(macho-run PRIVATE -municode)
         # -static also links libwinpthread statically. Without it, macho-run
         # imports libwinpthread-1.dll, and PATH can resolve an older copy
         # (for example Tesseract-OCR's) that fails with 0xc0000139.
@@ -95,11 +108,19 @@ if(MACOSARM_ENABLE_DYNARMIC)
 endif()
 
 include(CTest)
+if(MACOSARM_ENABLE_COMPILED_GUEST_TESTS AND (NOT BUILD_TESTING OR NOT MACOSARM_ENABLE_DYNARMIC))
+    message(FATAL_ERROR "Compiled guest tests require BUILD_TESTING and MACOSARM_ENABLE_DYNARMIC")
+endif()
 if(BUILD_TESTING)
     add_executable(test_macho tests/test_macho.cpp)
     target_link_libraries(test_macho PRIVATE macosarm_macho)
     macosarm_enable_warnings(test_macho)
     add_test(NAME macho-parser COMMAND test_macho)
+
+    add_executable(test_macho_container tests/test_macho_container.cpp)
+    target_link_libraries(test_macho_container PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_macho_container)
+    add_test(NAME macho-universal-selection COMMAND test_macho_container)
 
     add_executable(test_address_space tests/test_address_space.cpp)
     target_link_libraries(test_address_space PRIVATE macosarm_macho)
@@ -176,6 +197,81 @@ if(BUILD_TESTING)
     macosarm_enable_warnings(test_darwin_syscall)
     add_test(NAME darwin-syscall-dispatch COMMAND test_darwin_syscall)
 
+    add_executable(test_darwin_open tests/test_darwin_open.cpp)
+    target_link_libraries(test_darwin_open PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_open)
+    add_test(NAME darwin-open-dispatch COMMAND test_darwin_open)
+
+    add_executable(test_darwin_directory tests/test_darwin_directory.cpp)
+    target_link_libraries(test_darwin_directory PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_directory)
+    add_test(NAME darwin-directory-dispatch COMMAND test_darwin_directory)
+
+    add_executable(test_darwin_directory_entries tests/test_darwin_directory_entries.cpp)
+    target_link_libraries(test_darwin_directory_entries PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_directory_entries)
+    add_test(NAME darwin-directory-entries COMMAND test_darwin_directory_entries)
+
+    add_executable(test_darwin_namespace tests/test_darwin_namespace.cpp)
+    target_link_libraries(test_darwin_namespace PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_namespace)
+    add_test(NAME darwin-namespace-mutation COMMAND test_darwin_namespace)
+
+    add_executable(test_darwin_symlinks tests/test_darwin_symlinks.cpp)
+    target_link_libraries(test_darwin_symlinks PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_symlinks)
+    add_test(NAME darwin-symlink-dispatch COMMAND test_darwin_symlinks)
+
+    add_executable(test_darwin_at tests/test_darwin_at.cpp)
+    target_link_libraries(test_darwin_at PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_at)
+    add_test(NAME darwin-at-dispatch COMMAND test_darwin_at)
+
+    add_executable(test_darwin_truncate tests/test_darwin_truncate.cpp)
+    target_link_libraries(test_darwin_truncate PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_truncate)
+    add_test(NAME darwin-truncate-dispatch COMMAND test_darwin_truncate)
+
+    add_executable(test_darwin_hardlinks tests/test_darwin_hardlinks.cpp)
+    target_link_libraries(test_darwin_hardlinks PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_hardlinks)
+    add_test(NAME darwin-hardlink-dispatch COMMAND test_darwin_hardlinks)
+
+    add_executable(test_darwin_file_mmap tests/test_darwin_file_mmap.cpp)
+    target_link_libraries(test_darwin_file_mmap PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_file_mmap)
+    add_test(NAME darwin-file-mmap COMMAND test_darwin_file_mmap)
+
+    add_executable(test_darwin_shared_mmap tests/test_darwin_shared_mmap.cpp)
+    target_link_libraries(test_darwin_shared_mmap PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_shared_mmap)
+    add_test(NAME darwin-shared-mmap COMMAND test_darwin_shared_mmap)
+
+    add_executable(test_darwin_memory_advice tests/test_darwin_memory_advice.cpp)
+    target_link_libraries(test_darwin_memory_advice PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_memory_advice)
+    add_test(NAME darwin-memory-advice COMMAND test_darwin_memory_advice)
+
+    add_executable(test_darwin_file_metadata tests/test_darwin_file_metadata.cpp)
+    target_link_libraries(test_darwin_file_metadata PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_file_metadata)
+    add_test(NAME darwin-file-metadata COMMAND test_darwin_file_metadata)
+
+    add_executable(test_darwin_filesystem_info tests/test_darwin_filesystem_info.cpp)
+    target_link_libraries(test_darwin_filesystem_info PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_filesystem_info)
+    add_test(NAME darwin-filesystem-info COMMAND test_darwin_filesystem_info)
+
+    add_executable(test_darwin_sysctl tests/test_darwin_sysctl.cpp)
+    target_link_libraries(test_darwin_sysctl PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_sysctl)
+    add_test(NAME darwin-sysctl COMMAND test_darwin_sysctl)
+
+    add_executable(test_darwin_time tests/test_darwin_time.cpp)
+    target_link_libraries(test_darwin_time PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_time)
+    add_test(NAME darwin-time COMMAND test_darwin_time)
+
     add_executable(test_mach_trap tests/test_mach_trap.cpp)
     target_link_libraries(test_mach_trap PRIVATE macosarm_macho)
     macosarm_enable_warnings(test_mach_trap)
@@ -185,6 +281,56 @@ if(BUILD_TESTING)
     target_link_libraries(test_mach_msg PRIVATE macosarm_macho)
     macosarm_enable_warnings(test_mach_msg)
     add_test(NAME mach-msg-transport COMMAND test_mach_msg)
+
+    add_executable(test_mach_host tests/test_mach_host.cpp)
+    target_link_libraries(test_mach_host PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_mach_host)
+    add_test(NAME mach-host-discovery COMMAND test_mach_host)
+
+    add_executable(test_mach_clock tests/test_mach_clock.cpp)
+    target_link_libraries(test_mach_clock PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_mach_clock)
+    add_test(NAME mach-clock-services COMMAND test_mach_clock)
+
+    add_executable(test_mach_wait tests/test_mach_wait.cpp)
+    target_link_libraries(test_mach_wait PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_mach_wait)
+    add_test(NAME mach-deadline-waits COMMAND test_mach_wait)
+
+    add_executable(test_mach_semaphore tests/test_mach_semaphore.cpp)
+    target_link_libraries(test_mach_semaphore PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_mach_semaphore)
+    add_test(NAME mach-semaphore-services COMMAND test_mach_semaphore)
+
+    add_executable(test_darwin_semwait tests/test_darwin_semwait.cpp)
+    target_link_libraries(test_darwin_semwait PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_semwait)
+    add_test(NAME darwin-semwait-signal COMMAND test_darwin_semwait)
+
+    add_executable(test_cooperative_semaphore tests/test_cooperative_semaphore.cpp)
+    target_link_libraries(test_cooperative_semaphore PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_cooperative_semaphore)
+    add_test(NAME cooperative-semaphore-waits COMMAND test_cooperative_semaphore)
+
+    add_executable(test_guest_scheduler tests/test_guest_scheduler.cpp)
+    target_link_libraries(test_guest_scheduler PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_guest_scheduler)
+    add_test(NAME guest-thread-scheduler COMMAND test_guest_scheduler)
+
+    add_executable(test_cooperative_time tests/test_cooperative_time.cpp)
+    target_link_libraries(test_cooperative_time PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_cooperative_time)
+    add_test(NAME cooperative-clock-waits COMMAND test_cooperative_time)
+
+    add_executable(test_continuous_time tests/test_continuous_time.cpp)
+    target_link_libraries(test_continuous_time PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_continuous_time)
+    add_test(NAME continuous-time-services COMMAND test_continuous_time)
+
+    add_executable(test_mach_ports tests/test_mach_ports.cpp)
+    target_link_libraries(test_mach_ports PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_mach_ports)
+    add_test(NAME mach-port-rights COMMAND test_mach_ports)
 
     add_executable(test_process tests/test_process.cpp)
     target_link_libraries(test_process PRIVATE macosarm_macho)
@@ -197,6 +343,16 @@ if(BUILD_TESTING)
     add_test(NAME macho-session-bootstrap COMMAND test_session)
 
     if(MACOSARM_ENABLE_DYNARMIC)
+        add_executable(test_dynarmic_time tests/test_dynarmic_time.cpp)
+        target_link_libraries(test_dynarmic_time PRIVATE macosarm_dynarmic)
+        macosarm_enable_warnings(test_dynarmic_time)
+        add_test(NAME dynarmic-clock-counter COMMAND test_dynarmic_time)
+
+        add_executable(test_dynarmic_yield tests/test_dynarmic_yield.cpp)
+        target_link_libraries(test_dynarmic_yield PRIVATE macosarm_dynarmic)
+        macosarm_enable_warnings(test_dynarmic_yield)
+        add_test(NAME dynarmic-yield-hint COMMAND test_dynarmic_yield)
+
         add_executable(test_dynarmic tests/test_dynarmic.cpp)
         target_link_libraries(test_dynarmic PRIVATE macosarm_dynarmic)
         macosarm_enable_warnings(test_dynarmic)
@@ -218,6 +374,10 @@ if(BUILD_TESTING)
         target_link_libraries(test_mach_msg_dynarmic PRIVATE macosarm_dynarmic)
         macosarm_enable_warnings(test_mach_msg_dynarmic)
         add_test(NAME dynarmic-mach-msg-transport COMMAND test_mach_msg_dynarmic)
+
+        if(MACOSARM_ENABLE_COMPILED_GUEST_TESTS)
+            include(tests/compiled_guest.cmake)
+        endif()
 
         # End-to-end macho-run checks. The fixture tool writes a raw ARM64
         # Mach-O; macho_run_check.cmake runs it through macho-run and compares

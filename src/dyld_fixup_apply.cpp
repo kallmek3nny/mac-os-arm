@@ -401,12 +401,9 @@ private:
         const std::uint64_t target = raw & kGenericTarget36Mask;
         const std::uint64_t high8 = (raw >> 36) & kHigh8Mask;
         const std::uint64_t unpacked_target = target | (high8 << 56);
-        if (starts.pointer_format == ChainedPointerFormat::generic64) {
-            decoded.replacement = unpacked_target;
-            return result_;
-        }
-
-        if (add_overflows(image_->mapping.preferred_load_address, unpacked_target)) {
+        const std::uint64_t base = starts.pointer_format == ChainedPointerFormat::generic64
+                                       ? image_->mapping.slide : image_->mapping.preferred_load_address;
+        if (add_overflows(base, unpacked_target)) {
             return fail(
                 ChainedFixupsApplyError::addend_overflow,
                 segment_index,
@@ -414,7 +411,7 @@ private:
                 decoded.import_index,
                 address);
         }
-        decoded.replacement = image_->mapping.preferred_load_address + unpacked_target;
+        decoded.replacement = base + unpacked_target;
         return result_;
     }
 
@@ -512,12 +509,9 @@ private:
         const std::uint64_t target = raw & kArm64eTarget43Mask;
         const std::uint64_t high8 = (raw >> 43) & kHigh8Mask;
         const std::uint64_t unpacked_target = target | (high8 << 56);
-        if (!arm64e_uses_image_offset(starts.pointer_format)) {
-            decoded.replacement = unpacked_target;
-            return result_;
-        }
-
-        if (add_overflows(image_->mapping.preferred_load_address, unpacked_target)) {
+        const std::uint64_t base = arm64e_uses_image_offset(starts.pointer_format)
+                                       ? image_->mapping.preferred_load_address : image_->mapping.slide;
+        if (add_overflows(base, unpacked_target)) {
             return fail(
                 ChainedFixupsApplyError::addend_overflow,
                 segment_index,
@@ -525,7 +519,7 @@ private:
                 decoded.import_index,
                 address);
         }
-        decoded.replacement = image_->mapping.preferred_load_address + unpacked_target;
+        decoded.replacement = base + unpacked_target;
         return result_;
     }
 

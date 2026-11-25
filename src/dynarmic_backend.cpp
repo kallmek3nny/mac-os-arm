@@ -1,4 +1,5 @@
 #include "macosarm/dynarmic_backend.hpp"
+#include "macosarm/darwin_commpage.hpp"
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
@@ -86,6 +87,9 @@ struct DynarmicBackend::Impl final : Dynarmic::A64::UserCallbacks {
         Dynarmic::A64::UserConfig config{};
         config.callbacks = this;
         config.enable_cycle_counting = false;
+        config.hook_hint_instructions = true;
+        config.wall_clock_cntpct = true;
+        config.cntfrq_el0 = kGuestCounterFrequency;
         config.check_halt_on_memory_access = true;
         config.code_cache_size = 16 * 1024 * 1024;
         config.tpidrro_el0 = &tpidrro_el0;
@@ -95,11 +99,19 @@ struct DynarmicBackend::Impl final : Dynarmic::A64::UserCallbacks {
     [[nodiscard]] ExecutionResult run(
         CpuState& state,
         GuestAddressSpace& new_address_space,
-        std::uint64_t instruction_budget) {
+        std::uint64_t instruction_budget,
+        CpuCounterSource* counter = nullptr) {
 
         if (instruction_budget == 0) {
             return {StopReason::instruction_budget, 0, 0, VmError::none};
         }
+
+        DarwinCommpageClockScope commpage_clock(new_address_space, counter);
+        counter_source = counter;
+        struct ClearCounter {
+            CpuCounterSource*& source;
+            ~ClearCounter() { source = nullptr; }
+        } clear_counter{counter_source};
 
         if (address_space != &new_address_space) {
             address_space = &new_address_space;
@@ -121,6 +133,25 @@ struct DynarmicBackend::Impl final : Dynarmic::A64::UserCallbacks {
             synchronize_code_generation();
 
             const std::optional<std::uint32_t> instruction = peek_instruction();
+            // The pinned Dynarmic frontend supports CNTPCT but not CNTVCT.
+            // Emulate this one MRS at the instruction boundary without
+            // rewriting guest code or attributing an extra instruction.
+            if (instruction.has_value() && (*instruction & ~31U) == 0xd53be040U) {
+                const auto ticks = counter_source != nullptr ? counter_source->counter_ticks() : std::nullopt;
+                ++executed;
+                if (!ticks || jit->GetPC() > std::numeric_limits<std::uint64_t>::max() - 4U) {
+                    copy_state_from_jit(state);
+                    return {StopReason::backend_error, executed, 0, VmError::none};
+                }
+                const auto destination = *instruction & 31U;
+                if (destination != 31) {
+                    auto registers = jit->GetRegisters();
+                    registers[destination] = *ticks;
+                    jit->SetRegisters(registers);
+                }
+                jit->SetPC(jit->GetPC() + 4U);
+                continue;
+            }
             if (instruction.has_value() && is_pointer_auth_instruction(*instruction)) {
                 const PauthDispatch dispatch = emulate_pointer_auth_instruction(*instruction);
                 ++executed;
@@ -229,15 +260,25 @@ struct DynarmicBackend::Impl final : Dynarmic::A64::UserCallbacks {
         record_stop({StopReason::supervisor_call, 0, swi, VmError::none});
     }
 
-    void ExceptionRaised(Dynarmic::A64::VAddr, Dynarmic::A64::Exception) override {
+    void ExceptionRaised(Dynarmic::A64::VAddr, Dynarmic::A64::Exception exception) override {
         if (!pending_result.has_value()) {
-            record_stop({StopReason::exception, 0, 0, VmError::none});
+            // The pinned A64 translator reports YIELD through its exception
+            // callback even though this is an architectural scheduling hint.
+            record_stop({exception == Dynarmic::A64::Exception::Yield ? StopReason::yielded : StopReason::exception,
+                         0, 0, VmError::none});
         }
     }
 
     void AddTicks(std::uint64_t) override {}
     std::uint64_t GetTicksRemaining() override { return 0; }
-    std::uint64_t GetCNTPCT() override { return 0; }
+    std::uint64_t GetCNTPCT() override {
+        const auto ticks = counter_source != nullptr ? counter_source->counter_ticks() : std::nullopt;
+        if (!ticks) {
+            record_stop({StopReason::backend_error, 0, 0, VmError::none});
+            return 0;
+        }
+        return *ticks;
+    }
 
 private:
     // The address space advances its code generation whenever guest code
@@ -423,6 +464,7 @@ private:
     }
 
     GuestAddressSpace* address_space{};
+    CpuCounterSource* counter_source{};
     std::optional<ExecutionResult> pending_result;
     std::optional<PointerAuthenticator> pointer_auth;
     std::uint64_t tpidrro_el0{};
@@ -441,6 +483,12 @@ ExecutionResult DynarmicBackend::run(
     GuestAddressSpace& address_space,
     std::uint64_t instruction_budget) {
     return impl_->run(state, address_space, instruction_budget);
+}
+
+ExecutionResult DynarmicBackend::run_with_counter(
+    CpuState& state, GuestAddressSpace& address_space,
+    std::uint64_t instruction_budget, CpuCounterSource& counter) {
+    return impl_->run(state, address_space, instruction_budget, &counter);
 }
 
 } // namespace macosarm

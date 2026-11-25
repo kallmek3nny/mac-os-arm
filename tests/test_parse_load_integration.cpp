@@ -39,14 +39,19 @@ void put_name(std::vector<std::byte>& bytes, std::size_t offset, const std::stri
 }
 
 std::vector<std::byte> synthetic_executable() {
-    constexpr std::uint32_t command_bytes = 72 + 72 + 24;
-    std::vector<std::byte> bytes(0x4000, std::byte{0});
+    // The parser follows dyld in rejecting an image with no __LINKEDIT segment or no LINKEDIT content, so the image
+    // ends with a read-only __LINKEDIT segment on the page after __TEXT whose only content is an 8-byte
+    // function-starts blob.
+    constexpr std::uint32_t command_bytes = 72 + 72 + 24 + 72 + 16;
+    constexpr std::size_t linkedit_offset = 0x4000;
+    constexpr std::size_t linkedit_size = 8;
+    std::vector<std::byte> bytes(linkedit_offset + linkedit_size, std::byte{0});
 
     put_u32(bytes, 0, macosarm::macho::kMhMagic64);
     put_u32(bytes, 4, static_cast<std::uint32_t>(macosarm::macho::kCpuTypeArm64));
     put_u32(bytes, 8, static_cast<std::uint32_t>(macosarm::macho::kCpuSubtypeArm64All));
     put_u32(bytes, 12, macosarm::macho::kMhExecute);
-    put_u32(bytes, 16, 3);
+    put_u32(bytes, 16, 5);
     put_u32(bytes, 20, command_bytes);
     put_u32(bytes, 24, 0x00200000U);
     put_u32(bytes, 28, 0);
@@ -83,6 +88,25 @@ std::vector<std::byte> synthetic_executable() {
     put_u64(bytes, command + 8, 0x200);
     put_u64(bytes, command + 16, 0);
 
+    command += 24;
+    put_u32(bytes, command, macosarm::macho::kLcSegment64);
+    put_u32(bytes, command + 4, 72);
+    put_name(bytes, command + 8, "__LINKEDIT");
+    put_u64(bytes, command + 24, 0x100004000ULL);
+    put_u64(bytes, command + 32, 0x4000);
+    put_u64(bytes, command + 40, linkedit_offset);
+    put_u64(bytes, command + 48, linkedit_size);
+    put_u32(bytes, command + 56, 1);
+    put_u32(bytes, command + 60, 1);
+    put_u32(bytes, command + 64, 0);
+    put_u32(bytes, command + 68, 0);
+
+    command += 72;
+    put_u32(bytes, command, macosarm::macho::kLcFunctionStarts);
+    put_u32(bytes, command + 4, 16);
+    put_u32(bytes, command + 8, static_cast<std::uint32_t>(linkedit_offset));
+    put_u32(bytes, command + 12, static_cast<std::uint32_t>(linkedit_size));
+
     bytes[0x200] = std::byte{0x20};
     bytes[0x201] = std::byte{0x00};
     bytes[0x202] = std::byte{0x80};
@@ -100,7 +124,8 @@ int main() {
         return EXIT_FAILURE;
     }
 
-    expect(parsed.image.segments.size() == 2, "parser exposes PAGEZERO and TEXT");
+    expect(parsed.image.segments.size() == 3 && parsed.image.segments[2].name == "__LINKEDIT",
+           "parser exposes PAGEZERO, TEXT and LINKEDIT");
     expect(parsed.image.has_entry_point, "parser exposes LC_MAIN");
     expect(parsed.image.entry_file_offset == 0x200, "parser preserves entry file offset");
 
@@ -115,8 +140,8 @@ int main() {
            "loader derives preferred base from parsed TEXT");
     expect(loaded.image.entry_address == 0x100000200ULL,
            "loader derives guest PC from parsed LC_MAIN");
-    expect(vm.resident_page_count() == 1,
-           "4 GiB PAGEZERO remains sparse while TEXT materializes one page");
+    expect(vm.resident_page_count() == 2,
+           "4 GiB PAGEZERO remains sparse while TEXT and LINKEDIT each materialize one page");
 
     std::array<std::byte, 4> instruction{};
     expect(static_cast<bool>(vm.read(loaded.image.entry_address, instruction)),

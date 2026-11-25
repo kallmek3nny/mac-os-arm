@@ -87,6 +87,42 @@ int dyld_authenticated_initialization_main() {
            "authenticated initializer planner loads root target");
 
     const PointerAuthenticator authenticator(authinit_keys());
+    {
+        LoadedImageGraph offset_graph;
+        offset_graph.images.resize(1);
+        offset_graph.images[0].mapping.preferred_load_address = code;
+        auto section = authinit_section(code + GuestAddressSpace::kPageSize - 8);
+        section.image_offsets = true;
+        offset_graph.images[0].initializers.pointer_sections.push_back(section);
+        const std::array<std::byte, 8> offsets{
+            std::byte{0}, std::byte{1}, std::byte{0}, std::byte{0},
+            std::byte{0}, std::byte{2}, std::byte{0}, std::byte{0}};
+        expect(static_cast<bool>(vm.load_bytes(section.address, offsets)), "offset initializer table loads at page end");
+        const auto plain = macosarm::dyld::plan_initializers(offset_graph, vm);
+        const auto authenticated = macosarm::dyld::plan_initializers_with_pointer_auth(offset_graph, vm);
+        expect(plain && authenticated && plain.plan.calls.size() == 2 && authenticated.plan.calls.size() == 2 &&
+                   plain.plan.calls[0].address == target && plain.plan.calls[1].address == dependency_target &&
+                   authenticated.plan.calls[0].address == target &&
+                   authenticated.plan.calls[1].address == dependency_target &&
+                   authenticated.plan.calls[1].kind == macosarm::dyld::InitializerKind::init_func_offset,
+               "both planners decode consecutive four-byte offsets without reading beyond the page");
+        auto& only = offset_graph.images[0].initializers.pointer_sections[0];
+        only.address += 4;
+        only.size = 4;
+        const std::array<std::byte, 4> odd{std::byte{1}, std::byte{2}, std::byte{0}, std::byte{0}};
+        expect(static_cast<bool>(vm.load_bytes(only.address, odd)), "misaligned initializer offset loads");
+        expect(!macosarm::dyld::plan_initializers(offset_graph, vm) &&
+                   macosarm::dyld::plan_initializers_with_pointer_auth(offset_graph, vm).error ==
+                       AuthenticatedInitializerPlanError::target_misaligned,
+               "unaligned offset initializer targets are rejected before execution");
+        expect(static_cast<bool>(vm.load_bytes(only.address, std::span<const std::byte>(offsets).first(4))),
+               "valid offset is restored for overflow check");
+        offset_graph.images[0].mapping.preferred_load_address = std::numeric_limits<std::uint64_t>::max() - 0x80;
+        expect(macosarm::dyld::plan_initializers(offset_graph, vm).vm_error == macosarm::VmError::address_overflow &&
+                   macosarm::dyld::plan_initializers_with_pointer_auth(offset_graph, vm).vm_error ==
+                       macosarm::VmError::address_overflow,
+               "both planners reject offset plus image-base overflow");
+    }
     const std::uint64_t discriminator =
         PointerAuthenticator::blend_discriminator(slot, diversity);
     const auto signed_target = authenticator.sign(

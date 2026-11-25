@@ -19,12 +19,17 @@ enum class LoadError {
     unaligned_segment,
     bad_entry_point,
     vm_failure,
+    address_space_exhausted,
+    unsupported_relocations,
 };
 
 struct LoadedImage {
     std::uint64_t preferred_load_address{};
     std::uint64_t entry_address{};
     std::size_t mapped_segments{};
+    // Upward displacement from the file's preferred addresses. The historical
+    // preferred_load_address field contains the actual mapped header address.
+    std::uint64_t slide{};
 };
 
 struct LoadResult {
@@ -39,7 +44,9 @@ struct LoadResult {
 
 // Maps a parsed image at its preferred virtual addresses. If LC_MAIN is present,
 // the returned entry address is validated against an executable segment; images
-// without LC_MAIN map with entry_address == 0.
+// without LC_MAIN map with entry_address == 0. Segment starts must be page
+// aligned; vmsize rounds up for mapping, with overflow and overlap checks.
+// File-size and entry-point validation use the original, unrounded vmsize.
 [[nodiscard]] LoadResult load_image(
     const macho::Image& image,
     std::span<const std::byte> file_bytes,

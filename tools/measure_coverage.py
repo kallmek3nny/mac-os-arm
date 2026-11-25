@@ -98,10 +98,24 @@ def measure(reference):
     result = [metric("bsd", "BSD syscall numbers", syscalls, mapped_syscalls, rejected, "src/darwin_syscall.cpp")]
     mig = [{"id": f"{row['subsystem']}:{row['number']}", "name": row["name"],
             "number": row["number"], "source": row["source"]} for row in reference["mig_routines"]]
-    host = [row["id"] for row in mig if row["name"] == "host_info" and row["number"] == 200]
-    if len(host) != 1 or "kHostInfoMessageId = 200U" not in code("src/mach_trap.cpp"):
-        raise ValueError("Re-audit the host_info MIG mapping against the SDK")
-    result.append(metric("mig", "MIG message routines", mig, set(host), source="src/mach_trap.cpp"))
+    mach_source = code("src/mach_trap.cpp")
+    services = []
+    for subsystem, aliases, number, constant in [
+            ("mach_host", ("host_info",), 200, "kHostInfoMessageId"),
+            ("mach_host", ("host_page_size", "_host_page_size"), 202, "kHostPageSizeMessageId"),
+            ("mach_host", ("host_get_clock_service",), 206, "kHostGetClockServiceMessageId"),
+            ("clock", ("clock_get_time",), 1000, "kClockGetTimeMessageId"),
+            ("task", ("semaphore_create",), 3418, "kSemaphoreCreateMessageId"),
+            ("task", ("semaphore_destroy",), 3419, "kSemaphoreDestroyMessageId"),
+            ("mach_port", ("mach_port_type", "_kernelrpc_mach_port_type"), 3201, "kPortTypeMessageId"),
+            ("mach_port", ("mach_port_destroy", "_kernelrpc_mach_port_destroy"), 3205, "kPortDestroyMessageId"),
+            ("mach_port", ("mach_port_get_refs", "_kernelrpc_mach_port_get_refs"), 3207, "kPortGetRefsMessageId")]:
+        matches = [row["id"] for row in mig if row["name"] in aliases and row["number"] == number
+                   and row["id"].startswith(subsystem + ":")]
+        if len(matches) != 1 or f"{constant} = {number}U" not in mach_source:
+            raise ValueError(f"Re-audit the {aliases[0]} MIG mapping against the SDK")
+        services.extend(matches)
+    result.append(metric("mig", "MIG message routines", mig, set(services), source="src/mach_trap.cpp"))
     commands = from_defines(reference, "usr/include/mach-o/loader.h", "LC_", set())
     local = constants("include/macosarm/macho.hpp", "kLc")
     referenced = set(re.findall(r"\bkLc\w+\b", code("src/macho.cpp"))) - {"kLcReqDyld"}

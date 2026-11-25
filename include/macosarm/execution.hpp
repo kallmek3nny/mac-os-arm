@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace macosarm {
@@ -55,6 +56,7 @@ struct CpuInitResult {
 enum class StopReason {
     instruction_budget,
     supervisor_call,
+    yielded,
     exception,
     memory_fault,
     backend_error,
@@ -67,6 +69,19 @@ struct ExecutionResult {
     VmError vm_error{VmError::none};
 };
 
+// Architectural timer ticks are nanoseconds in this runtime. The source is
+// supplied per execution call; backends must not retain it after returning.
+constexpr std::uint32_t kGuestCounterFrequency = 1000000000U;
+
+class CpuCounterSource {
+public:
+    virtual ~CpuCounterSource() = default;
+    [[nodiscard]] virtual std::optional<std::uint64_t> counter_ticks() = 0;
+    // Cumulative suspend offset in the same tick units, for the software
+    // mach_continuous_time commpage path. Unsupported sources fail explicitly.
+    [[nodiscard]] virtual std::optional<std::uint64_t> sleep_ticks() { return std::nullopt; }
+};
+
 class ExecutionBackend {
 public:
     virtual ~ExecutionBackend() = default;
@@ -75,6 +90,13 @@ public:
         CpuState& state,
         GuestAddressSpace& address_space,
         std::uint64_t instruction_budget) = 0;
+
+    [[nodiscard]] virtual ExecutionResult run_with_counter(
+        CpuState& state, GuestAddressSpace& address_space,
+        std::uint64_t instruction_budget, CpuCounterSource& counter) {
+        static_cast<void>(counter);
+        return run(state, address_space, instruction_budget);
+    }
 };
 
 [[nodiscard]] std::string_view cpu_init_error_name(CpuInitError error) noexcept;

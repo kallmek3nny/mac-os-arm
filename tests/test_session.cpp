@@ -1,4 +1,5 @@
 #include "macosarm/session.hpp"
+#include "macho_container_fixture.hpp"
 
 #include <array>
 #include <cstddef>
@@ -77,14 +78,19 @@ std::string read_string(
 std::vector<std::byte> synthetic_executable(
     std::uint64_t entry_file_offset = 0x200,
     std::uint64_t text_vm_size = 0x4000) {
-    constexpr std::uint32_t command_bytes = 72 + 72 + 24;
-    std::vector<std::byte> bytes(0x4000, std::byte{0});
+    // The parser follows dyld in rejecting an image with no __LINKEDIT segment or no LINKEDIT content, so the image
+    // ends with a read-only __LINKEDIT segment one page past the __TEXT vm base whose only content is an 8-byte
+    // function-starts blob. An unaligned TEXT vmsize still leaves the two segments apart.
+    constexpr std::uint32_t command_bytes = 72 + 72 + 24 + 72 + 16;
+    constexpr std::size_t linkedit_offset = 0x4000;
+    constexpr std::size_t linkedit_size = 8;
+    std::vector<std::byte> bytes(linkedit_offset + linkedit_size, std::byte{0});
 
     put_u32(bytes, 0, macosarm::macho::kMhMagic64);
     put_u32(bytes, 4, static_cast<std::uint32_t>(macosarm::macho::kCpuTypeArm64));
     put_u32(bytes, 8, static_cast<std::uint32_t>(macosarm::macho::kCpuSubtypeArm64All));
     put_u32(bytes, 12, macosarm::macho::kMhExecute);
-    put_u32(bytes, 16, 3);
+    put_u32(bytes, 16, 5);
     put_u32(bytes, 20, command_bytes);
     put_u32(bytes, 24, 0x00200000U);
     put_u32(bytes, 28, 0);
@@ -105,9 +111,7 @@ std::vector<std::byte> synthetic_executable(
     put_u64(bytes, command + 24, 0x100000000ULL);
     put_u64(bytes, command + 32, text_vm_size);
     put_u64(bytes, command + 40, 0);
-    // A segment cannot carry more file bytes than it maps, so an unaligned TEXT
-    // vmsize trims the file-backed range to fit. The parser accepts the image
-    // and the loader still reports the alignment fault.
+    // Keep file bytes within the declared vmsize, including a partial last page.
     put_u64(bytes, command + 48, text_vm_size < 0x4000ULL ? text_vm_size : 0x4000ULL);
     put_u32(bytes, command + 56, 5);
     put_u32(bytes, command + 60, 5);
@@ -116,6 +120,23 @@ std::vector<std::byte> synthetic_executable(
     put_u32(bytes, command, macosarm::macho::kLcMain);
     put_u32(bytes, command + 4, 24);
     put_u64(bytes, command + 8, entry_file_offset);
+
+    command += 24;
+    put_u32(bytes, command, macosarm::macho::kLcSegment64);
+    put_u32(bytes, command + 4, 72);
+    put_name(bytes, command + 8, "__LINKEDIT");
+    put_u64(bytes, command + 24, 0x100004000ULL);
+    put_u64(bytes, command + 32, 0x4000);
+    put_u64(bytes, command + 40, linkedit_offset);
+    put_u64(bytes, command + 48, linkedit_size);
+    put_u32(bytes, command + 56, 1);
+    put_u32(bytes, command + 60, 1);
+
+    command += 72;
+    put_u32(bytes, command, macosarm::macho::kLcFunctionStarts);
+    put_u32(bytes, command + 4, 16);
+    put_u32(bytes, command + 8, static_cast<std::uint32_t>(linkedit_offset));
+    put_u32(bytes, command + 12, static_cast<std::uint32_t>(linkedit_size));
 
     put_u32(bytes, 0x200, 0xd4001001U); // svc #0x80
     return bytes;
@@ -137,6 +158,14 @@ public:
         observed_budget = instruction_budget;
         observed_pc = state.pc;
         observed_sp = state.sp;
+        observed_entry_args = {state.x[0], state.x[1], state.x[2], state.x[3]};
+        observed_return = state.x[30];
+        std::array<std::byte, 4> return_code{};
+        return_fetch = address_space.fetch_code(observed_return, return_code).error;
+        return_write = address_space.write(observed_return, return_code).error;
+        return_make_writable = address_space.protect_range(
+            observed_return, macosarm::GuestAddressSpace::kPageSize,
+            macosarm::Protection::read | macosarm::Protection::write).error;
         startup_read_ok = read_u64(address_space, state.sp, observed_argc);
         if (startup_read_ok && observed_argc != 0) {
             startup_read_ok = read_u64(address_space, state.sp + 8, observed_argv0);
@@ -165,6 +194,11 @@ public:
     std::uint64_t observed_budget{};
     std::uint64_t observed_pc{};
     std::uint64_t observed_sp{};
+    std::array<std::uint64_t, 4> observed_entry_args{};
+    std::uint64_t observed_return{};
+    macosarm::VmError return_fetch{macosarm::VmError::unmapped};
+    macosarm::VmError return_write{macosarm::VmError::none};
+    macosarm::VmError return_make_writable{macosarm::VmError::none};
     std::uint64_t observed_argc{};
     std::uint64_t observed_argv0{};
     std::string observed_argv0_string;
@@ -323,11 +357,35 @@ int main() {
                "session accepts explicit startup vectors");
         expect(backend.observed_argc == 2 && backend.observed_argv0_string == "demo",
                "translated entry sees configured argc and argv on guest stack");
+        expect(backend.observed_entry_args == std::array<std::uint64_t, 4>{
+                   2, result.startup.layout.argv, result.startup.layout.envp, result.startup.layout.apple},
+               "LC_MAIN receives argc, argv, envp and apple through the ARM64 C ABI");
+        expect(backend.observed_return == macosarm::kSessionMainReturnAddress &&
+                   backend.return_fetch == macosarm::VmError::none &&
+                   backend.return_write == macosarm::VmError::protection &&
+                   backend.return_make_writable == macosarm::VmError::protection,
+               "LC_MAIN return stub is executable with no guest write permission");
         expect(result.startup.layout.argc == 2 &&
                    result.startup.layout.argv != 0 &&
                    result.startup.layout.envp != 0 &&
                    result.startup.layout.apple != 0,
                "session exposes startup vector addresses for later libSystem bootstrap");
+    }
+
+    {
+        auto file = macho_test::wrap_universal_arm64(synthetic_executable());
+        InspectingBackend backend;
+        NullHost host;
+        const auto result = macosarm::run_macho_session(file, backend, host);
+        expect(result && result.container_offset == 0x4000 && backend.saw_svc &&
+                   result.image.entry_address == 0x100000200ULL && result.process.exit_status == 23,
+               "universal executable loads and runs using slice-relative file offsets");
+        macho_test::put_be32(file, 16, static_cast<std::uint32_t>(file.size()));
+        InspectingBackend rejected_backend;
+        const auto rejected = macosarm::run_macho_session(file, rejected_backend, host);
+        expect(rejected.error == macosarm::SessionError::container_failure &&
+                   rejected.slice_error == macosarm::macho::SliceError::invalid_range && rejected_backend.calls == 0,
+               "malformed universal executable fails before entering the backend");
     }
 
     {
@@ -341,17 +399,19 @@ int main() {
                "bad Mach-O magic is a session parse failure");
         expect(result.parse_error == macosarm::macho::ErrorCode::bad_magic,
                "session preserves parser error");
+        expect(!result.message.empty(), "session preserves the parser diagnostic");
         expect(backend.calls == 0, "parse failure never enters backend");
     }
 
     {
-        const auto file = synthetic_executable(0x200, 0x3000);
+        auto file = synthetic_executable(0x200, 0x3000);
+        put_u64(file, 32 + 72 + 24, 0x100000001ULL);
         InspectingBackend backend;
         NullHost host;
 
         const auto result = macosarm::run_macho_session(file, backend, host);
         expect(result.error == macosarm::SessionError::load_failure,
-               "unaligned TEXT is a session load failure");
+               "unaligned TEXT address is a session load failure");
         expect(result.load_error == macosarm::LoadError::unaligned_segment,
                "session preserves loader error");
         expect(backend.calls == 0, "load failure never enters backend");
@@ -403,6 +463,19 @@ int main() {
         expect(result.cpu_error == macosarm::CpuInitError::unaligned_entry,
                "session preserves CPU init error");
         expect(backend.calls == 0, "CPU init failure never enters backend");
+    }
+
+    {
+        const auto file = synthetic_executable();
+        InspectingBackend backend;
+        NullHost host;
+        macosarm::SessionConfig config{};
+        config.stack_base = macosarm::kSessionMainReturnAddress;
+        config.stack_size = macosarm::GuestAddressSpace::kPageSize;
+        const auto result = macosarm::run_macho_session(file, backend, host, config);
+        expect(result.error == macosarm::SessionError::entry_return_failure &&
+                   result.vm_error == macosarm::VmError::overlap && backend.calls == 0,
+               "return stub collision fails before executing any guest code");
     }
 
     {

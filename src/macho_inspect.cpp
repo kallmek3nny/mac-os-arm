@@ -1,4 +1,5 @@
 #include "macosarm/macho.hpp"
+#include "macosarm/macho_container.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -138,12 +139,21 @@ int main(int argc, char** argv) {
         bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(value)));
     }
 
-    const auto result = macosarm::macho::parse(bytes);
+    const auto slice = macosarm::macho::select_arm64_slice(bytes);
+    if (!slice) {
+        std::cerr << "slice error [" << macosarm::macho::slice_error_name(slice.error) << "]\n";
+        return 1;
+    }
+    const auto result = macosarm::macho::parse(slice.bytes);
     if (!result) {
         std::cerr << "parse error [" << macosarm::macho::error_name(result.error) << "]: " << result.message << '\n';
         return 1;
     }
 
+    if (slice.universal) {
+        std::cout << "container=fat slice_offset=0x" << std::hex << slice.container_offset
+                  << " slice_size=0x" << slice.bytes.size() << std::dec << '\n';
+    }
     std::cout << "cpu=arm64\n";
     std::cout << "subtype=" << result.image.cpu_subtype << '\n';
     std::cout << "segments=" << result.image.segments.size() << '\n';

@@ -2089,7 +2089,7 @@ int main() {
 
     {
         // XNU BSD #197: support bounded zero-fill private anonymous memory.
-        // Valid but unavailable MAP_FIXED, MAP_JIT, file and shared requests
+        // Valid but unavailable MAP_JIT and shared requests
         // fail closed; none must change guest mappings.
         macosarm::GuestAddressSpace vm;
         CaptureHost host;
@@ -2163,16 +2163,14 @@ int main() {
                     "invalid protection bits");
         check_error(page, 3, flags | 0x80000000U, -1, 0,
                     macosarm::kDarwinErrnoEinval, "unknown mmap flags");
-        check_error(page, 3, flags | macosarm::kDarwinMapFixed, -1, 0,
-                    macosarm::kDarwinErrnoEnosys, "atomic MAP_FIXED overwrite");
         check_error(page, 3, flags | macosarm::kDarwinMapJit, -1, 0,
                     macosarm::kDarwinErrnoEnosys, "unimplemented MAP_JIT");
         check_error(page, 4, flags, -1, 0, macosarm::kDarwinErrnoEnosys,
                     "unimplemented executable mapping and code-signing");
         check_error(page, 3, macosarm::kDarwinMapAnonymous | 1U, -1, 0,
-                    macosarm::kDarwinErrnoEnosys, "unimplemented MAP_SHARED");
+                    macosarm::kDarwinErrnoEnosys, "unimplemented anonymous MAP_SHARED");
         check_error(page, 3, macosarm::kDarwinMapPrivate, 3, 0,
-                    macosarm::kDarwinErrnoEnosys, "unimplemented file mapping");
+                    macosarm::kDarwinErrnoEbadf, "file mapping without an open descriptor");
         check_error(page, 3, flags, 7, 0, macosarm::kDarwinErrnoEnosys,
                     "unimplemented anonymous fd alias");
         check_error(page, 3, flags, -1, 1, macosarm::kDarwinErrnoEnosys,
@@ -2916,7 +2914,7 @@ int main() {
         // gettimeofday failure paths fail closed: a rejected timeval
         // destination is detected before the wall clock is read, host errors
         // and contract violations leave guest memory untouched, and the
-        // unimplemented mach_absolute_time out-parameter is refused up front.
+        // paired sample is unavailable from this wall-clock-only host.
         constexpr std::uint64_t clock_tv = kClockBase;
         constexpr std::uint64_t clock_tz = kClockBase + 32U;
         constexpr std::uint64_t clock_unmapped = 0xdead00000000ULL;
@@ -2989,7 +2987,7 @@ int main() {
             expect(static_cast<bool>(result) &&
                        state.x[0] == macosarm::kDarwinErrnoEnosys && carry_is_set(state) &&
                        host.calls == 0U && clock_sentinel_at(vm, kClockBase, kClockPage),
-                   "mach_absolute_time out-parameter is refused before any copyout");
+                   "a host without paired clock samples fails before any copyout");
         }
 
         {

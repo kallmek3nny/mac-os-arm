@@ -4,19 +4,19 @@
 
 ![mac-os-arm capability and verification status](assets/status.svg)
 
-Snapshot: **2026-10-29**, runtime source [`baf0027`](https://github.com/kallmek3nny/mac-os-arm/commit/baf0027e14dde4aa69c763b7e84ac67a9d941291). Local verification: Windows x86_64, GCC 16.1, Release. The status-only change does not alter runtime source.
+Snapshot: **2026-11-15**, working tree based on [`d1b2313`](https://github.com/kallmek3nny/mac-os-arm/commit/d1b23138b88d05723cb865ec1aba07cb1d09b669), including uncommitted changes. Local verification: Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3.
 
-**34/50 scoped capability checks (68.0%)** have fixture/model evidence; **16 remain pending**. **49/49 registered CTest suites passed** in the full JIT-enabled build, which includes the 21 core suites. The separate core build also passed 21/21.
+**35/50 scoped capability checks (70.0%)** have fixture/model evidence; **15 remain pending**. **119/119 registered CTest suites passed** in the full JIT-enabled build, which includes the 47 core suites. The separate core build also passed 47/47.
 
 ## What the percentage means
 
-The denominator is the explicit, curated checklist below. Every check has equal weight. Green means the narrowly worded behavior is implemented and exercised by the linked fixture/model tests. It does not mark a subsystem complete. Slate means the observable demonstration has not been recorded. Each capability has one tile; card area does not represent its scope or engineering effort.
+The denominator is the explicit, curated checklist below. Every check has equal weight. Green means the narrowly worded behavior is implemented and exercised by the linked fixture/model tests. It does not mark a subsystem complete. Slate means the full acceptance demonstration has not been recorded; a pending check may still link passing evidence for a narrower implemented portion. Each capability has one tile; card area does not represent its scope or engineering effort.
 
 **This is not a percentage of macOS, Apple APIs, ARM instructions, engineering effort, or real-app compatibility.** The separately collected Apple SDK/XNU reference inventory is not this checklist's denominator. Checks differ in difficulty, may share a test suite, and may be revised as the roadmap changes. A suite may contain many assertions; each suite is counted once on the right-hand map. The graphics work in the separate mac-os repository does not count toward this runtime.
 
 This snapshot adds a progress inventory; its pending entries are explicit future acceptance targets, not a claim that a complete macOS compatibility plan exists. See [runtime status and limitations](STATUS.md) for context.
 
-The [tested runtime revision's GitHub CI](https://github.com/kallmek3nny/mac-os-arm/actions/runs/40856326008) covers Ubuntu/macOS core jobs and the complete Linux JIT job, including CLI fixtures. The green test map records the dated full local run above; it is not a live GitHub CI badge.
+The [GitHub CI workflow](https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml) covers Ubuntu/macOS core jobs and the complete Linux JIT job, including CLI fixtures. The green test map records the dated full local run above; it is not a live GitHub CI badge.
 
 ## Capability checklist
 
@@ -28,7 +28,7 @@ The [tested runtime revision's GitHub CI](https://github.com/kallmek3nny/mac-os-
 | L2 | **Verified**: Reject invalid load-command ranges | [Source / fixture](../tests/test_macho_legacy.inc); `macho-parser` |
 | L3 | **Verified**: Load bounded segments and zero-fill | [Source / fixture](../src/image_loader.cpp); `image-loader` |
 | L4 | **Verified**: Resolve a supported executable entry point | [Source / fixture](../tests/test_parse_load_integration.cpp); `parse-load-integration` |
-| L5 | **Verified**: Load supported dependent dylib images | [Source / fixture](../src/dyld_graph.cpp); `dyld-loaded-image-graph` |
+| L5 | **Verified**: Load supported dependent dylib images | [Source / fixture](../src/dyld_graph.cpp); `dyld-loaded-image-graph`, `macho-run-compiled-dylib` |
 | L6 | **Verified**: Bootstrap a parsed image into a guest session | [Source / fixture](../src/session.cpp); `macho-session-bootstrap` |
 
 ### Guest memory (6/6)
@@ -37,9 +37,9 @@ The [tested runtime revision's GitHub CI](https://github.com/kallmek3nny/mac-os-
 | --- | --- | --- |
 | M1 | **Verified**: Enforce guest mapping bounds and permissions | [Source / fixture](../src/address_space.cpp); `guest-address-space` |
 | M2 | **Verified**: Unmap subranges and split mappings | [Source / fixture](../tests/test_dynarmic_munmap.inc); `dynarmic-arm64-jit` |
-| M3 | **Verified**: Create supported anonymous mmap regions | [Source / fixture](../tests/test_dynarmic_anonymous_mmap.inc); `dynarmic-arm64-jit` |
+| M3 | **Verified**: Create and reclaim bounded anonymous and file mappings | [Source / fixture](../docs/MEMORY_ADVICE_MILESTONE.md); `dynarmic-arm64-jit`, `darwin-file-mmap`, `darwin-shared-mmap`, `darwin-memory-advice`, `macho-run-compiled-file-map`, `macho-run-compiled-shared-map`, `macho-run-compiled-memory-advice` |
 | M4 | **Verified**: Change subrange protection with mprotect | [Source / fixture](../tests/test_dynarmic_mprotect.inc); `dynarmic-arm64-jit` |
-| M5 | **Verified**: Read and write across adjacent mapping fragments | [Source / fixture](../tests/test_dynarmic_cross_mapping_memory.inc); `dynarmic-arm64-jit` |
+| M5 | **Verified**: Read and write across adjacent mapping fragments | [Source / fixture](../tests/test_dynarmic_cross_mapping_memory.inc); `dynarmic-arm64-jit`, `darwin-shared-mmap` |
 | M6 | **Verified**: Allocate owned guest stacks with sealed guards | [Source / fixture](../tests/test_dynarmic_owned_stacks.inc); `dynarmic-arm64-jit` |
 
 ### ARM64 execution (6/6)
@@ -47,7 +47,7 @@ The [tested runtime revision's GitHub CI](https://github.com/kallmek3nny/mac-os-
 | ID | Scoped acceptance check | Evidence |
 | --- | --- | --- |
 | E1 | **Verified**: Execute ARM64 instructions with pinned Dynarmic | [Source / fixture](../src/dynarmic_backend.cpp); `dynarmic-arm64-jit` |
-| E2 | **Verified**: Connect translated memory accesses to guest memory | [Source / fixture](../tests/test_dynarmic_legacy.inc); `dynarmic-arm64-jit` |
+| E2 | **Verified**: Connect translated memory accesses to guest memory | [Source / fixture](../tests/test_dynarmic_legacy.inc); `dynarmic-arm64-jit`, `dynarmic-compiled-continuous-clock` |
 | E3 | **Verified**: Bound process execution with instruction budgets | [Source / fixture](../src/process.cpp); `execution-contract`, `process-runner` |
 | E4 | **Verified**: Dispatch guest supervisor calls and resume execution | [Source / fixture](../tests/test_session_dynarmic.cpp); `raw-macho-dynarmic-session` |
 | E5 | **Verified**: Invalidate translated code after executable-memory changes | [Source / fixture](../tests/test_dynarmic_code_generation.inc); `dynarmic-arm64-jit` |
@@ -61,8 +61,8 @@ The [tested runtime revision's GitHub CI](https://github.com/kallmek3nny/mac-os-
 | D2 | **Verified**: Read export tries and resolve modeled symbols | [Source / fixture](../src/dyld_symbols.cpp); `dyld-exports-trie`, `dyld-symbol-resolution` |
 | D3 | **Verified**: Parse and apply supported generic chained fixups | [Source / fixture](../src/dyld_fixup_apply.cpp); `dyld-chained-fixups-metadata`, `dyld-generic-chained-fixup-apply` |
 | D4 | **Verified**: Apply supported ARM64e fixups with software PAC policy | [Source / fixture](../src/dyld_fixup_pauth.cpp); `dyld-arm64e-chained-fixup-apply`, `dyld-authenticated-arm64e-fixup-apply`, `pointer-auth-policy` |
-| D5 | **Verified**: Execute ordered synthetic image initializers | [Source / fixture](../tests/test_dynarmic_authenticated_initializers.inc); `dynarmic-arm64-jit` |
-| D6 | **Verified**: Materialize program variables and commpage bootstrap | [Source / fixture](../tests/test_program_vars_dynarmic.cpp); `raw-macho-dynarmic-session-program-vars`, `raw-macho-dynarmic-session-commpage` |
+| D5 | **Verified**: Execute ordered image initializers in scoped guest programs | [Source / fixture](../tests/test_dynarmic_authenticated_initializers.inc); `dynarmic-arm64-jit`, `macho-run-compiled-dylib`, `macho-run-compiled-wait-startup`, `macho-run-compiled-semwait-startup`, `dynarmic-yield-hint`, `macho-run-compiled-continuous-clock-startup` |
+| D6 | **Verified**: Materialize program variables and commpage bootstrap | [Source / fixture](../tests/test_program_vars_dynarmic.cpp); `raw-macho-dynarmic-session-program-vars`, `raw-macho-dynarmic-session-commpage`, `continuous-time-services`, `dynarmic-compiled-continuous-clock`, `macho-run-compiled-continuous-clock-startup` |
 | D7 | **Pending**: Load and execute a stock dyld shared-cache dependency closure | Pending; no passing demonstration recorded |
 | D8 | **Pending**: Bootstrap unmodified stock libSystem successfully | Pending; no passing demonstration recorded |
 
@@ -72,31 +72,31 @@ The [tested runtime revision's GitHub CI](https://github.com/kallmek3nny/mac-os-
 | --- | --- | --- |
 | B1 | **Verified**: Support scoped scalar, vectored and positional I/O | [Source / fixture](../src/darwin_syscall.cpp); `darwin-syscall-dispatch`, `macho-run-stdin-echo`, `macho-run-writev-stdout`, `macho-run-readv-stdin`, `macho-run-pread-stdin` |
 | B2 | **Verified**: Model descriptor close, duplication and fcntl flags | [Source / fixture](../src/macho_run.cpp); `macho-run-close-stdout`, `macho-run-dup2-stdout`, `macho-run-fcntl-dupfd-stdout`, `macho-run-fcntl-nosigpipe-stdio` |
-| B3 | **Verified**: Model selected stat, ioctl, seek and sync operations | [Source / fixture](../tests/macho_run_fixture.cpp); `macho-run-fstat-stdin`, `macho-run-ioctl-stdin`, `macho-run-lseek-stdin`, `macho-run-fsync-stdio` |
-| B4 | **Verified**: Provide host-backed entropy and scoped time calls | [Source / fixture](../tests/test_darwin_syscall.cpp); `darwin-syscall-dispatch` |
-| B5 | **Verified**: Report synthetic process identity and selected resource limits | [Source / fixture](../src/darwin_syscall.cpp); `darwin-syscall-dispatch`, `macho-run-getrlimit-stack`, `macho-run-getdtablesize` |
-| B6 | **Verified**: Handle modeled Mach VM, port and guest IPC operations | [Source / fixture](../src/mach_trap.cpp); `mach-trap-dispatch`, `mach-msg-transport`, `dynarmic-mach-msg-transport` |
-| B7 | **Pending**: Open guest filesystem paths with application-level semantics | Pending; no passing demonstration recorded |
+| B3 | **Verified**: Model selected stat, ioctl, seek and sync operations | [Source / fixture](../tests/macho_run_fixture.cpp); `macho-run-fstat-stdin`, `macho-run-ioctl-stdin`, `macho-run-lseek-stdin`, `macho-run-fsync-stdio`, `darwin-shared-mmap`, `darwin-memory-advice`, `darwin-file-metadata`, `darwin-filesystem-info`, `macho-run-compiled-shared-map`, `macho-run-compiled-memory-advice`, `macho-run-compiled-file-metadata`, `macho-run-compiled-filesystem-info` |
+| B4 | **Verified**: Provide host-backed entropy and scoped time calls | [Source / fixture](../tests/test_darwin_syscall.cpp); `darwin-syscall-dispatch`, `darwin-time`, `dynarmic-clock-counter`, `mach-clock-services`, `macho-run-compiled-time`, `macho-run-compiled-mach-clock`, `mach-deadline-waits`, `macho-run-compiled-wait`, `macho-run-compiled-sleep`, `macho-run-compiled-wait-startup`, `darwin-semwait-signal`, `macho-run-compiled-semwait`, `macho-run-compiled-semwait-startup`, `cooperative-clock-waits`, `dynarmic-scheduled-clock-threads`, `dynarmic-interrupted-clock-threads`, `continuous-time-services`, `dynarmic-compiled-continuous-clock`, `macho-run-compiled-continuous-clock`, `macho-run-compiled-continuous-clock-startup` |
+| B5 | **Verified**: Report synthetic identity, limits and scoped machine discovery | [Source / fixture](../src/darwin_syscall.cpp); `darwin-syscall-dispatch`, `macho-run-getrlimit-stack`, `macho-run-getdtablesize`, `darwin-sysctl`, `macho-run-compiled-sysctl` |
+| B6 | **Verified**: Handle modeled Mach VM, port and guest IPC operations | [Source / fixture](../src/mach_trap.cpp); `mach-trap-dispatch`, `mach-msg-transport`, `dynarmic-mach-msg-transport`, `mach-host-discovery`, `macho-run-compiled-mach-host`, `mach-clock-services`, `macho-run-compiled-mach-clock`, `mach-deadline-waits`, `mach-semaphore-services`, `macho-run-compiled-semaphore`, `cooperative-semaphore-waits`, `dynarmic-compiled-semaphore-threads`, `cooperative-clock-waits`, `dynarmic-scheduled-clock-threads`, `mach-port-rights`, `macho-run-compiled-mach-ports`, `dynarmic-compiled-mach-port-threads` |
+| B7 | **Pending**: Open guest filesystem paths with application-level semantics | Regular-file I/O, metadata/volume queries, links, directory-relative operations and private/shared mappings are verified; full credential/ACL models, resident demand-paged caches, complete vnode lifetimes and external namespace tracking remain pending. [Source / fixture](../docs/ATTRLIST_MILESTONE.md); `darwin-open-dispatch`, `darwin-directory-dispatch`, `darwin-directory-entries`, `darwin-namespace-mutation`, `darwin-symlink-dispatch`, `darwin-at-dispatch`, `darwin-truncate-dispatch`, `darwin-hardlink-dispatch`, `darwin-file-mmap`, `darwin-shared-mmap`, `darwin-file-metadata`, `darwin-filesystem-info`, `macho-run-compiled-file-read`, `macho-run-compiled-file-write`, `macho-run-compiled-cwd`, `macho-run-compiled-directory`, `macho-run-compiled-namespace`, `macho-run-compiled-unlink`, `macho-run-compiled-rename`, `macho-run-compiled-symlinks`, `macho-run-compiled-at-filesystem`, `macho-run-compiled-resize`, `macho-run-compiled-hardlinks`, `macho-run-compiled-symlink-create`, `macho-run-compiled-file-map`, `macho-run-compiled-shared-map`, `macho-run-compiled-memory-advice`, `macho-run-compiled-file-metadata`, `macho-run-compiled-filesystem-info` |
 | B8 | **Pending**: Support guest sockets and networking | Pending; no passing demonstration recorded |
 | B9 | **Pending**: Deliver guest signals with Darwin process semantics | Pending; no passing demonstration recorded |
-| B10 | **Pending**: Connect guest Mach IPC to required host services | Pending; no passing demonstration recorded |
+| B10 | **Pending**: Connect guest Mach IPC to required host services | Local host/clock RPCs, semaphore/clock waits and local port/header-right lifecycles are verified; arbitrary host-service integration, blocking IPC, notifications, guard policies, native-parallel execution and general complex messages remain pending. [Source / fixture](../docs/MACH_MESSAGE_RIGHTS_MILESTONE.md); `mach-host-discovery`, `macho-run-compiled-mach-host`, `mach-clock-services`, `macho-run-compiled-mach-clock`, `mach-semaphore-services`, `macho-run-compiled-semaphore`, `cooperative-semaphore-waits`, `dynarmic-compiled-semaphore-threads`, `guest-thread-scheduler`, `dynarmic-scheduled-semaphore-threads`, `cooperative-clock-waits`, `dynarmic-scheduled-clock-threads`, `dynarmic-interrupted-clock-threads`, `mach-port-rights`, `macho-run-compiled-mach-ports`, `dynarmic-compiled-mach-port-threads` |
 
 ### Guest threads (4/6)
 
 | ID | Scoped acceptance check | Evidence |
 | --- | --- | --- |
-| T1 | **Verified**: Schedule manually constructed cooperative guest contexts | [Source / fixture](../tests/test_dynarmic_cooperative_threads.inc); `dynarmic-arm64-jit` |
+| T1 | **Verified**: Schedule manually constructed cooperative guest contexts | [Source / fixture](../docs/GUEST_SCHEDULER_MILESTONE.md); `dynarmic-arm64-jit`, `cooperative-semaphore-waits`, `dynarmic-compiled-semaphore-threads`, `guest-thread-scheduler`, `dynarmic-scheduled-semaphore-threads`, `dynarmic-yield-hint`, `cooperative-clock-waits`, `dynarmic-scheduled-clock-threads`, `dynarmic-interrupted-clock-threads`, `dynarmic-compiled-mach-port-threads` |
 | T2 | **Verified**: Keep worker pthread TSD and errno state isolated | [Source / fixture](../tests/test_dynarmic_owned_errno_tsd.inc); `dynarmic-arm64-jit` |
 | T3 | **Verified**: Bootstrap modeled main-thread pthread layout and errno | [Source / fixture](../tests/test_dynarmic_main_thread_errno_tsd.inc); `dynarmic-arm64-jit` |
 | T4 | **Verified**: Retire a resource-free guest context without killing siblings | [Source / fixture](../tests/test_dynarmic_thread_termination.inc); `dynarmic-arm64-jit` |
 | T5 | **Pending**: Successfully register libpthread and create threads through bsdthread | Pending; no passing demonstration recorded |
-| T6 | **Pending**: Run real pthread synchronization, waits and cancellation | Pending; no passing demonstration recorded |
+| T6 | **Pending**: Run real pthread synchronization, waits and cancellation | Host-managed cooperative semaphore/clock waits, automatic scheduling, deferred wakeup copyout and interruption hooks are verified; stock libpthread creation, synchronization ABI and cancellation remain pending. [Source / fixture](../docs/COOPERATIVE_CLOCK_SLEEP_MILESTONE.md); `cooperative-semaphore-waits`, `dynarmic-compiled-semaphore-threads`, `guest-thread-scheduler`, `dynarmic-scheduled-semaphore-threads`, `cooperative-clock-waits`, `dynarmic-scheduled-clock-threads`, `dynarmic-interrupted-clock-threads` |
 
-### Apps / frameworks (0/4)
+### Apps / frameworks (1/4)
 
 | ID | Scoped acceptance check | Evidence |
 | --- | --- | --- |
-| A1 | **Pending**: Run an independently compiled, unmodified ARM64 CLI program | Pending; no passing demonstration recorded |
+| A1 | **Verified**: Run a self-contained, independently compiled ARM64 CLI unchanged | [Source / fixture](../tests/guest/cli.c); `macho-run-compiled-args`, `macho-run-compiled-echo`, `macho-run-compiled-enosys`, `macho-run-compiled-budget`, `macho-run-compiled-universal`, `macho-run-compiled-dylib`, `macho-run-compiled-file-read`, `macho-run-compiled-file-write`, `macho-run-compiled-cwd`, `macho-run-compiled-directory`, `macho-run-compiled-namespace`, `macho-run-compiled-unlink`, `macho-run-compiled-rename`, `macho-run-compiled-symlinks`, `macho-run-compiled-at-filesystem`, `macho-run-compiled-resize`, `macho-run-compiled-hardlinks`, `macho-run-compiled-symlink-create`, `macho-run-compiled-file-map`, `macho-run-compiled-shared-map`, `macho-run-compiled-memory-advice`, `macho-run-compiled-file-metadata`, `macho-run-compiled-filesystem-info` |
 | A2 | **Pending**: Execute stock Objective-C runtime and message dispatch | Pending; no passing demonstration recorded |
 | A3 | **Pending**: Run an unmodified Foundation program | Pending; no passing demonstration recorded |
 | A4 | **Pending**: Launch an unmodified AppKit application | Pending; no passing demonstration recorded |
@@ -117,60 +117,130 @@ IDs match the numbered tiles in the verification map.
 | Tile | Registered CTest suite | Group | Result |
 | --- | --- | --- | --- |
 | 01 | `macho-parser` | Core contracts | Pass |
-| 02 | `guest-address-space` | Core contracts | Pass |
-| 03 | `image-loader` | Core contracts | Pass |
-| 04 | `dyld-path-resolution` | Core contracts | Pass |
-| 05 | `dyld-dependency-planning` | Core contracts | Pass |
-| 06 | `dyld-exports-trie` | Core contracts | Pass |
-| 07 | `dyld-loaded-image-graph` | Core contracts | Pass |
-| 08 | `dyld-symbol-resolution` | Core contracts | Pass |
-| 09 | `dyld-chained-fixups-metadata` | Core contracts | Pass |
-| 10 | `dyld-generic-chained-fixup-apply` | Core contracts | Pass |
-| 11 | `dyld-arm64e-chained-fixup-apply` | Core contracts | Pass |
-| 12 | `dyld-authenticated-arm64e-fixup-apply` | Core contracts | Pass |
-| 13 | `pointer-auth-policy` | Core contracts | Pass |
-| 14 | `parse-load-integration` | Core contracts | Pass |
-| 15 | `execution-contract` | Core contracts | Pass |
-| 16 | `darwin-syscall-dispatch` | Core contracts | Pass |
-| 17 | `mach-trap-dispatch` | Core contracts | Pass |
-| 18 | `mach-msg-transport` | Core contracts | Pass |
-| 19 | `process-runner` | Core contracts | Pass |
-| 20 | `macho-session-bootstrap` | Core contracts | Pass |
-| 21 | `dynarmic-arm64-jit` | Translated execution | Pass |
-| 22 | `raw-macho-dynarmic-session` | Translated execution | Pass |
-| 23 | `raw-macho-dynarmic-session-program-vars` | Translated execution | Pass |
-| 24 | `dynarmic-mach-msg-transport` | Translated execution | Pass |
-| 25 | `macho-run-hello-exit-status` | CLI fixtures | Pass |
-| 26 | `macho-run-guest-argc` | CLI fixtures | Pass |
-| 27 | `macho-run-stdin-echo` | CLI fixtures | Pass |
-| 28 | `macho-run-stdin-eof` | CLI fixtures | Pass |
-| 29 | `macho-run-close-stdout` | CLI fixtures | Pass |
-| 30 | `macho-run-fstat-stdin` | CLI fixtures | Pass |
-| 31 | `macho-run-ioctl-stdin` | CLI fixtures | Pass |
-| 32 | `macho-run-writev-stdout` | CLI fixtures | Pass |
-| 33 | `macho-run-readv-stdin` | CLI fixtures | Pass |
-| 34 | `macho-run-lseek-stdin` | CLI fixtures | Pass |
-| 35 | `macho-run-pread-stdin` | CLI fixtures | Pass |
-| 36 | `macho-run-fcntl-stdio` | CLI fixtures | Pass |
-| 37 | `macho-run-fcntl-setfl-stdio` | CLI fixtures | Pass |
-| 38 | `macho-run-getrlimit-stack` | CLI fixtures | Pass |
-| 39 | `macho-run-setrlimit-stack` | CLI fixtures | Pass |
-| 40 | `macho-run-getdtablesize` | CLI fixtures | Pass |
-| 41 | `macho-run-dup-stdout` | CLI fixtures | Pass |
-| 42 | `macho-run-dup2-stdout` | CLI fixtures | Pass |
-| 43 | `macho-run-fcntl-dupfd-stdout` | CLI fixtures | Pass |
-| 44 | `macho-run-ioctl-fioclex-stdio` | CLI fixtures | Pass |
-| 45 | `macho-run-ioctl-fionbio-stdio` | CLI fixtures | Pass |
-| 46 | `macho-run-fcntl-nosigpipe-stdio` | CLI fixtures | Pass |
-| 47 | `macho-run-fsync-stdio` | CLI fixtures | Pass |
-| 48 | `darwin-commpage-bootstrap` | Core contracts | Pass |
-| 49 | `raw-macho-dynarmic-session-commpage` | Translated execution | Pass |
+| 02 | `macho-universal-selection` | Core contracts | Pass |
+| 03 | `guest-address-space` | Core contracts | Pass |
+| 04 | `image-loader` | Core contracts | Pass |
+| 05 | `dyld-path-resolution` | Core contracts | Pass |
+| 06 | `dyld-dependency-planning` | Core contracts | Pass |
+| 07 | `dyld-exports-trie` | Core contracts | Pass |
+| 08 | `dyld-loaded-image-graph` | Core contracts | Pass |
+| 09 | `dyld-symbol-resolution` | Core contracts | Pass |
+| 10 | `dyld-chained-fixups-metadata` | Core contracts | Pass |
+| 11 | `dyld-generic-chained-fixup-apply` | Core contracts | Pass |
+| 12 | `dyld-arm64e-chained-fixup-apply` | Core contracts | Pass |
+| 13 | `dyld-authenticated-arm64e-fixup-apply` | Core contracts | Pass |
+| 14 | `pointer-auth-policy` | Core contracts | Pass |
+| 15 | `parse-load-integration` | Core contracts | Pass |
+| 16 | `execution-contract` | Core contracts | Pass |
+| 17 | `darwin-syscall-dispatch` | Core contracts | Pass |
+| 18 | `darwin-open-dispatch` | Core contracts | Pass |
+| 19 | `darwin-directory-dispatch` | Core contracts | Pass |
+| 20 | `darwin-directory-entries` | Core contracts | Pass |
+| 21 | `darwin-namespace-mutation` | Core contracts | Pass |
+| 22 | `darwin-symlink-dispatch` | Core contracts | Pass |
+| 23 | `darwin-at-dispatch` | Core contracts | Pass |
+| 24 | `darwin-truncate-dispatch` | Core contracts | Pass |
+| 25 | `darwin-hardlink-dispatch` | Core contracts | Pass |
+| 26 | `darwin-file-mmap` | Core contracts | Pass |
+| 27 | `darwin-shared-mmap` | Core contracts | Pass |
+| 28 | `darwin-memory-advice` | Core contracts | Pass |
+| 29 | `darwin-file-metadata` | Core contracts | Pass |
+| 30 | `darwin-filesystem-info` | Core contracts | Pass |
+| 31 | `darwin-sysctl` | Core contracts | Pass |
+| 32 | `darwin-time` | Core contracts | Pass |
+| 33 | `mach-trap-dispatch` | Core contracts | Pass |
+| 34 | `mach-msg-transport` | Core contracts | Pass |
+| 35 | `mach-host-discovery` | Core contracts | Pass |
+| 36 | `mach-clock-services` | Core contracts | Pass |
+| 37 | `mach-deadline-waits` | Core contracts | Pass |
+| 38 | `mach-semaphore-services` | Core contracts | Pass |
+| 39 | `darwin-semwait-signal` | Core contracts | Pass |
+| 40 | `cooperative-semaphore-waits` | Core contracts | Pass |
+| 41 | `guest-thread-scheduler` | Core contracts | Pass |
+| 42 | `cooperative-clock-waits` | Core contracts | Pass |
+| 43 | `continuous-time-services` | Core contracts | Pass |
+| 44 | `mach-port-rights` | Core contracts | Pass |
+| 45 | `process-runner` | Core contracts | Pass |
+| 46 | `macho-session-bootstrap` | Core contracts | Pass |
+| 47 | `dynarmic-clock-counter` | Translated execution | Pass |
+| 48 | `dynarmic-yield-hint` | Translated execution | Pass |
+| 49 | `dynarmic-arm64-jit` | Translated execution | Pass |
+| 50 | `raw-macho-dynarmic-session` | Translated execution | Pass |
+| 51 | `raw-macho-dynarmic-session-program-vars` | Translated execution | Pass |
+| 52 | `dynarmic-mach-msg-transport` | Translated execution | Pass |
+| 53 | `macho-run-compiled-args` | CLI fixtures | Pass |
+| 54 | `macho-run-compiled-echo` | CLI fixtures | Pass |
+| 55 | `macho-run-compiled-enosys` | CLI fixtures | Pass |
+| 56 | `macho-run-compiled-budget` | CLI fixtures | Pass |
+| 57 | `macho-run-compiled-universal` | CLI fixtures | Pass |
+| 58 | `macho-run-compiled-dylib` | CLI fixtures | Pass |
+| 59 | `macho-run-compiled-file-read` | CLI fixtures | Pass |
+| 60 | `macho-run-compiled-file-write` | CLI fixtures | Pass |
+| 61 | `macho-run-compiled-cwd` | CLI fixtures | Pass |
+| 62 | `macho-run-compiled-directory` | CLI fixtures | Pass |
+| 63 | `macho-run-compiled-namespace` | CLI fixtures | Pass |
+| 64 | `macho-run-compiled-unlink` | CLI fixtures | Pass |
+| 65 | `macho-run-compiled-rename` | CLI fixtures | Pass |
+| 66 | `macho-run-compiled-symlinks` | CLI fixtures | Pass |
+| 67 | `macho-run-compiled-at-filesystem` | CLI fixtures | Pass |
+| 68 | `macho-run-compiled-resize` | CLI fixtures | Pass |
+| 69 | `macho-run-compiled-hardlinks` | CLI fixtures | Pass |
+| 70 | `macho-run-compiled-symlink-create` | CLI fixtures | Pass |
+| 71 | `macho-run-compiled-file-map` | CLI fixtures | Pass |
+| 72 | `macho-run-compiled-shared-map` | CLI fixtures | Pass |
+| 73 | `macho-run-compiled-memory-advice` | CLI fixtures | Pass |
+| 74 | `macho-run-compiled-file-metadata` | CLI fixtures | Pass |
+| 75 | `macho-run-compiled-filesystem-info` | CLI fixtures | Pass |
+| 76 | `macho-run-compiled-sysctl` | CLI fixtures | Pass |
+| 77 | `macho-run-compiled-mach-host` | CLI fixtures | Pass |
+| 78 | `macho-run-compiled-time` | CLI fixtures | Pass |
+| 79 | `macho-run-compiled-mach-clock` | CLI fixtures | Pass |
+| 80 | `macho-run-compiled-wait` | CLI fixtures | Pass |
+| 81 | `macho-run-compiled-sleep` | CLI fixtures | Pass |
+| 82 | `macho-run-compiled-wait-startup` | CLI fixtures | Pass |
+| 83 | `macho-run-compiled-semaphore` | CLI fixtures | Pass |
+| 84 | `macho-run-compiled-semwait` | CLI fixtures | Pass |
+| 85 | `macho-run-compiled-semwait-startup` | CLI fixtures | Pass |
+| 86 | `dynarmic-compiled-semaphore-threads` | Translated execution | Pass |
+| 87 | `dynarmic-scheduled-semaphore-threads` | Translated execution | Pass |
+| 88 | `dynarmic-scheduled-clock-threads` | Translated execution | Pass |
+| 89 | `dynarmic-interrupted-clock-threads` | Translated execution | Pass |
+| 90 | `macho-run-compiled-continuous-clock` | CLI fixtures | Pass |
+| 91 | `macho-run-compiled-continuous-clock-startup` | CLI fixtures | Pass |
+| 92 | `dynarmic-compiled-continuous-clock` | Translated execution | Pass |
+| 93 | `macho-run-compiled-mach-ports` | CLI fixtures | Pass |
+| 94 | `dynarmic-compiled-mach-port-threads` | Translated execution | Pass |
+| 95 | `macho-run-hello-exit-status` | CLI fixtures | Pass |
+| 96 | `macho-run-guest-argc` | CLI fixtures | Pass |
+| 97 | `macho-run-stdin-echo` | CLI fixtures | Pass |
+| 98 | `macho-run-stdin-eof` | CLI fixtures | Pass |
+| 99 | `macho-run-close-stdout` | CLI fixtures | Pass |
+| 100 | `macho-run-fstat-stdin` | CLI fixtures | Pass |
+| 101 | `macho-run-ioctl-stdin` | CLI fixtures | Pass |
+| 102 | `macho-run-writev-stdout` | CLI fixtures | Pass |
+| 103 | `macho-run-readv-stdin` | CLI fixtures | Pass |
+| 104 | `macho-run-lseek-stdin` | CLI fixtures | Pass |
+| 105 | `macho-run-pread-stdin` | CLI fixtures | Pass |
+| 106 | `macho-run-fcntl-stdio` | CLI fixtures | Pass |
+| 107 | `macho-run-fcntl-setfl-stdio` | CLI fixtures | Pass |
+| 108 | `macho-run-getrlimit-stack` | CLI fixtures | Pass |
+| 109 | `macho-run-setrlimit-stack` | CLI fixtures | Pass |
+| 110 | `macho-run-getdtablesize` | CLI fixtures | Pass |
+| 111 | `macho-run-dup-stdout` | CLI fixtures | Pass |
+| 112 | `macho-run-dup2-stdout` | CLI fixtures | Pass |
+| 113 | `macho-run-fcntl-dupfd-stdout` | CLI fixtures | Pass |
+| 114 | `macho-run-ioctl-fioclex-stdio` | CLI fixtures | Pass |
+| 115 | `macho-run-ioctl-fionbio-stdio` | CLI fixtures | Pass |
+| 116 | `macho-run-fcntl-nosigpipe-stdio` | CLI fixtures | Pass |
+| 117 | `macho-run-fsync-stdio` | CLI fixtures | Pass |
+| 118 | `darwin-commpage-bootstrap` | Core contracts | Pass |
+| 119 | `raw-macho-dynarmic-session-commpage` | Translated execution | Pass |
 
 ## Updating the snapshot
 
 Edit the explicit capability checks in [status.json](status.json), preserving their IDs. Add source and passing test evidence before marking a check verified. Do not infer broad support from a syscall name or from a passing synthetic fixture.
 
-After building both configurations, record complete fresh runs:
+After building the core configuration and the full JIT configuration with `MACOSARM_ENABLE_COMPILED_GUEST_TESTS=ON`, record complete fresh runs:
 
 ```sh
 ctest --test-dir build -C Release --output-on-failure --timeout 30 --output-junit core-results.xml
@@ -179,4 +249,4 @@ python tools/render_status.py --record-junit build-jit/jit-results.xml --core-ju
 python tools/render_status.py --check --ctest-build build-jit
 ```
 
-`SOURCE_SHA` is the tested runtime commit. Recording rejects failed, skipped, missing, or mismatched suites. The generator requires Python 3.10 or newer, uses only its standard library, and deterministically produces [the SVG](assets/status.svg) and this report. CI checks generated files and the registered test inventory. Source links document the manual capability assessment; passing a suite alone cannot certify a new capability.
+`SOURCE_SHA` is the tested runtime commit. For uncommitted work, pass its base commit and `--working-tree` to label the snapshot explicitly. Recording rejects failed, skipped, missing, or mismatched suites. The generator requires Python 3.10 or newer, uses only its standard library, and deterministically produces [the SVG](assets/status.svg) and this report. CI checks generated files and the registered test inventory. Source links document the manual capability assessment; passing a suite alone cannot certify a new capability.

@@ -110,6 +110,8 @@ int main() {
         return EXIT_FAILURE;
     }
     expect(context.is_receive_port(*receive_port), "reply port owns a receive queue");
+    expect(context.insert_port_right(*receive_port, *receive_port, macosarm::kMachMsgTypeMakeSend) == 0,
+           "loopback fixture owns the send reference required by COPY_SEND");
 
     {
         auto message = make_message(*receive_port, 0);
@@ -136,8 +138,8 @@ int main() {
         expect(get_u32(received, 8) == 0, "sender reply port becomes received remote port");
         expect(get_u32(received, 12) == *receive_port,
                "sender destination becomes received local port");
-        expect((get_u32(received, 0) & macosarm::kMachMsgBitsLocalMask) == (19U << 8),
-               "remote disposition moves to received local bits");
+        expect((get_u32(received, 0) & macosarm::kMachMsgBitsLocalMask) == (17U << 8),
+                "remote copy-send disposition becomes received PORT_SEND bits");
         expect(received[24] == std::byte{'p'} && received[27] == std::byte{'g'},
                "inline payload survives transport");
     }

@@ -5,6 +5,7 @@
 #include "macosarm/dyld_fixup_payload.hpp"
 #include "macosarm/image_loader.hpp"
 #include "macosarm/macho_initializers.hpp"
+#include "macosarm/macho_container.hpp"
 
 #include <cstddef>
 #include <functional>
@@ -66,6 +67,11 @@ struct DependencyGraphConfig {
     std::size_t max_depth{128};
     // Bounds retained LC_DYLD_CHAINED_FIXUPS bytes per image.
     std::size_t max_chained_fixup_payload_bytes{kDefaultMaxChainedFixupPayloadBytes};
+    // Relocate colliding preferred ranges into this bounded guest interval.
+    // Default off preserves exact-address loading for existing callers.
+    bool relocate_dependencies{};
+    std::uint64_t relocation_base{0x200000000ULL};
+    std::uint64_t relocation_limit{0x600000000ULL};
 };
 
 enum class DependencyGraphError {
@@ -80,6 +86,7 @@ enum class DependencyGraphError {
     fixups_payload_failure,
     exports_failure,
     load_failure,
+    slice_failure,
 };
 
 struct DependencyGraphResult {
@@ -98,6 +105,7 @@ struct DependencyGraphResult {
     ExportTrieError exports_error{ExportTrieError::none};
     LoadError load_error{LoadError::none};
     VmError vm_error{VmError::none};
+    macho::SliceError slice_error{macho::SliceError::none};
 
     [[nodiscard]] explicit operator bool() const noexcept {
         return error == DependencyGraphError::none;
@@ -106,7 +114,7 @@ struct DependencyGraphResult {
 
 // Builds the dependency graph for an already parsed/root-mapped image. The root
 // is recorded at index zero but is never mapped or unmapped by this function.
-// Every dependency image newly accepted by the lookup callback is parsed,
+// Every dependency image newly accepted by the lookup callback is ARM64-slice selected, parsed,
 // initializer-scanned, chained-fixup-payload retained, export-decoded, and
 // mapped into the same guest address space. A failure rolls back every mapping
 // created by this graph build while preserving all pre-existing mappings owned

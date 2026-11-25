@@ -193,7 +193,7 @@ private:
                 graph_image.initializers.pointer_sections[section_index];
             for (std::size_t entry_index = 0; entry_index < section.pointer_count(); ++entry_index) {
                 const std::uint64_t offset =
-                    static_cast<std::uint64_t>(entry_index) * sizeof(std::uint64_t);
+                    static_cast<std::uint64_t>(entry_index) * section.entry_size();
                 if (offset > std::numeric_limits<std::uint64_t>::max() - section.address) {
                     return fail_in_place(
                         AuthenticatedInitializerPlanError::pointer_read_failure,
@@ -206,7 +206,8 @@ private:
                 const std::uint64_t storage_address = section.address + offset;
 
                 std::array<std::byte, sizeof(std::uint64_t)> encoded{};
-                const VmResult read = address_space_.read(storage_address, encoded);
+                const VmResult read = address_space_.read(
+                    storage_address, std::span<std::byte>(encoded).first(section.entry_size()));
                 if (!read) {
                     return fail_in_place(
                         AuthenticatedInitializerPlanError::pointer_read_failure,
@@ -226,7 +227,19 @@ private:
                 }
 
                 std::uint64_t address = decode_u64(encoded);
-                const auto slot = slot_index_.find(storage_address);
+                if (section.image_offsets) {
+                    if (address > std::numeric_limits<std::uint64_t>::max() - graph_image.mapping.preferred_load_address) {
+                        return fail_in_place(AuthenticatedInitializerPlanError::pointer_read_failure,
+                                             image_index, section_index, entry_index, storage_address,
+                                             VmError::address_overflow);
+                    }
+                    address += graph_image.mapping.preferred_load_address;
+                    if ((address & 3U) != 0) {
+                        return fail_in_place(AuthenticatedInitializerPlanError::target_misaligned,
+                                             image_index, section_index, entry_index, storage_address);
+                    }
+                }
+                const auto slot = section.image_offsets ? slot_index_.end() : slot_index_.find(storage_address);
                 if (slot != slot_index_.end()) {
                     if (config_.pointer_auth == nullptr) {
                         return fail_in_place(
@@ -289,7 +302,7 @@ private:
 
                 result_.plan.calls.push_back({
                     image_index,
-                    InitializerKind::mod_init_func,
+                    section.image_offsets ? InitializerKind::init_func_offset : InitializerKind::mod_init_func,
                     address,
                     section_index,
                     entry_index,

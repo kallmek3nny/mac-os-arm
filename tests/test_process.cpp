@@ -35,6 +35,14 @@ struct CaptureHost final : macosarm::DarwinHostServices {
     }
 };
 
+struct CaptureTrace final : macosarm::ProcessTraceSink {
+    std::vector<macosarm::ProcessTrapTrace> events;
+
+    void on_supervisor_call(const macosarm::ProcessTrapTrace& trace) override {
+        events.push_back(trace);
+    }
+};
+
 struct ScriptStep {
     macosarm::ExecutionResult execution{};
     bool set_registers{};
@@ -255,6 +263,75 @@ int main() {
         expect(second.reason == macosarm::ProcessStopReason::instruction_budget &&
                    second_state.x[0] == macosarm::MachContext::kFirstReplyPort + 1U,
                "caller-owned process Mach context persists across process runs");
+    }
+
+    {
+        macosarm::GuestAddressSpace vm;
+        load_message(vm, data_base, message);
+        CaptureHost host;
+        CaptureTrace trace;
+        macosarm::MachContext context;
+        macosarm::CpuState state{};
+        state.pc = 0x100000204ULL; // Backend contract: PC is after the SVC.
+        state.x[7] = 0x12345678;
+        const std::vector<ScriptStep> steps{
+            {svc(2), true, 1, data_base, message.size(), macosarm::kDarwinSysWrite},
+            {svc(1), true, 42, 0xabcdef, 9, 65535},
+            {svc(1), true, 0, 0, 0, static_cast<std::uint64_t>(macosarm::kMachTrapReplyPort)},
+            {svc(1), true, 19, 0, 0, macosarm::kDarwinSysExit},
+        };
+        ScriptedBackend backend(steps);
+        const auto result = macosarm::run_process(state, vm, backend, host, context, 5, nullptr, &trace);
+        expect(result.reason == macosarm::ProcessStopReason::exited && result.exit_status == 19 &&
+                   result.instructions_executed == 5 && trace.events.size() == 4,
+               "trace observes every BSD/Mach dispatch including exit at the budget edge");
+        if (trace.events.size() == 4) {
+            const auto& write = trace.events[0];
+            expect(write.pc == 0x100000200ULL && write.immediate == 0x80 &&
+                       write.number == macosarm::kDarwinSysWrite && write.arguments[0] == 1 &&
+                       write.arguments[1] == data_base && write.arguments[2] == message.size() &&
+                       write.arguments[7] == 0x12345678 && write.result == 5 && !write.carry,
+                   "trace preserves input registers separately from the syscall return value");
+            const auto& unsupported = trace.events[1];
+            expect(unsupported.number == 65535 && unsupported.arguments[0] == 42 &&
+                       unsupported.result == macosarm::kDarwinErrnoEnosys && unsupported.carry &&
+                       unsupported.syscall_error == macosarm::SyscallDispatchError::none,
+                   "unsupported BSD call is traced as guest ENOSYS rather than a dispatch failure");
+            expect(trace.events[2].number == macosarm::kMachTrapReplyPort &&
+                       trace.events[2].result == macosarm::MachContext::kFirstReplyPort,
+                   "trace preserves signed Mach trap numbers and their return values");
+            expect(trace.events[3].action == macosarm::SyscallAction::exit_process &&
+                       trace.events[3].result == 19,
+                   "trace records the process exit action and status");
+        }
+
+        CaptureHost plain_host;
+        macosarm::MachContext plain_context;
+        macosarm::CpuState plain_state{};
+        plain_state.pc = 0x100000204ULL;
+        plain_state.x[7] = 0x12345678;
+        ScriptedBackend plain_backend(steps);
+        const auto plain = macosarm::run_process(plain_state, vm, plain_backend, plain_host, plain_context, 5);
+        expect(plain.reason == result.reason && plain.exit_status == result.exit_status &&
+                   plain.instructions_executed == result.instructions_executed &&
+                   plain_state.x == state.x && plain_state.pstate == state.pstate &&
+                   plain_host.bytes == host.bytes && plain_backend.budgets == backend.budgets,
+               "tracing preserves guest state, output and execution budgets");
+    }
+
+    {
+        macosarm::GuestAddressSpace vm;
+        CaptureHost host;
+        CaptureTrace trace;
+        macosarm::MachContext context;
+        macosarm::CpuState state{};
+        state.pc = 0x1004;
+        ScriptedBackend backend({{svc(1, 0x42), true, 1, 2, 3, macosarm::kDarwinSysWrite}});
+        const auto result = macosarm::run_process(state, vm, backend, host, context, 1, nullptr, &trace);
+        expect(result.reason == macosarm::ProcessStopReason::syscall_error && trace.events.size() == 1 &&
+                   trace.events[0].syscall_error == macosarm::SyscallDispatchError::unsupported_svc &&
+                   trace.events[0].immediate == 0x42,
+               "failed dispatch produces an actionable trace event");
     }
 
     test_guest_threads_direct();

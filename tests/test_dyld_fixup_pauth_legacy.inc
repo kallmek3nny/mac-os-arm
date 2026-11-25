@@ -413,9 +413,10 @@ int main() {
             "authenticated rollback restores exact raw chain words");
     }
 
-    {
+    for (const auto format : {ChainedPointerFormat::arm64e, ChainedPointerFormat::arm64e_userland}) {
         Fixture fixture;
-        auto fixups = metadata(ChainedPointerFormat::arm64e_userland);
+        fixture.graph.images[0].mapping.slide = 0x4000;
+        auto fixups = metadata(format);
         fixups.segments[0].pages[0].offsets.push_back(0x70);
         load_u64(fixture.address_space, Fixture::kRootBase + 0x70, unauth_rebase(0x888));
 
@@ -426,8 +427,8 @@ int main() {
         expect(static_cast<bool>(result), "PAUTH-aware arm64e applier preserves unauth fixups");
         expect(
             read_u64(fixture.address_space, Fixture::kRootBase + 0x70) ==
-                Fixture::kRootBase + 0x888,
-            "PAUTH-aware applier preserves phase-21 userland rebase semantics");
+                (format == ChainedPointerFormat::arm64e ? 0x4000 : Fixture::kRootBase) + 0x888,
+            "PAUTH-aware applier distinguishes image-relative targets from absolute targets plus slide");
     }
 
     expect(

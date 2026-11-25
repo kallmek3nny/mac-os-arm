@@ -10,6 +10,9 @@
 
 namespace macosarm {
 
+class CpuCounterSource;
+class DarwinCommpageBacking;
+
 constexpr std::uint64_t kDarwinCommpageDataAddress = 0x0000000FFFFFC000ULL;
 constexpr std::uint64_t kDarwinCommpageReadOnlyAddress = 0x0000000FFFFF4000ULL;
 constexpr std::uint64_t kDarwinCommpageKdebugEnableAddress =
@@ -19,6 +22,25 @@ constexpr std::uint64_t kDarwinCommpageUserPageShift64Address =
 constexpr std::uint64_t kDarwinCommpageKernelPageShiftAddress =
     kDarwinCommpageReadOnlyAddress + 0x037ULL;
 constexpr std::uint8_t kDarwinCommpagePageShift = 14U;
+constexpr std::uint64_t kDarwinCommpageTimebaseOffsetAddress = kDarwinCommpageDataAddress + 0x088;
+constexpr std::uint64_t kDarwinCommpageUserTimebaseAddress = kDarwinCommpageDataAddress + 0x090;
+constexpr std::uint64_t kDarwinCommpageContinuousHardwareAddress = kDarwinCommpageDataAddress + 0x091;
+constexpr std::uint64_t kDarwinCommpageContinuousBaseAddress = kDarwinCommpageDataAddress + 0x098;
+constexpr std::uint64_t kDarwinCommpageApproximateTimeAddress = kDarwinCommpageDataAddress + 0x0c0;
+constexpr std::uint64_t kDarwinCommpageApproximateSupportedAddress = kDarwinCommpageDataAddress + 0x0c8;
+
+// Bind only the runtime-owned commpage backing, including across nested CPU
+// calls. Guest replacement mappings never acquire a host clock association.
+class DarwinCommpageClockScope {
+public:
+    DarwinCommpageClockScope(GuestAddressSpace& address_space, CpuCounterSource* source) noexcept;
+    ~DarwinCommpageClockScope();
+    DarwinCommpageClockScope(const DarwinCommpageClockScope&) = delete;
+    DarwinCommpageClockScope& operator=(const DarwinCommpageClockScope&) = delete;
+private:
+    std::shared_ptr<DarwinCommpageBacking> backing_;
+    CpuCounterSource* previous_{};
+};
 
 static_assert((std::uint64_t{1} << kDarwinCommpagePageShift) == GuestAddressSpace::kPageSize);
 static_assert((kDarwinCommpageDataAddress % GuestAddressSpace::kPageSize) == 0);
@@ -41,48 +63,7 @@ struct DarwinCommpageResult {
     }
 };
 
-[[nodiscard]] inline DarwinCommpageResult materialize_darwin_commpage(
-    GuestAddressSpace& address_space) {
-
-    const VmResult data_mapping = address_space.map(
-        kDarwinCommpageDataAddress,
-        GuestAddressSpace::kPageSize,
-        Protection::read);
-    if (!data_mapping) {
-        return {DarwinCommpageError::data_map_failure, data_mapping.error};
-    }
-
-    const VmResult read_only_mapping = address_space.map(
-        kDarwinCommpageReadOnlyAddress,
-        GuestAddressSpace::kPageSize,
-        Protection::read);
-    if (!read_only_mapping) {
-        (void)address_space.unmap(kDarwinCommpageDataAddress, GuestAddressSpace::kPageSize);
-        return {DarwinCommpageError::read_only_map_failure, read_only_mapping.error};
-    }
-
-    const std::array<std::byte, 1> page_shift{
-        static_cast<std::byte>(kDarwinCommpagePageShift)};
-    const VmResult user_shift = address_space.load_bytes(
-        kDarwinCommpageUserPageShift64Address,
-        std::span<const std::byte>(page_shift));
-    if (!user_shift) {
-        (void)address_space.unmap(kDarwinCommpageReadOnlyAddress, GuestAddressSpace::kPageSize);
-        (void)address_space.unmap(kDarwinCommpageDataAddress, GuestAddressSpace::kPageSize);
-        return {DarwinCommpageError::user_page_shift_failure, user_shift.error};
-    }
-
-    const VmResult kernel_shift = address_space.load_bytes(
-        kDarwinCommpageKernelPageShiftAddress,
-        std::span<const std::byte>(page_shift));
-    if (!kernel_shift) {
-        (void)address_space.unmap(kDarwinCommpageReadOnlyAddress, GuestAddressSpace::kPageSize);
-        (void)address_space.unmap(kDarwinCommpageDataAddress, GuestAddressSpace::kPageSize);
-        return {DarwinCommpageError::kernel_page_shift_failure, kernel_shift.error};
-    }
-
-    return {};
-}
+[[nodiscard]] DarwinCommpageResult materialize_darwin_commpage(GuestAddressSpace& address_space);
 
 [[nodiscard]] inline std::string_view darwin_commpage_error_name(
     DarwinCommpageError error) noexcept {

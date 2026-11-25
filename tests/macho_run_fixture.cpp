@@ -25,6 +25,10 @@ constexpr std::uint32_t kMhExecute = 0x2U;
 constexpr std::uint32_t kMhPie = 0x00200000U;
 constexpr std::uint32_t kLcSegment64 = 0x19U;
 constexpr std::uint32_t kLcMain = 0x80000028U;
+constexpr std::uint32_t kLcFunctionStarts = 0x26U;
+constexpr std::uint64_t kLinkeditVm = 0x100008000ULL;
+constexpr std::size_t kLinkeditFileOffset = 0x4008U;
+constexpr std::size_t kLinkeditBytes = 8U;
 
 constexpr std::uint64_t kTextVm = 0x100000000ULL;
 constexpr std::uint64_t kDataVm = 0x100004000ULL;
@@ -66,13 +70,13 @@ void put_segment(std::vector<std::byte>& bytes, std::size_t command, std::string
 
 template <std::size_t N>
 std::vector<std::byte> image(const std::array<std::uint32_t, N>& code) {
-    std::vector<std::byte> bytes(kDataFileOffset + kMessage.size(), std::byte{0});
+    std::vector<std::byte> bytes(kLinkeditFileOffset + kLinkeditBytes, std::byte{0});
     put_u32(bytes, 0U, kMhMagic64);
     put_u32(bytes, 4U, kCpuTypeArm64);
     put_u32(bytes, 8U, kCpuSubtypeArm64All);
     put_u32(bytes, 12U, kMhExecute);
-    put_u32(bytes, 16U, 4U);                    // ncmds
-    put_u32(bytes, 20U, 72U + 72U + 72U + 24U); // sizeofcmds
+    put_u32(bytes, 16U, 6U);                                // ncmds
+    put_u32(bytes, 20U, 72U + 72U + 72U + 24U + 72U + 16U); // sizeofcmds
     put_u32(bytes, 24U, kMhPie);
 
     put_segment(bytes, 32U, "__PAGEZERO", 0U, kTextVm, 0U, 0U, 0U);
@@ -81,6 +85,13 @@ std::vector<std::byte> image(const std::array<std::uint32_t, N>& code) {
     put_u32(bytes, 248U, kLcMain);
     put_u32(bytes, 252U, 24U);
     put_u64(bytes, 256U, kEntryFileOffset); // entryoff; stacksize stays 0
+    // dyld rejects an image without a __LINKEDIT segment holding LINKEDIT content, so a read-only
+    // __LINKEDIT maps one zeroed 8-byte LC_FUNCTION_STARTS blob just past the message.
+    put_segment(bytes, 272U, "__LINKEDIT", kLinkeditVm, 0x4000U, kLinkeditFileOffset, kLinkeditBytes, 1U);
+    put_u32(bytes, 344U, kLcFunctionStarts);
+    put_u32(bytes, 348U, 16U);
+    put_u32(bytes, 352U, static_cast<std::uint32_t>(kLinkeditFileOffset));
+    put_u32(bytes, 356U, static_cast<std::uint32_t>(kLinkeditBytes));
 
     for (std::size_t i = 0; i < N; ++i) {
         put_u32(bytes, kEntryFileOffset + i * 4U, code[i]);

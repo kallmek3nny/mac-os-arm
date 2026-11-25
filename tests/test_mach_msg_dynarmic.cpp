@@ -88,7 +88,7 @@ int main() {
     expect(static_cast<bool>(vm.load_bytes(code_base, code)), "JIT Mach message program loads");
 
     std::array<std::byte, 32> message{};
-    put_u32(message, 0, 19U); // simple remote COPY_SEND disposition
+    put_u32(message, 0, 20U); // MAKE_SEND uses the newly created receive right.
     put_u32(message, 4, static_cast<std::uint32_t>(message.size()));
     put_u32(message, 8, macosarm::MachContext::kFirstReplyPort);
     put_u32(message, 12, 0);
@@ -132,8 +132,8 @@ int main() {
     expect(get_u32(received, 8) == 0, "JIT receive remote port is original reply port");
     expect(get_u32(received, 12) == macosarm::MachContext::kFirstReplyPort,
            "JIT receive local port is original destination");
-    expect((get_u32(received, 0) & macosarm::kMachMsgBitsLocalMask) == (19U << 8),
-           "JIT receive swaps disposition bits into local field");
+    expect((get_u32(received, 0) & macosarm::kMachMsgBitsLocalMask) == (17U << 8),
+            "JIT receive normalizes MAKE_SEND to delivered PORT_SEND");
     expect(received[24] == std::byte{'j'} && received[27] == std::byte{'!'},
            "JIT Mach transport preserves inline payload");
 

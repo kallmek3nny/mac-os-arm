@@ -158,8 +158,9 @@ int main() {
     using macosarm::dyld::ChainedImportEntry;
     using macosarm::dyld::ChainedPointerFormat;
 
-    {
+    for (const std::uint64_t slide : {0ULL, 0x4000ULL}) {
         Fixture fixture;
+        fixture.graph.images[0].mapping.slide = slide;
         auto fixups = metadata(ChainedPointerFormat::generic64);
         fixups.segments[0].pages[0].offsets.push_back(0x20);
         const std::uint64_t target = Fixture::kRootBase + 0x1234;
@@ -169,13 +170,14 @@ int main() {
             fixture.graph, 0, fixups, fixture.address_space);
         expect(static_cast<bool>(result), "generic64 rebase applies");
         expect(
-            read_u64(fixture.address_space, Fixture::kRootBase + 0x20) == target,
-            "generic64 rebase restores vm address");
+            read_u64(fixture.address_space, Fixture::kRootBase + 0x20) == target + slide,
+            "generic64 absolute rebase applies the image slide once");
     }
 
     {
         Fixture fixture;
         auto fixups = metadata(ChainedPointerFormat::generic64_offset);
+        fixture.graph.images[0].mapping.slide = 0x4000;
         fixups.segments[0].pages[0].offsets.push_back(0x28);
         load_u64(fixture.address_space, Fixture::kRootBase + 0x28, rebase64(0x3456));
 

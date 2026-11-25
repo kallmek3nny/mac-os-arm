@@ -143,6 +143,63 @@ int dynarmic_code_generation_main() {
                                "replacement mapping runs instead of the stale translation");
     }
 
+    {
+        macosarm::GuestAddressSpace vm, prepared;
+        macosarm::DynarmicBackend backend;
+        macosarm::CpuState state{};
+        expect_code_generation(vm.map(kCodeBase, page, rx) &&
+                                   load_words(vm, kCodeBase, std::array<std::uint32_t, 2>{movz_x0(8U), kSvc0}) &&
+                                   prepared.map(kCodeBase, page, rx) &&
+                                   load_words(prepared, kCodeBase, std::array<std::uint32_t, 2>{movz_x0(9U), kSvc0}),
+                               "atomic replacement fixture prepares independent code pages");
+        expect_code_generation(run_to_svc(backend, state, vm, kCodeBase, 8U), "old code translates before atomic install");
+        const auto generation = vm.code_generation();
+        expect_code_generation(vm.install_range(kCodeBase, page, std::move(prepared), false).error == macosarm::VmError::overlap &&
+                                   vm.code_generation() == generation && run_to_svc(backend, state, vm, kCodeBase, 8U),
+                               "rejected install preserves the executable mapping and translation");
+        expect_code_generation(vm.install_range(kCodeBase, page, std::move(prepared), true) &&
+                                   run_to_svc(backend, state, vm, kCodeBase, 9U),
+                               "atomic code replacement invalidates stale Dynarmic blocks");
+        macosarm::GuestAddressSpace data;
+        expect_code_generation(data.map(kCodeBase, page, macosarm::Protection::read | macosarm::Protection::write) &&
+                                   vm.install_range(kCodeBase, page, std::move(data), true),
+                               "atomic data replacement revokes execute permission");
+        state.pc = kCodeBase;
+        const auto result = backend.run(state, vm, 16U);
+        expect_code_generation(result.reason == macosarm::StopReason::memory_fault,
+                               "replaced non-executable memory cannot run cached code");
+    }
+
+    {
+        macosarm::GuestAddressSpace vm;
+        macosarm::DynarmicBackend backend;
+        macosarm::CpuState state{};
+        expect_code_generation(vm.map(kCodeBase, page, rx) &&
+                                   load_words(vm, kCodeBase, std::array<std::uint32_t, 2>{movz_x0(12U), kSvc0}) &&
+                                   run_to_svc(backend, state, vm, kCodeBase, 12U),
+                               "reclamation fixture caches executable anonymous bytes");
+        const auto owner = vm.allocation_id_at(kCodeBase);
+        const auto generation = vm.code_generation();
+        expect_code_generation(vm.advise_range(kCodeBase, page, macosarm::MemoryAdvice::free) &&
+                                   vm.code_generation() > generation && vm.allocation_id_at(kCodeBase) == owner &&
+                                   vm.resident_page_count() == 0,
+                               "free advice drops executable bytes and translations while preserving the mapping");
+        state.pc = kCodeBase;
+        auto fresh_state = state;
+        const auto result = backend.run(state, vm, 16U);
+        macosarm::GuestAddressSpace fresh_vm;
+        macosarm::DynarmicBackend fresh_backend;
+        expect_code_generation(static_cast<bool>(fresh_vm.map(kCodeBase, page, rx)), "uncached zero-page comparison maps");
+        const auto fresh_result = fresh_backend.run(fresh_state, fresh_vm, 16U);
+        expect_code_generation(fresh_result.reason != macosarm::StopReason::supervisor_call &&
+                                   result.reason == fresh_result.reason && result.vm_error == fresh_result.vm_error &&
+                                   result.instructions_executed == fresh_result.instructions_executed && state.pc == fresh_state.pc,
+                               "reclaimed code behaves like an uncached zero page instead of the old translated block");
+        expect_code_generation(load_words(vm, kCodeBase, std::array<std::uint32_t, 2>{movz_x0(13U), kSvc0}) &&
+                                   run_to_svc(backend, state, vm, kCodeBase, 13U),
+                               "reclaimed executable pages can be repopulated with new code");
+    }
+
     if (code_generation_failures != 0) {
         return EXIT_FAILURE;
     }

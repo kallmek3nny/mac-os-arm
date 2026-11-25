@@ -123,7 +123,27 @@ std::vector<std::byte> executable_with_program_vars_probe() {
     put_u64(bytes, command + 8U, 0x200ULL);
     command += 24U;
 
-    put_u32(bytes, 16U, 4U);
+    // dyld rejects an image without a __LINKEDIT segment holding LINKEDIT content, so a read-only
+    // __LINKEDIT maps one zeroed 8-byte LC_FUNCTION_STARTS blob just past __TEXT.
+    bytes.resize(0x4008U, std::byte{0});
+    put_segment(
+        bytes,
+        command,
+        "__LINKEDIT",
+        kRootBase + 0x4000ULL,
+        0x4000ULL,
+        0x4000ULL,
+        8ULL,
+        1U,
+        1U);
+    command += 72U;
+    put_u32(bytes, command, macosarm::macho::kLcFunctionStarts);
+    put_u32(bytes, command + 4U, 16U);
+    put_u32(bytes, command + 8U, 0x4000U);
+    put_u32(bytes, command + 12U, 8U);
+    command += 16U;
+
+    put_u32(bytes, 16U, 6U);
     put_u32(bytes, 20U, static_cast<std::uint32_t>(command - 32U));
 
     std::size_t code = 0x200U;
@@ -198,7 +218,27 @@ std::vector<std::byte> dependency_with_libsystem_startup_probe() {
     put_u64(bytes, command + 8U, kDependencyInitializer);
     command += 72U;
 
-    put_u32(bytes, 16U, 4U);
+    // dyld rejects an image without a __LINKEDIT segment holding LINKEDIT content, so a read-only
+    // __LINKEDIT maps one zeroed 8-byte LC_FUNCTION_STARTS blob just past __DATA.
+    bytes.resize(0x8008U, std::byte{0});
+    put_segment(
+        bytes,
+        command,
+        "__LINKEDIT",
+        kDependencyBase + 0x8000ULL,
+        0x4000ULL,
+        0x8000ULL,
+        8ULL,
+        1U,
+        1U);
+    command += 72U;
+    put_u32(bytes, command, macosarm::macho::kLcFunctionStarts);
+    put_u32(bytes, command + 4U, 16U);
+    put_u32(bytes, command + 8U, 0x8000U);
+    put_u32(bytes, command + 12U, 8U);
+    command += 16U;
+
+    put_u32(bytes, 16U, 6U);
     put_u32(bytes, 20U, static_cast<std::uint32_t>(command - 32U));
 
     // Minimal MIG host_info request. Translated code fills in the synthetic

@@ -30,6 +30,22 @@ enum class Protection : std::uint8_t {
     return (v & r) == r;
 }
 
+class MemoryBacking;
+
+enum class MappingSource { anonymous, file_snapshot };
+enum class AccessPattern { normal, random, sequential };
+enum class MemoryAdvice {
+    normal, random, sequential, will_need, dont_need, free, reusable, reuse, can_reuse, zero,
+};
+
+struct PageStatus {
+    bool resident{};
+    bool referenced{};
+    bool modified{};
+    bool copied{};
+    bool external{};
+};
+
 struct Mapping {
     std::uint64_t base{};
     std::uint64_t size{};
@@ -37,6 +53,14 @@ struct Mapping {
     Protection maximum_protection{Protection::none};
     // Stable backing allocation identity, preserved through mprotect splits.
     std::uint64_t allocation_id{};
+    // Reserved file pages beyond EOF still fault after protection changes.
+    bool backing_available{true};
+    // Live data backing and the file offset corresponding to base. Splitting
+    // a mapping must advance the offset along with its virtual base.
+    std::shared_ptr<MemoryBacking> backing{};
+    std::uint64_t backing_offset{};
+    MappingSource source{MappingSource::anonymous};
+    AccessPattern access_pattern{AccessPattern::normal};
 };
 
 enum class VmError {
@@ -49,6 +73,8 @@ enum class VmError {
     protection,
     not_exact_mapping,
     resource_exhausted,
+    backing_unavailable,
+    not_supported,
 };
 
 struct VmResult {
@@ -59,13 +85,37 @@ struct VmResult {
     }
 };
 
+// Live data backing retained by mappings independently of guest descriptors.
+// Access probes do not mutate bytes; implementations bound all native I/O.
+class MemoryBacking {
+public:
+    virtual ~MemoryBacking() = default;
+    [[nodiscard]] virtual VmResult probe(std::uint64_t offset, std::uint64_t size, bool writing) const noexcept = 0;
+    [[nodiscard]] virtual VmResult read(std::uint64_t offset, std::span<std::byte> out) const noexcept = 0;
+    [[nodiscard]] virtual VmResult write(std::uint64_t offset, std::span<const std::byte> bytes) noexcept = 0;
+    [[nodiscard]] virtual VmResult sync(std::uint64_t offset, std::uint64_t size, bool synchronous, bool invalidate) noexcept = 0;
+};
+
 class GuestAddressSpace {
 public:
     static constexpr std::uint64_t kPageSize = 0x4000;
 
     [[nodiscard]] VmResult map(std::uint64_t base, std::uint64_t size, Protection protection);
     [[nodiscard]] VmResult map(std::uint64_t base, std::uint64_t size,
-                               Protection protection, Protection maximum_protection);
+                                Protection protection, Protection maximum_protection);
+    [[nodiscard]] VmResult map(std::uint64_t base, std::uint64_t size,
+                                Protection protection, Protection maximum_protection, bool backing_available,
+                                MappingSource source = MappingSource::anonymous);
+    // Retained, data-only backing. Availability is checked on each access;
+    // executable backing requires a separate code-invalidation contract.
+    [[nodiscard]] VmResult map_backed(std::uint64_t base, std::uint64_t size,
+                                      Protection protection, Protection maximum_protection,
+                                      std::shared_ptr<MemoryBacking> backing, std::uint64_t backing_offset);
+    // Atomically install a fully prepared, contiguous range. Replacement
+    // preserves outside fragments and gives each new allocation a fresh ID.
+    // On failure this address space and the prepared data remain unchanged.
+    [[nodiscard]] VmResult install_range(std::uint64_t base, std::uint64_t size,
+                                         GuestAddressSpace&& prepared, bool overwrite);
     [[nodiscard]] VmResult unmap(std::uint64_t base, std::uint64_t size);
     // Range removal for Darwin munmap: accepts page-aligned subranges,
     // splits surviving mappings, and treats holes as already unmapped.
@@ -77,6 +127,7 @@ public:
         std::uint64_t base, std::uint64_t size, std::uint64_t allocation_id);
     [[nodiscard]] std::optional<std::uint64_t> allocation_id_at(
         std::uint64_t address) const noexcept;
+    [[nodiscard]] std::shared_ptr<MemoryBacking> backing_at(std::uint64_t address) const noexcept;
     [[nodiscard]] VmResult protect(std::uint64_t base, std::uint64_t size, Protection protection);
     // Transactional subrange permissions for BSD mprotect; reject holes
     // or requests beyond the original mapping maximum before mutation.
@@ -88,7 +139,7 @@ public:
     [[nodiscard]] VmResult restrict_maximum_protection_range(
         std::uint64_t base, std::uint64_t size, Protection maximum_protection);
 
-    // Loader-only population path. This intentionally ignores guest write permission
+    // Host population path for loaders and file mappings. This ignores guest write permission
     // but still requires the complete destination range to already be mapped.
     [[nodiscard]] VmResult load_bytes(std::uint64_t address, std::span<const std::byte> bytes);
 
@@ -98,6 +149,14 @@ public:
     [[nodiscard]] VmResult write(std::uint64_t address, std::span<const std::byte> bytes);
     // Side-effect-free permission and range check for kernel-style guest copyout.
     [[nodiscard]] VmResult probe_write(std::uint64_t address, std::size_t size) const;
+    // Mapping coverage only: PROT_NONE and pages past EOF are still mapped.
+    [[nodiscard]] VmResult probe_mapped(std::uint64_t address, std::uint64_t size) const noexcept;
+    [[nodiscard]] VmResult sync_range(std::uint64_t base, std::uint64_t size, bool synchronous, bool invalidate);
+    // Advice preserves mappings and ownership. Destructive operations preflight
+    // the full range; only anonymous local pages can be reclaimed or zeroed.
+    [[nodiscard]] VmResult advise_range(std::uint64_t base, std::uint64_t size, MemoryAdvice advice);
+    // Observes modeled residency without faulting pages in or reading backing.
+    [[nodiscard]] PageStatus page_status(std::uint64_t address) const noexcept;
 
     [[nodiscard]] std::vector<Mapping> mappings() const;
     [[nodiscard]] std::size_t resident_page_count() const noexcept { return pages_.size(); }
@@ -116,12 +175,16 @@ public:
     }
 
 private:
-    using Page = std::array<std::byte, kPageSize>;
+    struct Page {
+        std::array<std::byte, kPageSize> bytes{};
+        mutable bool referenced{};
+        bool modified{};
+    };
 
     // Check every contiguous fragment before a guest operation; protection
     // splits do not turn neighboring virtual pages into holes.
     [[nodiscard]] VmResult validate_range(std::uint64_t address, std::uint64_t size,
-                                          Protection required) const noexcept;
+                                          Protection required, bool write_backing = false) const noexcept;
     // True when any currently mapped byte of the range is executable. Holes
     // are skipped; callers perform their own coverage validation.
     [[nodiscard]] bool range_has_execute(std::uint64_t address,
@@ -129,7 +192,7 @@ private:
     void advance_code_generation() noexcept { ++code_generation_; }
     [[nodiscard]] Mapping* find_exact_mapping(std::uint64_t base, std::uint64_t size);
     [[nodiscard]] VmResult copy_out(std::uint64_t address, std::span<std::byte> out) const;
-    [[nodiscard]] VmResult copy_into(std::uint64_t address, std::span<const std::byte> bytes);
+    [[nodiscard]] VmResult copy_into(std::uint64_t address, std::span<const std::byte> bytes, bool guest_write);
     [[nodiscard]] Page& page_for_write(std::uint64_t page_base);
 
     std::map<std::uint64_t, Mapping> mappings_;

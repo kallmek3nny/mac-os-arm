@@ -14,7 +14,7 @@ namespace macosarm {
 // Cooperative guest A64 execution contexts, not Darwin pthreads.
 // The caller owns all mapped stacks and TLS allocations. The guest
 // CPU state includes general, SIMD/FP, PSTATE and TPIDRRO_EL0 registers.
-enum class GuestThreadStatus { runnable, stopped };
+enum class GuestThreadStatus { runnable, blocked, stopped };
 enum class GuestThreadAddError {
     none, missing_main, duplicate_main, invalid_cpu, process_stopped, capacity,
     invalid_stack_size, allocation_failed,
@@ -36,6 +36,30 @@ struct GuestThreadRunResult {
         return error == GuestThreadRunError::none;
     }
 };
+
+struct GuestScheduleConfig {
+    std::uint64_t quantum{10000};
+    std::uint64_t max_dispatches{4096};
+    bool wait_for_deadlines{true};
+};
+
+enum class GuestScheduleStop {
+    complete, process_stopped, no_threads, instruction_budget, dispatch_limit,
+    waiting, interrupted, host_error, invalid_config,
+};
+
+struct GuestScheduleResult {
+    GuestScheduleStop stop{GuestScheduleStop::invalid_config};
+    std::uint64_t instructions_executed{};
+    std::uint64_t dispatches{};
+    std::uint64_t idle_waits{};
+    std::uint64_t last_thread_id{};
+    std::optional<std::uint64_t> next_deadline{};
+    std::optional<ProcessResult> process{};
+    MachTrapDispatchError wait_error{MachTrapDispatchError::none};
+};
+
+[[nodiscard]] std::string_view guest_schedule_stop_name(GuestScheduleStop stop) noexcept;
 enum class GuestThreadReapError {
     none, unknown_thread, main_thread, still_running, allocation_changed,
     identity_changed,
@@ -69,6 +93,8 @@ struct GuestThread {
 };
 
 // A process-scoped CPU context table with bounded serialized execution.
+// Semaphore and clock waits park contexts. Callers can select individual slices or use
+// the bounded round-robin driver, including native idle deadline handling.
 // This foundation deliberately does not change bsdthread_register/create
 // until pthread structures, stacks and kernel thread lifecycle are supported.
 class GuestThreadGroup {
@@ -94,6 +120,7 @@ public:
     ~GuestThreadGroup() noexcept {
         for (std::size_t i = 0; i < threads_.size(); ++i) {
             const GuestThread& thread = threads_[i];
+            (void)mach_.discard_wait(thread.identity);
             if (thread.owned_stack) {
                 const GuestOwnedStack& stack = *thread.owned_stack;
                 // A guest may have unmapped and replaced these pages. The VM
@@ -263,31 +290,66 @@ public:
 
     [[nodiscard]] GuestThreadRunResult run_slice(
         std::uint64_t thread_id, ExecutionBackend& backend,
-        DarwinHostServices& host, std::uint64_t quantum) {
+        DarwinHostServices& host, std::uint64_t quantum, ProcessTraceSink* trace_sink = nullptr) {
         if (quantum == 0) return {GuestThreadRunError::invalid_quantum, {}};
         auto it = std::find_if(threads_.begin(), threads_.end(),
                                [thread_id](const GuestThread& t) {
                                    return t.identity.thread_id == thread_id;
                                });
         if (it == threads_.end()) return {GuestThreadRunError::unknown_thread, {}};
-        if (stopped_ || it->status != GuestThreadStatus::runnable) {
+        if (stopped_ || it->status == GuestThreadStatus::stopped) {
             return {GuestThreadRunError::stopped, {}};
         }
         if (remaining_ == 0) return {GuestThreadRunError::budget_exhausted, {}};
         const ProcessResult process = run_process(
             it->cpu, vm_, backend, host, mach_,
-            std::min(remaining_, quantum), &it->identity);
+            std::min(remaining_, quantum), &it->identity, trace_sink, true);
         remaining_ -= process.instructions_executed;
         it->instructions_executed += process.instructions_executed;
+        if (process.instructions_executed != 0) last_scheduled_thread_ = thread_id;
         if (process.reason == ProcessStopReason::thread_exited) {
             // bsdthread_terminate ends this context. Other contexts remain
             // runnable, including a worker outliving the original main.
             it->status = GuestThreadStatus::stopped;
-        } else if (process.reason != ProcessStopReason::instruction_budget) {
-            it->status = GuestThreadStatus::stopped;
-            stopped_ = true; // BSD exit and fatal faults end the process.
+            (void)mach_.discard_wait(it->identity);
+        } else if (process.reason != ProcessStopReason::instruction_budget && process.reason != ProcessStopReason::blocked &&
+                   process.reason != ProcessStopReason::yielded) {
+            stop_process(process);
         }
+        refresh_thread_statuses();
         return {GuestThreadRunError::none, process};
+    }
+
+    // Bounds dispatch work separately from the group's lifetime instruction
+    // budget. Host idle errors/interruptions preserve guest continuations.
+    [[nodiscard]] GuestScheduleResult run_scheduled(
+        ExecutionBackend& backend, DarwinHostServices& host,
+        const GuestScheduleConfig& config = {}, ProcessTraceSink* trace_sink = nullptr);
+
+    [[nodiscard]] MachTrapDispatchError poll_waits(DarwinHostServices& host) {
+        const auto error = refresh_wait_deadlines(mach_, &host);
+        if (error == MachTrapDispatchError::none) refresh_thread_statuses();
+        return error;
+    }
+
+    [[nodiscard]] bool interrupt_wait(std::uint64_t thread_id) noexcept {
+        if (stopped_) return false;
+        for (const auto& thread : threads_) {
+            if (thread.identity.thread_id == thread_id && mach_.interrupt_wait(thread.identity)) {
+                refresh_thread_statuses();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> next_wait_deadline() const noexcept {
+        std::optional<std::uint64_t> next;
+        for (const auto& thread : threads_) {
+            const auto* wait = mach_.wait_continuation(thread.identity);
+            if (wait && !wait->result && wait->deadline != 0 && (!next || wait->deadline < *next)) next = wait->deadline;
+        }
+        return next;
     }
 
     [[nodiscard]] const GuestThread* find(std::uint64_t thread_id) const noexcept {
@@ -301,6 +363,23 @@ public:
     [[nodiscard]] bool stopped() const noexcept { return stopped_; }
 
 private:
+    void stop_process(const ProcessResult& process) noexcept {
+        stopped_ = true;
+        terminal_result_ = process;
+        for (auto& thread : threads_) {
+            (void)mach_.discard_wait(thread.identity);
+            thread.status = GuestThreadStatus::stopped;
+        }
+    }
+
+    void refresh_thread_statuses() noexcept {
+        for (auto& thread : threads_) {
+            if (thread.status == GuestThreadStatus::stopped) continue;
+            const auto* wait = mach_.wait_continuation(thread.identity);
+            thread.status = wait && !wait->result ? GuestThreadStatus::blocked : GuestThreadStatus::runnable;
+        }
+    }
+
     struct PthreadTlsShape {
         std::uint32_t pthread_size{};
         std::uint32_t tsd_offset{};
@@ -424,6 +503,9 @@ private:
     std::vector<GuestThread> threads_;
     std::array<bool, MachContext::kMaxGuestThreads - 1U> stack_slots_{};
     std::uint64_t remaining_{};
+    // Identity rather than a vector index keeps ordering stable after reaping.
+    std::uint64_t last_scheduled_thread_{};
+    std::optional<ProcessResult> terminal_result_{};
     bool stopped_{};
 };
 

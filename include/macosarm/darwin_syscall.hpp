@@ -5,8 +5,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
+#include <memory>
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace macosarm {
 
@@ -14,6 +19,120 @@ constexpr std::uint32_t kDarwinSvcImmediate = 0x80;
 constexpr std::uint64_t kDarwinSysExit = 1;
 constexpr std::uint64_t kDarwinSysRead = 3;
 constexpr std::uint64_t kDarwinSysWrite = 4;
+constexpr std::uint64_t kDarwinSysOpen = 5;
+constexpr std::uint64_t kDarwinSysOpenNocancel = 398;
+constexpr std::uint64_t kDarwinSysUnlink = 10;
+constexpr std::uint64_t kDarwinSysLink = 9;
+constexpr std::uint64_t kDarwinSysRename = 128;
+constexpr std::uint64_t kDarwinSysReadlink = 58;
+constexpr std::uint64_t kDarwinSysSymlink = 57;
+constexpr std::size_t kDarwinSymlinkReadLimit = 64 * 1024;
+constexpr std::uint64_t kDarwinSysChdir = 12;
+constexpr std::uint64_t kDarwinSysFchdir = 13;
+constexpr std::uint64_t kDarwinSysMkdir = 136;
+constexpr std::uint64_t kDarwinSysRmdir = 137;
+constexpr std::uint64_t kDarwinSysStat64 = 338;
+constexpr std::uint64_t kDarwinSysLstat64 = 340;
+constexpr std::uint64_t kDarwinSysOpenat = 463;
+constexpr std::uint64_t kDarwinSysOpenatNocancel = 464;
+constexpr std::uint64_t kDarwinSysRenameat = 465;
+constexpr std::uint64_t kDarwinSysFstatat64 = 470;
+constexpr std::uint64_t kDarwinSysLinkat = 471;
+constexpr std::uint64_t kDarwinSysUnlinkat = 472;
+constexpr std::uint64_t kDarwinSysReadlinkat = 473;
+constexpr std::uint64_t kDarwinSysSymlinkat = 474;
+constexpr std::uint64_t kDarwinSysMkdirat = 475;
+constexpr std::uint64_t kDarwinSysTruncate = 200;
+constexpr std::uint64_t kDarwinSysFtruncate = 201;
+constexpr std::uint64_t kDarwinSysAccess = 33;
+constexpr std::uint64_t kDarwinSysFaccessat = 466;
+constexpr std::uint64_t kDarwinSysUtimes = 138;
+constexpr std::uint64_t kDarwinSysFutimes = 139;
+constexpr std::uint64_t kDarwinSysStatfs64 = 345;
+constexpr std::uint64_t kDarwinSysFstatfs64 = 346;
+constexpr std::uint64_t kDarwinSysGetfsstat64 = 347;
+constexpr std::uint64_t kDarwinSysGetattrlist = 220;
+constexpr std::uint64_t kDarwinSysFgetattrlist = 228;
+constexpr std::uint64_t kDarwinSysSysctl = 202;
+constexpr std::uint64_t kDarwinSysSysctlbyname = 274;
+constexpr std::uint64_t kDarwinSysSemwaitSignal = 334;
+constexpr std::uint64_t kDarwinSysSemwaitSignalNocancel = 423;
+constexpr std::size_t kDarwinMaxSysctlComponents = 12;
+constexpr std::size_t kDarwinMaxSysctlNameLength = 1024;
+constexpr std::size_t kDarwinStatfs64Size = 2168;
+constexpr std::size_t kDarwinMaxFilesystems = 64;
+constexpr std::uint32_t kDarwinMountReadonly = 1;
+constexpr std::size_t kDarwinAttrlistSize = 24;
+constexpr std::size_t kDarwinAttrMaxBuffer = 8192;
+constexpr std::uint64_t kDarwinFsoptNofollow = 0x0001;
+constexpr std::uint64_t kDarwinFsoptReportFullsize = 0x0004;
+constexpr std::uint64_t kDarwinFsoptPackInvalid = 0x0008;
+constexpr std::uint64_t kDarwinFsoptExtended = 0x0020;
+constexpr std::uint64_t kDarwinFsoptRealdev = 0x0200;
+constexpr std::uint64_t kDarwinFsoptNofollowAny = 0x0800;
+constexpr std::uint64_t kDarwinFsoptResolveBeneath = 0x1000;
+constexpr std::uint32_t kDarwinAttrCmnName = 0x00000001;
+constexpr std::uint32_t kDarwinAttrCmnDevid = 0x00000002;
+constexpr std::uint32_t kDarwinAttrCmnFsid = 0x00000004;
+constexpr std::uint32_t kDarwinAttrCmnObjtype = 0x00000008;
+constexpr std::uint32_t kDarwinAttrCmnObjid = 0x00000020;
+constexpr std::uint32_t kDarwinAttrCmnCrtime = 0x00000200;
+constexpr std::uint32_t kDarwinAttrCmnModtime = 0x00000400;
+constexpr std::uint32_t kDarwinAttrCmnChgtime = 0x00000800;
+constexpr std::uint32_t kDarwinAttrCmnAcctime = 0x00001000;
+constexpr std::uint32_t kDarwinAttrCmnOwnerid = 0x00008000;
+constexpr std::uint32_t kDarwinAttrCmnGrpid = 0x00010000;
+constexpr std::uint32_t kDarwinAttrCmnAccessmask = 0x00020000;
+constexpr std::uint32_t kDarwinAttrCmnFlags = 0x00040000;
+constexpr std::uint32_t kDarwinAttrCmnFileid = 0x02000000;
+constexpr std::uint32_t kDarwinAttrCmnError = 0x20000000;
+constexpr std::uint32_t kDarwinAttrCmnReturned = 0x80000000;
+constexpr std::uint32_t kDarwinAttrDirLinkcount = 0x0001;
+constexpr std::uint32_t kDarwinAttrDirIoblocksize = 0x0010;
+constexpr std::uint32_t kDarwinAttrFileLinkcount = 0x0001;
+constexpr std::uint32_t kDarwinAttrFileTotalsize = 0x0002;
+constexpr std::uint32_t kDarwinAttrFileAllocsize = 0x0004;
+constexpr std::uint32_t kDarwinAttrFileIoblocksize = 0x0008;
+constexpr std::uint32_t kDarwinAttrFileDevtype = 0x0020;
+constexpr std::uint32_t kDarwinAttrFileDatalength = 0x0200;
+constexpr std::uint32_t kDarwinAttrFileDataallocsize = 0x0400;
+constexpr std::uint32_t kDarwinAttrVolFstype = 0x00000001;
+constexpr std::uint32_t kDarwinAttrVolSize = 0x00000004;
+constexpr std::uint32_t kDarwinAttrVolSpacefree = 0x00000008;
+constexpr std::uint32_t kDarwinAttrVolSpaceavail = 0x00000010;
+constexpr std::uint32_t kDarwinAttrVolMinallocation = 0x00000020;
+constexpr std::uint32_t kDarwinAttrVolAllocationclump = 0x00000040;
+constexpr std::uint32_t kDarwinAttrVolIoblocksize = 0x00000080;
+constexpr std::uint32_t kDarwinAttrVolMountpoint = 0x00001000;
+constexpr std::uint32_t kDarwinAttrVolName = 0x00002000;
+constexpr std::uint32_t kDarwinAttrVolMountflags = 0x00004000;
+constexpr std::uint32_t kDarwinAttrVolMounteddevice = 0x00008000;
+constexpr std::uint32_t kDarwinAttrVolFstypename = 0x00100000;
+constexpr std::uint32_t kDarwinAttrVolFssubtype = 0x00200000;
+constexpr std::uint32_t kDarwinAttrVolOwner = 0x00400000;
+constexpr std::uint32_t kDarwinAttrVolSpaceused = 0x00800000;
+constexpr std::uint32_t kDarwinAttrVolInfo = 0x80000000;
+constexpr std::int32_t kDarwinAtFdcwd = -2;
+constexpr std::uint32_t kDarwinAtEaccess = 0x0010;
+constexpr std::uint32_t kDarwinAtSymlinkNofollow = 0x0020;
+constexpr std::uint32_t kDarwinAtSymlinkFollow = 0x0040;
+constexpr std::uint32_t kDarwinAtRemovedir = 0x0080;
+constexpr std::uint32_t kDarwinAtFdonly = 0x0400;
+constexpr std::uint32_t kDarwinAtSymlinkNofollowAny = 0x0800;
+constexpr std::uint32_t kDarwinAtResolveBeneath = 0x2000;
+constexpr std::uint32_t kDarwinAccessExecute = 1;
+constexpr std::uint32_t kDarwinAccessWrite = 2;
+constexpr std::uint32_t kDarwinAccessRead = 4;
+constexpr std::uint32_t kDarwinAccessExtendedMask = 0x003ffe00;
+constexpr std::uint64_t kDarwinSysGetdirentries64 = 344;
+constexpr std::size_t kDarwinDirectoryReadLimit = 64 * 1024;
+constexpr std::size_t kDarwinDirectoryExtendedBufferSize = 1024;
+constexpr std::size_t kDarwinDirentNameOffset = 21;
+// XNU DIRENT64_LEN uses sizeof(direntry) == 1048 and 8-byte padding.
+[[nodiscard]] constexpr std::size_t darwin_dirent64_record_size(std::size_t name_length) noexcept {
+    return name_length <= 1023 ? (name_length + 32) & ~std::size_t{7} : 0;
+}
+constexpr std::size_t kDarwinMaxPathLength = 1024; // XNU MAXPATHLEN, including NUL.
 constexpr std::uint64_t kDarwinSysGetpid = 20;
 constexpr std::uint64_t kDarwinSysGetuid = 24;
 constexpr std::uint64_t kDarwinSysGeteuid = 25;
@@ -22,7 +141,13 @@ constexpr std::uint64_t kDarwinSysGetegid = 43;
 constexpr std::uint64_t kDarwinSysGetgid = 47;
 constexpr std::uint64_t kDarwinSysMunmap = 73;
 constexpr std::uint64_t kDarwinSysMprotect = 74;
+constexpr std::uint64_t kDarwinSysMadvise = 75;
+constexpr std::uint64_t kDarwinSysMincore = 78;
 constexpr std::uint64_t kDarwinSysMmap = 197;
+// XNU syscalls.master: int msync(caddr_t addr, size_t len, int flags).
+// The nocancel entry has the same VM contract.
+constexpr std::uint64_t kDarwinSysMsync = 65;
+constexpr std::uint64_t kDarwinSysMsyncNocancel = 405;
 constexpr std::uint64_t kDarwinSysIssetugid = 327;
 constexpr std::uint64_t kDarwinSysBsdthreadCreate = 360;
 constexpr std::uint64_t kDarwinSysBsdthreadTerminate = 361;
@@ -178,8 +303,8 @@ constexpr std::uint64_t kDarwinSysSetrlimit = 195;
 // proc_limitgetcur_nofile(p): the soft RLIMIT_NOFILE limit capped at the int
 // maxfilesperproc, as (int)MIN(lim, maxfilesperproc). The soft limit comes
 // only from the host's view of the translated process and is held to the
-// getrlimit contract. No maxfilesperproc sysctl is modeled, so the only cap
-// applied is the int range that maxfilesperproc itself never exceeds. A host
+// getrlimit contract. The modeled kern.maxfilesperproc ceiling is INT_MAX,
+// matching the descriptor integer range. A host
 // that cannot report the limit fails closed with its error, never a
 // fabricated table size.
 constexpr std::uint64_t kDarwinSysGetdtablesize = 89;
@@ -248,6 +373,7 @@ constexpr std::uint32_t kDarwinFcntlGetfd = 1; // F_GETFD
 constexpr std::uint32_t kDarwinFcntlSetfd = 2; // F_SETFD
 constexpr std::uint32_t kDarwinFcntlGetfl = 3; // F_GETFL
 constexpr std::uint32_t kDarwinFcntlSetfl = 4; // F_SETFL
+constexpr std::uint32_t kDarwinFcntlGetpath = 50; // F_GETPATH
 constexpr std::uint32_t kDarwinFcntlDupfdCloexec = 67; // F_DUPFD_CLOEXEC
 constexpr std::uint32_t kDarwinFcntlSetnosigpipe = 73; // F_SETNOSIGPIPE
 constexpr std::uint32_t kDarwinFcntlGetnosigpipe = 74; // F_GETNOSIGPIPE
@@ -262,6 +388,11 @@ constexpr std::uint32_t kDarwinOpenNonblock = 0x0004;   // O_NONBLOCK
 constexpr std::uint32_t kDarwinOpenAppend = 0x0008;     // O_APPEND
 constexpr std::uint32_t kDarwinOpenAsync = 0x0040;      // O_ASYNC
 constexpr std::uint32_t kDarwinOpenFsync = 0x0080;      // O_FSYNC
+constexpr std::uint32_t kDarwinOpenCreate = 0x0200;     // O_CREAT
+constexpr std::uint32_t kDarwinOpenTruncate = 0x0400;   // O_TRUNC
+constexpr std::uint32_t kDarwinOpenExclusive = 0x0800;  // O_EXCL
+constexpr std::uint32_t kDarwinOpenDirectory = 0x00100000; // O_DIRECTORY
+constexpr std::uint32_t kDarwinOpenCloseOnExec = 0x01000000; // O_CLOEXEC
 constexpr std::uint32_t kDarwinOpenDsync = 0x400000;    // O_DSYNC
 // O_EXEC never reaches F_GETFL here; it only steers FFLAGS for F_SETFL.
 constexpr std::uint32_t kDarwinOpenExec = 0x40000000;   // O_EXEC
@@ -286,16 +417,24 @@ constexpr std::uint64_t kDarwinSysFsync = 95;
 constexpr std::uint64_t kDarwinSysFdatasync = 187;
 constexpr std::uint64_t kDarwinSysFsyncNocancel = 408;
 constexpr std::uint32_t kDarwinErrnoEperm = 1;
+constexpr std::uint32_t kDarwinErrnoEnoent = 2;
+constexpr std::uint32_t kDarwinErrnoEintr = 4;
 constexpr std::uint32_t kDarwinErrnoEio = 5;
 constexpr std::uint32_t kDarwinErrnoEnxio = 6;
 constexpr std::uint32_t kDarwinErrnoEbadf = 9;
 constexpr std::uint32_t kDarwinErrnoEnomem = 12;
 constexpr std::uint32_t kDarwinErrnoEacces = 13;
+constexpr std::uint32_t kDarwinErrnoEnotdir = 20;
+constexpr std::uint32_t kDarwinErrnoEisdir = 21;
 constexpr std::uint32_t kDarwinErrnoEinval = 22;
 constexpr std::uint32_t kDarwinErrnoEmfile = 24;
 constexpr std::uint32_t kDarwinErrnoEfbig = 27;
 constexpr std::uint32_t kDarwinErrnoEspipe = 29;
+constexpr std::uint32_t kDarwinErrnoErofs = 30;
+constexpr std::uint32_t kDarwinErrnoEnametoolong = 63;
+constexpr std::uint32_t kDarwinErrnoEtimedout = 60;
 constexpr std::uint32_t kDarwinErrnoEoverflow = 84;
+constexpr std::uint32_t kDarwinErrnoErange = 34;
 constexpr std::uint32_t kDarwinErrnoEnotty = 25;
 constexpr std::uint32_t kDarwinErrnoEfault = 14;
 constexpr std::uint32_t kDarwinErrnoEnosys = 78;
@@ -311,11 +450,36 @@ constexpr std::uint32_t kDarwinSyntheticParentProcessId = 1;
 constexpr std::uint32_t kA64PstateCarry = 1u << 29;
 
 // XNU bsd/sys/mman.h, kept separate from host OS mmap flags.
+constexpr std::uint32_t kDarwinMapShared = 0x0001;
 constexpr std::uint32_t kDarwinMapPrivate = 0x0002;
 constexpr std::uint32_t kDarwinMapFixed = 0x0010;
 constexpr std::uint32_t kDarwinMapJit = 0x0800;
 constexpr std::uint32_t kDarwinMapAnonymous = 0x1000;
 constexpr std::uint32_t kDarwinMapUnix03 = 0x40000;
+constexpr std::uint32_t kDarwinMsAsync = 0x0001;
+constexpr std::uint32_t kDarwinMsInvalidate = 0x0002;
+constexpr std::uint32_t kDarwinMsKillPages = 0x0004;
+constexpr std::uint32_t kDarwinMsDeactivate = 0x0008;
+constexpr std::uint32_t kDarwinMsSync = 0x0010;
+// XNU bsd/sys/mman.h. Advice is an int; mincore returns one byte per page.
+constexpr std::uint32_t kDarwinMadvNormal = 0;
+constexpr std::uint32_t kDarwinMadvRandom = 1;
+constexpr std::uint32_t kDarwinMadvSequential = 2;
+constexpr std::uint32_t kDarwinMadvWillNeed = 3;
+constexpr std::uint32_t kDarwinMadvDontNeed = 4;
+constexpr std::uint32_t kDarwinMadvFree = 5;
+constexpr std::uint32_t kDarwinMadvZeroWiredPages = 6;
+constexpr std::uint32_t kDarwinMadvFreeReusable = 7;
+constexpr std::uint32_t kDarwinMadvFreeReuse = 8;
+constexpr std::uint32_t kDarwinMadvCanReuse = 9;
+constexpr std::uint32_t kDarwinMadvPageout = 10;
+constexpr std::uint32_t kDarwinMadvZero = 11;
+constexpr std::uint8_t kDarwinMincoreIncore = 0x01;
+constexpr std::uint8_t kDarwinMincoreReferenced = 0x02;
+constexpr std::uint8_t kDarwinMincoreModified = 0x04;
+constexpr std::uint8_t kDarwinMincoreCopied = 0x40;
+constexpr std::uint8_t kDarwinMincoreAnonymous = 0x80;
+constexpr std::size_t kDarwinMincoreMaxPages = 64 * 1024;
 
 class MachContext;
 struct MachThreadIdentity;
@@ -336,6 +500,44 @@ struct HostReadResult {
     [[nodiscard]] explicit operator bool() const noexcept {
         return error == 0;
     }
+};
+
+struct HostOpenResult {
+    std::int32_t descriptor{};
+    std::uint32_t error{};
+
+    [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+};
+
+struct HostDirectoryChangeResult {
+    std::uint32_t error{};
+    [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+};
+
+struct HostPathOperationResult {
+    std::uint32_t error{};
+    [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+};
+
+struct HostDescriptorPathResult {
+    std::string path;
+    std::uint32_t error{};
+    [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+};
+
+struct HostDirectoryEntry {
+    std::uint64_t inode{};
+    std::uint64_t seek_offset{};
+    std::uint8_t type{}; // Darwin DT_*: unknown=0, directory=4, regular=8, symlink=10.
+    std::string name;
+};
+
+struct HostDirectoryReadResult {
+    std::vector<HostDirectoryEntry> entries;
+    std::int64_t base_offset{}; // Directory position before this read.
+    bool end_of_directory{};
+    std::uint32_t error{};
+    [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
 };
 
 // Entropy is all-or-nothing: on success every requested byte was filled.
@@ -458,6 +660,94 @@ struct HostStatResult {
     [[nodiscard]] explicit operator bool() const noexcept {
         return error == 0;
     }
+};
+
+// Nanosecond clock result. The service specifies the clock domain; all uint64
+// values, including zero, are valid successful observations.
+struct HostMonotonicTimeResult {
+    std::uint64_t nanoseconds{};
+    std::uint32_t error{};
+    [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+};
+
+// A wall-clock observation paired with a counter observation in the same
+// monotonic epoch. A failing sample publishes neither value.
+struct HostClockPairResult {
+    HostWallClockResult wall;
+    std::uint64_t absolute_nanoseconds{};
+    [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(wall); }
+};
+
+enum class HostWaitStatus { reached, interrupted, unavailable, budget_exhausted };
+
+// Blocking wait in the same nanosecond epoch as monotonic_time(). A zero
+// deadline denotes an indefinite interruptible wait, never immediate success.
+// A reached result must have a nonzero deadline and wakeup >= that deadline.
+struct HostWaitResult {
+    HostWaitStatus status{HostWaitStatus::unavailable};
+    std::uint64_t wakeup_nanoseconds{};
+};
+
+// Physical backing capacity, not the host CPU architecture or a guest heap
+// limit. Successful adapters report a positive, signed-64-bit representable size.
+struct HostPhysicalMemoryResult {
+    std::uint64_t bytes{};
+    std::uint32_t error{};
+    [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+};
+
+// utimes/futimes supply two LP64 timevals (64-bit seconds, signed 32-bit
+// microseconds and four padding bytes each). Native adapters receive normalized
+// timespecs; a null guest buffer requests current time with native authorization.
+struct HostFileTimeUpdate {
+    DarwinTimespec access_time{};
+    DarwinTimespec modification_time{};
+    bool use_current_time{};
+};
+
+// Logical guest mount identity plus native backing capacity. No host mount
+// structure or host pathname is copied directly into a guest record.
+struct HostFilesystemStatus {
+    std::uint32_t block_size{};
+    std::int32_t io_size{};
+    std::uint64_t blocks{}, blocks_free{}, blocks_available{}, files{}, files_free{};
+    std::array<std::int32_t, 2> id{};
+    std::uint32_t owner{}, type{}, flags{}, subtype{}, extended_flags{};
+    std::string type_name, mount_path, source, volume_name;
+};
+
+struct HostFilesystemResult {
+    HostFilesystemStatus status;
+    std::uint32_t error{};
+    [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+};
+
+struct HostFilesystemsResult {
+    std::vector<HostFilesystemStatus> filesystems;
+    std::uint32_t error{};
+    [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+};
+
+struct HostAttributesResult {
+    HostFileStatus status;
+    std::optional<std::string> name;
+    std::array<std::int32_t, 2> filesystem_id{};
+    std::uint32_t error{};
+    [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+};
+
+// Complete guest-visible link contents, without a trailing or embedded NUL.
+// The dispatcher truncates this bounded result to readlink's requested count.
+struct HostReadlinkResult {
+    std::string target;
+    std::uint32_t error{};
+    [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+};
+
+struct HostSharedMappingResult {
+    std::shared_ptr<MemoryBacking> backing;
+    std::uint32_t error{};
+    [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
 };
 
 // Guest-visible state of terminal descriptor fd for ioctl(2) TIOCGETA and
@@ -613,13 +903,192 @@ struct HostSyncResult {
     }
 };
 
-class DarwinHostServices {
+class DarwinHostServices : public CpuCounterSource {
 public:
     virtual ~DarwinHostServices() = default;
 
     [[nodiscard]] virtual HostWriteResult write(
         std::int32_t fd,
         std::span<const std::byte> bytes) = 0;
+
+    // The dispatcher supplies a bounded, copied pathname and Darwin flag/mode
+    // values. The host owns path resolution and descriptor allocation.
+    [[nodiscard]] virtual HostOpenResult open_file(
+        std::string_view path, std::uint32_t flags, std::uint32_t mode) {
+        static_cast<void>(path);
+        static_cast<void>(flags);
+        static_cast<void>(mode);
+        return {0, kDarwinErrnoEnosys};
+    }
+
+    // Absolute paths ignore dirfd. CWD-only adapters can inherit these
+    // fallbacks; adapters with directory descriptors override the *at methods.
+    [[nodiscard]] virtual HostOpenResult open_file_at(
+        std::int32_t dirfd, std::string_view path, std::uint32_t flags, std::uint32_t mode) {
+        if (dirfd == kDarwinAtFdcwd || path.starts_with('/')) return open_file(path, flags, mode);
+        return {0, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult check_access(
+        std::string_view path, std::uint32_t mode, std::uint32_t flags) {
+        static_cast<void>(path);
+        static_cast<void>(mode);
+        static_cast<void>(flags);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult check_access_at(
+        std::int32_t dirfd, std::string_view path, std::uint32_t mode, std::uint32_t flags) {
+        if (dirfd == kDarwinAtFdcwd || path.starts_with('/')) return check_access(path, mode, flags);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult set_path_times(std::string_view path, const HostFileTimeUpdate& times) {
+        static_cast<void>(path);
+        static_cast<void>(times);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult set_file_times(std::int32_t fd, const HostFileTimeUpdate& times) {
+        static_cast<void>(fd);
+        static_cast<void>(times);
+        return {kDarwinErrnoEbadf};
+    }
+
+    [[nodiscard]] virtual HostFilesystemResult filesystem_status_path(std::string_view path) {
+        static_cast<void>(path);
+        return {{}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostFilesystemResult filesystem_status_fd(std::int32_t fd) {
+        static_cast<void>(fd);
+        return {{}, kDarwinErrnoEbadf};
+    }
+
+    [[nodiscard]] virtual HostFilesystemsResult filesystems(std::uint32_t flags) {
+        static_cast<void>(flags);
+        return {{}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostAttributesResult attributes_path(std::string_view path, bool nofollow, bool nofollow_any) {
+        if (nofollow_any) return {{}, {}, {}, kDarwinErrnoEnotsup};
+        const auto result = nofollow ? link_status(path) : path_status(path);
+        return {result.status, {}, {result.status.device, 0}, result.error};
+    }
+
+    [[nodiscard]] virtual HostAttributesResult attributes_fd(std::int32_t fd) {
+        const auto result = file_status(fd);
+        return {result.status, {}, {result.status.device, 0}, result.error};
+    }
+
+    [[nodiscard]] virtual HostDirectoryChangeResult change_directory(std::string_view path) {
+        static_cast<void>(path);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostDirectoryChangeResult change_directory_fd(std::int32_t fd) {
+        static_cast<void>(fd);
+        return {kDarwinErrnoEbadf};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult make_directory(std::string_view path, std::uint32_t mode) {
+        static_cast<void>(path);
+        static_cast<void>(mode);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult remove_directory(std::string_view path) {
+        static_cast<void>(path);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult remove_file(std::string_view path) {
+        static_cast<void>(path);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult rename_path(std::string_view from, std::string_view to) {
+        static_cast<void>(from);
+        static_cast<void>(to);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult link_path(std::string_view from, std::string_view to, bool follow) {
+        static_cast<void>(from);
+        static_cast<void>(to);
+        static_cast<void>(follow);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult link_path_at(
+        std::int32_t fromfd, std::string_view from, std::int32_t tofd, std::string_view to, std::uint32_t flags) {
+        if ((flags & ~kDarwinAtSymlinkFollow) != 0) return {kDarwinErrnoEinval};
+        if ((fromfd == kDarwinAtFdcwd || from.starts_with('/')) &&
+            (tofd == kDarwinAtFdcwd || to.starts_with('/'))) {
+            return link_path(from, to, (flags & kDarwinAtSymlinkFollow) != 0);
+        }
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult make_symlink(std::string_view target, std::string_view path) {
+        static_cast<void>(target);
+        static_cast<void>(path);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult make_symlink_at(
+        std::string_view target, std::int32_t dirfd, std::string_view path) {
+        if (dirfd == kDarwinAtFdcwd || path.starts_with('/')) return make_symlink(target, path);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult resize_path(std::string_view path, std::int64_t length) {
+        static_cast<void>(path);
+        static_cast<void>(length);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult resize_file(std::int32_t fd, std::int64_t length) {
+        static_cast<void>(fd);
+        static_cast<void>(length);
+        return {kDarwinErrnoEbadf};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult make_directory_at(
+        std::int32_t dirfd, std::string_view path, std::uint32_t mode) {
+        if (dirfd == kDarwinAtFdcwd || path.starts_with('/')) return make_directory(path, mode);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult remove_file_at(
+        std::int32_t dirfd, std::string_view path, std::uint32_t flags) {
+        if ((flags & ~kDarwinAtRemovedir) != 0) return {kDarwinErrnoEinval};
+        if (dirfd != kDarwinAtFdcwd && !path.starts_with('/')) return {kDarwinErrnoEnosys};
+        return (flags & kDarwinAtRemovedir) != 0 ? remove_directory(path) : remove_file(path);
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult rename_path_at(
+        std::int32_t fromfd, std::string_view from, std::int32_t tofd, std::string_view to) {
+        if ((fromfd == kDarwinAtFdcwd || from.starts_with('/')) &&
+            (tofd == kDarwinAtFdcwd || to.starts_with('/'))) return rename_path(from, to);
+        return {kDarwinErrnoEnosys};
+    }
+
+    // F_GETPATH returns an absolute guest path, without embedded NULs and
+    // shorter than MAXPATHLEN. The dispatcher adds the terminating NUL.
+    [[nodiscard]] virtual HostDescriptorPathResult descriptor_path(std::int32_t fd) {
+        static_cast<void>(fd);
+        return {{}, kDarwinErrnoEbadf};
+    }
+
+    // Returns whole records that fit max_bytes using darwin_dirent64_record_size,
+    // advancing the shared directory cursor on success. Empty success means EOF.
+    // The dispatcher validates guest outputs before this stateful operation.
+    [[nodiscard]] virtual HostDirectoryReadResult directory_entries(std::int32_t fd, std::size_t max_bytes) {
+        static_cast<void>(fd);
+        static_cast<void>(max_bytes);
+        return {{}, 0, false, kDarwinErrnoEnosys};
+    }
 
     // Fill at most bytes.size() bytes from guest descriptor fd. A successful
     // zero-byte result is end-of-file. Hosts that do not override this expose
@@ -646,6 +1115,46 @@ public:
     // override this have no clock and report ENOSYS, never a fabricated time.
     [[nodiscard]] virtual HostWallClockResult wall_clock() {
         return {0, 0, kDarwinErrnoEnosys};
+    }
+
+    // Active time, sharing an epoch with the CPU counter and Mach absolute time.
+    [[nodiscard]] virtual HostMonotonicTimeResult monotonic_time() {
+        return {0, kDarwinErrnoEnosys};
+    }
+
+    // The matching boot-relative domain including system suspend time.
+    [[nodiscard]] virtual HostMonotonicTimeResult continuous_time() {
+        return {0, kDarwinErrnoEnosys};
+    }
+
+    // The default adapter brackets a continuous observation with active reads
+    // and retains the greatest observed lower bound on the suspend offset.
+    // Exact paired-clock adapters may override this with their native offset.
+    [[nodiscard]] virtual HostMonotonicTimeResult continuous_time_base();
+
+    [[nodiscard]] virtual HostClockPairResult wall_clock_with_absolute_time() {
+        return {{0, 0, kDarwinErrnoEnosys}, 0};
+    }
+
+    [[nodiscard]] virtual HostWaitResult wait_until(std::uint64_t deadline) {
+        static_cast<void>(deadline);
+        return {};
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> counter_ticks() final {
+        const auto time = monotonic_time();
+        if (!time) return std::nullopt;
+        return time.nanoseconds;
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> sleep_ticks() final {
+        const auto time = continuous_time_base();
+        if (!time) return std::nullopt;
+        return time.nanoseconds;
+    }
+
+    [[nodiscard]] virtual HostPhysicalMemoryResult physical_memory() {
+        return {0, kDarwinErrnoEnosys};
     }
 
     // Report the translated process's soft and hard limits for resource for
@@ -688,6 +1197,46 @@ public:
     [[nodiscard]] virtual HostStatResult file_status(std::int32_t fd) {
         static_cast<void>(fd);
         return {{}, kDarwinErrnoEbadf};
+    }
+
+    // mmap needs an accurate backing length. Hosts whose ordinary fstat view
+    // is synthetic can restrict eligible descriptors through this hook.
+    [[nodiscard]] virtual HostStatResult file_mapping_status(std::int32_t fd) {
+        return file_status(fd);
+    }
+
+    // The returned backing owns its file lifetime after the guest closes fd.
+    [[nodiscard]] virtual HostSharedMappingResult shared_file_mapping(std::int32_t fd) {
+        static_cast<void>(fd);
+        return {{}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostStatResult path_status(std::string_view path) {
+        static_cast<void>(path);
+        return {{}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostStatResult link_status(std::string_view path) {
+        static_cast<void>(path);
+        return {{}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostReadlinkResult read_link(std::string_view path) {
+        static_cast<void>(path);
+        return {{}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostStatResult path_status_at(
+        std::int32_t dirfd, std::string_view path, std::uint32_t flags) {
+        if ((flags & ~(kDarwinAtSymlinkNofollow | kDarwinAtFdonly)) != 0) return {{}, kDarwinErrnoEinval};
+        if ((flags & kDarwinAtFdonly) != 0) return file_status(dirfd);
+        if (dirfd != kDarwinAtFdcwd && !path.starts_with('/')) return {{}, kDarwinErrnoEnosys};
+        return (flags & kDarwinAtSymlinkNofollow) != 0 ? link_status(path) : path_status(path);
+    }
+
+    [[nodiscard]] virtual HostReadlinkResult read_link_at(std::int32_t dirfd, std::string_view path) {
+        if (dirfd == kDarwinAtFdcwd || path.starts_with('/')) return read_link(path);
+        return {{}, kDarwinErrnoEnosys};
     }
 
     // Release guest descriptor fd for close(2). As in XNU, any result other
@@ -926,12 +1475,16 @@ public:
         static_cast<void>(data_only);
         return {kDarwinErrnoEbadf};
     }
+
+private:
+    std::optional<std::uint64_t> continuous_offset_floor_{};
 };
 
 enum class SyscallAction {
     resume,
     exit_process,
     exit_thread,
+    block_thread,
 };
 
 enum class SyscallDispatchError {
@@ -939,6 +1492,9 @@ enum class SyscallDispatchError {
     not_supervisor_call,
     unsupported_svc,
     host_contract_violation,
+    host_clock_failure,
+    host_wait_failure,
+    wait_budget_exhausted,
 };
 
 struct SyscallDispatchResult {
@@ -959,21 +1515,22 @@ struct SyscallDispatchResult {
     DarwinHostServices& host);
 
 // Process execution passes its shared Mach context, keeping BSD thread IDs
-// consistent across translated initializers, main, and Mach traps.
+// and semaphore state consistent across translated initializers and Mach traps.
 [[nodiscard]] SyscallDispatchResult dispatch_darwin_syscall(
     CpuState& state,
     GuestAddressSpace& address_space,
     const ExecutionResult& execution,
     DarwinHostServices& host,
-    const MachContext& context);
+    MachContext& context);
 
 [[nodiscard]] SyscallDispatchResult dispatch_darwin_syscall(
     CpuState& state,
     GuestAddressSpace& address_space,
     const ExecutionResult& execution,
     DarwinHostServices& host,
-    const MachContext& context,
-    const MachThreadIdentity* current_thread);
+    MachContext& context,
+    const MachThreadIdentity* current_thread,
+    bool cooperative = false);
 
 [[nodiscard]] std::string_view syscall_dispatch_error_name(SyscallDispatchError error) noexcept;
 

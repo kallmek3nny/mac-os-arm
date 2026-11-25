@@ -58,6 +58,7 @@ std::string_view stop_reason_name(StopReason reason) noexcept {
     switch (reason) {
     case StopReason::instruction_budget: return "instruction_budget";
     case StopReason::supervisor_call: return "supervisor_call";
+    case StopReason::yielded: return "yielded";
     case StopReason::exception: return "exception";
     case StopReason::memory_fault: return "memory_fault";
     case StopReason::backend_error: return "backend_error";

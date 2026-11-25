@@ -1284,9 +1284,9 @@ ParseResult parse(std::span<const std::byte> bytes) {
     // sit on its alignment: 1 for the string table, 4 for the indirect symbol table and 8 for every other blob. The
     // overlap and end rules apply at every epoch. Alignment applies from the fall 2018 epoch, but a code signature
     // only has to be aligned from the fall 2019 epoch. LC_DYLIB_CODE_SIGN_DRS and LC_LINKER_OPTIMIZATION_HINT
-    // payloads are not part of the walk. dyld also rejects an image with no __LINKEDIT segment, a __LINKEDIT segment
-    // at file offset 0, and an image with no LINKEDIT blobs. This parser does not enforce those three rules yet, so
-    // without a __LINKEDIT segment it walks the blobs across the whole file, where every payload already fits.
+    // payloads are not part of the walk. Before the walk, dyld rejects an image with no __LINKEDIT segment, one whose
+    // __LINKEDIT segment has a file offset or end of 0, and one with no LINKEDIT blobs at all. None of these rules has
+    // an epoch.
     {
         struct LinkeditBlob {
             const char* name;
@@ -1373,14 +1373,23 @@ ParseResult parse(std::span<const std::byte> bytes) {
             }
             blobs[slot] = blob;
         }
+        // dyld takes the LINKEDIT range from the first segment named __LINKEDIT in load-command order. This parser
+        // records only LC_SEGMENT_64 segments, so a 32-bit LC_SEGMENT named __LINKEDIT is not considered. dyld's
+        // waivers for MH_OBJECT, MH_PRELOAD and MH_FILESET files cannot reach an image this parser accepts.
         std::uint64_t linkedit_start = 0;
-        std::uint64_t linkedit_end = bytes.size();
+        std::uint64_t linkedit_end = 0;
         for (const Segment& linkedit_segment : result.image.segments) {
             if (linkedit_segment.name == "__LINKEDIT") {
                 linkedit_start = linkedit_segment.file_offset;
                 linkedit_end = linkedit_segment.file_offset + linkedit_segment.file_size;
                 break;
             }
+        }
+        if (linkedit_start == 0 || linkedit_end == 0) {
+            return fail(ErrorCode::malformed_linkedit_data, "bad or unknown fileoffset/size for LINKEDIT");
+        }
+        if (blobs.empty()) {
+            return fail(ErrorCode::malformed_linkedit_data, "malformed mach-o has no LINKEDIT information");
         }
         std::uint64_t previous_end = linkedit_start;
         const char* previous_name = "start of LINKEDIT";

@@ -1,11 +1,12 @@
 {
-  "verified_date": "2026-10-29",
-  "source_revision": "baf0027e14dde4aa69c763b7e84ac67a9d941291",
-  "platform": "Windows x86_64, GCC 16.1, Release",
-  "core_test_count": 21,
-  "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/runs/40856326008",
+  "verified_date": "2026-11-15",
+  "source_revision": "d1b23138b88d05723cb865ec1aba07cb1d09b669",
+  "platform": "Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3",
+  "core_test_count": 47,
+  "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
   "tests": [
     "macho-parser",
+    "macho-universal-selection",
     "guest-address-space",
     "image-loader",
     "dyld-path-resolution",
@@ -21,14 +22,83 @@
     "parse-load-integration",
     "execution-contract",
     "darwin-syscall-dispatch",
+    "darwin-open-dispatch",
+    "darwin-directory-dispatch",
+    "darwin-directory-entries",
+    "darwin-namespace-mutation",
+    "darwin-symlink-dispatch",
+    "darwin-at-dispatch",
+    "darwin-truncate-dispatch",
+    "darwin-hardlink-dispatch",
+    "darwin-file-mmap",
+    "darwin-shared-mmap",
+    "darwin-memory-advice",
+    "darwin-file-metadata",
+    "darwin-filesystem-info",
+    "darwin-sysctl",
+    "darwin-time",
     "mach-trap-dispatch",
     "mach-msg-transport",
+    "mach-host-discovery",
+    "mach-clock-services",
+    "mach-deadline-waits",
+    "mach-semaphore-services",
+    "darwin-semwait-signal",
+    "cooperative-semaphore-waits",
+    "guest-thread-scheduler",
+    "cooperative-clock-waits",
+    "continuous-time-services",
+    "mach-port-rights",
     "process-runner",
     "macho-session-bootstrap",
+    "dynarmic-clock-counter",
+    "dynarmic-yield-hint",
     "dynarmic-arm64-jit",
     "raw-macho-dynarmic-session",
     "raw-macho-dynarmic-session-program-vars",
     "dynarmic-mach-msg-transport",
+    "macho-run-compiled-args",
+    "macho-run-compiled-echo",
+    "macho-run-compiled-enosys",
+    "macho-run-compiled-budget",
+    "macho-run-compiled-universal",
+    "macho-run-compiled-dylib",
+    "macho-run-compiled-file-read",
+    "macho-run-compiled-file-write",
+    "macho-run-compiled-cwd",
+    "macho-run-compiled-directory",
+    "macho-run-compiled-namespace",
+    "macho-run-compiled-unlink",
+    "macho-run-compiled-rename",
+    "macho-run-compiled-symlinks",
+    "macho-run-compiled-at-filesystem",
+    "macho-run-compiled-resize",
+    "macho-run-compiled-hardlinks",
+    "macho-run-compiled-symlink-create",
+    "macho-run-compiled-file-map",
+    "macho-run-compiled-shared-map",
+    "macho-run-compiled-memory-advice",
+    "macho-run-compiled-file-metadata",
+    "macho-run-compiled-filesystem-info",
+    "macho-run-compiled-sysctl",
+    "macho-run-compiled-mach-host",
+    "macho-run-compiled-time",
+    "macho-run-compiled-mach-clock",
+    "macho-run-compiled-wait",
+    "macho-run-compiled-sleep",
+    "macho-run-compiled-wait-startup",
+    "macho-run-compiled-semaphore",
+    "macho-run-compiled-semwait",
+    "macho-run-compiled-semwait-startup",
+    "dynarmic-compiled-semaphore-threads",
+    "dynarmic-scheduled-semaphore-threads",
+    "dynarmic-scheduled-clock-threads",
+    "dynarmic-interrupted-clock-threads",
+    "macho-run-compiled-continuous-clock",
+    "macho-run-compiled-continuous-clock-startup",
+    "dynarmic-compiled-continuous-clock",
+    "macho-run-compiled-mach-ports",
+    "dynarmic-compiled-mach-port-threads",
     "macho-run-hello-exit-status",
     "macho-run-guest-argc",
     "macho-run-stdin-echo",
@@ -102,7 +172,8 @@
           "label": "Load supported dependent dylib images",
           "status": "verified",
           "tests": [
-            "dyld-loaded-image-graph"
+            "dyld-loaded-image-graph",
+            "macho-run-compiled-dylib"
           ],
           "source": "src/dyld_graph.cpp"
         },
@@ -142,12 +213,18 @@
         },
         {
           "id": "M3",
-          "label": "Create supported anonymous mmap regions",
+          "label": "Create and reclaim bounded anonymous and file mappings",
           "status": "verified",
           "tests": [
-            "dynarmic-arm64-jit"
+            "dynarmic-arm64-jit",
+            "darwin-file-mmap",
+            "darwin-shared-mmap",
+            "darwin-memory-advice",
+            "macho-run-compiled-file-map",
+            "macho-run-compiled-shared-map",
+            "macho-run-compiled-memory-advice"
           ],
-          "source": "tests/test_dynarmic_anonymous_mmap.inc"
+          "source": "docs/MEMORY_ADVICE_MILESTONE.md"
         },
         {
           "id": "M4",
@@ -163,7 +240,8 @@
           "label": "Read and write across adjacent mapping fragments",
           "status": "verified",
           "tests": [
-            "dynarmic-arm64-jit"
+            "dynarmic-arm64-jit",
+            "darwin-shared-mmap"
           ],
           "source": "tests/test_dynarmic_cross_mapping_memory.inc"
         },
@@ -197,7 +275,8 @@
           "label": "Connect translated memory accesses to guest memory",
           "status": "verified",
           "tests": [
-            "dynarmic-arm64-jit"
+            "dynarmic-arm64-jit",
+            "dynarmic-compiled-continuous-clock"
           ],
           "source": "tests/test_dynarmic_legacy.inc"
         },
@@ -289,10 +368,15 @@
         },
         {
           "id": "D5",
-          "label": "Execute ordered synthetic image initializers",
+          "label": "Execute ordered image initializers in scoped guest programs",
           "status": "verified",
           "tests": [
-            "dynarmic-arm64-jit"
+            "dynarmic-arm64-jit",
+            "macho-run-compiled-dylib",
+            "macho-run-compiled-wait-startup",
+            "macho-run-compiled-semwait-startup",
+            "dynarmic-yield-hint",
+            "macho-run-compiled-continuous-clock-startup"
           ],
           "source": "tests/test_dynarmic_authenticated_initializers.inc"
         },
@@ -302,7 +386,10 @@
           "status": "verified",
           "tests": [
             "raw-macho-dynarmic-session-program-vars",
-            "raw-macho-dynarmic-session-commpage"
+            "raw-macho-dynarmic-session-commpage",
+            "continuous-time-services",
+            "dynarmic-compiled-continuous-clock",
+            "macho-run-compiled-continuous-clock-startup"
           ],
           "source": "tests/test_program_vars_dynarmic.cpp"
         },
@@ -356,7 +443,15 @@
             "macho-run-fstat-stdin",
             "macho-run-ioctl-stdin",
             "macho-run-lseek-stdin",
-            "macho-run-fsync-stdio"
+            "macho-run-fsync-stdio",
+            "darwin-shared-mmap",
+            "darwin-memory-advice",
+            "darwin-file-metadata",
+            "darwin-filesystem-info",
+            "macho-run-compiled-shared-map",
+            "macho-run-compiled-memory-advice",
+            "macho-run-compiled-file-metadata",
+            "macho-run-compiled-filesystem-info"
           ],
           "source": "tests/macho_run_fixture.cpp"
         },
@@ -365,18 +460,39 @@
           "label": "Provide host-backed entropy and scoped time calls",
           "status": "verified",
           "tests": [
-            "darwin-syscall-dispatch"
+            "darwin-syscall-dispatch",
+            "darwin-time",
+            "dynarmic-clock-counter",
+            "mach-clock-services",
+            "macho-run-compiled-time",
+            "macho-run-compiled-mach-clock",
+            "mach-deadline-waits",
+            "macho-run-compiled-wait",
+            "macho-run-compiled-sleep",
+            "macho-run-compiled-wait-startup",
+            "darwin-semwait-signal",
+            "macho-run-compiled-semwait",
+            "macho-run-compiled-semwait-startup",
+            "cooperative-clock-waits",
+            "dynarmic-scheduled-clock-threads",
+            "dynarmic-interrupted-clock-threads",
+            "continuous-time-services",
+            "dynarmic-compiled-continuous-clock",
+            "macho-run-compiled-continuous-clock",
+            "macho-run-compiled-continuous-clock-startup"
           ],
           "source": "tests/test_darwin_syscall.cpp"
         },
         {
           "id": "B5",
-          "label": "Report synthetic process identity and selected resource limits",
+          "label": "Report synthetic identity, limits and scoped machine discovery",
           "status": "verified",
           "tests": [
             "darwin-syscall-dispatch",
             "macho-run-getrlimit-stack",
-            "macho-run-getdtablesize"
+            "macho-run-getdtablesize",
+            "darwin-sysctl",
+            "macho-run-compiled-sysctl"
           ],
           "source": "src/darwin_syscall.cpp"
         },
@@ -387,14 +503,61 @@
           "tests": [
             "mach-trap-dispatch",
             "mach-msg-transport",
-            "dynarmic-mach-msg-transport"
+            "dynarmic-mach-msg-transport",
+            "mach-host-discovery",
+            "macho-run-compiled-mach-host",
+            "mach-clock-services",
+            "macho-run-compiled-mach-clock",
+            "mach-deadline-waits",
+            "mach-semaphore-services",
+            "macho-run-compiled-semaphore",
+            "cooperative-semaphore-waits",
+            "dynarmic-compiled-semaphore-threads",
+            "cooperative-clock-waits",
+            "dynarmic-scheduled-clock-threads",
+            "mach-port-rights",
+            "macho-run-compiled-mach-ports",
+            "dynarmic-compiled-mach-port-threads"
           ],
           "source": "src/mach_trap.cpp"
         },
         {
           "id": "B7",
           "label": "Open guest filesystem paths with application-level semantics",
-          "status": "pending"
+          "status": "pending",
+          "note": "Regular-file I/O, metadata/volume queries, links, directory-relative operations and private/shared mappings are verified; full credential/ACL models, resident demand-paged caches, complete vnode lifetimes and external namespace tracking remain pending.",
+          "tests": [
+            "darwin-open-dispatch",
+            "darwin-directory-dispatch",
+            "darwin-directory-entries",
+            "darwin-namespace-mutation",
+            "darwin-symlink-dispatch",
+            "darwin-at-dispatch",
+            "darwin-truncate-dispatch",
+            "darwin-hardlink-dispatch",
+            "darwin-file-mmap",
+            "darwin-shared-mmap",
+            "darwin-file-metadata",
+            "darwin-filesystem-info",
+            "macho-run-compiled-file-read",
+            "macho-run-compiled-file-write",
+            "macho-run-compiled-cwd",
+            "macho-run-compiled-directory",
+            "macho-run-compiled-namespace",
+            "macho-run-compiled-unlink",
+            "macho-run-compiled-rename",
+            "macho-run-compiled-symlinks",
+            "macho-run-compiled-at-filesystem",
+            "macho-run-compiled-resize",
+            "macho-run-compiled-hardlinks",
+            "macho-run-compiled-symlink-create",
+            "macho-run-compiled-file-map",
+            "macho-run-compiled-shared-map",
+            "macho-run-compiled-memory-advice",
+            "macho-run-compiled-file-metadata",
+            "macho-run-compiled-filesystem-info"
+          ],
+          "source": "docs/ATTRLIST_MILESTONE.md"
         },
         {
           "id": "B8",
@@ -409,7 +572,27 @@
         {
           "id": "B10",
           "label": "Connect guest Mach IPC to required host services",
-          "status": "pending"
+          "status": "pending",
+          "note": "Local host/clock RPCs, semaphore/clock waits and local port/header-right lifecycles are verified; arbitrary host-service integration, blocking IPC, notifications, guard policies, native-parallel execution and general complex messages remain pending.",
+          "tests": [
+            "mach-host-discovery",
+            "macho-run-compiled-mach-host",
+            "mach-clock-services",
+            "macho-run-compiled-mach-clock",
+            "mach-semaphore-services",
+            "macho-run-compiled-semaphore",
+            "cooperative-semaphore-waits",
+            "dynarmic-compiled-semaphore-threads",
+            "guest-thread-scheduler",
+            "dynarmic-scheduled-semaphore-threads",
+            "cooperative-clock-waits",
+            "dynarmic-scheduled-clock-threads",
+            "dynarmic-interrupted-clock-threads",
+            "mach-port-rights",
+            "macho-run-compiled-mach-ports",
+            "dynarmic-compiled-mach-port-threads"
+          ],
+          "source": "docs/MACH_MESSAGE_RIGHTS_MILESTONE.md"
         }
       ]
     },
@@ -423,9 +606,18 @@
           "label": "Schedule manually constructed cooperative guest contexts",
           "status": "verified",
           "tests": [
-            "dynarmic-arm64-jit"
+            "dynarmic-arm64-jit",
+            "cooperative-semaphore-waits",
+            "dynarmic-compiled-semaphore-threads",
+            "guest-thread-scheduler",
+            "dynarmic-scheduled-semaphore-threads",
+            "dynarmic-yield-hint",
+            "cooperative-clock-waits",
+            "dynarmic-scheduled-clock-threads",
+            "dynarmic-interrupted-clock-threads",
+            "dynarmic-compiled-mach-port-threads"
           ],
-          "source": "tests/test_dynarmic_cooperative_threads.inc"
+          "source": "docs/GUEST_SCHEDULER_MILESTONE.md"
         },
         {
           "id": "T2",
@@ -462,7 +654,18 @@
         {
           "id": "T6",
           "label": "Run real pthread synchronization, waits and cancellation",
-          "status": "pending"
+          "status": "pending",
+          "note": "Host-managed cooperative semaphore/clock waits, automatic scheduling, deferred wakeup copyout and interruption hooks are verified; stock libpthread creation, synchronization ABI and cancellation remain pending.",
+          "tests": [
+            "cooperative-semaphore-waits",
+            "dynarmic-compiled-semaphore-threads",
+            "guest-thread-scheduler",
+            "dynarmic-scheduled-semaphore-threads",
+            "cooperative-clock-waits",
+            "dynarmic-scheduled-clock-threads",
+            "dynarmic-interrupted-clock-threads"
+          ],
+          "source": "docs/COOPERATIVE_CLOCK_SLEEP_MILESTONE.md"
         }
       ]
     },
@@ -473,8 +676,34 @@
       "checks": [
         {
           "id": "A1",
-          "label": "Run an independently compiled, unmodified ARM64 CLI program",
-          "status": "pending"
+          "label": "Run a self-contained, independently compiled ARM64 CLI unchanged",
+          "status": "verified",
+          "tests": [
+            "macho-run-compiled-args",
+            "macho-run-compiled-echo",
+            "macho-run-compiled-enosys",
+            "macho-run-compiled-budget",
+            "macho-run-compiled-universal",
+            "macho-run-compiled-dylib",
+            "macho-run-compiled-file-read",
+            "macho-run-compiled-file-write",
+            "macho-run-compiled-cwd",
+            "macho-run-compiled-directory",
+            "macho-run-compiled-namespace",
+            "macho-run-compiled-unlink",
+            "macho-run-compiled-rename",
+            "macho-run-compiled-symlinks",
+            "macho-run-compiled-at-filesystem",
+            "macho-run-compiled-resize",
+            "macho-run-compiled-hardlinks",
+            "macho-run-compiled-symlink-create",
+            "macho-run-compiled-file-map",
+            "macho-run-compiled-shared-map",
+            "macho-run-compiled-memory-advice",
+            "macho-run-compiled-file-metadata",
+            "macho-run-compiled-filesystem-info"
+          ],
+          "source": "tests/guest/cli.c"
         },
         {
           "id": "A2",
@@ -520,5 +749,6 @@
         }
       ]
     }
-  ]
+  ],
+  "source_worktree": true
 }

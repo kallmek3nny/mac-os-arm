@@ -2,6 +2,7 @@ namespace {
 
 class ReplyPortInitializerBackend final : public macosarm::ExecutionBackend {
 public:
+    explicit ReplyPortInitializerBackend(std::int64_t number = macosarm::kMachTrapReplyPort) : number_(number) {}
     [[nodiscard]] macosarm::ExecutionResult run(
         macosarm::CpuState& state,
         macosarm::GuestAddressSpace&,
@@ -10,7 +11,7 @@ public:
             return {macosarm::StopReason::backend_error, 0, 0, macosarm::VmError::none};
         }
         if (step++ == 0) {
-            state.x[16] = static_cast<std::uint64_t>(macosarm::kMachTrapReplyPort);
+            state.x[16] = static_cast<std::uint64_t>(number_);
             state.pc += 4;
             return {
                 macosarm::StopReason::supervisor_call,
@@ -26,6 +27,13 @@ public:
 
     std::size_t step{};
     std::uint64_t returned_port{};
+private:
+    std::int64_t number_;
+};
+
+struct InitializerContextTrace final : macosarm::ProcessTraceSink {
+    std::vector<macosarm::ProcessTrapTrace> events;
+    void on_supervisor_call(const macosarm::ProcessTrapTrace& trace) override { events.push_back(trace); }
 };
 
 } // namespace
@@ -80,7 +88,17 @@ int dyld_initializer_mach_context_main() {
         config);
     expect(static_cast<bool>(second) &&
                second_backend.returned_port == MachContext::kFirstReplyPort + 1U,
-           "caller-owned Mach namespace persists across initializer executions");
+            "caller-owned Mach namespace persists across initializer executions");
+    InitializerContextTrace trace;
+    config.trace_sink = &trace;
+    ReplyPortInitializerBackend pid_backend(macosarm::kDarwinSysGetpid);
+    CpuState pid_state{};
+    const auto pid_result = macosarm::dyld::execute_initializers(
+        graph, plan, pid_state, vm, pid_backend, host, config);
+    expect(pid_result && pid_backend.returned_port == mach_context.process_id() && trace.events.size() == 1 &&
+               trace.events[0].number == macosarm::kDarwinSysGetpid &&
+               trace.events[0].result == mach_context.process_id(),
+           "initializer BSD calls and trace use the caller's process identity");
 
     if (failures != 0) {
         std::cerr << failures << " caller-owned initializer Mach-context test(s) failed\n";

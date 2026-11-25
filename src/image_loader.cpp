@@ -10,6 +10,14 @@ namespace {
     return b > std::numeric_limits<std::uint64_t>::max() - a;
 }
 
+// Mach-O vmsize is a byte count, not a page count. In particular, ld64/LLD
+// leave __LINKEDIT's final page unrounded. Mapping still operates on whole
+// guest pages; callers validate both this rounding and the resulting end.
+[[nodiscard]] std::uint64_t mapped_size(std::uint64_t size) noexcept {
+    constexpr std::uint64_t mask = GuestAddressSpace::kPageSize - 1;
+    return (size + mask) & ~mask;
+}
+
 [[nodiscard]] Protection decode_protection(std::uint32_t macho_protection) noexcept {
     Protection result = Protection::none;
     if ((macho_protection & 0x1U) != 0) {
@@ -76,9 +84,12 @@ namespace {
             }
             continue;
         }
-        if ((segment.vm_address % GuestAddressSpace::kPageSize) != 0 ||
-            (segment.vm_size % GuestAddressSpace::kPageSize) != 0) {
+        if ((segment.vm_address % GuestAddressSpace::kPageSize) != 0) {
             return {{}, LoadError::unaligned_segment, VmError::none};
+        }
+        if (add_overflows(segment.vm_size, GuestAddressSpace::kPageSize - 1) ||
+            add_overflows(segment.vm_address, mapped_size(segment.vm_size))) {
+            return {{}, LoadError::malformed_segment, VmError::none};
         }
         if (segment.file_size > segment.vm_size) {
             return {{}, LoadError::malformed_segment, VmError::none};
@@ -123,12 +134,13 @@ LoadResult load_image(
         }
 
         const Protection protection = decode_protection(segment.initial_protection);
-        const VmResult mapped = address_space.map(segment.vm_address, segment.vm_size, protection);
+        const std::uint64_t size = mapped_size(segment.vm_size);
+        const VmResult mapped = address_space.map(segment.vm_address, size, protection);
         if (!mapped) {
             rollback();
             return {{}, LoadError::vm_failure, mapped.error};
         }
-        created.push_back(Mapping{segment.vm_address, segment.vm_size, protection});
+        created.push_back(Mapping{segment.vm_address, size, protection});
 
         if (segment.file_size != 0) {
             const auto offset = static_cast<std::size_t>(segment.file_offset);
@@ -182,6 +194,8 @@ std::string_view load_error_name(LoadError error) noexcept {
     case LoadError::unaligned_segment: return "unaligned_segment";
     case LoadError::bad_entry_point: return "bad_entry_point";
     case LoadError::vm_failure: return "vm_failure";
+    case LoadError::address_space_exhausted: return "address_space_exhausted";
+    case LoadError::unsupported_relocations: return "unsupported_relocations";
     }
     return "unknown";
 }

@@ -1,9 +1,11 @@
 #pragma once
 
 #include "macosarm/darwin_syscall.hpp"
+#include "macosarm/darwin_commpage.hpp"
 #include "macosarm/dyld_initializers.hpp"
 #include "macosarm/mach_trap.hpp"
 #include "macosarm/pointer_auth.hpp"
+#include "macosarm/process.hpp"
 
 #include <array>
 #include <cstddef>
@@ -34,6 +36,7 @@ struct InitializerExecutionConfig {
     // message queues, and Mach VM allocator state continuous across bootstrap
     // and later translated execution. Null preserves the legacy private context.
     MachContext* mach_context{};
+    ProcessTraceSink* trace_sink{};
 };
 
 enum class InitializerExecutionError {
@@ -158,6 +161,7 @@ public:
         }
 
         std::size_t call_cursor = 0;
+        DarwinCommpageClockScope commpage_clock(address_space_, &host_);
         for (std::size_t image_index : plan_.image_order) {
             while (call_cursor < plan_.calls.size() &&
                    plan_.calls[call_cursor].image_index == image_index) {
@@ -251,7 +255,7 @@ private:
                     call_index);
             }
 
-            const ExecutionResult execution = backend_.run(state_, address_space_, 1);
+            const ExecutionResult execution = backend_.run_with_counter(state_, address_space_, 1, host_);
             if (execution.instructions_executed > 1) {
                 return fail_in_place(
                     InitializerExecutionError::backend_contract_violation,
@@ -274,6 +278,7 @@ private:
             }
 
             switch (execution.reason) {
+            case StopReason::yielded:
             case StopReason::instruction_budget:
                 if (execution.instructions_executed == 0) {
                     return fail_in_place(
@@ -291,9 +296,27 @@ private:
                         call_index);
                 }
 
+                ProcessTrapTrace trace{};
+                if (config_.trace_sink != nullptr) {
+                    trace.pc = state_.pc - 4;
+                    trace.number = decode_darwin_trap_number(state_);
+                    trace.immediate = execution.supervisor_call;
+                    for (std::size_t index = 0; index < trace.arguments.size(); ++index) {
+                        trace.arguments[index] = state_.x[index];
+                    }
+                }
+                const auto publish_trace = [&]() {
+                    if (config_.trace_sink != nullptr) {
+                        trace.result = state_.x[0];
+                        trace.carry = (state_.pstate & kA64PstateCarry) != 0;
+                        config_.trace_sink->on_supervisor_call(trace);
+                    }
+                };
                 if (decode_darwin_trap_number(state_) < 0) {
                     const MachTrapDispatchResult dispatch =
-                        dispatch_mach_trap(state_, address_space_, execution, mach_context_);
+                        dispatch_mach_trap(state_, address_space_, execution, mach_context_, nullptr, &host_);
+                    trace.mach_trap_error = dispatch.error;
+                    publish_trace();
                     if (!dispatch) {
                         return fail_in_place(
                             InitializerExecutionError::mach_trap_error,
@@ -305,7 +328,10 @@ private:
                     }
                 } else {
                     const SyscallDispatchResult dispatch =
-                        dispatch_darwin_syscall(state_, address_space_, execution, host_);
+                        dispatch_darwin_syscall(state_, address_space_, execution, host_, mach_context_);
+                    trace.syscall_error = dispatch.error;
+                    trace.action = dispatch.action;
+                    publish_trace();
                     if (!dispatch) {
                         return fail_in_place(
                             InitializerExecutionError::syscall_error,

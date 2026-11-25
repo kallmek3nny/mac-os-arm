@@ -30,7 +30,15 @@ def reference():
         "total_defined_symbols": 2,
         "mig_routines": [
             {"subsystem": "mach_host", "name": "host_info", "number": 200, "source": "usr/include/mach/mach_host.h"},
-            {"subsystem": "clock", "name": "clock_get_time", "number": 1000, "source": "usr/include/mach/clock.h"}],
+            {"subsystem": "mach_host", "name": "_host_page_size", "number": 202, "source": "usr/include/mach/mach_host.h"},
+            {"subsystem": "mach_host", "name": "host_get_clock_service", "number": 206, "source": "usr/include/mach/mach_host.h"},
+            {"subsystem": "clock", "name": "clock_get_time", "number": 1000, "source": "usr/include/mach/clock.h"},
+            {"subsystem": "clock", "name": "clock_alarm", "number": 1002, "source": "usr/include/mach/clock.h"},
+            {"subsystem": "task", "name": "semaphore_create", "number": 3418, "source": "usr/include/mach/task.h"},
+            {"subsystem": "task", "name": "semaphore_destroy", "number": 3419, "source": "usr/include/mach/task.h"},
+            {"subsystem": "mach_port", "name": "mach_port_type", "number": 3201, "source": "usr/include/mach/mach_port.h"},
+            {"subsystem": "mach_port", "name": "mach_port_destroy", "number": 3205, "source": "usr/include/mach/mach_port.h"},
+            {"subsystem": "mach_port", "name": "mach_port_get_refs", "number": 3207, "source": "usr/include/mach/mach_port.h"}],
         "definitions": {
             "usr/include/sys/syscall.h": {"definitions": rows(*syscalls)},
             "usr/include/mach-o/loader.h": {"definitions": rows(
@@ -57,7 +65,19 @@ class MeasureCoverageTests(unittest.TestCase):
                                             "LC_SEGMENT_64": "modeled", "LC_MAIN": "modeled"})
         self.assertEqual(status["fixups"], {"DYLD_CHAINED_PTR_ARM64E": "modeled", "DYLD_CHAINED_PTR_64": "modeled",
                                             "DYLD_CHAINED_PTR_32": "missing", "DYLD_CHAINED_PTR_64_OFFSET": "modeled"})
-        self.assertEqual(status["mig"], {"host_info": "modeled", "clock_get_time": "missing"})
+        self.assertEqual(status["mig"], {"host_info": "modeled", "_host_page_size": "modeled", "host_get_clock_service": "modeled",
+                                         "clock_get_time": "modeled", "clock_alarm": "missing",
+                                         "semaphore_create": "modeled", "semaphore_destroy": "modeled",
+                                         "mach_port_type": "modeled", "mach_port_destroy": "modeled", "mach_port_get_refs": "modeled"})
+
+    def test_page_size_routine_alias_is_classified_by_subsystem_and_number(self):
+        ref = reference()
+        ref["mig_routines"][1]["name"] = "host_page_size"
+        metrics = {item["id"]: item for item in coverage.validate_reference(ref)}
+        self.assertEqual(metrics["mig"]["mapped"], 9)
+        ref["mig_routines"][1]["subsystem"] = "unrelated"
+        with self.assertRaisesRegex(ValueError, "host_page_size"):
+            coverage.validate_reference(ref)
 
     def test_incomplete_or_foreign_references_are_rejected(self):
         def duplicate(ref):
@@ -70,6 +90,14 @@ class MeasureCoverageTests(unittest.TestCase):
             (lambda ref: ref["libraries"][0].update(symbols_sha256="absent"), "fingerprint"),
             (lambda ref: ref["definitions"]["usr/include/sys/syscall.h"]["definitions"].pop(0), "Runtime syscalls"),
             (lambda ref: ref["mig_routines"].pop(0), "host_info"),
+            (lambda ref: ref["mig_routines"].pop(1), "host_page_size"),
+            (lambda ref: ref["mig_routines"].pop(2), "host_get_clock_service"),
+            (lambda ref: ref["mig_routines"][3].update(number=1001), "clock_get_time"),
+            (lambda ref: ref["mig_routines"].pop(5), "semaphore_create"),
+            (lambda ref: ref["mig_routines"][6].update(subsystem="wrong_task"), "semaphore_destroy"),
+            (lambda ref: ref["mig_routines"][7].update(number=3202), "mach_port_type"),
+            (lambda ref: ref["mig_routines"][8].update(subsystem="task"), "mach_port_destroy"),
+            (lambda ref: ref["mig_routines"][9].update(number=3210), "mach_port_get_refs"),
             (lambda ref: ref["definitions"]["usr/include/mach-o/fixup-chains.h"].update(definitions=[]), "empty"),
         ]
         for change, message in cases:

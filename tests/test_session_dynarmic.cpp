@@ -99,18 +99,21 @@ std::vector<std::byte> executable_with_write_and_exit() {
     constexpr std::uint64_t data_vm = 0x100004000ULL;
     constexpr std::uint64_t data_file_offset = 0x4000;
     constexpr std::uint64_t entry_file_offset = 0x200;
-    constexpr std::uint32_t command_bytes = 72 + 72 + 72 + 24;
+    constexpr std::uint32_t command_bytes = 72 + 72 + 72 + 24 + 72 + 16;
+    constexpr std::uint64_t linkedit_vm = 0x100008000ULL;
+    constexpr std::uint64_t linkedit_file_offset = 0x4008;
+    constexpr std::uint64_t linkedit_bytes = 8;
 
     const std::string message = "hello";
     std::vector<std::byte> bytes(
-        static_cast<std::size_t>(data_file_offset) + message.size(),
+        static_cast<std::size_t>(linkedit_file_offset + linkedit_bytes),
         std::byte{0});
 
     put_u32(bytes, 0, macosarm::macho::kMhMagic64);
     put_u32(bytes, 4, static_cast<std::uint32_t>(macosarm::macho::kCpuTypeArm64));
     put_u32(bytes, 8, static_cast<std::uint32_t>(macosarm::macho::kCpuSubtypeArm64All));
     put_u32(bytes, 12, macosarm::macho::kMhExecute);
-    put_u32(bytes, 16, 4);
+    put_u32(bytes, 16, 6);
     put_u32(bytes, 20, command_bytes);
     put_u32(bytes, 24, 0x00200000U);
     put_u32(bytes, 28, 0);
@@ -150,6 +153,25 @@ std::vector<std::byte> executable_with_write_and_exit() {
     put_u32(bytes, command, macosarm::macho::kLcMain);
     put_u32(bytes, command + 4, 24);
     put_u64(bytes, command + 8, entry_file_offset);
+
+    // dyld rejects an image without a __LINKEDIT segment holding LINKEDIT content, so a read-only
+    // __LINKEDIT maps one zeroed 8-byte LC_FUNCTION_STARTS blob just past the message.
+    command += 24;
+    put_u32(bytes, command, macosarm::macho::kLcSegment64);
+    put_u32(bytes, command + 4, 72);
+    put_name(bytes, command + 8, "__LINKEDIT");
+    put_u64(bytes, command + 24, linkedit_vm);
+    put_u64(bytes, command + 32, 0x4000);
+    put_u64(bytes, command + 40, linkedit_file_offset);
+    put_u64(bytes, command + 48, linkedit_bytes);
+    put_u32(bytes, command + 56, 1);
+    put_u32(bytes, command + 60, 1);
+
+    command += 72;
+    put_u32(bytes, command, macosarm::macho::kLcFunctionStarts);
+    put_u32(bytes, command + 4, 16);
+    put_u32(bytes, command + 8, static_cast<std::uint32_t>(linkedit_file_offset));
+    put_u32(bytes, command + 12, static_cast<std::uint32_t>(linkedit_bytes));
 
     std::size_t code = static_cast<std::size_t>(entry_file_offset);
     const std::uint32_t instructions[] = {
@@ -224,7 +246,27 @@ std::vector<std::byte> executable_with_dependency_bootstrap() {
     put_u64(bytes, command + 8U, 0x200ULL);
     command += 24U;
 
-    put_u32(bytes, 16, 4U);
+    // dyld rejects an image without a __LINKEDIT segment holding LINKEDIT content, so a read-only
+    // __LINKEDIT maps one zeroed 8-byte LC_FUNCTION_STARTS blob just past __TEXT.
+    bytes.resize(0x4008U, std::byte{0});
+    put_segment(
+        bytes,
+        command,
+        "__LINKEDIT",
+        kBootstrapRootBase + 0x4000ULL,
+        0x4000ULL,
+        0x4000ULL,
+        8ULL,
+        1U,
+        1U);
+    command += 72U;
+    put_u32(bytes, command, macosarm::macho::kLcFunctionStarts);
+    put_u32(bytes, command + 4U, 16U);
+    put_u32(bytes, command + 8U, 0x4000U);
+    put_u32(bytes, command + 12U, 8U);
+    command += 16U;
+
+    put_u32(bytes, 16, 6U);
     put_u32(bytes, 20, static_cast<std::uint32_t>(command - 32U));
 
     std::size_t code = 0x200U;
@@ -275,7 +317,27 @@ std::vector<std::byte> dependency_with_initializer() {
     put_u64(bytes, command + 16U, 0x44ULL);
     command += 72U;
 
-    put_u32(bytes, 16, 3U);
+    // dyld rejects an image without a __LINKEDIT segment holding LINKEDIT content, so a read-only
+    // __LINKEDIT maps one zeroed 8-byte LC_FUNCTION_STARTS blob just past __TEXT.
+    bytes.resize(0x4008U, std::byte{0});
+    put_segment(
+        bytes,
+        command,
+        "__LINKEDIT",
+        kBootstrapDependencyBase + 0x4000ULL,
+        0x4000ULL,
+        0x4000ULL,
+        8ULL,
+        1U,
+        1U);
+    command += 72U;
+    put_u32(bytes, command, macosarm::macho::kLcFunctionStarts);
+    put_u32(bytes, command + 4U, 16U);
+    put_u32(bytes, command + 8U, 0x4000U);
+    put_u32(bytes, command + 12U, 8U);
+    command += 16U;
+
+    put_u32(bytes, 16, 5U);
     put_u32(bytes, 20, static_cast<std::uint32_t>(command - 32U));
 
     std::size_t code = 0x200U;
@@ -297,7 +359,7 @@ constexpr std::uint64_t kFixupSlot = kBootstrapRootBase + 0x1000ULL;
 constexpr std::uint64_t kFixupExport = kBootstrapDependencyBase + 0x200ULL;
 
 void put_root_fixup_payload(std::vector<std::byte>& bytes) {
-    constexpr std::size_t payload = 0x3000U;
+    constexpr std::size_t payload = 0x4000U;
     constexpr std::size_t header_size = 28U;
     constexpr std::size_t starts_size = 12U;
     constexpr std::size_t segment_size = 24U;
@@ -371,7 +433,7 @@ std::vector<std::byte> executable_with_cross_image_fixup() {
         kBootstrapDependency);
     put_u32(bytes, command, macosarm::macho::kLcDyldChainedFixups);
     put_u32(bytes, command + 4U, 16U);
-    put_u32(bytes, command + 8U, 0x3000U);
+    put_u32(bytes, command + 8U, 0x4000U);
     put_u32(bytes, command + 12U, fixup_payload_size);
     command += 16U;
     put_u32(bytes, command, macosarm::macho::kLcMain);
@@ -379,7 +441,22 @@ std::vector<std::byte> executable_with_cross_image_fixup() {
     put_u64(bytes, command + 8U, 0x200ULL);
     command += 24U;
 
-    put_u32(bytes, 16, 5U);
+    // dyld rejects an image without a __LINKEDIT segment holding LINKEDIT content, so a read-only
+    // __LINKEDIT maps the 73-byte chained-fixup payload, padded to 0x50 bytes, just past __TEXT.
+    bytes.resize(0x4050U, std::byte{0});
+    put_segment(
+        bytes,
+        command,
+        "__LINKEDIT",
+        kBootstrapRootBase + 0x4000ULL,
+        0x4000ULL,
+        0x4000ULL,
+        0x50ULL,
+        1U,
+        1U);
+    command += 72U;
+
+    put_u32(bytes, 16, 6U);
     put_u32(bytes, 20, static_cast<std::uint32_t>(command - 32U));
 
     std::size_t code = 0x200U;
@@ -402,7 +479,7 @@ std::vector<std::byte> executable_with_cross_image_fixup() {
 }
 
 std::vector<std::byte> dependency_with_cross_image_export() {
-    constexpr std::size_t export_offset = 0x3000U;
+    constexpr std::size_t export_offset = 0x4000U;
     const std::array<std::byte, 13> export_trie{
         std::byte{0x00}, std::byte{0x01}, std::byte{'_'}, std::byte{'f'},
         std::byte{'o'}, std::byte{'o'}, std::byte{0x00}, std::byte{0x08},
@@ -438,7 +515,22 @@ std::vector<std::byte> dependency_with_cross_image_export() {
     put_u32(bytes, command + 12U, static_cast<std::uint32_t>(export_trie.size()));
     command += 16U;
 
-    put_u32(bytes, 16, 3U);
+    // dyld rejects an image without a __LINKEDIT segment holding LINKEDIT content, so a read-only
+    // __LINKEDIT maps the 13-byte exports trie, padded to 0x10 bytes, just past __TEXT.
+    bytes.resize(0x4010U, std::byte{0});
+    put_segment(
+        bytes,
+        command,
+        "__LINKEDIT",
+        kBootstrapDependencyBase + 0x4000ULL,
+        0x4000ULL,
+        0x4000ULL,
+        0x10ULL,
+        1U,
+        1U);
+    command += 72U;
+
+    put_u32(bytes, 16, 4U);
     put_u32(bytes, 20, static_cast<std::uint32_t>(command - 32U));
 
     put_u32(bytes, 0x200U, 0xd2800540U); // mov x0, #42
@@ -522,6 +614,42 @@ int main() {
                "real Dynarmic preserves materialized startup stack pointer");
         expect(result.final_state.pc == 0x10000020cULL,
                "argc startup probe stops immediately after exit SVC");
+    }
+
+    for (const std::uint64_t budget : {1ULL, 2ULL, 3ULL}) {
+        auto file = executable_with_write_and_exit();
+        put_u32(file, 0x200, 0xd65f03c0U); // ret: return argc directly from x0.
+        const std::array<std::string_view, 3> arguments{"return-main", "one", "two"};
+        CaptureHost host;
+        macosarm::DynarmicBackend backend;
+        macosarm::SessionConfig config{};
+        config.instruction_budget = budget;
+        config.startup.arguments = arguments;
+        const auto result = macosarm::run_macho_session(file, backend, host, config);
+        expect(static_cast<bool>(result), "LC_MAIN return session initializes");
+        expect(result.process.instructions_executed == budget,
+               "main return and exit trampoline share the instruction budget");
+        if (budget == 3) {
+            expect(result.process.reason == macosarm::ProcessStopReason::exited &&
+                       result.process.exit_status == 3 &&
+                       result.final_state.pc == macosarm::kSessionMainReturnAddress + 8,
+                   "LC_MAIN returns argc through the translated exit trampoline");
+        } else {
+            expect(result.process.reason == macosarm::ProcessStopReason::instruction_budget,
+                   "insufficient trampoline budget never fabricates a process exit");
+        }
+        expect(host.bytes.empty(), "returning from main emits no guest output");
+    }
+
+    {
+        auto file = executable_with_write_and_exit();
+        put_u32(file, 0x200, 0xf90003dfU); // str xzr, [x30]: try to overwrite the return stub.
+        CaptureHost host;
+        macosarm::DynarmicBackend backend;
+        const auto result = macosarm::run_macho_session(file, backend, host);
+        expect(result && result.process.reason == macosarm::ProcessStopReason::memory_fault &&
+                   result.process.vm_error == macosarm::VmError::protection,
+               "translated store cannot overwrite the LC_MAIN return stub");
     }
 
     {

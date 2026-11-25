@@ -4,6 +4,7 @@
 #include "macosarm/execution.hpp"
 #include "macosarm/image_loader.hpp"
 #include "macosarm/macho.hpp"
+#include "macosarm/macho_container.hpp"
 #include "macosarm/process.hpp"
 #include "macosarm/process_startup.hpp"
 
@@ -11,9 +12,14 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace macosarm {
+
+// Runtime-owned RX page below the modeled commpage. LC_MAIN returns here;
+// the stub exits with main's result through the ordinary Darwin syscall path.
+constexpr std::uint64_t kSessionMainReturnAddress = 0x0000000FFFFF0000ULL;
 
 struct SessionDyldBootstrapConfig {
     std::string_view root_path{};
@@ -31,6 +37,10 @@ struct SessionConfig {
     // Optional caller-owned Mach namespace shared by dyld initializers and the
     // translated process. Null keeps the legacy session-owned namespace.
     MachContext* mach_context{};
+    // Optional caller-owned sink for initializer and main-process dispatches.
+    ProcessTraceSink* trace_sink{};
+    // Charge constructors and main against instruction_budget as one total.
+    bool budget_includes_initializers{};
 };
 
 enum class SessionError {
@@ -44,6 +54,8 @@ enum class SessionError {
     cpu_init_failure,
     bootstrap_config_failure,
     bootstrap_failure,
+    entry_return_failure,
+    container_failure,
 };
 
 struct SessionResult {
@@ -58,6 +70,9 @@ struct SessionResult {
     dyld::ImageGraphBootstrapResult bootstrap{};
     CpuState final_state{};
     ProcessResult process{};
+    std::string message;
+    macho::SliceError slice_error{macho::SliceError::none};
+    std::uint64_t container_offset{};
 
     [[nodiscard]] explicit operator bool() const noexcept {
         return error == SessionError::none;

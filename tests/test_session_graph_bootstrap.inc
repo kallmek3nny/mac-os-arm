@@ -13,8 +13,20 @@ constexpr std::string_view kSessionExecutable =
 constexpr std::string_view kSessionDependency = "/usr/lib/libSystem.B.dylib";
 
 std::vector<std::byte> session_graph_root(std::string_view dependency_path) {
+    // dyld rejects an image with no __LINKEDIT segment or no LINKEDIT content, so the root executable gets the same
+    // read-only __LINKEDIT page and 8-byte LC_FUNCTION_STARTS blob that make_dylib gives every dylib. __TEXT's file
+    // range stops at the __LINKEDIT segment's file offset, and the entry point at 0x200 stays inside __TEXT.
     std::vector<std::byte> commands;
-    append_segment(commands, kSessionRootBase);
+    append_segment(commands, kSessionRootBase, kDylibLinkeditFileOffset);
+    append_linkedit_segment(
+        commands,
+        kSessionRootBase + 0x4000ULL,
+        kDylibLinkeditFileOffset,
+        kDylibLinkeditFileSize);
+    append_function_starts(
+        commands,
+        static_cast<std::uint32_t>(kDylibFunctionStartsOffset),
+        static_cast<std::uint32_t>(kDylibFunctionStartsSize));
     append_dylib_command(commands, macosarm::macho::kLcLoadDylib, dependency_path);
 
     constexpr std::size_t kMainCommandSize = 24U;
@@ -33,7 +45,8 @@ std::vector<std::byte> session_graph_root(std::string_view dependency_path) {
     put_u32(file, 4, static_cast<std::uint32_t>(macosarm::macho::kCpuTypeArm64));
     put_u32(file, 8, static_cast<std::uint32_t>(macosarm::macho::kCpuSubtypeArm64All));
     put_u32(file, 12, macosarm::macho::kMhExecute);
-    put_u32(file, 16, 3U);
+    // __TEXT, __LINKEDIT, LC_FUNCTION_STARTS, LC_LOAD_DYLIB and LC_MAIN.
+    put_u32(file, 16, 5U);
     put_u32(file, 20, static_cast<std::uint32_t>(commands.size()));
     put_u32(file, 24, 0x00200000U);
     put_u32(file, 28, 0U);
@@ -103,6 +116,7 @@ public:
             observed_main_pc = state.pc;
             observed_main_sp = state.sp;
             main_initial_x0 = state.x[0];
+            main_entry_args = {state.x[1], state.x[2], state.x[3], state.x[30]};
             std::array<std::byte, 1> marker{};
             main_saw_initializer_marker =
                 static_cast<bool>(address_space.read(marker_address_, marker)) &&
@@ -133,6 +147,7 @@ public:
     std::uint64_t observed_main_pc{};
     std::uint64_t observed_main_sp{};
     std::uint64_t main_initial_x0{};
+    std::array<std::uint64_t, 4> main_entry_args{};
     bool initializer_marker_write{};
     bool main_saw_initializer_marker{};
 
@@ -184,6 +199,8 @@ int session_graph_bootstrap_main() {
         config.stack_size = 0x4000ULL;
         config.instruction_budget = 8;
         config.mach_context = &mach_context;
+        const std::array<std::string_view, 2> arguments{"session-graph", "argument"};
+        config.startup.arguments = arguments;
         config.dyld.emplace();
         config.dyld->root_path = kSessionExecutable;
         config.dyld->executable_path = kSessionExecutable;
@@ -205,7 +222,10 @@ int session_graph_bootstrap_main() {
                "dependency initializer durable guest-memory state is visible to main");
         expect(backend.observed_main_pc == kSessionRootEntry &&
                    backend.observed_main_sp == result.startup.layout.stack_pointer &&
-                   backend.main_initial_x0 == 0,
+                    backend.main_initial_x0 == 2 &&
+                    backend.main_entry_args == std::array<std::uint64_t, 4>{
+                        result.startup.layout.argv, result.startup.layout.envp,
+                        result.startup.layout.apple, macosarm::kSessionMainReturnAddress},
                "session restores executable CPU entry state after initializer execution");
         expect(backend.initializer_reply_port == MachContext::kFirstReplyPort &&
                    backend.process_reply_port == MachContext::kFirstReplyPort + 1U,
@@ -213,7 +233,25 @@ int session_graph_bootstrap_main() {
         expect(result.process.reason == macosarm::ProcessStopReason::exited &&
                    result.process.exit_status == 41 &&
                    backend.main_calls == 2,
-               "main executes only after successful graph bootstrap");
+                "main executes only after successful graph bootstrap");
+        for (const std::uint64_t budget : {0ULL, 2ULL, 4ULL}) {
+            SessionGraphBackend bounded_backend(stack_base + 0x100ULL);
+            config.mach_context = nullptr;
+            config.budget_includes_initializers = true;
+            config.instruction_budget = budget;
+            const auto bounded = macosarm::run_macho_session(root, bounded_backend, host, config);
+            expect(bounded && bounded.process.instructions_executed == budget,
+                   "shared session budget accounts for initializer instructions");
+            expect(budget == 4 ? bounded.process.reason == macosarm::ProcessStopReason::exited
+                               : bounded.process.reason == macosarm::ProcessStopReason::instruction_budget &&
+                                     bounded_backend.main_calls == 0,
+                   "initializers and main cannot independently spend the shared budget");
+            if (budget == 0) {
+                expect(bounded_backend.calls == 0 && bounded.final_state.x[0] == 2 &&
+                           bounded.final_state.x[30] == macosarm::kSessionMainReturnAddress,
+                       "zero shared budget preserves the entry ABI without executing initializers");
+            }
+        }
     }
 
     {

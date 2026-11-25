@@ -44,14 +44,18 @@ void put_name(std::vector<std::byte>& bytes, std::size_t offset, std::string_vie
 std::vector<std::byte> executable_with_libsystem_commpage_probe() {
     constexpr std::uint64_t text_vm = 0x100000000ULL;
     constexpr std::uint64_t entry_file_offset = 0x200ULL;
-    constexpr std::uint32_t command_bytes = 72U + 72U + 24U;
+    constexpr std::uint32_t command_bytes = 72U + 72U + 24U + 72U + 16U;
+    constexpr std::uint64_t linkedit_vm = 0x100004000ULL;
+    constexpr std::uint64_t linkedit_file_offset = 0x4000ULL;
+    constexpr std::uint64_t linkedit_bytes = 8ULL;
 
-    std::vector<std::byte> bytes(0x4000, std::byte{0});
+    std::vector<std::byte> bytes(
+        static_cast<std::size_t>(linkedit_file_offset + linkedit_bytes), std::byte{0});
     put_u32(bytes, 0, macosarm::macho::kMhMagic64);
     put_u32(bytes, 4, static_cast<std::uint32_t>(macosarm::macho::kCpuTypeArm64));
     put_u32(bytes, 8, static_cast<std::uint32_t>(macosarm::macho::kCpuSubtypeArm64All));
     put_u32(bytes, 12, macosarm::macho::kMhExecute);
-    put_u32(bytes, 16, 3U);
+    put_u32(bytes, 16, 5U);
     put_u32(bytes, 20, command_bytes);
     put_u32(bytes, 24, 0x00200000U);
     put_u32(bytes, 28, 0U);
@@ -80,6 +84,25 @@ std::vector<std::byte> executable_with_libsystem_commpage_probe() {
     put_u32(bytes, command, macosarm::macho::kLcMain);
     put_u32(bytes, command + 4U, 24U);
     put_u64(bytes, command + 8U, entry_file_offset);
+
+    // dyld rejects an image without a __LINKEDIT segment holding LINKEDIT content, so a read-only
+    // __LINKEDIT maps one zeroed 8-byte LC_FUNCTION_STARTS blob just past __TEXT.
+    command += 24U;
+    put_u32(bytes, command, macosarm::macho::kLcSegment64);
+    put_u32(bytes, command + 4U, 72U);
+    put_name(bytes, command + 8U, "__LINKEDIT");
+    put_u64(bytes, command + 24U, linkedit_vm);
+    put_u64(bytes, command + 32U, 0x4000ULL);
+    put_u64(bytes, command + 40U, linkedit_file_offset);
+    put_u64(bytes, command + 48U, linkedit_bytes);
+    put_u32(bytes, command + 56U, 1U);
+    put_u32(bytes, command + 60U, 1U);
+
+    command += 72U;
+    put_u32(bytes, command, macosarm::macho::kLcFunctionStarts);
+    put_u32(bytes, command + 4U, 16U);
+    put_u32(bytes, command + 8U, static_cast<std::uint32_t>(linkedit_file_offset));
+    put_u32(bytes, command + 12U, static_cast<std::uint32_t>(linkedit_bytes));
 
     std::size_t code = static_cast<std::size_t>(entry_file_offset);
     const std::uint32_t instructions[] = {

@@ -195,6 +195,23 @@ int macho_initializers_main() {
                     "non-64-bit Mach-O initializer metadata is rejected");
     }
 
+    {
+        auto bytes = initializer_image();
+        constexpr std::size_t section = 32 + 72;
+        init_put_u32(bytes, section + 64, macosarm::macho::kSInitFuncOffsets);
+        init_put_u64(bytes, section + 40, 4);
+        const auto parsed = macosarm::macho::parse_initializer_metadata(bytes);
+        init_expect(parsed && parsed.metadata.pointer_sections.size() == 1 &&
+                        parsed.metadata.pointer_sections[0].image_offsets &&
+                        parsed.metadata.pointer_sections[0].pointer_count() == 1 &&
+                        parsed.metadata.pointer_sections[0].entry_size() == 4,
+                    "S_INIT_FUNC_OFFSETS records four-byte image-relative entries");
+        init_put_u64(bytes, section + 40, 6);
+        init_expect(macosarm::macho::parse_initializer_metadata(bytes).error ==
+                        InitializerMetadataError::malformed_initializer_section,
+                    "S_INIT_FUNC_OFFSETS rejects partial four-byte entries");
+    }
+
     init_expect(macosarm::macho::initializer_metadata_error_name(
                     InitializerMetadataError::malformed_initializer_section) ==
                     "malformed_initializer_section",

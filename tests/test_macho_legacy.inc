@@ -43,6 +43,105 @@ void put_string(std::vector<std::byte>& bytes, std::size_t offset, const std::st
     bytes.at(offset + value.size()) = std::byte{0};
 }
 
+// dyld rejects an image with no __LINKEDIT segment or no LINKEDIT content, and the small images these load-command
+// and segment tests build carry neither. parse_linked parses a copy that gains a read-only __LINKEDIT segment holding
+// one 8-byte LC_FUNCTION_STARTS blob. Both commands follow the image's last load command, over 88 bytes that must be
+// zero, and the blob sits at the first 8-byte boundary at or past the end of the file. The segment takes the first
+// 16 KiB page above every segment's vm range, or the page below them all when none is free above. An image whose
+// command region cannot be walked, that has no zeroed room for the two commands, or that already names a __LINKEDIT
+// segment is parsed unchanged, so each rejection these tests expect still comes from the commands they build.
+macosarm::macho::ParseResult parse_linked(const std::vector<std::byte>& image) {
+    namespace parser = macosarm::macho;
+    constexpr std::size_t kHeaderBytes = 32;
+    constexpr std::size_t kSegmentBytes = 72;
+    constexpr std::size_t kAddedBytes = kSegmentBytes + 16;
+    constexpr std::uint64_t kPage = 0x4000;
+    constexpr std::uint64_t kBlobBytes = 8;
+    constexpr std::uint64_t kNoAddress = ~std::uint64_t{0};
+    const auto read_le = [&image](std::size_t offset, std::size_t width) {
+        std::uint64_t value = 0;
+        for (std::size_t i = 0; i < width; ++i) {
+            value |= static_cast<std::uint64_t>(std::to_integer<unsigned>(image[offset + i])) << (i * 8);
+        }
+        return value;
+    };
+    if (image.size() < kHeaderBytes) {
+        return parser::parse(image);
+    }
+    const auto command_count = static_cast<std::uint32_t>(read_le(16, 4));
+    const auto command_bytes = static_cast<std::uint32_t>(read_le(20, 4));
+    const std::size_t commands_end = kHeaderBytes + static_cast<std::size_t>(command_bytes);
+    if (commands_end + kAddedBytes > image.size()) {
+        return parser::parse(image);
+    }
+    std::uint64_t lowest = kNoAddress;
+    std::uint64_t highest = 0;
+    std::size_t cursor = kHeaderBytes;
+    for (std::uint32_t index = 0; index < command_count; ++index) {
+        if (commands_end - cursor < 8) {
+            return parser::parse(image);
+        }
+        const std::uint64_t command = read_le(cursor, 4);
+        const auto size = static_cast<std::size_t>(read_le(cursor + 4, 4));
+        if (size < 8 || size > commands_end - cursor) {
+            return parser::parse(image);
+        }
+        if (command == parser::kLcSegment64 && size >= kSegmentBytes) {
+            std::string name;
+            for (std::size_t i = 0; i < 16 && image[cursor + 8 + i] != std::byte{0}; ++i) {
+                name.push_back(static_cast<char>(std::to_integer<unsigned char>(image[cursor + 8 + i])));
+            }
+            if (name == "__LINKEDIT") {
+                return parser::parse(image);
+            }
+            const std::uint64_t vm_address = read_le(cursor + 24, 8);
+            const std::uint64_t vm_size = read_le(cursor + 32, 8);
+            const std::uint64_t vm_end = vm_size > kNoAddress - vm_address ? kNoAddress : vm_address + vm_size;
+            lowest = vm_address < lowest ? vm_address : lowest;
+            highest = vm_end > highest ? vm_end : highest;
+        }
+        cursor += size;
+    }
+    if (cursor != commands_end) {
+        return parser::parse(image);
+    }
+    for (std::size_t offset = commands_end; offset < commands_end + kAddedBytes; ++offset) {
+        if (image[offset] != std::byte{0}) {
+            return parser::parse(image);
+        }
+    }
+    std::uint64_t linkedit_address = 0;
+    if (highest <= kNoAddress - 2 * kPage) {
+        linkedit_address = (highest + kPage - 1) & ~(kPage - 1);
+    } else if (lowest >= 2 * kPage) {
+        linkedit_address = (lowest & ~(kPage - 1)) - kPage;
+    } else {
+        return parser::parse(image);
+    }
+
+    std::vector<std::byte> linked = image;
+    const std::uint64_t blob_offset = (static_cast<std::uint64_t>(image.size()) + kBlobBytes - 1) & ~(kBlobBytes - 1);
+    linked.resize(static_cast<std::size_t>(blob_offset + kBlobBytes), std::byte{0});
+    put_u32(linked, 16, command_count + 2);
+    put_u32(linked, 20, command_bytes + static_cast<std::uint32_t>(kAddedBytes));
+    const std::size_t segment = commands_end;
+    put_u32(linked, segment, parser::kLcSegment64);
+    put_u32(linked, segment + 4, static_cast<std::uint32_t>(kSegmentBytes));
+    put_name(linked, segment + 8, "__LINKEDIT");
+    put_u64(linked, segment + 24, linkedit_address);
+    put_u64(linked, segment + 32, kPage);
+    put_u64(linked, segment + 40, blob_offset);
+    put_u64(linked, segment + 48, kBlobBytes);
+    put_u32(linked, segment + 56, 1);
+    put_u32(linked, segment + 60, 1);
+    const std::size_t starts = segment + kSegmentBytes;
+    put_u32(linked, starts, parser::kLcFunctionStarts);
+    put_u32(linked, starts + 4, 16);
+    put_u32(linked, starts + 8, static_cast<std::uint32_t>(blob_offset));
+    put_u32(linked, starts + 12, static_cast<std::uint32_t>(kBlobBytes));
+    return parser::parse(linked);
+}
+
 std::vector<std::byte> valid_image() {
     constexpr std::uint32_t command_bytes = 72 + 24;
     std::vector<std::byte> bytes(0x200, std::byte{0});
@@ -79,14 +178,14 @@ std::vector<std::byte> valid_image() {
 }
 
 std::vector<std::byte> metadata_image() {
-    constexpr std::uint32_t command_bytes = 72 + 24 + 32 + 56 + 40 + 16 + 16;
+    constexpr std::uint32_t command_bytes = 72 + 24 + 32 + 56 + 40 + 16 + 16 + 72;
     std::vector<std::byte> bytes(0x400, std::byte{0});
 
     put_u32(bytes, 0, macosarm::macho::kMhMagic64);
     put_u32(bytes, 4, static_cast<std::uint32_t>(macosarm::macho::kCpuTypeArm64));
     put_u32(bytes, 8, static_cast<std::uint32_t>(macosarm::macho::kCpuSubtypeArm64e));
     put_u32(bytes, 12, macosarm::macho::kMhExecute);
-    put_u32(bytes, 16, 7);
+    put_u32(bytes, 16, 8);
     put_u32(bytes, 20, command_bytes);
     put_u32(bytes, 24, 0x00200000U);
     put_u32(bytes, 28, 0);
@@ -98,7 +197,7 @@ std::vector<std::byte> metadata_image() {
     put_u64(bytes, segment + 24, 0x100000000ULL);
     put_u64(bytes, segment + 32, 0x400ULL);
     put_u64(bytes, segment + 40, 0);
-    put_u64(bytes, segment + 48, 0x400ULL);
+    put_u64(bytes, segment + 48, 0x320ULL);
     put_u32(bytes, segment + 56, 5);
     put_u32(bytes, segment + 60, 5);
 
@@ -139,6 +238,21 @@ std::vector<std::byte> metadata_image() {
     put_u32(bytes, fixups + 4, 16);
     put_u32(bytes, fixups + 8, 0x340);
     put_u32(bytes, fixups + 12, 0x20);
+
+    // dyld walks LINKEDIT blobs from the start of the __LINKEDIT segment, so the exports trie at 0x320 and the
+    // chained fixups at 0x340 sit in a read-only __LINKEDIT that begins at the first blob and runs to the end of the
+    // file, while __TEXT's file range stops where __LINKEDIT starts. The segment command follows every command the
+    // malformed-command tests below rewrite in place, and its own page keeps the two vm ranges apart.
+    constexpr std::size_t linkedit = 288;
+    put_u32(bytes, linkedit, macosarm::macho::kLcSegment64);
+    put_u32(bytes, linkedit + 4, 72);
+    put_name(bytes, linkedit + 8, "__LINKEDIT");
+    put_u64(bytes, linkedit + 24, 0x100004000ULL);
+    put_u64(bytes, linkedit + 32, 0x4000ULL);
+    put_u64(bytes, linkedit + 40, 0x320ULL);
+    put_u64(bytes, linkedit + 48, 0xe0ULL);
+    put_u32(bytes, linkedit + 56, 1);
+    put_u32(bytes, linkedit + 60, 1);
 
     return bytes;
 }
@@ -182,17 +296,19 @@ std::vector<std::byte> dylib_image() {
 int main() {
     {
         auto bytes = valid_image();
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(static_cast<bool>(result), "valid arm64 Mach-O parses");
-        expect(result.image.segments.size() == 1, "one segment parsed");
-        expect(result.image.segments[0].name == "__TEXT", "segment name parsed");
-        expect(result.image.segments[0].vm_address == 0x100000000ULL, "segment vmaddr parsed");
+        expect(result.image.segments.size() == 2 && result.image.segments[1].name == "__LINKEDIT",
+               "TEXT and the appended __LINKEDIT segment parsed");
+        expect(!result.image.segments.empty() && result.image.segments[0].name == "__TEXT", "segment name parsed");
+        expect(!result.image.segments.empty() && result.image.segments[0].vm_address == 0x100000000ULL,
+               "segment vmaddr parsed");
         expect(result.image.has_entry_point, "LC_MAIN detected");
         expect(result.image.entry_file_offset == 0x100ULL, "entry file offset parsed");
     }
 
     {
-        const auto result = macosarm::macho::parse(metadata_image());
+        const auto result = parse_linked(metadata_image());
         expect(static_cast<bool>(result), "dyld metadata image parses");
         expect(result.image.cpu_subtype == macosarm::macho::kCpuSubtypeArm64e, "arm64e subtype preserved");
         expect(result.image.has_dynamic_linker, "dynamic linker detected");
@@ -218,7 +334,7 @@ int main() {
     }
 
     {
-        const auto result = macosarm::macho::parse(dylib_image());
+        const auto result = parse_linked(dylib_image());
         expect(static_cast<bool>(result), "MH_DYLIB image parses");
         expect(result.image.file_type == macosarm::macho::kMhDylib, "dylib file type preserved");
         expect(result.image.has_dylib_identity, "LC_ID_DYLIB detected");
@@ -235,7 +351,7 @@ int main() {
     {
         auto bytes = valid_image();
         put_u32(bytes, 12, macosarm::macho::kMhDylinker);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(static_cast<bool>(result), "MH_DYLINKER image parses");
         expect(result.image.file_type == macosarm::macho::kMhDylinker, "dylinker file type preserved");
     }
@@ -281,20 +397,20 @@ int main() {
             return result.error == macosarm::macho::ErrorCode::malformed_segment && result.message == message;
         };
 
-        expect(static_cast<bool>(macosarm::macho::parse(section_image(0x100000100ULL, 0x100ULL))),
+        expect(static_cast<bool>(parse_linked(section_image(0x100000100ULL, 0x100ULL))),
                "section_64 ending exactly at its segment end parses");
-        expect(static_cast<bool>(macosarm::macho::parse(section_image(0x100000200ULL, 0))),
+        expect(static_cast<bool>(parse_linked(section_image(0x100000200ULL, 0))),
                "empty section_64 at its segment end parses");
-        expect(rejected(macosarm::macho::parse(section_image(0x0fffffff0ULL, 0x10ULL)),
+        expect(rejected(parse_linked(section_image(0x0fffffff0ULL, 0x10ULL)),
                         "section_64 starts before its segment"),
                "section_64 starting before its segment rejected");
-        expect(rejected(macosarm::macho::parse(section_image(0x100000100ULL, 0x101ULL)),
+        expect(rejected(parse_linked(section_image(0x100000100ULL, 0x101ULL)),
                         "section_64 ends beyond its segment"),
                "section_64 ending past its segment rejected");
-        expect(rejected(macosarm::macho::parse(section_image(0x100000300ULL, 0)),
+        expect(rejected(parse_linked(section_image(0x100000300ULL, 0)),
                         "section_64 ends beyond its segment"),
                "section_64 starting past its segment rejected");
-        expect(rejected(macosarm::macho::parse(section_image(0x100000000ULL, 0x8000000000000000ULL)),
+        expect(rejected(parse_linked(section_image(0x100000000ULL, 0x8000000000000000ULL)),
                         "section_64 size is too large"),
                "section_64 size with the sign bit set rejected");
 
@@ -302,38 +418,38 @@ int main() {
         // an empty section table, and raising it to 2 overruns the unchanged 152-byte command.
         auto padded = section_image(0x100000100ULL, 0x100ULL);
         put_u32(padded, 32 + 64, 0);
-        expect(rejected(macosarm::macho::parse(padded), "LC_SEGMENT_64 cmdsize does not match its section table"),
+        expect(rejected(parse_linked(padded), "LC_SEGMENT_64 cmdsize does not match its section table"),
                "segment command padded past its section table rejected");
         auto overrun = section_image(0x100000100ULL, 0x100ULL);
         put_u32(overrun, 32 + 64, 2);
-        expect(rejected(macosarm::macho::parse(overrun), "LC_SEGMENT_64 cmdsize does not match its section table"),
+        expect(rejected(parse_linked(overrun), "LC_SEGMENT_64 cmdsize does not match its section table"),
                "segment command too small for its section table rejected");
     }
 
     {
         std::vector<std::byte> bytes(8, std::byte{0});
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::truncated, "short header rejected");
     }
 
     {
         auto bytes = valid_image();
         put_u32(bytes, 0, 0xfeedfaceU);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::bad_magic, "32-bit/bad magic rejected");
     }
 
     {
         auto bytes = valid_image();
         put_u32(bytes, 4, 0x01000007U);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::unsupported_cpu, "x86_64 image rejected");
     }
 
     {
         auto bytes = valid_image();
         put_u32(bytes, 12, 8);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::unsupported_file_type,
                "unsupported Mach-O file type rejected");
     }
@@ -341,7 +457,7 @@ int main() {
     {
         auto bytes = valid_image();
         put_u32(bytes, 20, 0xfffffff0U);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_load_commands,
                "oversized command region rejected");
     }
@@ -349,7 +465,7 @@ int main() {
     {
         auto bytes = valid_image();
         put_u32(bytes, 32 + 4, 4);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_load_commands,
                "undersized load command rejected");
     }
@@ -363,12 +479,12 @@ int main() {
         put_u32(bytes, 20, 72 + 24 + 12);
         put_u32(bytes, extra, 0x7fffU);
         put_u32(bytes, extra + 4, 12);
-        expect(macosarm::macho::parse(bytes).error == macosarm::macho::ErrorCode::none,
+        expect(parse_linked(bytes).error == macosarm::macho::ErrorCode::none,
                "4-byte-aligned unrecognized load command accepted");
 
         put_u32(bytes, 20, 72 + 24 + 10);
         put_u32(bytes, extra + 4, 10);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_load_commands &&
                    result.message == "load-command size is not a multiple of 4",
                "load command with cmdsize not a multiple of 4 rejected");
@@ -384,11 +500,11 @@ int main() {
         put_u32(bytes, 20, 72 + 24 + 16);
         put_u32(bytes, extra, 0x7fffU);
         put_u32(bytes, extra + 4, 16);
-        expect(macosarm::macho::parse(bytes).error == macosarm::macho::ErrorCode::none,
+        expect(parse_linked(bytes).error == macosarm::macho::ErrorCode::none,
                "unrecognized optional load command skipped");
 
         put_u32(bytes, extra, 0x7fffU | macosarm::macho::kLcReqDyld);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_load_commands &&
                    result.message == "unknown required load command",
                "unrecognized LC_REQ_DYLD load command rejected");
@@ -405,7 +521,7 @@ int main() {
             const std::string label = "LC_SUB command " + std::to_string(command);
             auto bytes = valid_image();
             const auto rejected = [&bytes]() {
-                const auto result = macosarm::macho::parse(bytes);
+                const auto result = parse_linked(bytes);
                 return result.error == macosarm::macho::ErrorCode::malformed_load_commands &&
                        result.message == "load-command string extends past its command";
             };
@@ -415,7 +531,7 @@ int main() {
             put_u32(bytes, extra + 4, 24);
             put_u32(bytes, extra + 8, 12);
             put_string(bytes, extra + 12, "Umbrella");
-            expect(macosarm::macho::parse(bytes).error == macosarm::macho::ErrorCode::none,
+            expect(parse_linked(bytes).error == macosarm::macho::ErrorCode::none,
                    label + " with a terminated string accepted");
 
             // "Umbrella" fills bytes 12 to 19, so a 16-byte command cuts it before its NUL at byte 20.
@@ -474,7 +590,7 @@ int main() {
             put_u32(bytes, extra + 4, test_case.command_size);
             put_u32(bytes, extra + 8, test_case.count);
             put_u32(bytes, extra + 12, test_case.first_option_bytes);
-            const auto result = macosarm::macho::parse(bytes);
+            const auto result = parse_linked(bytes);
             if (test_case.accepted) {
                 expect(result.error == macosarm::macho::ErrorCode::none, test_case.label);
             } else {
@@ -491,7 +607,7 @@ int main() {
         constexpr std::size_t extra = 32 + 72 + 24;
         auto bytes = valid_image();
         const auto rejected = [&bytes]() {
-            const auto result = macosarm::macho::parse(bytes);
+            const auto result = parse_linked(bytes);
             return result.error == macosarm::macho::ErrorCode::malformed_load_commands &&
                    result.message == "load-command string extends past its command";
         };
@@ -503,7 +619,7 @@ int main() {
         put_u64(bytes, extra + 16, 0);
         put_u32(bytes, extra + 24, 32);
         put_string(bytes, extra + 32, "com.example");
-        expect(macosarm::macho::parse(bytes).error == macosarm::macho::ErrorCode::none,
+        expect(parse_linked(bytes).error == macosarm::macho::ErrorCode::none,
                "LC_FILESET_ENTRY with a terminated entry_id accepted");
 
         // "com.example" fills bytes 32 to 42, so a 40-byte command cuts it before its NUL at byte 43.
@@ -525,14 +641,14 @@ int main() {
         auto bytes = valid_image();
         put_u64(bytes, 32 + 40, 0x1f0);
         put_u64(bytes, 32 + 48, 0x40);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_segment, "segment past EOF rejected");
     }
 
     {
         auto bytes = valid_image();
         put_u32(bytes, 32 + 64, 1);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_segment, "section table overflow rejected");
     }
 
@@ -540,7 +656,7 @@ int main() {
         // dyld rejects a segment that maps more file bytes than it reserves in memory.
         auto bytes = valid_image();
         put_u64(bytes, 32 + 32, 0x100ULL);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_segment,
                "segment filesize larger than vmsize rejected");
     }
@@ -551,7 +667,7 @@ int main() {
         const auto parse_with_text_address = [](std::uint64_t vm_address) {
             auto bytes = valid_image();
             put_u64(bytes, 32 + 24, vm_address);
-            return macosarm::macho::parse(bytes);
+            return parse_linked(bytes);
         };
         expect(parse_with_text_address(0xffffffffffffff00ULL).error == macosarm::macho::ErrorCode::malformed_segment,
                "segment vm range wrapping 64 bits rejected");
@@ -583,14 +699,15 @@ int main() {
             put_u32(bytes, extra + 60, initial_protection);
             put_u32(bytes, extra + 64, 0);
             put_u32(bytes, extra + 68, flags);
-            return macosarm::macho::parse(bytes);
+            return parse_linked(bytes);
         };
         constexpr std::uint32_t kSgNoReloc = 0x4U;
         for (const std::uint32_t flags : {0U, kSgNoReloc}) {
             const auto accepted = parse_with_unallocated_segment(0U, flags);
             const std::string label = "vmsize 0, initprot 0 segment with flags " + std::to_string(flags);
             expect(static_cast<bool>(accepted), label + " may carry file bytes");
-            expect(accepted.image.segments.size() == 2 && accepted.image.segments[1].name == "__LLVM" &&
+            // parse_linked appends its __LINKEDIT segment after __LLVM, so the image has three segments.
+            expect(accepted.image.segments.size() == 3 && accepted.image.segments[1].name == "__LLVM" &&
                        accepted.image.segments[1].vm_size == 0 &&
                        accepted.image.segments[1].file_size == 0x40ULL,
                    label + " keeps its parsed sizes");
@@ -626,7 +743,7 @@ int main() {
             put_u32(bytes, extra + 60, 3);
             put_u32(bytes, extra + 64, 0);
             put_u32(bytes, extra + 68, 0);
-            return macosarm::macho::parse(bytes);
+            return parse_linked(bytes);
         };
         const auto rejected = [](const macosarm::macho::ParseResult& result, const std::string& message) {
             return result.error == macosarm::macho::ErrorCode::malformed_segment && result.message == message;
@@ -675,7 +792,18 @@ int main() {
             put_u32(bytes, extra + 60, initial_protection);
             put_u32(bytes, extra + 64, 0);
             put_u32(bytes, extra + 68, 0);
-            return macosarm::macho::parse(bytes);
+            if (std::string(name) == "__LINKEDIT") {
+                // parse_linked leaves an image that already has a __LINKEDIT segment alone, so give this one the
+                // LINKEDIT blob dyld requires: 8 bytes of function starts at the segment's file offset.
+                constexpr std::size_t starts = extra + 72;
+                put_u32(bytes, 16, 4);
+                put_u32(bytes, 20, 72 + 24 + 72 + 16);
+                put_u32(bytes, starts, macosarm::macho::kLcFunctionStarts);
+                put_u32(bytes, starts + 4, 16);
+                put_u32(bytes, starts + 8, 0x200);
+                put_u32(bytes, starts + 12, 8);
+            }
+            return parse_linked(bytes);
         };
         const auto rejected = [](const macosarm::macho::ParseResult& result) {
             return result.error == macosarm::macho::ErrorCode::malformed_segment &&
@@ -695,13 +823,13 @@ int main() {
 
         auto bytes = valid_image();
         put_u32(bytes, 32 + 60, 0xdU);
-        expect(static_cast<bool>(macosarm::macho::parse(bytes)), "__TEXT initprot skips the invalid-bits test");
+        expect(static_cast<bool>(parse_linked(bytes)), "__TEXT initprot skips the invalid-bits test");
     }
 
     {
         auto bytes = valid_image();
         put_u64(bytes, 32 + 72 + 8, 0x400);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_load_commands,
                "entrypoint past EOF rejected");
     }
@@ -713,7 +841,7 @@ int main() {
             auto bytes = valid_image();
             put_u32(bytes, 20, 72U + main_size);
             put_u32(bytes, 32 + 72 + 4, main_size);
-            const auto result = macosarm::macho::parse(bytes);
+            const auto result = parse_linked(bytes);
             expect(result.error == macosarm::macho::ErrorCode::malformed_load_commands &&
                        result.message == "LC_MAIN cmdsize is not sizeof(entry_point_command)",
                    "LC_MAIN cmdsize " + std::to_string(main_size) + " rejected");
@@ -723,7 +851,7 @@ int main() {
     {
         auto bytes = metadata_image();
         put_u32(bytes, 128 + 8, 32);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_dynamic_linker,
                "dynamic linker path outside command rejected");
     }
@@ -731,7 +859,7 @@ int main() {
     {
         auto bytes = metadata_image();
         put_u32(bytes, 160 + 8, 56);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_dylib,
                "dylib path outside command rejected");
     }
@@ -739,7 +867,7 @@ int main() {
     {
         auto bytes = metadata_image();
         put_u32(bytes, 216 + 8, 40);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_runpath,
                "runpath outside command rejected");
     }
@@ -770,7 +898,7 @@ int main() {
             for (std::size_t i = item.command + item.path_offset; i < item.command + item.command_size; ++i) {
                 bytes.at(i) = std::byte{0x61};
             }
-            expect(macosarm::macho::parse(bytes).error == item.error, item.label);
+            expect(parse_linked(bytes).error == item.error, item.label);
         }
     }
 
@@ -778,7 +906,7 @@ int main() {
         auto bytes = metadata_image();
         put_u32(bytes, 256 + 8, 0x3f0);
         put_u32(bytes, 256 + 12, 0x40);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_linkedit_data,
                "linkedit range past EOF rejected");
     }
@@ -786,7 +914,7 @@ int main() {
     {
         auto bytes = metadata_image();
         put_u32(bytes, 272, macosarm::macho::kLcDyldExportsTrie);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::duplicate_exports_trie,
                "duplicate exports trie rejected");
     }
@@ -794,7 +922,7 @@ int main() {
     {
         auto bytes = metadata_image();
         put_u32(bytes, 160, macosarm::macho::kLcLoadDylinker);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::duplicate_dynamic_linker,
                "duplicate dynamic linker rejected");
     }
@@ -802,7 +930,7 @@ int main() {
     {
         auto bytes = dylib_image();
         put_u32(bytes, 104 + 8, 56);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_dylib_identity,
                "dylib identity path outside command rejected");
     }
@@ -810,7 +938,7 @@ int main() {
     {
         auto bytes = dylib_image();
         put_u32(bytes, 104, 0x99);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::missing_dylib_identity,
                "MH_DYLIB without LC_ID_DYLIB rejected");
     }
@@ -824,7 +952,7 @@ int main() {
         put_u32(bytes, duplicate + 4, 56);
         put_u32(bytes, duplicate + 8, 24);
         put_string(bytes, duplicate + 24, "@rpath/libDuplicate.dylib");
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::duplicate_dylib_identity,
                "duplicate LC_ID_DYLIB rejected");
     }
@@ -832,7 +960,7 @@ int main() {
     {
         auto bytes = dylib_image();
         put_u32(bytes, 12, macosarm::macho::kMhExecute);
-        const auto result = macosarm::macho::parse(bytes);
+        const auto result = parse_linked(bytes);
         expect(result.error == macosarm::macho::ErrorCode::malformed_dylib_identity,
                "LC_ID_DYLIB in executable rejected");
     }
@@ -859,7 +987,7 @@ int main() {
             if (section_count != 0) {
                 put_u32(bytes, extra + 48, section_count);
             }
-            return macosarm::macho::parse(bytes);
+            return parse_linked(bytes);
         };
         const auto rejected = [](const macosarm::macho::ParseResult& result, ErrorCode error,
                                  const std::string& message) {

@@ -1,0 +1,659 @@
+# Optional independent toolchain test. No host SDK, runtime library or binary
+# patcher participates in producing this ARM64 Mach-O.
+find_program(MACOSARM_GUEST_CLANG NAMES clang clang-22 clang-21 clang-20 clang-19 REQUIRED)
+find_program(MACOSARM_GUEST_LINKER NAMES ld64.lld lld REQUIRED)
+find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+
+set(guest_directory "${CMAKE_CURRENT_BINARY_DIR}/compiled-guest")
+set(guest_image "${guest_directory}/cli.arm64")
+add_custom_command(
+    OUTPUT "${guest_directory}/cli.o" "${guest_directory}/darwin_syscalls.o"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin
+        -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/cli.c"
+        -o "${guest_directory}/cli.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/darwin_syscalls.S"
+        -o "${guest_directory}/darwin_syscalls.o"
+    DEPENDS tests/guest/cli.c tests/guest/darwin_syscalls.S
+    VERBATIM)
+add_custom_command(
+    OUTPUT "${guest_image}"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64
+        -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_image}" "${guest_directory}/cli.o" "${guest_directory}/darwin_syscalls.o"
+    DEPENDS "${guest_directory}/cli.o" "${guest_directory}/darwin_syscalls.o"
+    VERBATIM)
+add_custom_target(macosarm_compiled_guests ALL DEPENDS "${guest_image}")
+
+foreach(guest_case IN ITEMS args echo enosys budget universal)
+    add_test(
+        NAME "macho-run-compiled-${guest_case}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_compiled_guest.py"
+            --runner "$<TARGET_FILE:macho-run>" --image "${guest_image}"
+            --inspector "$<TARGET_FILE:macho-inspect>" --case "${guest_case}")
+endforeach()
+
+add_custom_command(
+    OUTPUT "${guest_directory}/library.o" "${guest_directory}/dependent.o" "${guest_directory}/library_syscall.o"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/library.c" -o "${guest_directory}/library.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/dependent.c" -o "${guest_directory}/dependent.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/library_syscall.S" -o "${guest_directory}/library_syscall.o"
+    DEPENDS tests/guest/library.c tests/guest/dependent.c tests/guest/library_syscall.S
+    VERBATIM)
+add_custom_command(
+    OUTPUT "${guest_directory}/libguest.dylib"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -dylib
+        -platform_version macos 13.0 13.0 -fixup_chains -install_name /usr/lib/libguest.dylib
+        -o "${guest_directory}/libguest.dylib" "${guest_directory}/library.o" "${guest_directory}/library_syscall.o"
+    DEPENDS "${guest_directory}/library.o" "${guest_directory}/library_syscall.o"
+    VERBATIM)
+add_custom_command(
+    OUTPUT "${guest_directory}/dependent.arm64"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64
+        -platform_version macos 13.0 13.0 -fixup_chains -e _main
+        -o "${guest_directory}/dependent.arm64" "${guest_directory}/dependent.o"
+        "${guest_directory}/darwin_syscalls.o" "${guest_directory}/libguest.dylib"
+    DEPENDS "${guest_directory}/dependent.o" "${guest_directory}/darwin_syscalls.o" "${guest_directory}/libguest.dylib"
+    VERBATIM)
+add_custom_target(macosarm_compiled_dependencies ALL DEPENDS "${guest_directory}/dependent.arm64")
+add_test(
+    NAME macho-run-compiled-dylib
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_dependent_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/dependent.arm64"
+        --library "${guest_directory}/libguest.dylib")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/file-read.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/file_read.c" -o "${guest_directory}/file_read.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/file_syscalls.S" -o "${guest_directory}/file_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/file-read.arm64" "${guest_directory}/file_read.o" "${guest_directory}/file_syscalls.o"
+    DEPENDS tests/guest/file_read.c tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_file_guest ALL DEPENDS "${guest_directory}/file-read.arm64")
+add_test(
+    NAME macho-run-compiled-file-read
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_file_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/file-read.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/file-write.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/file_write.c" -o "${guest_directory}/file_write.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/write_syscalls.S" -o "${guest_directory}/write_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/file-write.arm64" "${guest_directory}/file_write.o" "${guest_directory}/write_syscalls.o"
+    DEPENDS tests/guest/file_write.c tests/guest/write_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_write_guest ALL DEPENDS "${guest_directory}/file-write.arm64")
+add_test(
+    NAME macho-run-compiled-file-write
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_write_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/file-write.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/cwd.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/cwd.c" -o "${guest_directory}/cwd.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/cwd_syscalls.S" -o "${guest_directory}/cwd_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/cwd.arm64" "${guest_directory}/cwd.o" "${guest_directory}/cwd_syscalls.o"
+    DEPENDS tests/guest/cwd.c tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_cwd_guest ALL DEPENDS "${guest_directory}/cwd.arm64")
+add_test(
+    NAME macho-run-compiled-cwd
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_cwd_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/cwd.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/directory.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/directory_list.c" -o "${guest_directory}/directory_list.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/directory_syscalls.S" -o "${guest_directory}/directory_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/directory.arm64" "${guest_directory}/directory_list.o" "${guest_directory}/directory_syscalls.o"
+    DEPENDS tests/guest/directory_list.c tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_directory_guest ALL DEPENDS "${guest_directory}/directory.arm64")
+add_test(
+    NAME macho-run-compiled-directory
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_directory_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/directory.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/namespace.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/directory_lifecycle.c" -o "${guest_directory}/directory_lifecycle.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/namespace_syscalls.S" -o "${guest_directory}/namespace_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/namespace.arm64" "${guest_directory}/directory_lifecycle.o" "${guest_directory}/namespace_syscalls.o"
+    DEPENDS tests/guest/directory_lifecycle.c tests/guest/namespace_syscalls.S tests/guest/directory_syscalls.S
+        tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_namespace_guest ALL DEPENDS "${guest_directory}/namespace.arm64")
+add_test(
+    NAME macho-run-compiled-namespace
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_namespace_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/namespace.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/unlink.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/file_unlink.c" -o "${guest_directory}/file_unlink.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/unlink_syscalls.S" -o "${guest_directory}/unlink_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/unlink.arm64" "${guest_directory}/file_unlink.o" "${guest_directory}/unlink_syscalls.o"
+    DEPENDS tests/guest/file_unlink.c tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S
+        tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_unlink_guest ALL DEPENDS "${guest_directory}/unlink.arm64")
+add_test(
+    NAME macho-run-compiled-unlink
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_unlink_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/unlink.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/rename.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/file_rename.c" -o "${guest_directory}/file_rename.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/rename_syscalls.S" -o "${guest_directory}/rename_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/rename.arm64" "${guest_directory}/file_rename.o" "${guest_directory}/rename_syscalls.o"
+    DEPENDS tests/guest/file_rename.c tests/guest/rename_syscalls.S tests/guest/unlink_syscalls.S
+        tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_rename_guest ALL DEPENDS "${guest_directory}/rename.arm64")
+add_test(
+    NAME macho-run-compiled-rename
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_rename_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/rename.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/symlinks.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/symlink_query.c" -o "${guest_directory}/symlink_query.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/symlink_syscalls.S" -o "${guest_directory}/symlink_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/symlinks.arm64" "${guest_directory}/symlink_query.o" "${guest_directory}/symlink_syscalls.o"
+    DEPENDS tests/guest/symlink_query.c tests/guest/symlink_syscalls.S tests/guest/rename_syscalls.S
+        tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_symlink_guest ALL DEPENDS "${guest_directory}/symlinks.arm64")
+add_test(
+    NAME macho-run-compiled-symlinks
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_symlink_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/symlinks.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/at.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/at_filesystem.c" -o "${guest_directory}/at_filesystem.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/at_syscalls.S" -o "${guest_directory}/at_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/at.arm64" "${guest_directory}/at_filesystem.o" "${guest_directory}/at_syscalls.o"
+    DEPENDS tests/guest/at_filesystem.c tests/guest/at_syscalls.S tests/guest/symlink_syscalls.S
+        tests/guest/rename_syscalls.S tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S
+        tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_at_guest ALL DEPENDS "${guest_directory}/at.arm64")
+add_test(
+    NAME macho-run-compiled-at-filesystem
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_at_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/at.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/resize.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/file_resize.c" -o "${guest_directory}/file_resize.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/resize_syscalls.S" -o "${guest_directory}/resize_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/resize.arm64" "${guest_directory}/file_resize.o" "${guest_directory}/resize_syscalls.o"
+    DEPENDS tests/guest/file_resize.c tests/guest/resize_syscalls.S tests/guest/at_syscalls.S tests/guest/symlink_syscalls.S
+        tests/guest/rename_syscalls.S tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S
+        tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_resize_guest ALL DEPENDS "${guest_directory}/resize.arm64")
+add_test(
+    NAME macho-run-compiled-resize
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_resize_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/resize.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/hardlinks.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/hardlink_lifecycle.c" -o "${guest_directory}/hardlink_lifecycle.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/hardlink_syscalls.S" -o "${guest_directory}/hardlink_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/hardlinks.arm64" "${guest_directory}/hardlink_lifecycle.o" "${guest_directory}/hardlink_syscalls.o"
+    DEPENDS tests/guest/hardlink_lifecycle.c tests/guest/hardlink_syscalls.S tests/guest/resize_syscalls.S
+        tests/guest/at_syscalls.S tests/guest/symlink_syscalls.S tests/guest/rename_syscalls.S
+        tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_hardlink_guest ALL DEPENDS "${guest_directory}/hardlinks.arm64")
+add_test(
+    NAME macho-run-compiled-hardlinks
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_hardlink_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/hardlinks.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/symlink-create.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/symlink_create.c" -o "${guest_directory}/symlink_create.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/symlink_create_syscalls.S" -o "${guest_directory}/symlink_create_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/symlink-create.arm64" "${guest_directory}/symlink_create.o" "${guest_directory}/symlink_create_syscalls.o"
+    DEPENDS tests/guest/symlink_create.c tests/guest/symlink_create_syscalls.S tests/guest/hardlink_syscalls.S
+        tests/guest/resize_syscalls.S tests/guest/at_syscalls.S tests/guest/symlink_syscalls.S tests/guest/rename_syscalls.S
+        tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_symlink_create_guest ALL DEPENDS "${guest_directory}/symlink-create.arm64")
+add_test(
+    NAME macho-run-compiled-symlink-create
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_symlink_create_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/symlink-create.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/file-map.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/file_map.c" -o "${guest_directory}/file_map.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/file_map_syscalls.S" -o "${guest_directory}/file_map_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/file-map.arm64" "${guest_directory}/file_map.o" "${guest_directory}/file_map_syscalls.o"
+    DEPENDS tests/guest/file_map.c tests/guest/file_map_syscalls.S tests/guest/unlink_syscalls.S
+        tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_file_map_guest ALL DEPENDS "${guest_directory}/file-map.arm64")
+add_test(
+    NAME macho-run-compiled-file-map
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_file_map_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/file-map.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/shared-map.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/shared_map.c" -o "${guest_directory}/shared_map.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/shared_map_syscalls.S" -o "${guest_directory}/shared_map_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/shared-map.arm64" "${guest_directory}/shared_map.o" "${guest_directory}/shared_map_syscalls.o"
+    DEPENDS tests/guest/shared_map.c tests/guest/shared_map_syscalls.S tests/guest/file_map_syscalls.S
+        tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_shared_map_guest ALL DEPENDS "${guest_directory}/shared-map.arm64")
+add_test(
+    NAME macho-run-compiled-shared-map
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_shared_map_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/shared-map.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/memory-advice.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/memory_advice.c" -o "${guest_directory}/memory_advice.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/memory_advice_syscalls.S" -o "${guest_directory}/memory_advice_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/memory-advice.arm64" "${guest_directory}/memory_advice.o" "${guest_directory}/memory_advice_syscalls.o"
+    DEPENDS tests/guest/memory_advice.c tests/guest/memory_advice_syscalls.S tests/guest/file_map_syscalls.S
+        tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_memory_advice_guest ALL DEPENDS "${guest_directory}/memory-advice.arm64")
+add_test(
+    NAME macho-run-compiled-memory-advice
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_memory_advice_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/memory-advice.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/file-metadata.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/file_metadata.c" -o "${guest_directory}/file_metadata.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/file_metadata_syscalls.S" -o "${guest_directory}/file_metadata_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/file-metadata.arm64" "${guest_directory}/file_metadata.o" "${guest_directory}/file_metadata_syscalls.o"
+    DEPENDS tests/guest/file_metadata.c tests/guest/file_metadata_syscalls.S tests/guest/at_syscalls.S
+        tests/guest/symlink_syscalls.S tests/guest/rename_syscalls.S tests/guest/unlink_syscalls.S
+        tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_file_metadata_guest ALL DEPENDS "${guest_directory}/file-metadata.arm64")
+add_test(
+    NAME macho-run-compiled-file-metadata
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_file_metadata_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/file-metadata.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/filesystem-info.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/filesystem_info.c" -o "${guest_directory}/filesystem_info.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/filesystem_info_syscalls.S" -o "${guest_directory}/filesystem_info_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/filesystem-info.arm64" "${guest_directory}/filesystem_info.o" "${guest_directory}/filesystem_info_syscalls.o"
+    DEPENDS tests/guest/filesystem_info.c tests/guest/filesystem_info_syscalls.S tests/guest/rename_syscalls.S
+        tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_filesystem_info_guest ALL DEPENDS "${guest_directory}/filesystem-info.arm64")
+add_test(
+    NAME macho-run-compiled-filesystem-info
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_filesystem_info_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/filesystem-info.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/sysctl.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/sysctl_probe.c" -o "${guest_directory}/sysctl_probe.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/sysctl_syscalls.S" -o "${guest_directory}/sysctl_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/sysctl.arm64" "${guest_directory}/sysctl_probe.o" "${guest_directory}/sysctl_syscalls.o"
+    DEPENDS tests/guest/sysctl_probe.c tests/guest/sysctl_syscalls.S tests/guest/file_map_syscalls.S
+        tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_sysctl_guest ALL DEPENDS "${guest_directory}/sysctl.arm64")
+add_test(
+    NAME macho-run-compiled-sysctl
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_sysctl_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/sysctl.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/mach-host.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/mach_host.c" -o "${guest_directory}/mach_host.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/mach_host_syscalls.S" -o "${guest_directory}/mach_host_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/mach-host.arm64" "${guest_directory}/mach_host.o" "${guest_directory}/mach_host_syscalls.o"
+    DEPENDS tests/guest/mach_host.c tests/guest/mach_host_syscalls.S tests/guest/sysctl_syscalls.S tests/guest/file_map_syscalls.S
+        tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_mach_host_guest ALL DEPENDS "${guest_directory}/mach-host.arm64")
+add_test(
+    NAME macho-run-compiled-mach-host
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_mach_host_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/mach-host.arm64")
+
+foreach(clock_probe IN ITEMS time_probe mach_clock)
+    add_custom_command(
+        OUTPUT "${guest_directory}/${clock_probe}.arm64"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+        COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+            -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/${clock_probe}.c" -o "${guest_directory}/${clock_probe}.o"
+        COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/time_syscalls.S" -o "${guest_directory}/${clock_probe}_syscalls.o"
+        COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+            -o "${guest_directory}/${clock_probe}.arm64" "${guest_directory}/${clock_probe}.o" "${guest_directory}/${clock_probe}_syscalls.o"
+        DEPENDS "tests/guest/${clock_probe}.c" tests/guest/time_syscalls.S tests/guest/mach_host_syscalls.S tests/guest/sysctl_syscalls.S
+            tests/guest/file_map_syscalls.S tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+        VERBATIM)
+    add_custom_target(macosarm_compiled_${clock_probe}_guest ALL DEPENDS "${guest_directory}/${clock_probe}.arm64")
+endforeach()
+add_test(
+    NAME macho-run-compiled-time
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_time_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/time_probe.arm64" --mode counter)
+add_test(
+    NAME macho-run-compiled-mach-clock
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_time_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/mach_clock.arm64" --mode services)
+
+add_custom_command(
+    OUTPUT "${guest_directory}/wait.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/wait_probe.c" -o "${guest_directory}/wait_probe.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/wait_syscalls.S" -o "${guest_directory}/wait_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 11.0 11.0 -e _main
+        -o "${guest_directory}/wait.arm64" "${guest_directory}/wait_probe.o" "${guest_directory}/wait_syscalls.o"
+    DEPENDS tests/guest/wait_probe.c tests/guest/wait_syscalls.S tests/guest/time_syscalls.S tests/guest/mach_host_syscalls.S
+        tests/guest/sysctl_syscalls.S tests/guest/file_map_syscalls.S tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S
+        tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_wait_guest ALL DEPENDS "${guest_directory}/wait.arm64")
+foreach(wait_mode IN ITEMS wait sleep)
+    add_test(
+        NAME macho-run-compiled-${wait_mode}
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_wait_guest.py"
+            --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/wait.arm64" --mode ${wait_mode})
+endforeach()
+
+add_custom_command(
+    OUTPUT "${guest_directory}/wait-startup.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/wait_startup.c" -o "${guest_directory}/wait_startup.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/wait_syscalls.S" -o "${guest_directory}/wait_startup_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 13.0 13.0 -fixup_chains -e _main
+        -o "${guest_directory}/wait-startup.arm64" "${guest_directory}/wait_startup.o" "${guest_directory}/wait_startup_syscalls.o"
+    DEPENDS tests/guest/wait_startup.c tests/guest/wait_syscalls.S tests/guest/time_syscalls.S tests/guest/mach_host_syscalls.S
+        tests/guest/sysctl_syscalls.S tests/guest/file_map_syscalls.S tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S
+        tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_wait_startup_guest ALL DEPENDS "${guest_directory}/wait-startup.arm64")
+add_test(
+    NAME macho-run-compiled-wait-startup
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_wait_startup_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/wait-startup.arm64")
+
+foreach(semaphore_probe IN ITEMS semaphore semwait semwait-startup)
+    if(semaphore_probe STREQUAL "semaphore")
+        set(semaphore_source semaphore_probe)
+        set(semaphore_mode mach)
+        set(semaphore_defines)
+    elseif(semaphore_probe STREQUAL "semwait-startup")
+        set(semaphore_source semwait_probe)
+        set(semaphore_mode startup)
+        set(semaphore_defines -DSEMWAIT_STARTUP=1)
+    else()
+        set(semaphore_source semwait_probe)
+        set(semaphore_mode bsd)
+        set(semaphore_defines)
+    endif()
+    add_custom_command(
+        OUTPUT "${guest_directory}/${semaphore_probe}.arm64"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+        COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+            -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror ${semaphore_defines}
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/${semaphore_source}.c" -o "${guest_directory}/${semaphore_probe}.o"
+        COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/semaphore_syscalls.S" -o "${guest_directory}/${semaphore_probe}_syscalls.o"
+        COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 13.0 13.0 -fixup_chains -e _main
+            -o "${guest_directory}/${semaphore_probe}.arm64" "${guest_directory}/${semaphore_probe}.o" "${guest_directory}/${semaphore_probe}_syscalls.o"
+        DEPENDS "tests/guest/${semaphore_source}.c" tests/guest/semaphore_client.h tests/guest/semaphore_syscalls.S
+            tests/guest/wait_syscalls.S tests/guest/time_syscalls.S tests/guest/mach_host_syscalls.S tests/guest/sysctl_syscalls.S
+            tests/guest/file_map_syscalls.S tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+        VERBATIM)
+    add_custom_target(macosarm_compiled_${semaphore_probe}_guest ALL DEPENDS "${guest_directory}/${semaphore_probe}.arm64")
+    add_test(
+        NAME macho-run-compiled-${semaphore_probe}
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_semaphore_guest.py"
+            --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/${semaphore_probe}.arm64" --mode ${semaphore_mode})
+endforeach()
+
+add_custom_command(
+    OUTPUT "${guest_directory}/cooperative-semaphore.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/cooperative_semaphore.c" -o "${guest_directory}/cooperative_semaphore.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/cooperative_semaphore_syscalls.S" -o "${guest_directory}/cooperative_semaphore_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 13.0 13.0 -fixup_chains -e _thread_entry
+        -o "${guest_directory}/cooperative-semaphore.arm64" "${guest_directory}/cooperative_semaphore.o" "${guest_directory}/cooperative_semaphore_syscalls.o"
+    DEPENDS tests/guest/cooperative_semaphore.c tests/guest/cooperative_semaphore_syscalls.S tests/guest/semaphore_syscalls.S
+        tests/guest/wait_syscalls.S tests/guest/time_syscalls.S tests/guest/mach_host_syscalls.S tests/guest/sysctl_syscalls.S
+        tests/guest/file_map_syscalls.S tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_cooperative_semaphore_guest ALL DEPENDS "${guest_directory}/cooperative-semaphore.arm64")
+add_executable(test_cooperative_guest tests/test_cooperative_guest.cpp)
+target_link_libraries(test_cooperative_guest PRIVATE macosarm_dynarmic)
+macosarm_enable_warnings(test_cooperative_guest)
+add_dependencies(test_cooperative_guest macosarm_compiled_cooperative_semaphore_guest)
+add_test(NAME dynarmic-compiled-semaphore-threads
+    COMMAND test_cooperative_guest "${guest_directory}/cooperative-semaphore.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/scheduled-semaphore.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/scheduled_semaphore.c" -o "${guest_directory}/scheduled_semaphore.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/cooperative_semaphore_syscalls.S" -o "${guest_directory}/scheduled_semaphore_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 13.0 13.0 -fixup_chains -e _thread_entry
+        -o "${guest_directory}/scheduled-semaphore.arm64" "${guest_directory}/scheduled_semaphore.o" "${guest_directory}/scheduled_semaphore_syscalls.o"
+    DEPENDS tests/guest/scheduled_semaphore.c tests/guest/cooperative_semaphore.c tests/guest/cooperative_semaphore_syscalls.S tests/guest/semaphore_syscalls.S
+        tests/guest/wait_syscalls.S tests/guest/time_syscalls.S tests/guest/mach_host_syscalls.S tests/guest/sysctl_syscalls.S
+        tests/guest/file_map_syscalls.S tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_scheduled_semaphore_guest ALL DEPENDS "${guest_directory}/scheduled-semaphore.arm64")
+add_dependencies(test_cooperative_guest macosarm_compiled_scheduled_semaphore_guest)
+add_test(NAME dynarmic-scheduled-semaphore-threads
+    COMMAND test_cooperative_guest "${guest_directory}/scheduled-semaphore.arm64" automatic)
+
+add_custom_command(
+    OUTPUT "${guest_directory}/scheduled-clock.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/scheduled_clock.c" -o "${guest_directory}/scheduled_clock.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/cooperative_semaphore_syscalls.S" -o "${guest_directory}/scheduled_clock_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 13.0 13.0 -fixup_chains -e _thread_entry
+        -o "${guest_directory}/scheduled-clock.arm64" "${guest_directory}/scheduled_clock.o" "${guest_directory}/scheduled_clock_syscalls.o"
+    DEPENDS tests/guest/scheduled_clock.c tests/guest/cooperative_semaphore_syscalls.S tests/guest/semaphore_syscalls.S
+        tests/guest/wait_syscalls.S tests/guest/time_syscalls.S tests/guest/mach_host_syscalls.S tests/guest/sysctl_syscalls.S
+        tests/guest/file_map_syscalls.S tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_scheduled_clock_guest ALL DEPENDS "${guest_directory}/scheduled-clock.arm64")
+add_executable(test_scheduled_clock_guest tests/test_scheduled_clock_guest.cpp)
+target_link_libraries(test_scheduled_clock_guest PRIVATE macosarm_dynarmic)
+macosarm_enable_warnings(test_scheduled_clock_guest)
+add_dependencies(test_scheduled_clock_guest macosarm_compiled_scheduled_clock_guest)
+add_test(NAME dynarmic-scheduled-clock-threads
+    COMMAND test_scheduled_clock_guest "${guest_directory}/scheduled-clock.arm64" expiry)
+add_test(NAME dynarmic-interrupted-clock-threads
+    COMMAND test_scheduled_clock_guest "${guest_directory}/scheduled-clock.arm64" interrupt)
+
+foreach(clock_mode IN ITEMS continuous-clock continuous-clock-startup)
+    set(clock_defines)
+    set(clock_arguments)
+    if(clock_mode STREQUAL "continuous-clock-startup")
+        set(clock_defines -DCLOCK_STARTUP=1)
+        set(clock_arguments --startup)
+    endif()
+    add_custom_command(
+        OUTPUT "${guest_directory}/${clock_mode}.arm64"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+        COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+            -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror ${clock_defines}
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/continuous_clock.c" -o "${guest_directory}/${clock_mode}.o"
+        COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/continuous_clock_syscalls.S" -o "${guest_directory}/${clock_mode}_syscalls.o"
+        COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 13.0 13.0 -fixup_chains -e _main
+            -o "${guest_directory}/${clock_mode}.arm64" "${guest_directory}/${clock_mode}.o" "${guest_directory}/${clock_mode}_syscalls.o"
+        DEPENDS tests/guest/continuous_clock.c tests/guest/continuous_clock_syscalls.S tests/guest/time_syscalls.S
+            tests/guest/mach_host_syscalls.S tests/guest/sysctl_syscalls.S tests/guest/file_map_syscalls.S tests/guest/unlink_syscalls.S
+            tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+        VERBATIM)
+    add_custom_target(macosarm_compiled_${clock_mode}_guest ALL DEPENDS "${guest_directory}/${clock_mode}.arm64")
+    add_test(NAME macho-run-compiled-${clock_mode}
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_continuous_guest.py"
+            --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/${clock_mode}.arm64" ${clock_arguments})
+endforeach()
+add_executable(test_continuous_guest tests/test_continuous_guest.cpp)
+target_link_libraries(test_continuous_guest PRIVATE macosarm_dynarmic)
+macosarm_enable_warnings(test_continuous_guest)
+add_dependencies(test_continuous_guest macosarm_compiled_continuous-clock_guest)
+add_test(NAME dynarmic-compiled-continuous-clock
+    COMMAND test_continuous_guest "${guest_directory}/continuous-clock.arm64")
+
+add_custom_command(
+    OUTPUT "${guest_directory}/mach-ports.arm64"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/mach_ports.c" -o "${guest_directory}/mach_ports.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/mach_ports_syscalls.S" -o "${guest_directory}/mach_ports_syscalls.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -platform_version macos 13.0 13.0 -fixup_chains -e _main
+        -o "${guest_directory}/mach-ports.arm64" "${guest_directory}/mach_ports.o" "${guest_directory}/mach_ports_syscalls.o"
+    DEPENDS tests/guest/mach_ports.c tests/guest/mach_ports_syscalls.S tests/guest/cooperative_semaphore_syscalls.S tests/guest/semaphore_syscalls.S
+        tests/guest/wait_syscalls.S tests/guest/time_syscalls.S tests/guest/mach_host_syscalls.S tests/guest/sysctl_syscalls.S
+        tests/guest/file_map_syscalls.S tests/guest/unlink_syscalls.S tests/guest/directory_syscalls.S tests/guest/cwd_syscalls.S tests/guest/file_syscalls.S
+    VERBATIM)
+add_custom_target(macosarm_compiled_mach_ports_guest ALL DEPENDS "${guest_directory}/mach-ports.arm64")
+add_test(NAME macho-run-compiled-mach-ports
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_mach_ports_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/mach-ports.arm64")
+add_executable(test_mach_ports_guest tests/test_mach_ports_guest.cpp)
+target_link_libraries(test_mach_ports_guest PRIVATE macosarm_dynarmic)
+macosarm_enable_warnings(test_mach_ports_guest)
+add_dependencies(test_mach_ports_guest macosarm_compiled_mach_ports_guest)
+add_test(NAME dynarmic-compiled-mach-port-threads
+    COMMAND test_mach_ports_guest "${guest_directory}/mach-ports.arm64")

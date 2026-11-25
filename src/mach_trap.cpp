@@ -1,6 +1,10 @@
 #include "macosarm/mach_trap.hpp"
 
 #include "macosarm/darwin_syscall.hpp"
+#include "darwin_machine.hpp"
+#include "mach_wait.hpp"
+#include "mach_semaphore.hpp"
+#include "mach_port.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -72,16 +77,6 @@ void write_u32_le(
     for (std::size_t i = 0; i < 4; ++i) {
         bytes[offset + i] = static_cast<std::byte>((value >> (i * 8)) & 0xffU);
     }
-}
-
-[[nodiscard]] VmResult write_guest_u32(
-    GuestAddressSpace& address_space,
-    std::uint64_t address,
-    std::uint32_t value) {
-
-    std::array<std::byte, 4> bytes{};
-    write_u32_le(bytes, 0, value);
-    return address_space.write(address, bytes);
 }
 
 [[nodiscard]] VmResult read_guest_u64(
@@ -284,100 +279,28 @@ void write_u32_le(
     return guest_mach_return(state, trap_number, kMachKernSuccess);
 }
 
-[[nodiscard]] MachTrapDispatchResult dispatch_port_deallocate(
-    CpuState& state,
-    MachContext& context,
-    std::int64_t trap_number) noexcept {
-
-    if (!valid_task_target(state, context)) {
-        return guest_mach_return(state, trap_number, kMachSendInvalidDest);
-    }
-    if (state.x[1] > std::numeric_limits<std::uint32_t>::max()) {
-        return guest_mach_return(state, trap_number, kMachKernInvalidName);
-    }
-
-    const std::uint32_t name = static_cast<std::uint32_t>(state.x[1]);
-    if (name != context.host_self_port() || !context.release_host_self_send_right()) {
-        return guest_mach_return(state, trap_number, kMachKernInvalidName);
-    }
-    return guest_mach_return(state, trap_number, kMachKernSuccess);
-}
-
-[[nodiscard]] MachTrapDispatchResult dispatch_port_construct(
-    CpuState& state,
-    GuestAddressSpace& address_space,
-    MachContext& context,
-    std::int64_t trap_number) {
-
-    if (!valid_task_target(state, context)) {
-        return guest_mach_return(state, trap_number, kMachSendInvalidDest);
-    }
-
-    std::array<std::byte, kMachPortOptionsSize> options{};
-    const VmResult copyin = address_space.read(state.x[1], options);
-    if (!copyin) {
-        return guest_mach_return(state, trap_number, kMachKernInvalidAddress);
-    }
-
-    const std::span<const std::byte> option_bytes{options};
-    if (read_u32_le(option_bytes, 0) != kMachPortOptionsReplyPort || state.x[2] != 0) {
-        return guest_mach_return(state, trap_number, kMachKernInvalidArgument);
-    }
-    for (std::size_t index = sizeof(std::uint32_t); index < options.size(); ++index) {
-        if (options[index] != std::byte{0}) {
-            return guest_mach_return(state, trap_number, kMachKernInvalidArgument);
-        }
-    }
-
-    // Kernel-style copyout requires write access, not read access. Probe
-    // without touching guest memory or consuming a port name.
-    const VmResult name_write_preflight =
-        address_space.probe_write(state.x[3], sizeof(std::uint32_t));
-    if (!name_write_preflight) {
-        return guest_mach_return(state, trap_number, kMachKernInvalidAddress);
-    }
-
-    const auto allocated = context.allocate_reply_port();
-    if (!allocated.has_value()) {
-        return guest_mach_return(state, trap_number, kMachKernResourceShortage);
-    }
-
-    const VmResult copyout = write_guest_u32(address_space, state.x[3], *allocated);
-    if (!copyout) {
-        (void)context.rollback_reply_port_allocation(*allocated);
-        return guest_mach_return(state, trap_number, kMachKernInvalidAddress);
-    }
-
-    state.x[0] = kMachKernSuccess;
-    return {MachTrapDispatchError::none, trap_number, *allocated};
-}
-
-void normalize_simple_message_for_receive(std::vector<std::byte>& message) noexcept {
-    std::span<std::byte> bytes{message};
-    const std::uint32_t sender_bits = read_u32_le(bytes, 0);
-    const std::uint32_t sender_remote_bits = sender_bits & kMachMsgBitsRemoteMask;
-    const std::uint32_t sender_local_bits = (sender_bits & kMachMsgBitsLocalMask) >> 8;
-    const std::uint32_t other_bits =
-        sender_bits & ~(kMachMsgBitsRemoteMask | kMachMsgBitsLocalMask);
-    const std::uint32_t received_bits =
-        other_bits | sender_local_bits | (sender_remote_bits << 8);
-
-    const std::uint32_t destination_port = read_u32_le(bytes, 8);
-    const std::uint32_t reply_port = read_u32_le(bytes, 12);
-
-    write_u32_le(bytes, 0, received_bits);
-    write_u32_le(bytes, 4, static_cast<std::uint32_t>(message.size()));
-    write_u32_le(bytes, 8, reply_port);
-    write_u32_le(bytes, 12, destination_port);
-}
-
 constexpr std::size_t kHostInfoRequestSize = 40U;
-constexpr std::size_t kHostInfoReplySize = 72U;
 constexpr std::uint32_t kHostInfoMessageId = 200U;
-constexpr std::uint32_t kHostInfoReplyId = 300U;
+constexpr std::uint32_t kHostPageSizeMessageId = 202U;
+constexpr std::uint32_t kHostGetClockServiceMessageId = 206U;
+constexpr std::uint32_t kClockGetTimeMessageId = 1000U;
+constexpr std::uint32_t kSemaphoreCreateMessageId = 3418U;
+constexpr std::uint32_t kSemaphoreDestroyMessageId = 3419U;
+constexpr std::uint32_t kPortTypeMessageId = 3201U;
+constexpr std::uint32_t kPortDestroyMessageId = 3205U;
+constexpr std::uint32_t kPortGetRefsMessageId = 3207U;
+constexpr std::uint32_t kHostBasicInfoFlavor = 1U;
 constexpr std::uint32_t kHostPriorityInfoFlavor = 5U;
+constexpr std::uint32_t kHostPreferredUserArchFlavor = 12U;
+constexpr std::uint32_t kHostBasicInfoOldCount = 5U;
+constexpr std::uint32_t kHostBasicInfoCount = 12U;
 constexpr std::uint32_t kHostPriorityInfoCount = 8U;
-constexpr std::uint32_t kMachMsgTypeMoveSendOnce = 18U;
+constexpr std::uint32_t kMigBadId = static_cast<std::uint32_t>(-303);
+constexpr std::uint32_t kMigBadArguments = static_cast<std::uint32_t>(-304);
+constexpr std::array<std::byte, 8> kMachLittleEndianNdr{
+    std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0},
+    std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0},
+};
 constexpr std::array<std::uint32_t, kHostPriorityInfoCount> kHostPriorityInfoValues{
     80U, // MINPRI_KERNEL
     80U, // MINPRI_KERNEL
@@ -389,55 +312,285 @@ constexpr std::array<std::uint32_t, kHostPriorityInfoCount> kHostPriorityInfoVal
     79U, // MAXPRI_RESERVED
 };
 
-[[nodiscard]] std::uint32_t dispatch_host_priority_info_request(
+struct ServiceRequestResult {
+    std::uint32_t status{};
+    MachTrapDispatchError error{MachTrapDispatchError::none};
+};
+
+[[nodiscard]] std::uint32_t validate_service_header(std::span<const std::byte> bytes, const MachContext& context, bool complex = false) {
+    if (read_u32_le(bytes, 4U) != bytes.size()) return kMachSendInvalidData;
+    if (read_u32_le(bytes, 0U) != (kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U) | (complex ? kMachMsgBitsComplex : 0U))) {
+        return kMachSendInvalidHeader;
+    }
+    if (read_u32_le(bytes, 16U) != 0) return kMachSendInvalidVoucher;
+    if (!context.is_receive_port(read_u32_le(bytes, 12U))) return kMachSendInvalidReply;
+    return 0;
+}
+
+void write_service_reply_header(std::span<std::byte> bytes, std::uint32_t reply_port, std::uint32_t id, bool complex = false) {
+    write_u32_le(bytes, 0U, (kMachMsgTypeMoveSendOnce << 8U) | (complex ? kMachMsgBitsComplex : 0U));
+    write_u32_le(bytes, 4U, static_cast<std::uint32_t>(bytes.size()));
+    write_u32_le(bytes, 12U, reply_port);
+    write_u32_le(bytes, 20U, id + 100U);
+}
+
+// XNU mach_host.defs (subsystem 200), mach_types.defs and host_info.h.
+// Only simple LP64, little-endian COPY_SEND / MAKE_SEND_ONCE RPCs are modeled.
+// The transport stages replies in the existing bounded receive queue, rather
+// than writing guest request memory while dispatching the send half.
+[[nodiscard]] ServiceRequestResult dispatch_host_request(
     const std::vector<std::byte>& request,
-    MachContext& context) {
+    MachContext& context,
+    DarwinHostServices* host) {
 
-    if (request.size() != kHostInfoRequestSize) {
-        return kMachSendInvalidData;
-    }
+    try {
+        const std::span<const std::byte> bytes{request};
+        if (const auto error = validate_service_header(bytes, context); error != 0) return {error};
+        const auto reply_port = read_u32_le(bytes, 12U);
 
-    const std::span<const std::byte> request_bytes{request};
-    if (read_u32_le(request_bytes, 4U) != kHostInfoRequestSize ||
-        read_u32_le(request_bytes, 20U) != kHostInfoMessageId ||
-        read_u32_le(request_bytes, 32U) != kHostPriorityInfoFlavor ||
-        read_u32_le(request_bytes, 36U) < kHostPriorityInfoCount) {
-        return kMachSendInvalidData;
-    }
+        const auto id = read_u32_le(bytes, 20U);
+        std::uint32_t result = kMachKernSuccess, count = 0;
+        std::array<std::uint32_t, kHostBasicInfoCount> values{};
+        bool page_size_reply = false;
+        if (id == kHostInfoMessageId) {
+            if (request.size() != kHostInfoRequestSize ||
+                !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), request.begin() + 24)) {
+                result = kMigBadArguments;
+            } else {
+                // MIG bounds the caller's array count to the 68-element
+                // host_info_t wire type before calling host_info. No result
+                // allocation is proportional to the untrusted count.
+                const auto capacity = std::min(read_u32_le(bytes, 36U), 68U);
+                switch (read_u32_le(bytes, 32U)) {
+                case kHostBasicInfoFlavor: {
+                    if (capacity < kHostBasicInfoOldCount || host == nullptr) {
+                        result = kMachKernFailure;
+                        break;
+                    }
+                    const auto physical = host->physical_memory();
+                    if (!physical) {
+                        result = physical.error == kDarwinErrnoEnomem ? kMachKernResourceShortage : kMachKernFailure;
+                        break;
+                    }
+                    if (!darwin_machine::valid_physical_memory(physical.bytes)) return {0, MachTrapDispatchError::host_contract_violation};
+                    count = capacity < kHostBasicInfoCount ? kHostBasicInfoOldCount : kHostBasicInfoCount;
+                    values[0] = values[1] = darwin_machine::cpu_count;
+                    // Keep the legacy natural_t memory field at its documented
+                    // 2 GiB compatibility ceiling; max_mem retains all bits.
+                    values[2] = static_cast<std::uint32_t>(std::min(physical.bytes, std::uint64_t{0x80000000}));
+                    values[3] = darwin_machine::cpu_type;
+                    values[4] = darwin_machine::cpu_subtype;
+                    values[5] = darwin_machine::cpu_threadtype;
+                    values[6] = values[7] = values[8] = values[9] = darwin_machine::cpu_count;
+                    values[10] = static_cast<std::uint32_t>(physical.bytes);
+                    values[11] = static_cast<std::uint32_t>(physical.bytes >> 32U);
+                    break;
+                }
+                case kHostPriorityInfoFlavor:
+                    if (capacity < kHostPriorityInfoCount) result = kMachKernFailure;
+                    else {
+                        count = kHostPriorityInfoCount;
+                        std::copy(kHostPriorityInfoValues.begin(), kHostPriorityInfoValues.end(), values.begin());
+                    }
+                    break;
+                case kHostPreferredUserArchFlavor:
+                    if (capacity < 2) result = kMachKernFailure;
+                    else {
+                        count = 2;
+                        values[0] = darwin_machine::cpu_type;
+                        values[1] = darwin_machine::cpu_subtype;
+                    }
+                    break;
+                default: result = kMachKernInvalidArgument; break;
+                }
+            }
+        } else if (id == kHostPageSizeMessageId) {
+            if (request.size() != kMachMsgHeaderSize) result = kMigBadArguments;
+            else page_size_reply = true;
+        } else if (id == kHostGetClockServiceMessageId) {
+            if (request.size() != 36 || !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), request.begin() + 24)) {
+                result = kMigBadArguments;
+            } else {
+                const auto clock = read_u32_le(bytes, 32U);
+                if (clock > 1) result = kMachKernInvalidArgument;
+                else if (!context.can_reserve_clock_right(clock)) result = kMachKernResourceShortage;
+                else {
+                    // A successful port-only MIG reply has one descriptor and
+                    // no NDR/RetCode. The receive-side disposition is PORT_SEND.
+                    std::vector<std::byte> reply(40, std::byte{0});
+                    write_service_reply_header(reply, reply_port, id, true);
+                    write_u32_le(reply, 24, 1);
+                    write_u32_le(reply, 28, MachContext::clock_port(clock));
+                    reply[38] = std::byte{17};
+                    if (!context.enqueue_clock_reply(reply_port, std::move(reply), clock)) return {kMachSendNoBuffer};
+                    return {};
+                }
+            }
+        } else result = kMigBadId;
 
-    const std::uint32_t reply_port = read_u32_le(request_bytes, 12U);
-    if (!context.is_receive_port(reply_port)) {
-        return kMachSendInvalidReply;
+        // MIG errors contain only header/NDR/RetCode; successful host_info
+        // replies append a count and exactly that many 32-bit integer slots.
+        const auto size = result != 0 ? 36U : page_size_reply ? 44U : 40U + count * 4U;
+        std::vector<std::byte> reply(size, std::byte{0});
+        std::span<std::byte> reply_bytes{reply};
+        write_service_reply_header(reply_bytes, reply_port, id);
+        std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+        write_u32_le(reply_bytes, 32U, result);
+        if (result == 0) {
+            if (page_size_reply) {
+                write_u32_le(reply_bytes, 36U, static_cast<std::uint32_t>(GuestAddressSpace::kPageSize));
+                write_u32_le(reply_bytes, 40U, 0);
+            } else {
+                write_u32_le(reply_bytes, 36U, count);
+                for (std::size_t i = 0; i < count; ++i) write_u32_le(reply_bytes, 40U + i * 4U, values[i]);
+            }
+        }
+        if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+        return {};
+    } catch (const std::bad_alloc&) {
+        return {kMachSendNoBuffer};
     }
+}
 
-    std::vector<std::byte> reply(kHostInfoReplySize, std::byte{0});
-    std::span<std::byte> reply_bytes{reply};
-    write_u32_le(reply_bytes, 0U, kMachMsgTypeMoveSendOnce << 8U);
-    write_u32_le(reply_bytes, 4U, static_cast<std::uint32_t>(reply.size()));
-    write_u32_le(reply_bytes, 8U, 0U);
-    write_u32_le(reply_bytes, 12U, reply_port);
-    write_u32_le(reply_bytes, 16U, 0U);
-    write_u32_le(reply_bytes, 20U, kHostInfoReplyId);
-    for (std::size_t index = 0; index < 8U; ++index) {
-        reply[24U + index] = request[24U + index];
+[[nodiscard]] ServiceRequestResult dispatch_clock_request(
+    const std::vector<std::byte>& request, MachContext& context, DarwinHostServices* host, std::uint32_t clock) {
+    try {
+        const std::span<const std::byte> bytes{request};
+        if (const auto error = validate_service_header(bytes, context); error != 0) return {error};
+        const auto reply_port = read_u32_le(bytes, 12U), id = read_u32_le(bytes, 20U);
+        std::uint32_t result = 0, seconds = 0, nanoseconds = 0;
+        if (id != kClockGetTimeMessageId) result = kMigBadId;
+        else if (request.size() != kMachMsgHeaderSize) result = kMigBadArguments;
+        else if (host == nullptr) result = kMachKernFailure;
+        else if (clock == 0) {
+            const auto time = host->monotonic_time();
+            if (!time) result = time.error == kDarwinErrnoEnomem ? kMachKernResourceShortage : kMachKernFailure;
+            else {
+                seconds = static_cast<std::uint32_t>(time.nanoseconds / kGuestCounterFrequency);
+                nanoseconds = static_cast<std::uint32_t>(time.nanoseconds % kGuestCounterFrequency);
+            }
+        } else {
+            const auto time = host->wall_clock();
+            if (!time) result = time.error == kDarwinErrnoEnomem ? kMachKernResourceShortage : kMachKernFailure;
+            else if (time.microseconds >= 1000000U) return {0, MachTrapDispatchError::host_contract_violation};
+            else {
+                // XNU clock_oldops.c casts seconds to unsigned int for this
+                // older ABI, including wraparound at 2^32 seconds.
+                seconds = static_cast<std::uint32_t>(time.seconds);
+                nanoseconds = time.microseconds * 1000U;
+            }
+        }
+        std::vector<std::byte> reply(result == 0 ? 44 : 36, std::byte{0});
+        write_service_reply_header(reply, reply_port, id);
+        std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+        write_u32_le(reply, 32, result);
+        if (result == 0) { write_u32_le(reply, 36, seconds); write_u32_le(reply, 40, nanoseconds); }
+        if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+        return {};
+    } catch (const std::bad_alloc&) {
+        return {kMachSendNoBuffer};
     }
-    write_u32_le(reply_bytes, 32U, kMachKernSuccess);
-    write_u32_le(reply_bytes, 36U, kHostPriorityInfoCount);
-    for (std::size_t index = 0; index < kHostPriorityInfoValues.size(); ++index) {
-        write_u32_le(reply_bytes, 40U + (index * 4U), kHostPriorityInfoValues[index]);
-    }
+}
 
-    if (!context.enqueue_message(reply_port, std::move(reply))) {
-        return kMachSendNoBuffer;
+[[nodiscard]] ServiceRequestResult dispatch_task_request(
+    const std::vector<std::byte>& request, MachContext& context, DarwinHostServices* host) {
+    std::optional<std::uint32_t> reserved;
+    try {
+        const std::span<const std::byte> bytes{request};
+        const bool complex = (read_u32_le(bytes, 0) & kMachMsgBitsComplex) != 0;
+        if (const auto error = validate_service_header(bytes, context, complex); error != 0) return {error};
+        const auto id = read_u32_le(bytes, 20), reply_port = read_u32_le(bytes, 12);
+        if (id == kPortTypeMessageId || id == kPortDestroyMessageId || id == kPortGetRefsMessageId) {
+            std::uint32_t code = 0, value = 0;
+            std::optional<std::uint32_t> destroyed;
+            if (complex || request.size() != (id == kPortGetRefsMessageId ? 40U : 36U) ||
+                !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), request.begin() + 24)) code = kMigBadArguments;
+            else {
+                const auto name = read_u32_le(bytes, 32);
+                if (id == kPortDestroyMessageId) {
+                    code = context.port_destroy_status(name);
+                    if (code == 0) destroyed = name;
+                } else {
+                    const auto query = id == kPortTypeMessageId ? context.port_type(name) : context.port_refs(name, read_u32_le(bytes, 36));
+                    code = query.result;
+                    value = query.value;
+                }
+            }
+            std::vector<std::byte> reply(code == 0 && id != kPortDestroyMessageId ? 40 : 36, std::byte{0});
+            write_service_reply_header(reply, reply_port, id);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32_le(reply, 32, code);
+            if (reply.size() == 40) write_u32_le(reply, 36, value);
+            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+            if (destroyed) (void)context.destroy_port(*destroyed);
+            return {};
+        }
+        std::uint32_t result = 0;
+        std::optional<std::uint32_t> destroy;
+        if (id == kSemaphoreCreateMessageId) {
+            if (complex || request.size() != 40 || !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), request.begin() + 24)) {
+                result = kMigBadArguments;
+            } else {
+                const auto policy = read_u32_le(bytes, 32);
+                const auto count = std::bit_cast<std::int32_t>(read_u32_le(bytes, 36));
+                // Current XNU accepts FIFO/LIFO and the obsolete PREPOST bit,
+                // but not the formerly supported fixed-priority policy.
+                if ((policy & ~6U) != 0 || count < 0) result = kMachKernInvalidArgument;
+                else {
+                    if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+                    reserved = context.allocate_semaphore(count, policy);
+                    if (!reserved) result = kMachKernResourceShortage;
+                    else {
+                        std::vector<std::byte> reply(40, std::byte{0});
+                        write_service_reply_header(reply, reply_port, id, true);
+                        write_u32_le(reply, 24, 1);
+                        write_u32_le(reply, 28, *reserved);
+                        reply[38] = std::byte{17};
+                        if (!context.enqueue_semaphore_reply(reply_port, std::move(reply), *reserved)) {
+                            (void)context.discard_reserved_semaphore(*reserved);
+                            return {kMachSendNoBuffer};
+                        }
+                        return {};
+                    }
+                }
+            }
+        } else if (id == kSemaphoreDestroyMessageId) {
+            if (!complex || request.size() != 40 || read_u32_le(bytes, 24) != 1 ||
+                read_u32_le(bytes, 32) != 0 || read_u32_le(bytes, 36) != (17U << 16U)) {
+                result = kMigBadArguments;
+            } else {
+                const auto port = read_u32_le(bytes, 28);
+                if (port == 0 || port == std::numeric_limits<std::uint32_t>::max()) result = kMachKernInvalidArgument;
+                else if (context.semaphore_status(port) != 0) return {kMachSendInvalidRight};
+                else destroy = port;
+            }
+        } else result = kMigBadId;
+
+        if (destroy) {
+            const auto error = refresh_wait_deadlines(context, host);
+            if (error != MachTrapDispatchError::none) return {0, error};
+        }
+        std::vector<std::byte> reply(36, std::byte{0});
+        write_service_reply_header(reply, reply_port, id);
+        std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+        write_u32_le(reply, 32, result);
+        if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+        // Preflight/queue allocation failures cannot consume the caller's
+        // only right. Once the reply is queued, MOVE_SEND destruction commits.
+        if (destroy) (void)context.destroy_semaphore(*destroy);
+        return {};
+    } catch (const std::bad_alloc&) {
+        if (reserved) (void)context.discard_reserved_semaphore(*reserved);
+        return {kMachSendNoBuffer};
     }
-    return kMachMsgSuccess;
 }
 
 [[nodiscard]] MachTrapDispatchResult dispatch_mach_message(
     CpuState& state,
     GuestAddressSpace& address_space,
     MachContext& context,
-    std::int64_t trap_number) {
+    std::int64_t trap_number,
+    DarwinHostServices* host) {
 
     const std::uint64_t message_address = state.x[0];
     const std::uint64_t raw_options = state.x[1];
@@ -483,29 +636,33 @@ constexpr std::array<std::uint32_t, kHostPriorityInfoCount> kHostPriorityInfoVal
 
         const std::span<const std::byte> const_message{message};
         const std::uint32_t bits = read_u32_le(const_message, 0);
-        if ((bits & kMachMsgBitsComplex) != 0) {
+        const std::uint32_t destination_port = read_u32_le(const_message, 8);
+        const bool semaphore_destroy = destination_port == context.task_self_port() &&
+            read_u32_le(const_message, 20) == kSemaphoreDestroyMessageId;
+        if ((bits & kMachMsgBitsComplex) != 0 && !semaphore_destroy) {
             return guest_mach_return(state, trap_number, kMachSendInvalidType);
         }
 
-        const std::uint32_t destination_port = read_u32_le(const_message, 8);
-        if (destination_port == context.host_self_port()) {
-            if (!context.has_host_self_send_right()) {
+        const auto clock = MachContext::clock_id(destination_port);
+        if (destination_port == context.task_self_port()) {
+            const auto result = dispatch_task_request(message, context, host);
+            if (result.error != MachTrapDispatchError::none) return {result.error, trap_number, 0};
+            if (result.status != kMachMsgSuccess) return guest_mach_return(state, trap_number, result.status);
+        } else if (destination_port == context.host_self_port() || clock) {
+            if (clock ? !context.has_clock_send_right(destination_port) : !context.has_host_self_send_right()) {
                 return guest_mach_return(state, trap_number, kMachSendInvalidDest);
             }
-            const std::uint32_t host_result =
-                dispatch_host_priority_info_request(message, context);
-            if (host_result != kMachMsgSuccess) {
-                return guest_mach_return(state, trap_number, host_result);
+            const auto host_result = clock ? dispatch_clock_request(message, context, host, *clock) : dispatch_host_request(message, context, host);
+            if (host_result.error != MachTrapDispatchError::none) {
+                return {host_result.error, trap_number, 0};
+            }
+            if (host_result.status != kMachMsgSuccess) {
+                return guest_mach_return(state, trap_number, host_result.status);
             }
         } else {
-            if (!context.is_receive_port(destination_port)) {
-                return guest_mach_return(state, trap_number, kMachSendInvalidDest);
-            }
-
-            normalize_simple_message_for_receive(message);
-            if (!context.enqueue_message(destination_port, std::move(message))) {
-                return guest_mach_return(state, trap_number, kMachSendNoBuffer);
-            }
+            const bool nonblocking = (options & kMachSendTimeout) != 0 && static_cast<std::uint32_t>(state.x[5]) == 0;
+            const auto result = context.send_local_message(std::move(message), nonblocking);
+            if (result != 0) return guest_mach_return(state, trap_number, result);
         }
     }
 
@@ -514,25 +671,7 @@ constexpr std::array<std::uint32_t, kHostPriorityInfoCount> kHostPriorityInfoVal
             return guest_mach_return(state, trap_number, kMachRcvInvalidName);
         }
         const std::uint32_t receive_name = static_cast<std::uint32_t>(raw_receive_name);
-        if (!context.is_receive_port(receive_name)) {
-            return guest_mach_return(state, trap_number, kMachRcvInvalidName);
-        }
-
-        const std::vector<std::byte>* message = context.peek_message(receive_name);
-        if (message == nullptr) {
-            // The phase-11 transport is intentionally schedulerless. An empty
-            // queue returns immediately rather than blocking a host thread.
-            return guest_mach_return(state, trap_number, kMachRcvTimedOut);
-        }
-        if (message->size() > receive_size) {
-            return guest_mach_return(state, trap_number, kMachRcvTooLarge);
-        }
-
-        const VmResult copyout = address_space.write(message_address, *message);
-        if (!copyout) {
-            return guest_mach_return(state, trap_number, kMachRcvInvalidData);
-        }
-        (void)context.pop_message(receive_name);
+        return guest_mach_return(state, trap_number, context.receive_message(receive_name, address_space, message_address, receive_size));
     }
 
     return guest_mach_return(state, trap_number, kMachMsgSuccess);
@@ -547,8 +686,7 @@ std::optional<MachThreadIdentity> MachContext::allocate_worker_thread_identity()
         active_worker_threads_.begin(), active_worker_threads_.end(),
         [](const auto& identity) { return !identity.has_value(); });
     if (free == active_worker_threads_.end() ||
-        next_worker_serial_ >
-            std::numeric_limits<std::uint32_t>::max() - kFirstWorkerThreadPort) {
+        next_worker_serial_ >= kFirstSemaphorePort - kFirstWorkerThreadPort) {
         return std::nullopt;
     }
     const std::uint64_t serial = next_worker_serial_++;
@@ -569,6 +707,12 @@ bool MachContext::is_active_worker_thread_identity(
         });
 }
 
+bool MachContext::has_thread_port(std::uint32_t port) const noexcept {
+    return port == thread_self_port_ || std::any_of(active_worker_threads_.begin(), active_worker_threads_.end(), [port](const auto& thread) {
+        return thread && thread->thread_self_port == port;
+    });
+}
+
 bool MachContext::retire_worker_thread_identity(MachThreadIdentity identity) noexcept {
     const auto it = std::find_if(
         active_worker_threads_.begin(), active_worker_threads_.end(),
@@ -577,6 +721,7 @@ bool MachContext::retire_worker_thread_identity(MachThreadIdentity identity) noe
                    active->thread_self_port == identity.thread_self_port;
         });
     if (it == active_worker_threads_.end()) return false;
+    (void)discard_wait(identity);
     it->reset();
     return true;
 }
@@ -597,69 +742,37 @@ bool MachContext::release_host_self_send_right() noexcept {
     return true;
 }
 
-std::optional<std::uint32_t> MachContext::allocate_reply_port() {
-    if (receive_queues_.size() >= kMaxReplyPorts ||
-        next_reply_port_ == 0 ||
-        next_reply_port_ == std::numeric_limits<std::uint32_t>::max()) {
-        return std::nullopt;
-    }
-
-    const std::uint32_t port = next_reply_port_;
-    ++next_reply_port_;
-    receive_queues_.try_emplace(port);
-    return port;
+std::optional<std::uint32_t> MachContext::clock_id(std::uint32_t port) noexcept {
+    if (port == kSystemClockPort) return 0;
+    if (port == kCalendarClockPort) return 1;
+    return std::nullopt;
 }
 
-bool MachContext::rollback_reply_port_allocation(std::uint32_t port) noexcept {
-    if (next_reply_port_ != port + 1U) {
-        return false;
-    }
-    const auto it = receive_queues_.find(port);
-    if (it == receive_queues_.end() || !it->second.empty()) {
-        return false;
-    }
-    receive_queues_.erase(it);
-    next_reply_port_ = port;
+std::uint32_t MachContext::clock_port(std::uint32_t id) noexcept {
+    return id == 0 ? kSystemClockPort : id == 1 ? kCalendarClockPort : 0;
+}
+
+bool MachContext::has_clock_send_right(std::uint32_t port) const noexcept {
+    const auto id = clock_id(port);
+    return id && clock_send_refs_[*id] != 0;
+}
+
+bool MachContext::release_clock_send_right(std::uint32_t port) noexcept {
+    const auto id = clock_id(port);
+    if (!id || clock_send_refs_[*id] == 0) return false;
+    --clock_send_refs_[*id];
     return true;
 }
 
-bool MachContext::is_receive_port(std::uint32_t port) const noexcept {
-    return receive_queues_.find(port) != receive_queues_.end();
-}
-
-bool MachContext::enqueue_message(std::uint32_t port, std::vector<std::byte> message) {
-    auto it = receive_queues_.find(port);
-    if (it == receive_queues_.end() || it->second.size() >= kMachMsgMaxQueueDepth) {
-        return false;
-    }
-    it->second.push_back(std::move(message));
-    return true;
-}
-
-const std::vector<std::byte>* MachContext::peek_message(std::uint32_t port) const noexcept {
-    const auto it = receive_queues_.find(port);
-    if (it == receive_queues_.end() || it->second.empty()) {
-        return nullptr;
-    }
-    return &it->second.front();
-}
-
-bool MachContext::pop_message(std::uint32_t port) noexcept {
-    auto it = receive_queues_.find(port);
-    if (it == receive_queues_.end() || it->second.empty()) {
-        return false;
-    }
-    it->second.pop_front();
-    return true;
-}
-
-std::size_t MachContext::queued_message_count(std::uint32_t port) const noexcept {
-    const auto it = receive_queues_.find(port);
-    return it == receive_queues_.end() ? 0 : it->second.size();
+bool MachContext::can_reserve_clock_right(std::uint32_t id) const noexcept {
+    return id < clock_send_refs_.size() &&
+        pending_clock_refs_[id] < std::numeric_limits<std::uint32_t>::max() - clock_send_refs_[id];
 }
 
 std::int64_t decode_darwin_trap_number(const CpuState& state) noexcept {
-    return std::bit_cast<std::int64_t>(state.x[16]);
+    // XNU arm64 get_saved_state_svc_number returns int, including veneers
+    // which write w16 and therefore zero-extend negative trap numbers.
+    return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[16]));
 }
 
 MachTrapDispatchResult dispatch_mach_trap(
@@ -667,7 +780,9 @@ MachTrapDispatchResult dispatch_mach_trap(
     GuestAddressSpace& address_space,
     const ExecutionResult& execution,
     MachContext& context,
-    const MachThreadIdentity* current_thread) {
+    const MachThreadIdentity* current_thread,
+    DarwinHostServices* host,
+    bool cooperative) {
 
     if (execution.reason != StopReason::supervisor_call) {
         return {MachTrapDispatchError::not_supervisor_call, 0, 0};
@@ -680,25 +795,56 @@ MachTrapDispatchResult dispatch_mach_trap(
     if (trap_number >= 0) {
         return {MachTrapDispatchError::not_mach_trap, trap_number, 0};
     }
+    if (cooperative && current_thread == nullptr) return {MachTrapDispatchError::host_contract_violation, trap_number, 0};
 
     switch (trap_number) {
+    case kMachTrapPortAllocate:
+    case kMachTrapPortDeallocate:
+    case kMachTrapPortModRefs:
+    case kMachTrapPortInsertRight:
+    case kMachTrapPortConstruct:
+    case kMachTrapPortType:
+        return dispatch_mach_port(state, address_space, context, trap_number);
+    case kMachTrapSemaphoreSignal:
+    case kMachTrapSemaphoreSignalAll:
+    case kMachTrapSemaphoreSignalThread:
+    case kMachTrapSemaphoreWait:
+    case kMachTrapSemaphoreWaitSignal:
+    case kMachTrapSemaphoreTimedwait:
+    case kMachTrapSemaphoreTimedwaitSignal:
+        return dispatch_mach_semaphore(state, context, host, trap_number, cooperative ? current_thread : nullptr);
+    case kMachTrapWaitUntil:
+    case kMachTrapClockSleep:
+        return dispatch_mach_wait(state, address_space, context, host, trap_number, cooperative ? current_thread : nullptr);
+    case kMachTrapAbsoluteTime:
+    case kMachTrapContinuousTime: {
+        if (host == nullptr) return {MachTrapDispatchError::host_clock_failure, trap_number, 0};
+        const auto time = trap_number == kMachTrapContinuousTime ? host->continuous_time() : host->monotonic_time();
+        if (!time) return {MachTrapDispatchError::host_clock_failure, trap_number, 0};
+        state.x[0] = time.nanoseconds;
+        return {MachTrapDispatchError::none, trap_number, 0};
+    }
+    case kMachTrapTimebaseInfo: {
+        static_assert(kGuestCounterFrequency == 1000000000U);
+        const std::array<std::byte, 8> ratio{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0},
+                                          std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
+        // XNU deliberately ignores copyout's result in this trap.
+        (void)address_space.write(state.x[0], ratio);
+        return guest_mach_return(state, trap_number, kMachKernSuccess);
+    }
     case kMachTrapVmAllocate:
         return dispatch_vm_allocate(state, address_space, context, trap_number);
     case kMachTrapVmDeallocate:
         return dispatch_vm_deallocate(state, address_space, context, trap_number);
     case kMachTrapVmProtect:
         return dispatch_vm_protect(state, address_space, context, trap_number);
-    case kMachTrapPortDeallocate:
-        return dispatch_port_deallocate(state, context, trap_number);
-    case kMachTrapPortConstruct:
-        return dispatch_port_construct(state, address_space, context, trap_number);
     case kMachTrapReplyPort: {
-        const auto allocated = context.allocate_reply_port();
-        if (!allocated.has_value()) {
+        const auto allocated = context.allocate_port(kMachPortRightReceive);
+        if (!allocated) {
             return {MachTrapDispatchError::port_namespace_exhausted, trap_number, 0};
         }
-        state.x[0] = *allocated;
-        return {MachTrapDispatchError::none, trap_number, *allocated};
+        state.x[0] = allocated.value;
+        return {MachTrapDispatchError::none, trap_number, allocated.value};
     }
     case kMachTrapThreadSelf: {
         const std::uint32_t port = current_thread != nullptr
@@ -718,7 +864,7 @@ MachTrapDispatchResult dispatch_mach_trap(
         state.x[0] = context.host_self_port();
         return {MachTrapDispatchError::none, trap_number, context.host_self_port()};
     case kMachTrapMessage:
-        return dispatch_mach_message(state, address_space, context, trap_number);
+        return dispatch_mach_message(state, address_space, context, trap_number, host);
     default:
         return {MachTrapDispatchError::unsupported_trap, trap_number, 0};
     }
@@ -740,6 +886,10 @@ std::string_view mach_trap_dispatch_error_name(MachTrapDispatchError error) noex
     case MachTrapDispatchError::not_mach_trap: return "not_mach_trap";
     case MachTrapDispatchError::unsupported_trap: return "unsupported_trap";
     case MachTrapDispatchError::port_namespace_exhausted: return "port_namespace_exhausted";
+    case MachTrapDispatchError::host_contract_violation: return "host_contract_violation";
+    case MachTrapDispatchError::host_clock_failure: return "host_clock_failure";
+    case MachTrapDispatchError::host_wait_failure: return "host_wait_failure";
+    case MachTrapDispatchError::wait_budget_exhausted: return "wait_budget_exhausted";
     }
     return "unknown";
 }

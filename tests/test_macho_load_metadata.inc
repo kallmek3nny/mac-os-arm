@@ -39,6 +39,7 @@ constexpr std::size_t kMetaSource = 288;
 constexpr std::size_t kMetaSignature = 304;
 constexpr std::size_t kMetaStarts = 320;
 constexpr std::size_t kMetaDataInCode = 336;
+constexpr std::size_t kMetaLinkedit = 352;
 
 void meta_command(std::vector<std::byte>& bytes, std::size_t at, std::uint32_t command, std::uint32_t size,
                   std::uint32_t first, std::uint32_t second) {
@@ -55,13 +56,13 @@ std::vector<std::byte> load_metadata_image() {
     meta_put_u32(bytes, 4, static_cast<std::uint32_t>(kCpuTypeArm64));
     meta_put_u32(bytes, 8, static_cast<std::uint32_t>(kCpuSubtypeArm64e));
     meta_put_u32(bytes, 12, kMhExecute);
-    meta_put_u32(bytes, 16, 10U);
-    meta_put_u32(bytes, 20, 72U + 24U + 24U + 80U + 24U + 32U + 16U * 4U);
+    meta_put_u32(bytes, 16, 11U);
+    meta_put_u32(bytes, 20, 72U + 24U + 24U + 80U + 24U + 32U + 16U * 4U + 72U);
 
     meta_command(bytes, 32, kLcSegment64, 72, 0, 0);
     meta_put_u64(bytes, 32 + 24, 0x100000000ULL);
     meta_put_u64(bytes, 32 + 32, 0x400ULL);
-    meta_put_u64(bytes, 32 + 48, 0x400ULL);
+    meta_put_u64(bytes, 32 + 48, 0x360ULL);
     meta_put_u32(bytes, 32 + 56, 5);
     meta_put_u32(bytes, 32 + 60, 5);
     meta_command(bytes, 104, kLcMain, 24, 0x300, 0);
@@ -94,11 +95,22 @@ std::vector<std::byte> load_metadata_image() {
     meta_command(bytes, kMetaSignature, kLcCodeSignature, 16, 0x3c0, 0x40);
     meta_command(bytes, kMetaStarts, kLcFunctionStarts, 16, 0x3a8, 8);
     meta_command(bytes, kMetaDataInCode, kLcDataInCode, 16, 0x3b0, 8);
+    meta_command(bytes, kMetaLinkedit, kLcSegment64, 72, 0, 0);
+    const std::string linkedit_name = "__LINKEDIT";
+    for (std::size_t i = 0; i < linkedit_name.size(); ++i) {
+        bytes.at(kMetaLinkedit + 8 + i) = static_cast<std::byte>(linkedit_name[i]);
+    }
+    meta_put_u64(bytes, kMetaLinkedit + 24, 0x100000400ULL);
+    meta_put_u64(bytes, kMetaLinkedit + 32, 0x400ULL);
+    meta_put_u64(bytes, kMetaLinkedit + 40, 0x360ULL);
+    meta_put_u64(bytes, kMetaLinkedit + 48, 0xa0ULL);
+    meta_put_u32(bytes, kMetaLinkedit + 56, 1);
+    meta_put_u32(bytes, kMetaLinkedit + 60, 1);
     return bytes;
 }
 
 // Appends a 24-byte LC_UUID after an image's last load command and counts it in ncmds and sizeofcmds. The
-// metadata image's load commands end at 0x160, well below its 0x360 linkedit payloads. A fixture that writes
+// metadata image's load commands end at 0x1a8, well below its 0x360 linkedit payloads. A fixture that writes
 // another command over the LC_UUID at kMetaUuid calls this to keep the LC_UUID dyld requires, from the fall 2025
 // epoch for MH_EXECUTE and from the fall 2021 epoch for MH_DYLIB and MH_DYLINKER.
 void meta_append_uuid(std::vector<std::byte>& bytes) {
@@ -274,27 +286,27 @@ int macho_load_metadata_main() {
     // duplicate rule can reject it.
     expect_error([](Bytes& b) { meta_put_u32(b, kMetaUuid, m::kLcSymtab); }, m::ErrorCode::duplicate_load_command,
                  "a second LC_SYMTAB is rejected");
-    // A 104-byte LC_SYMTAB over the LC_DYSYMTAB slot leaves nine load commands that still end exactly at
+    // A 104-byte LC_SYMTAB over the LC_DYSYMTAB slot leaves ten load commands that still end exactly at
     // sizeofcmds, so only the exact-size rule can reject the oversized cmdsize.
     expect_error(
         [](Bytes& b) {
-            meta_put_u32(b, 16, 9U);
+            meta_put_u32(b, 16, 10U);
             meta_put_u32(b, kMetaSymtab + 4, 104);
         },
         m::ErrorCode::malformed_symbol_table, "LC_SYMTAB cmdsize above symtab_command is rejected");
-    // A 104-byte LC_DYSYMTAB over the LC_UUID slot leaves nine load commands that still end exactly at
+    // A 104-byte LC_DYSYMTAB over the LC_UUID slot leaves ten load commands that still end exactly at
     // sizeofcmds, so only the exact-size rule can reject the oversized cmdsize.
     expect_error(
         [](Bytes& b) {
-            meta_put_u32(b, 16, 9U);
+            meta_put_u32(b, 16, 10U);
             meta_put_u32(b, kMetaDysymtab + 4, 104);
         },
         m::ErrorCode::malformed_dynamic_symbol_table, "LC_DYSYMTAB cmdsize above dysymtab_command is rejected");
-    // A 56-byte LC_UUID over the LC_BUILD_VERSION slot leaves nine load commands that still end exactly at
+    // A 56-byte LC_UUID over the LC_BUILD_VERSION slot leaves ten load commands that still end exactly at
     // sizeofcmds, so only the exact-size rule can reject the oversized cmdsize.
     expect_error(
         [](Bytes& b) {
-            meta_put_u32(b, 16, 9U);
+            meta_put_u32(b, 16, 10U);
             meta_put_u32(b, kMetaUuid + 4, 56);
         },
         m::ErrorCode::malformed_uuid, "LC_UUID cmdsize above uuid_command is rejected");
@@ -432,7 +444,7 @@ int macho_load_metadata_main() {
         // 2021 epoch for MH_DYLIB, and an image naming no platform has no epoch. Each case starts from the macOS
         // metadata image, sets its file type and its LC_BUILD_VERSION minos and sdk, and may retag its LC_UUID as
         // LC_SYMSEG (0x3), which the parser skips, so ncmds and sizeofcmds stay unchanged. An sdk of 0 retags the
-        // LC_BUILD_VERSION the same way. The image's only segment is unnamed, so a dyld-managed MH_DYLIB that passes
+        // LC_BUILD_VERSION the same way. The image's first segment is unnamed, so a dyld-managed MH_DYLIB that passes
         // the LC_UUID rule stops at the later missing-__TEXT check, which shows the LC_UUID rule did not reject it.
         struct UuidRuleCase {
             std::uint32_t file_type;
@@ -508,13 +520,13 @@ int macho_load_metadata_main() {
             }
         };
         const auto section_image = [&]() {
-            Bytes bytes(0x400, std::byte{0});
+            Bytes bytes(0x408, std::byte{0});
             meta_put_u32(bytes, 0, m::kMhMagic64);
             meta_put_u32(bytes, 4, static_cast<std::uint32_t>(m::kCpuTypeArm64));
             meta_put_u32(bytes, 8, static_cast<std::uint32_t>(m::kCpuSubtypeArm64e));
             meta_put_u32(bytes, 12, m::kMhExecute);
-            meta_put_u32(bytes, 16, 2U);
-            meta_put_u32(bytes, 20, 72U + 2U * 80U + 24U);
+            meta_put_u32(bytes, 16, 4U);
+            meta_put_u32(bytes, 20, 72U + 2U * 80U + 24U + 72U + 16U);
 
             meta_command(bytes, kSegment, m::kLcSegment64, 72U + 2U * 80U, 0, 0);
             put_name(bytes, kSegment + 8, "__TEXT");
@@ -541,11 +553,21 @@ int macho_load_metadata_main() {
             meta_put_u32(bytes, kConst + 52, 3);
 
             meta_command(bytes, kConst + 80, m::kLcMain, 24, 0x180, 0);
+            constexpr std::size_t linkedit = kConst + 80 + 24;
+            meta_command(bytes, linkedit, m::kLcSegment64, 72, 0, 0);
+            put_name(bytes, linkedit + 8, "__LINKEDIT");
+            meta_put_u64(bytes, linkedit + 24, kBase + 0x400);
+            meta_put_u64(bytes, linkedit + 32, 8);
+            meta_put_u64(bytes, linkedit + 40, 0x400);
+            meta_put_u64(bytes, linkedit + 48, 8);
+            meta_put_u32(bytes, linkedit + 56, 1);
+            meta_put_u32(bytes, linkedit + 60, 1);
+            meta_command(bytes, linkedit + 72, m::kLcFunctionStarts, 16, 0x400, 8);
             return bytes;
         };
 
         const auto valid = m::parse(section_image());
-        meta_expect(static_cast<bool>(valid) && valid.image.segments.size() == 1 &&
+        meta_expect(static_cast<bool>(valid) && valid.image.segments.size() == 2 &&
                         valid.image.segments[0].name == "__TEXT" && valid.image.segments[0].vm_size == 0x400ULL,
                     "section_64 table inside its segment parses (got " + std::string(m::error_name(valid.error)) + ")");
         const auto expect_section = [&](std::size_t section, std::uint64_t address, std::uint64_t size, bool accepted,
@@ -575,8 +597,8 @@ int macho_load_metadata_main() {
         // blob or __LINKEDIT start before it, runs past the end of __LINKEDIT, or sits off its alignment. The metadata
         // image packs 0x360-0x400 with a 0x20-byte symbol table, 0x20 bytes of strings, an 8-byte indirect symbol
         // table, 8 bytes each of function starts and data in code and, after an 8-byte gap, a 0x40-byte code
-        // signature. linkedit_size 0 keeps its single unnamed segment. Otherwise that segment shrinks to [0, 0x360) and
-        // an r-- __LINKEDIT segment maps linkedit_size bytes from linkedit_offset. mutate then moves blobs, and sdk
+        // signature. linkedit_size 0 keeps the default __LINKEDIT range. Otherwise the existing r-- __LINKEDIT
+        // segment maps linkedit_size bytes from linkedit_offset. mutate then moves blobs, and sdk
         // sets the minimum OS and SDK of the macOS LC_BUILD_VERSION.
         struct LinkeditCase {
             std::uint32_t linkedit_offset;
@@ -634,23 +656,8 @@ int macho_load_metadata_main() {
         for (const LinkeditCase& linkedit_case : linkedit_cases) {
             Bytes linkedit_bytes = load_metadata_image();
             if (linkedit_case.linkedit_size != 0) {
-                meta_put_u64(linkedit_bytes, 32 + 48, 0x360ULL);
-                const std::uint32_t base_command_count = meta_get_u32(linkedit_bytes, 16);
-                const std::uint32_t base_commands_size = meta_get_u32(linkedit_bytes, 20);
-                const std::size_t segment_at = 32U + base_commands_size;
-                meta_command(linkedit_bytes, segment_at, m::kLcSegment64, 72U, 0U, 0U);
-                const std::string segment_name = "__LINKEDIT";
-                for (std::size_t i = 0; i < segment_name.size(); ++i) {
-                    linkedit_bytes.at(segment_at + 8 + i) = static_cast<std::byte>(segment_name[i]);
-                }
-                meta_put_u64(linkedit_bytes, segment_at + 24, 0x100004000ULL);
-                meta_put_u64(linkedit_bytes, segment_at + 32, 0x4000ULL);
-                meta_put_u64(linkedit_bytes, segment_at + 40, linkedit_case.linkedit_offset);
-                meta_put_u64(linkedit_bytes, segment_at + 48, linkedit_case.linkedit_size);
-                meta_put_u32(linkedit_bytes, segment_at + 56, 1U);
-                meta_put_u32(linkedit_bytes, segment_at + 60, 1U);
-                meta_put_u32(linkedit_bytes, 16, base_command_count + 1U);
-                meta_put_u32(linkedit_bytes, 20, base_commands_size + 72U);
+                meta_put_u64(linkedit_bytes, kMetaLinkedit + 40, linkedit_case.linkedit_offset);
+                meta_put_u64(linkedit_bytes, kMetaLinkedit + 48, linkedit_case.linkedit_size);
             }
             if (linkedit_case.mutate != nullptr) {
                 linkedit_case.mutate(linkedit_bytes);
@@ -671,8 +678,57 @@ int macho_load_metadata_main() {
     }
 
     {
+        // These structural LINKEDIT requirements apply even without an SDK epoch. Keep the symbol/metadata blobs
+        // valid while removing their segment, then keep the segment while removing every blob dyld walks.
+        for (const std::uint32_t sdk : {0U, 0x000a0d00U, 0x001b0100U}) {
+            const auto base_image = [sdk]() {
+                Bytes bytes = load_metadata_image();
+                meta_put_u32(bytes, kMetaBuild + 12, sdk);
+                meta_put_u32(bytes, kMetaBuild + 16, sdk);
+                if (sdk == 0) {
+                    meta_put_u32(bytes, kMetaBuild, 0x3U);
+                }
+                return bytes;
+            };
+            const auto expect_linkedit = [sdk](const Bytes& bytes, const std::string& message,
+                                              const std::string& label) {
+                const auto result = m::parse(bytes);
+                meta_expect(!result && result.error == m::ErrorCode::malformed_linkedit_data &&
+                                result.message == message,
+                            label + " at SDK " + std::to_string(sdk) + " (got " +
+                                std::string(m::error_name(result.error)) + ": " + result.message + ")");
+            };
+            const std::string missing_range = "bad or unknown fileoffset/size for LINKEDIT";
+            Bytes missing = base_image();
+            meta_put_u32(missing, kMetaLinkedit, 0x3U);
+            expect_linkedit(missing, missing_range, "LINKEDIT blobs without a __LINKEDIT segment are rejected");
+
+            Bytes zero_offset = base_image();
+            meta_put_u64(zero_offset, 32 + 48, 0); // Avoid an earlier file-range overlap error.
+            meta_put_u64(zero_offset, kMetaLinkedit + 40, 0);
+            expect_linkedit(zero_offset, missing_range, "__LINKEDIT at file offset zero is rejected");
+            meta_put_u64(zero_offset, kMetaLinkedit + 48, 0);
+            expect_linkedit(zero_offset, missing_range, "__LINKEDIT with a zero file end is rejected");
+
+            Bytes empty = base_image();
+            for (const std::size_t command :
+                 {kMetaSymtab, kMetaDysymtab, kMetaSignature, kMetaStarts, kMetaDataInCode}) {
+                meta_put_u32(empty, command, 0x3U);
+            }
+            const std::string no_blobs = "malformed mach-o has no LINKEDIT information";
+            expect_linkedit(empty, no_blobs, "__LINKEDIT without metadata blobs is rejected");
+            // Empty commands and excluded blobs do not count as LINKEDIT information.
+            meta_command(empty, kMetaStarts, m::kLcFunctionStarts, 16, 0x3a8, 0);
+            meta_command(empty, kMetaDataInCode, m::kLcDylibCodeSignDrs, 16, 0x3b0, 8);
+            meta_command(empty, kMetaSignature, m::kLcLinkerOptimizationHint, 16, 0x3c0, 8);
+            expect_linkedit(empty, no_blobs, "zero-size and excluded LINKEDIT blobs do not satisfy the requirement");
+        }
+    }
+
+    {
         // dyld holds __TEXT to exactly r-x and __LINKEDIT to exactly r-- once an LC_BUILD_VERSION platform opts the
-        // image into those format rules. Each case names the metadata image's only segment, sets its initprot and
+        // image into those format rules. Each case names the metadata image's first segment (or uses its existing
+        // __LINKEDIT), sets its initprot and
         // rewrites the platform, minimum OS and SDK of its LC_BUILD_VERSION. maxprot is rwx, so only initprot varies.
         constexpr std::uint32_t kR = 0x1;
         constexpr std::uint32_t kRw = 0x3;
@@ -690,11 +746,12 @@ int macho_load_metadata_main() {
         const auto protection_image = [](const std::string& name, std::uint32_t initial_protection,
                                          std::uint32_t platform, std::uint32_t sdk) {
             Bytes bytes = load_metadata_image();
+            const std::size_t segment = name == "__LINKEDIT" ? kMetaLinkedit : 32;
             for (std::size_t i = 0; i < name.size(); ++i) {
-                bytes.at(32 + 8 + i) = static_cast<std::byte>(name[i]);
+                bytes.at(segment + 8 + i) = static_cast<std::byte>(name[i]);
             }
-            meta_put_u32(bytes, 32 + 56, 0x7U);
-            meta_put_u32(bytes, 32 + 60, initial_protection);
+            meta_put_u32(bytes, segment + 56, 0x7U);
+            meta_put_u32(bytes, segment + 60, initial_protection);
             meta_put_u32(bytes, kMetaBuild + 8, platform);
             meta_put_u32(bytes, kMetaBuild + 12, sdk);
             meta_put_u32(bytes, kMetaBuild + 16, sdk);
@@ -816,7 +873,7 @@ int macho_load_metadata_main() {
         }
         {
             // The static-executable waiver never covers an MH_DYLIB, so only an LC_SEGMENT_SPLIT_INFO holding data,
-            // as built for the shared cache, waives SG_READ_ONLY on its __DATA_CONST. The metadata image's only
+            // as built for the shared cache, waives SG_READ_ONLY on its __DATA_CONST. The metadata image's first
             // segment is now __DATA_CONST, so a dylib that passes the __DATA_CONST rules stops at the later
             // missing-__TEXT check. Retagging LC_DATA_IN_CODE as LC_SEGMENT_SPLIT_INFO keeps its 8-byte linkedit
             // payload at 0x3b0, and a split-info size of 0 empties it.
@@ -1026,7 +1083,7 @@ int macho_load_metadata_main() {
 
     // LC_DYLD_INFO and LC_DYLD_INFO_ONLY carry one 48-byte dyld_info_command: cmd, cmdsize and the (offset, size)
     // pairs of the rebase, bind, weak-bind and lazy-bind opcode streams and the export trie. Each layout writes it
-    // over 48 bytes of existing commands, so sizeofcmds stays 320 and only ncmds changes. The streams sit in
+    // over 48 bytes of existing commands, so sizeofcmds stays 392 and only ncmds changes. The streams sit in
     // 0x3c0-0x400, which the replaced LC_CODE_SIGNATURE no longer claims, and the export trie ends exactly at the
     // end of the image. The zero-size weak-bind stream keeps an offset past the image because dyld never walks an
     // empty stream.
@@ -1039,10 +1096,10 @@ int macho_load_metadata_main() {
                 meta_put_u32(b, at + 8 + i * 4, streams[i]);
             }
         };
-        // One command over LC_SOURCE_VERSION, LC_CODE_SIGNATURE and LC_FUNCTION_STARTS leaves eight load commands.
+        // One command over LC_SOURCE_VERSION, LC_CODE_SIGNATURE and LC_FUNCTION_STARTS leaves nine load commands.
         const auto dyld_info_image = [&](std::uint32_t command) {
             Bytes b = load_metadata_image();
-            meta_put_u32(b, 16, 8U);
+            meta_put_u32(b, 16, 9U);
             put_dyld_info(b, kMetaSource, command);
             return b;
         };
@@ -1103,10 +1160,10 @@ int macho_load_metadata_main() {
         expect_rejected([](Bytes& b) { meta_put_u32(b, kMetaSource + 28, 1); }, malformed, range_error,
                         "a nonzero LC_DYLD_INFO weak-bind stream at its raw offset past the image is rejected");
 
-        // Two commands over LC_BUILD_VERSION through LC_DATA_IN_CODE leave seven load commands.
+        // Two commands over LC_BUILD_VERSION through LC_DATA_IN_CODE leave eight load commands.
         expect_rejected(
             [&](Bytes& b) {
-                meta_put_u32(b, 16, 7U);
+                meta_put_u32(b, 16, 8U);
                 put_dyld_info(b, kMetaBuild, m::kLcDyldInfo);
                 put_dyld_info(b, kMetaSignature, m::kLcDyldInfoOnly);
             },
@@ -1141,10 +1198,12 @@ int macho_load_metadata_main() {
             };
             Bytes older_sdk = dyld_info_image(m::kLcDyldInfoOnly);
             set_sdk(older_sdk, 0x000a0d00U);
+            meta_put_u32(older_sdk, kMetaDysymtab + 72, 0x3a8);
             meta_put_u32(older_sdk, kMetaDysymtab + 76, 1);
             expect_relocations_parse(older_sdk,
                                      "a macOS 10.13 SDK keeps LC_DYLD_INFO_ONLY beside a local relocation");
             Bytes plain_info = dyld_info_image(m::kLcDyldInfo);
+            meta_put_u32(plain_info, kMetaDysymtab + 64, 0x3a8);
             meta_put_u32(plain_info, kMetaDysymtab + 68, 1);
             expect_relocations_parse(plain_info, "plain LC_DYLD_INFO beside an external relocation parses");
         }
@@ -1187,7 +1246,7 @@ int macho_load_metadata_main() {
 
     // LC_ENCRYPTION_INFO_64 is one 24-byte encryption_info_command_64: cmd, cmdsize, cryptoff, cryptsize, cryptid and
     // pad. Each layout writes it over the 24-byte LC_UUID and appends that LC_UUID after the last load command,
-    // as a macOS 27 SDK MH_EXECUTE needs one. Its [0x200, 0x300) range sits inside the single segment's file range.
+    // as a macOS 27 SDK MH_EXECUTE needs one. Its [0x200, 0x300) range sits inside the first segment's file range.
     {
         const auto put_encryption = [](Bytes& b, std::size_t at, std::uint32_t crypt_id) {
             meta_command(b, at, m::kLcEncryptionInfo64, 24, 0x200, 0x100);
@@ -1305,10 +1364,10 @@ int macho_load_metadata_main() {
             expect_rejected(undersized, m::ErrorCode::malformed_linkedit_data,
                             "dyld linkedit command cmdsize is not 16",
                             name + " cmdsize below linkedit_data_command is rejected");
-            // A 32-byte command over the LC_FUNCTION_STARTS and LC_DATA_IN_CODE slots leaves nine load commands that
+            // A 32-byte command over the LC_FUNCTION_STARTS and LC_DATA_IN_CODE slots leaves ten load commands that
             // still end exactly at sizeofcmds, so only the exact-size rule can reject the oversized cmdsize.
             Bytes oversized = load_metadata_image();
-            meta_put_u32(oversized, 16, 9U);
+            meta_put_u32(oversized, 16, 10U);
             meta_command(oversized, kMetaStarts, entry.command, 32, 0x3b0, 8);
             expect_rejected(oversized, m::ErrorCode::malformed_linkedit_data,
                             "dyld linkedit command cmdsize is not 16",
@@ -1328,7 +1387,7 @@ int macho_load_metadata_main() {
             std::vector<std::byte> bytes = load_metadata_image();
             meta_put_u32(bytes, kMetaBuild + 12, sdk);
             meta_put_u32(bytes, kMetaBuild + 16, sdk);
-            std::size_t at = 352;
+            std::size_t at = 32U + meta_get_u32(bytes, 20);
             for (const PathCommand& entry : commands) {
                 const std::size_t fixed = entry.command == m::kLcRpath ? 12U : 24U;
                 const std::size_t size = (fixed + entry.path.size() + 8U) & ~static_cast<std::size_t>(7);
@@ -1339,7 +1398,7 @@ int macho_load_metadata_main() {
                 }
                 at += size;
             }
-            meta_put_u32(bytes, 16, static_cast<std::uint32_t>(10U + commands.size()));
+            meta_put_u32(bytes, 16, static_cast<std::uint32_t>(11U + commands.size()));
             meta_put_u32(bytes, 20, static_cast<std::uint32_t>(at - 32U));
             return bytes;
         };
@@ -1407,7 +1466,7 @@ int macho_load_metadata_main() {
         // From the spring 2025 epoch, dyld's validSemanticsLinkedDylibs requires a dyld-managed image to link at least
         // one dylib through LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB or LC_LOAD_UPWARD_DYLIB, unless its
         // install name starts with its platform's libSystem directory. Each case starts from the metadata image, names
-        // its only segment __TEXT so the later segment rules hold, and sets the file type, header flags and the
+        // its first segment __TEXT so the later segment rules hold, and sets the file type, header flags and the
         // LC_BUILD_VERSION platform, minimum OS and SDK. It then appends an LC_ID_DYLIB when given an install name,
         // followed by the listed dylib commands, after LC_DATA_IN_CODE and ahead of the entry point.
         constexpr std::uint32_t kMhDyldLink = 0x4U;
@@ -1548,14 +1607,14 @@ int macho_load_metadata_main() {
     {
         // dyld's validSemanticsSegments requires a dyld-managed image, an MH_DYLIB or an MH_EXECUTE with MH_DYLDLINK
         // set, to map its mach_header_64 and load commands through its __TEXT segment. Each case starts from the
-        // metadata image, whose only segment covers file and vm bytes 0-0x400 with initprot r-x and whose header plus
-        // sizeofcmds ends at 0x160. It names that segment, sets the file type and header flags and rewrites the
+        // metadata image, whose first segment covers file bytes 0-0x360 and vm bytes 0-0x400 with initprot r-x.
+        // Its header plus sizeofcmds ends at 0x1a8. It names that segment, sets the file type and flags and rewrites the
         // segment's vmsize, fileoff and filesize.
         constexpr std::uint32_t kMhDyldLink = 0x4U;
         constexpr std::uint32_t kMhDylibInCache = 0x80000000U;
         // placement_image appends meta_link_dyld_managed's 56-byte dylib command to each dyld-managed image, so
-        // the header plus sizeofcmds of each MH_DYLDLINK MH_EXECUTE below ends at 0x198.
-        constexpr std::uint64_t kHeaderAndCommands = 0x198U;
+        // the header plus sizeofcmds of each MH_DYLDLINK MH_EXECUTE below ends at 0x1e0.
+        constexpr std::uint64_t kHeaderAndCommands = 0x1e0U;
         const auto placement_image = [](const std::string& name, std::uint32_t file_type, std::uint32_t flags,
                                         std::uint64_t file_offset, std::uint64_t file_size, std::uint64_t vm_size) {
             std::vector<std::byte> bytes = load_metadata_image();
@@ -1585,18 +1644,18 @@ int macho_load_metadata_main() {
         const std::string file_size_error = "load commands do not fit in __TEXT segment filesize";
         const std::string vm_size_error = "load commands do not fit in __TEXT segment vmsize";
 
-        expect_placement(placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0U, 0x400U, 0x400U), "",
+        expect_placement(placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0U, 0x360U, 0x400U), "",
                          "an MH_DYLDLINK MH_EXECUTE whose __TEXT maps its load commands parses");
-        expect_placement(placement_image("", m::kMhExecute, kMhDyldLink, 0U, 0x400U, 0x400U), missing_error,
+        expect_placement(placement_image("", m::kMhExecute, kMhDyldLink, 0U, 0x360U, 0x400U), missing_error,
                          "an MH_DYLDLINK MH_EXECUTE without a __TEXT segment is rejected");
         // Only the exact segment name counts as __TEXT.
-        expect_placement(placement_image("__TEXT_EXEC", m::kMhExecute, kMhDyldLink, 0U, 0x400U, 0x400U),
+        expect_placement(placement_image("__TEXT_EXEC", m::kMhExecute, kMhDyldLink, 0U, 0x360U, 0x400U),
                          missing_error, "an MH_DYLDLINK MH_EXECUTE with only __TEXT_EXEC is rejected");
-        expect_placement(placement_image("", m::kMhDylib, 0U, 0U, 0x400U, 0x400U), missing_error,
+        expect_placement(placement_image("", m::kMhDylib, 0U, 0U, 0x360U, 0x400U), missing_error,
                          "an MH_DYLIB without a __TEXT segment is rejected even without MH_DYLDLINK");
         {
             // With its LC_ID_DYLIB, an MH_DYLIB whose __TEXT maps its load commands parses.
-            expect_placement(placement_image("__TEXT", m::kMhDylib, 0U, 0U, 0x400U, 0x400U), "",
+            expect_placement(placement_image("__TEXT", m::kMhDylib, 0U, 0U, 0x360U, 0x400U), "",
                              "an MH_DYLIB whose __TEXT maps its load commands parses");
             // dyld checks the install name and linked dylibs before the __TEXT rule, so without the dylib command
             // meta_link_dyld_managed adds, a dyld-managed image fails on those rules even when it has no __TEXT.
@@ -1614,21 +1673,21 @@ int macho_load_metadata_main() {
                             std::string(m::error_name(dylib.error)) + ")");
         }
         // Static executables and MH_DYLINKER images are not dyld-managed, so neither needs a __TEXT at offset 0.
-        expect_placement(placement_image("", m::kMhExecute, 0U, 0U, 0x400U, 0x400U), "",
+        expect_placement(placement_image("", m::kMhExecute, 0U, 0U, 0x360U, 0x400U), "",
                          "a static MH_EXECUTE without a __TEXT segment parses");
-        expect_placement(placement_image("__TEXT", m::kMhExecute, 0U, 0x10U, 0x3f0U, 0x400U), "",
+        expect_placement(placement_image("__TEXT", m::kMhExecute, 0U, 0x10U, 0x350U, 0x400U), "",
                          "a static MH_EXECUTE with a __TEXT at file offset 0x10 parses");
-        expect_placement(placement_image("", m::kMhDylinker, kMhDyldLink, 0U, 0x400U, 0x400U), "",
+        expect_placement(placement_image("", m::kMhDylinker, kMhDyldLink, 0U, 0x360U, 0x400U), "",
                          "an MH_DYLINKER without a __TEXT segment parses even with MH_DYLDLINK");
 
-        expect_placement(placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0x10U, 0x3f0U, 0x400U), offset_error,
+        expect_placement(placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0x10U, 0x350U, 0x400U), offset_error,
                          "an MH_DYLDLINK MH_EXECUTE with __TEXT at file offset 0x10 is rejected");
         {
             // A shared-cache image's __TEXT may start past file offset 0, so this MH_EXECUTE passes every
             // validSemanticsSegments rule. validSemanticsMain runs after them and, from the fall 2021 epoch, rejects
             // a main executable that sets MH_DYLIB_IN_CACHE, so the image fails there instead of on its __TEXT offset.
             const auto in_cache_text = m::parse(
-                placement_image("__TEXT", m::kMhExecute, kMhDyldLink | kMhDylibInCache, 0x10U, 0x3f0U, 0x400U));
+                placement_image("__TEXT", m::kMhExecute, kMhDyldLink | kMhDylibInCache, 0x10U, 0x350U, 0x400U));
             meta_expect(!in_cache_text && in_cache_text.error == m::ErrorCode::malformed_header_flags &&
                             in_cache_text.message == "MH_EXECUTE has MH_DYLIB_IN_CACHE bit set",
                         "an MH_DYLIB_IN_CACHE MH_EXECUTE passes the __TEXT file offset rule (got " +
@@ -1646,7 +1705,7 @@ int macho_load_metadata_main() {
             // filesize may only exceed vmsize in a vmsize 0, initprot 0 segment, and only an image without
             // LC_BUILD_VERSION may give __TEXT that initprot, so this is the one way vmsize alone falls short.
             // LC_SYMSEG (0x3) replaces LC_BUILD_VERSION and is skipped.
-            std::vector<std::byte> unmapped = placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0U, 0x400U, 0U);
+            std::vector<std::byte> unmapped = placement_image("__TEXT", m::kMhExecute, kMhDyldLink, 0U, 0x360U, 0U);
             meta_put_u32(unmapped, 32 + 60, 0U);
             meta_put_u32(unmapped, kMetaBuild, 0x3U);
             expect_placement(unmapped, vm_size_error,
@@ -1662,7 +1721,7 @@ int macho_load_metadata_main() {
         // sets the file type, header flags and macOS minimum OS and SDK, and appends a 72-byte LC_SEGMENT_64
         // without sections for each extra segment after LC_DATA_IN_CODE, ahead of the entry point. Each extra
         // segment is rw- and reserves 0x4000 vm bytes. The image grows to 0x500 bytes so an extra segment may map
-        // file bytes past __TEXT's 0x400.
+        // file bytes past __LINKEDIT's 0x400 end.
         constexpr std::uint32_t kMhDyldLink = 0x4U;
         constexpr std::uint32_t kMhDylibInCache = 0x80000000U;
         constexpr std::uint32_t kMacOs10_14 = 0x000a0e00U;
@@ -1690,7 +1749,7 @@ int macho_load_metadata_main() {
             meta_put_u32(bytes, 24, flags);
             meta_put_u32(bytes, kMetaBuild + 12, sdk);
             meta_put_u32(bytes, kMetaBuild + 16, sdk);
-            std::size_t at = 352;
+            std::size_t at = 32U + meta_get_u32(bytes, 20);
             for (const ExtraSegment& extra : extras) {
                 meta_command(bytes, at, m::kLcSegment64, 72, 0, 0);
                 for (std::size_t i = 0; i < extra.name.size(); ++i) {
@@ -1704,7 +1763,7 @@ int macho_load_metadata_main() {
                 meta_put_u32(bytes, at + 60, 3);
                 at += 72;
             }
-            meta_put_u32(bytes, 16, static_cast<std::uint32_t>(10U + extras.size()));
+            meta_put_u32(bytes, 16, static_cast<std::uint32_t>(11U + extras.size()));
             meta_put_u32(bytes, 20, static_cast<std::uint32_t>(at - 32U));
             // dyld checks the LC_ID_DYLIB and linked dylibs before any segment rule.
             meta_link_dyld_managed(bytes);
@@ -1865,7 +1924,7 @@ int macho_load_metadata_main() {
             meta_put_u32(bytes, kEntryMain, m::kLcUnixThread);
             meta_put_u32(bytes, kEntryMain + 4, 8U);
             meta_command(bytes, kEntryMain + 8, kEntryLoadFvmlib, 16U, 0U, 0U);
-            meta_put_u32(bytes, 16, 11U);
+            meta_put_u32(bytes, 16, 12U);
             expect_entry(bytes, m::ErrorCode::malformed_entry_point, invalid_thread,
                          "an 8-byte LC_UNIXTHREAD is rejected without reading the next command");
         }

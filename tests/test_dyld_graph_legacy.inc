@@ -1,4 +1,5 @@
 #include "macosarm/dyld_graph.hpp"
+#include "macho_container_fixture.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -56,7 +57,10 @@ std::uint32_t dependency_command(macosarm::macho::DylibLoadKind kind) {
     return 0;
 }
 
-void append_segment(std::vector<std::byte>& commands, std::uint64_t vm_address) {
+void append_segment(
+    std::vector<std::byte>& commands,
+    std::uint64_t vm_address,
+    std::uint64_t file_size = 0x4000) {
     constexpr std::size_t kCommandSize = 72;
     const std::size_t base = commands.size();
     commands.resize(base + kCommandSize, std::byte{0});
@@ -66,11 +70,54 @@ void append_segment(std::vector<std::byte>& commands, std::uint64_t vm_address) 
     put_u64(commands, base + 24, vm_address);
     put_u64(commands, base + 32, 0x4000);
     put_u64(commands, base + 40, 0);
-    put_u64(commands, base + 48, 0x4000);
+    put_u64(commands, base + 48, file_size);
     put_u32(commands, base + 56, 5);
     put_u32(commands, base + 60, 5);
     put_u32(commands, base + 64, 0);
     put_u32(commands, base + 68, 0);
+}
+
+// dyld rejects an image with no __LINKEDIT segment or no LINKEDIT content, so make_dylib gives every dylib a
+// read-only __LINKEDIT segment on the page after its __TEXT page. Its file range is the last 4 KiB of the file, where
+// __TEXT's file range now stops. An exports trie or chained-fixup payload starts at the segment's first byte, and an
+// 8-byte LC_FUNCTION_STARTS blob fills its last 8 bytes, so a dylib with neither still has LINKEDIT content.
+constexpr std::uint64_t kDylibLinkeditFileOffset = 0x3000;
+constexpr std::uint64_t kDylibLinkeditFileSize = 0x1000;
+constexpr std::uint64_t kDylibFunctionStartsOffset = 0x3ff8;
+constexpr std::uint64_t kDylibFunctionStartsSize = 8;
+
+void append_linkedit_segment(
+    std::vector<std::byte>& commands,
+    std::uint64_t vm_address,
+    std::uint64_t file_offset,
+    std::uint64_t file_size) {
+    constexpr std::size_t kCommandSize = 72;
+    const std::size_t base = commands.size();
+    commands.resize(base + kCommandSize, std::byte{0});
+    put_u32(commands, base, macosarm::macho::kLcSegment64);
+    put_u32(commands, base + 4, static_cast<std::uint32_t>(kCommandSize));
+    put_string(commands, base + 8, "__LINKEDIT");
+    put_u64(commands, base + 24, vm_address);
+    put_u64(commands, base + 32, 0x4000);
+    put_u64(commands, base + 40, file_offset);
+    put_u64(commands, base + 48, file_size);
+    put_u32(commands, base + 56, 1);
+    put_u32(commands, base + 60, 1);
+    put_u32(commands, base + 64, 0);
+    put_u32(commands, base + 68, 0);
+}
+
+void append_function_starts(
+    std::vector<std::byte>& commands,
+    std::uint32_t offset,
+    std::uint32_t size) {
+    constexpr std::size_t kCommandSize = 16;
+    const std::size_t base = commands.size();
+    commands.resize(base + kCommandSize, std::byte{0});
+    put_u32(commands, base, macosarm::macho::kLcFunctionStarts);
+    put_u32(commands, base + 4, static_cast<std::uint32_t>(kCommandSize));
+    put_u32(commands, base + 8, offset);
+    put_u32(commands, base + 12, size);
 }
 
 void append_dylib_command(
@@ -117,7 +164,7 @@ void append_exports_command(
 }
 
 std::vector<std::byte> single_export_trie(std::string_view name, unsigned value) {
-    if (name.empty() || name.size() > 120 || value > 0x7fU) {
+    if (name.empty() || name.size() > 120) {
         std::abort();
     }
 
@@ -130,9 +177,17 @@ std::vector<std::byte> single_export_trie(std::string_view name, unsigned value)
     trie.push_back(std::byte{0});
     const std::size_t leaf_offset = 2 + name.size() + 1 + 1;
     trie.push_back(static_cast<std::byte>(leaf_offset));
-    trie.push_back(std::byte{2});
-    trie.push_back(std::byte{0});
-    trie.push_back(static_cast<std::byte>(value));
+    std::vector<std::byte> terminal{std::byte{0}}; // Export flags, then ULEB128 value.
+    do {
+        unsigned encoded = value & 0x7fU;
+        value >>= 7;
+        if (value != 0) {
+            encoded |= 0x80U;
+        }
+        terminal.push_back(static_cast<std::byte>(encoded));
+    } while (value != 0);
+    trie.push_back(static_cast<std::byte>(terminal.size()));
+    trie.insert(trie.end(), terminal.begin(), terminal.end());
     trie.push_back(std::byte{0});
     return trie;
 }
@@ -149,11 +204,18 @@ std::vector<std::byte> make_dylib(
     const std::vector<std::string>& runpaths = {},
     const std::vector<std::byte>& exports = {}) {
 
-    constexpr std::uint32_t kExportsOffset = 0x3000;
+    constexpr auto kExportsOffset = static_cast<std::uint32_t>(kDylibLinkeditFileOffset);
     std::vector<std::byte> commands;
     std::uint32_t command_count = 0;
 
-    append_segment(commands, vm_address);
+    append_segment(commands, vm_address, kDylibLinkeditFileOffset);
+    ++command_count;
+    append_linkedit_segment(commands, vm_address + 0x4000, kDylibLinkeditFileOffset, kDylibLinkeditFileSize);
+    ++command_count;
+    append_function_starts(
+        commands,
+        static_cast<std::uint32_t>(kDylibFunctionStartsOffset),
+        static_cast<std::uint32_t>(kDylibFunctionStartsSize));
     ++command_count;
     append_dylib_command(commands, macosarm::macho::kLcIdDylib, install_name);
     ++command_count;
@@ -174,7 +236,7 @@ std::vector<std::byte> make_dylib(
     }
 
     if (32 + commands.size() > kExportsOffset ||
-        kExportsOffset + exports.size() > 0x4000) {
+        kExportsOffset + exports.size() > kDylibFunctionStartsOffset) {
         std::abort();
     }
 
@@ -266,7 +328,8 @@ int main() {
             "/opt/lib/libB.dylib",
             make_dylib(
                 "@rpath/libB.dylib",
-                0x200004000ULL,
+                // libA's __TEXT and __LINKEDIT pages fill 0x200000000 through 0x200007fff.
+                0x200008000ULL,
                 {{"/opt/lib/libA.dylib", DylibLoadKind::reexport}},
                 {},
                 single_export_trie("_b", 0x30)));
@@ -324,7 +387,8 @@ int main() {
                    result.graph.images[2].exports[0].name == "_b" &&
                    result.graph.images[2].exports[0].value == 0x30,
                "second dylib exports decoded into graph");
-        expect(vm.mappings().size() == 2, "only dependency mappings added to VM");
+        // Each dylib maps its __TEXT page and its __LINKEDIT page.
+        expect(vm.mappings().size() == 4, "only dependency mappings added to VM");
         expect(store.calls == 3,
                "lookup skips lazy dependency and already-loaded cycle target");
     }
@@ -494,6 +558,89 @@ int main() {
                    result.plan_error == macosarm::dyld::DependencyPlanError::bad_image_path,
                "invalid root path rejected through dependency planner");
         expect(result.graph.images.empty(), "path-planning failure is atomic");
+    }
+
+    {
+        MemoryLookup store;
+        auto thin = make_dylib("/libs/universal.dylib", 0x600000000ULL, {}, {},
+                               single_export_trie("_universal", 0x200));
+        put_u32(thin, 0x200, 0xd65f03c0U);
+        store.files.emplace("/libs/universal.dylib", macho_test::wrap_universal_arm64(thin));
+        const auto root = root_image({dependency("/libs/universal.dylib")});
+        GuestAddressSpace vm;
+        const auto lookup = store.callback();
+        const auto result = macosarm::dyld::load_dependency_graph(
+            root, no_root_bytes, root_mapping, kExecutable, kExecutable, vm, lookup);
+        expect(result && result.graph.images.size() == 2 &&
+                   result.graph.images[1].exports.size() == 1 &&
+                   result.graph.images[1].exports[0].name == "_universal" &&
+                   result.graph.images[1].exports[0].value == 0x200,
+               "universal dylib exports use slice-relative LINKEDIT offsets");
+        std::array<std::byte, 4> code{};
+        expect(vm.fetch_code(0x600000200ULL, code) && code[0] == std::byte{0xc0} && code[3] == std::byte{0xd6},
+               "universal dylib code comes from its ARM64 slice rather than the fat header");
+    }
+
+    {
+        MemoryLookup store;
+        auto partial = make_dylib("/libs/partial.dylib", 0x600000000ULL);
+        // The second segment is __LINKEDIT. Its 4 KiB declared size still
+        // occupies one 16 KiB guest page, which a later failure must release.
+        put_u64(partial, 32 + 72 + 32, 0x1000);
+        store.files.emplace("/libs/partial.dylib", std::move(partial));
+        auto bad = macho_test::wrap_universal_arm64(make_dylib("/libs/bad.dylib", 0x600008000ULL));
+        macho_test::put_be32(bad, 16, 0);
+        store.files.emplace("/libs/bad.dylib", std::move(bad));
+        const auto root = root_image({dependency("/libs/partial.dylib"), dependency("/libs/bad.dylib")});
+        GuestAddressSpace vm;
+        expect(static_cast<bool>(vm.map(0x900000000ULL, 0x4000, Protection::read)),
+               "universal rollback test maps a caller-owned page");
+        const auto lookup = store.callback();
+        const auto result = macosarm::dyld::load_dependency_graph(
+            root, no_root_bytes, root_mapping, kExecutable, kExecutable, vm, lookup);
+        const auto mappings = vm.mappings();
+        expect(result.error == DependencyGraphError::slice_failure &&
+                   result.slice_error == macosarm::macho::SliceError::invalid_range,
+               "universal dependency corruption preserves its slice error");
+        expect(result.graph.images.empty() && mappings.size() == 1 &&
+                   mappings[0].base == 0x900000000ULL && vm.resident_page_count() == 0,
+               "dependency failure rolls back rounded LINKEDIT pages while preserving caller mappings");
+    }
+
+    for (const bool exhaust : {false, true}) {
+        MemoryLookup store;
+        store.files.emplace("/libs/zero-a.dylib", make_dylib("/libs/zero-a.dylib", 0));
+        store.files.emplace("/libs/zero-b.dylib", make_dylib("/libs/zero-b.dylib", 0));
+        const auto original_a = store.files.at("/libs/zero-a.dylib");
+        const auto root = root_image({dependency("/libs/zero-a.dylib"), dependency("/libs/zero-b.dylib")});
+        GuestAddressSpace vm;
+        expect(static_cast<bool>(vm.map(0, 0x100000000ULL, Protection::none)),
+               "relocation test reserves executable PAGEZERO");
+        expect(static_cast<bool>(vm.map(0x200000000ULL, 0x4000, Protection::read)),
+               "relocation test reserves a hole in the placement interval");
+        DependencyGraphConfig config;
+        config.relocate_dependencies = true;
+        if (exhaust) {
+            config.relocation_limit = 0x200010000ULL;
+        }
+        const auto lookup = store.callback();
+        const auto result = macosarm::dyld::load_dependency_graph(
+            root, no_root_bytes, root_mapping, kExecutable, kExecutable, vm, lookup, config);
+        if (exhaust) {
+            expect(result.error == DependencyGraphError::load_failure &&
+                       result.load_error == macosarm::LoadError::address_space_exhausted &&
+                       vm.mappings().size() == 2 && result.graph.images.empty(),
+                   "placement exhaustion rolls back earlier relocated dependencies");
+        } else {
+            expect(result && result.graph.images.size() == 3 &&
+                       result.graph.images[1].mapping.preferred_load_address == 0x200004000ULL &&
+                       result.graph.images[1].mapping.slide == 0x200004000ULL &&
+                       result.graph.images[2].mapping.preferred_load_address == 0x20000c000ULL &&
+                       result.graph.images[2].image.segments[1].vm_address == 0x200010000ULL,
+                   "zero-based dylibs occupy distinct free ranges and retain their image slides");
+        }
+        expect(store.files.at("/libs/zero-a.dylib") == original_a,
+               "dependency relocation leaves the source Mach-O bytes unchanged");
     }
 
     expect(macosarm::dyld::graph_dependency_state_name(GraphDependencyState::missing_weak) ==

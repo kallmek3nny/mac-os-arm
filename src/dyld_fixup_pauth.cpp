@@ -482,11 +482,9 @@ private:
         const std::uint64_t target = raw & kTarget43Mask;
         const std::uint64_t high8 = (raw >> 43) & kHigh8Mask;
         const std::uint64_t unpacked_target = target | (high8 << 56);
-        if (!uses_image_offset(starts.pointer_format)) {
-            decoded.replacement = unpacked_target;
-            return result_;
-        }
-        if (add_overflows(image_->mapping.preferred_load_address, unpacked_target)) {
+        const std::uint64_t base = uses_image_offset(starts.pointer_format)
+                                       ? image_->mapping.preferred_load_address : image_->mapping.slide;
+        if (add_overflows(base, unpacked_target)) {
             return fail(
                 Arm64eFixupsApplyError::addend_overflow,
                 segment_index,
@@ -494,7 +492,7 @@ private:
                 decoded.import_index,
                 address);
         }
-        decoded.replacement = image_->mapping.preferred_load_address + unpacked_target;
+        decoded.replacement = base + unpacked_target;
         return result_;
     }
 

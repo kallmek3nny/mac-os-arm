@@ -16,6 +16,7 @@ namespace macosarm::macho {
 constexpr std::uint32_t kLcRoutines64 = 0x1aU;
 constexpr std::uint32_t kSectionTypeMask = 0x000000ffU;
 constexpr std::uint32_t kSModInitFuncPointers = 0x9U;
+constexpr std::uint32_t kSInitFuncOffsets = 0x16U;
 
 struct InitializerPointerSection {
     std::string segment_name;
@@ -23,9 +24,16 @@ struct InitializerPointerSection {
     std::uint64_t address{};
     std::uint64_t size{};
     std::uint32_t file_offset{};
+    // Modern linkers use S_INIT_FUNC_OFFSETS: unsigned 32-bit offsets from
+    // the Mach-O header, kept in read-only __TEXT rather than pointer slots.
+    bool image_offsets{};
+
+    [[nodiscard]] std::size_t entry_size() const noexcept {
+        return image_offsets ? sizeof(std::uint32_t) : sizeof(std::uint64_t);
+    }
 
     [[nodiscard]] std::size_t pointer_count() const noexcept {
-        return static_cast<std::size_t>(size / sizeof(std::uint64_t));
+        return static_cast<std::size_t>(size / entry_size());
     }
 };
 
@@ -236,18 +244,22 @@ private:
                                 "truncated section_64 while parsing initializers");
                 }
 
-                if ((section_flags & kSectionTypeMask) != kSModInitFuncPointers) {
+                const std::uint32_t section_type = section_flags & kSectionTypeMask;
+                if (section_type != kSModInitFuncPointers && section_type != kSInitFuncOffsets) {
                     continue;
                 }
 
-                if ((section_size % sizeof(std::uint64_t)) != 0) {
+                const bool image_offsets = section_type == kSInitFuncOffsets;
+                const std::uint64_t entry_size = image_offsets ? sizeof(std::uint32_t) : sizeof(std::uint64_t);
+                const std::string type_name = image_offsets ? "S_INIT_FUNC_OFFSETS" : "S_MOD_INIT_FUNC_POINTERS";
+                if ((section_size % entry_size) != 0) {
                     return fail(InitializerMetadataError::malformed_initializer_section,
-                                "S_MOD_INIT_FUNC_POINTERS size is not pointer aligned");
+                                type_name + (image_offsets ? " size is not entry aligned" : " size is not pointer aligned"));
                 }
                 if (add_overflows(section_address, section_size) ||
                     section_address < segment_address || section_address + section_size > segment_end) {
                     return fail(InitializerMetadataError::malformed_initializer_section,
-                                "S_MOD_INIT_FUNC_POINTERS VM range escapes its segment");
+                                type_name + " VM range escapes its segment");
                 }
 
                 if (section_size != 0) {
@@ -257,7 +269,7 @@ private:
                         section_file_begin + section_size > segment_file_end ||
                         section_file_begin + section_size > bytes.size()) {
                         return fail(InitializerMetadataError::malformed_initializer_section,
-                                    "S_MOD_INIT_FUNC_POINTERS file range escapes its segment");
+                                    type_name + " file range escapes its segment");
                     }
                 }
 
@@ -270,6 +282,7 @@ private:
                 section.address = section_address;
                 section.size = section_size;
                 section.file_offset = section_file_offset;
+                section.image_offsets = image_offsets;
                 result.metadata.pointer_sections.push_back(std::move(section));
             }
         } else if (command == kLcRoutines64) {

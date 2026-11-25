@@ -1,10 +1,103 @@
 #include "macosarm/dyld_graph.hpp"
 
+#include <algorithm>
 #include <unordered_map>
 #include <utility>
 
 namespace macosarm::dyld {
 namespace {
+
+[[nodiscard]] LoadError place_dependency(
+    macho::Image& image,
+    macho::InitializerMetadata& initializers,
+    const GuestAddressSpace& address_space,
+    const DependencyGraphConfig& config,
+    std::uint64_t& slide) {
+    constexpr std::uint64_t mask = GuestAddressSpace::kPageSize - 1;
+    constexpr std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max();
+    const auto text = std::find_if(image.segments.begin(), image.segments.end(), [](const auto& segment) {
+        return segment.name == "__TEXT";
+    });
+    if (text == image.segments.end()) {
+        return LoadError::missing_text_segment;
+    }
+    if (text->vm_address < text->file_offset) {
+        return LoadError::malformed_segment;
+    }
+    const std::uint64_t origin = text->vm_address - text->file_offset;
+    if ((origin & mask) != 0) {
+        return LoadError::unaligned_segment;
+    }
+    std::uint64_t extent = 0;
+    for (const auto& segment : image.segments) {
+        if (segment.vm_size == 0) {
+            continue;
+        }
+        if (segment.vm_address < origin || segment.vm_size > maximum - mask) {
+            return LoadError::malformed_segment;
+        }
+        const std::uint64_t size = (segment.vm_size + mask) & ~mask;
+        if (size > maximum - segment.vm_address) {
+            return LoadError::malformed_segment;
+        }
+        extent = std::max(extent, segment.vm_address - origin + size);
+    }
+    const auto mappings = address_space.mappings();
+    const bool collides = std::any_of(mappings.begin(), mappings.end(), [&](const auto& mapping) {
+        return origin < mapping.base + mapping.size && mapping.base < origin + extent;
+    });
+    if (!collides) {
+        return LoadError::none;
+    }
+    if ((config.relocation_base & mask) != 0 || (config.relocation_limit & mask) != 0 ||
+        config.relocation_base >= config.relocation_limit) {
+        return LoadError::address_space_exhausted;
+    }
+    std::uint64_t candidate = std::max(origin, config.relocation_base);
+    for (const auto& mapping : mappings) {
+        if (candidate > config.relocation_limit || extent > config.relocation_limit - candidate) {
+            return LoadError::address_space_exhausted;
+        }
+        if (mapping.base + mapping.size <= candidate) {
+            continue;
+        }
+        if (mapping.base >= candidate + extent) {
+            break;
+        }
+        candidate = mapping.base + mapping.size;
+    }
+    if (candidate > config.relocation_limit || extent > config.relocation_limit - candidate) {
+        return LoadError::address_space_exhausted;
+    }
+    // Only chained pointer relocations are applied by the graph bootstrap.
+    if (image.dyld_info.rebase.present || image.dyld_info.bind.present || image.dyld_info.weak_bind.present ||
+        image.dyld_info.lazy_bind.present || image.dynamic_symbol_table.local_relocation_count != 0 ||
+        image.dynamic_symbol_table.external_relocation_count != 0) {
+        return LoadError::unsupported_relocations;
+    }
+    const std::uint64_t displacement = candidate - origin;
+    for (const auto& section : initializers.pointer_sections) {
+        if (section.address > maximum - displacement) {
+            return LoadError::malformed_segment;
+        }
+    }
+    if (initializers.routines.present && initializers.routines.address > maximum - displacement) {
+        return LoadError::malformed_segment;
+    }
+    for (auto& segment : image.segments) {
+        if (segment.vm_size != 0) {
+            segment.vm_address += displacement;
+        }
+    }
+    for (auto& section : initializers.pointer_sections) {
+        section.address += displacement;
+    }
+    if (initializers.routines.present && initializers.routines.address != 0) {
+        initializers.routines.address += displacement;
+    }
+    slide = displacement;
+    return LoadError::none;
+}
 
 class GraphLoader {
 public:
@@ -103,7 +196,11 @@ private:
             for (auto segment = graph_image.image.segments.rbegin();
                  segment != graph_image.image.segments.rend(); ++segment) {
                 if (segment->vm_size != 0) {
-                    (void)address_space_.unmap(segment->vm_address, segment->vm_size);
+                    // load_shared_image already validated the rounded range;
+                    // exact unmap must use that same size for partial pages.
+                    constexpr std::uint64_t mask = GuestAddressSpace::kPageSize - 1;
+                    const std::uint64_t size = (segment->vm_size + mask) & ~mask;
+                    (void)address_space_.unmap(segment->vm_address, size);
                 }
             }
         }
@@ -206,14 +303,19 @@ private:
                 return fail(DependencyGraphError::image_limit, image_index, dependency_index);
             }
 
-            macho::ParseResult parsed = macho::parse(candidate_bytes);
+            const macho::Arm64SliceResult slice = macho::select_arm64_slice(candidate_bytes);
+            if (!slice) {
+                result_.slice_error = slice.error;
+                return fail(DependencyGraphError::slice_failure, image_index, dependency_index);
+            }
+            macho::ParseResult parsed = macho::parse(slice.bytes);
             if (!parsed) {
                 result_.parse_error = parsed.error;
                 return fail(DependencyGraphError::parse_failure, image_index, dependency_index);
             }
 
             macho::InitializerMetadataResult initializers =
-                macho::parse_initializer_metadata(candidate_bytes);
+                macho::parse_initializer_metadata(slice.bytes);
             if (!initializers) {
                 result_.initializer_error = initializers.error;
                 return fail(
@@ -224,7 +326,7 @@ private:
 
             ChainedFixupPayloadResult fixups = copy_image_chained_fixup_payload(
                 parsed.image,
-                candidate_bytes,
+                slice.bytes,
                 config_.max_chained_fixup_payload_bytes);
             if (!fixups) {
                 result_.fixups_payload_error = fixups.error;
@@ -234,18 +336,28 @@ private:
                     dependency_index);
             }
 
-            ExportTrieResult exports = parse_image_exports(parsed.image, candidate_bytes);
+            ExportTrieResult exports = parse_image_exports(parsed.image, slice.bytes);
             if (!exports) {
                 result_.exports_error = exports.error;
                 return fail(DependencyGraphError::exports_failure, image_index, dependency_index);
             }
 
-            LoadResult loaded = load_shared_image(parsed.image, candidate_bytes, address_space_);
+            std::uint64_t slide = 0;
+            if (config_.relocate_dependencies) {
+                const LoadError placement = place_dependency(
+                    parsed.image, initializers.metadata, address_space_, config_, slide);
+                if (placement != LoadError::none) {
+                    result_.load_error = placement;
+                    return fail(DependencyGraphError::load_failure, image_index, dependency_index);
+                }
+            }
+            LoadResult loaded = load_shared_image(parsed.image, slice.bytes, address_space_);
             if (!loaded) {
                 result_.load_error = loaded.error;
                 result_.vm_error = loaded.vm_error;
                 return fail(DependencyGraphError::load_failure, image_index, dependency_index);
             }
+            loaded.image.slide = slide;
 
             GraphImage child;
             child.path = resolved_path;
@@ -329,6 +441,7 @@ std::string_view dependency_graph_error_name(DependencyGraphError error) noexcep
     case DependencyGraphError::fixups_payload_failure: return "fixups_payload_failure";
     case DependencyGraphError::exports_failure: return "exports_failure";
     case DependencyGraphError::load_failure: return "load_failure";
+    case DependencyGraphError::slice_failure: return "slice_failure";
     }
     return "unknown";
 }

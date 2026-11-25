@@ -2,6 +2,7 @@
 
 #include "macosarm/darwin_commpage.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstddef>
@@ -33,6 +34,35 @@ constexpr std::size_t kMainThreadBootstrapBytes =
     kArm64PthreadTsdOffset + kMainThreadTsdBytes;
 constexpr std::string_view kMainStackAppleKey = "main_stack=";
 constexpr std::string_view kPtrMungeAppleKey = "ptr_munge=";
+
+void initialize_main_arguments(CpuState& state, const ProcessStartupLayout& startup) {
+    state.x[0] = startup.argc;
+    state.x[1] = startup.argv;
+    state.x[2] = startup.envp;
+    state.x[3] = startup.apple;
+    state.x[30] = kSessionMainReturnAddress;
+}
+
+[[nodiscard]] VmResult materialize_main_return(GuestAddressSpace& address_space) {
+    const VmResult mapped = address_space.map(
+        kSessionMainReturnAddress,
+        GuestAddressSpace::kPageSize,
+        Protection::read | Protection::execute);
+    if (!mapped) {
+        return mapped;
+    }
+    // mov x16, #1; svc #0x80; brk #0. Keep x0 (main's int return value)
+    // intact and charge every instruction to the normal execution budget.
+    constexpr std::array<std::byte, 12> code{
+        std::byte{0x30}, std::byte{0x00}, std::byte{0x80}, std::byte{0xd2},
+        std::byte{0x01}, std::byte{0x10}, std::byte{0x00}, std::byte{0xd4},
+        std::byte{0x00}, std::byte{0x00}, std::byte{0x20}, std::byte{0xd4}};
+    const VmResult loaded = address_space.load_bytes(kSessionMainReturnAddress, code);
+    if (!loaded) {
+        (void)address_space.unmap(kSessionMainReturnAddress, GuestAddressSpace::kPageSize);
+    }
+    return loaded;
+}
 
 struct ProgramVarsMaterializationResult {
     bool success{};
@@ -275,10 +305,21 @@ SessionResult run_macho_session(
     const SessionConfig& config) {
 
     SessionResult result{};
+    std::uint64_t remaining_budget = config.instruction_budget;
+    std::uint64_t initializer_instructions = 0;
+    const macho::Arm64SliceResult slice = macho::select_arm64_slice(file_bytes);
+    if (!slice) {
+        result.error = SessionError::container_failure;
+        result.slice_error = slice.error;
+        return result;
+    }
+    result.container_offset = slice.container_offset;
+    file_bytes = slice.bytes;
     const macho::ParseResult parsed = macho::parse(file_bytes);
     if (!parsed) {
         result.error = SessionError::parse_failure;
         result.parse_error = parsed.error;
+        result.message = parsed.message;
         return result;
     }
 
@@ -368,6 +409,14 @@ SessionResult run_macho_session(
         return result;
     }
 
+    const VmResult main_return = materialize_main_return(address_space);
+    if (!main_return) {
+        result.error = SessionError::entry_return_failure;
+        result.vm_error = main_return.error;
+        return result;
+    }
+    initialize_main_arguments(state, result.startup.layout);
+
     MachContext owned_mach_context;
     MachContext& mach_context =
         config.mach_context != nullptr ? *config.mach_context : owned_mach_context;
@@ -382,6 +431,18 @@ SessionResult run_macho_session(
         }
 
         dyld::ImageGraphBootstrapConfig bootstrap_config = dyld_config.bootstrap;
+        if (config.budget_includes_initializers) {
+            if (remaining_budget == 0) {
+                result.process.reason = ProcessStopReason::instruction_budget;
+                result.final_state = state;
+                return result;
+            }
+            bootstrap_config.execution.total_instruction_budget = std::min(
+                bootstrap_config.execution.total_instruction_budget, remaining_budget);
+        }
+        if (config.trace_sink != nullptr) {
+            bootstrap_config.execution.trace_sink = config.trace_sink;
+        }
         if (bootstrap_config.program_vars == 0) {
             const ProgramVarsMaterializationResult program_vars = materialize_program_vars(
                 address_space,
@@ -439,6 +500,10 @@ SessionResult run_macho_session(
             result.error = SessionError::bootstrap_failure;
             return result;
         }
+        if (config.budget_includes_initializers) {
+            initializer_instructions = result.bootstrap.initialization.execution.instructions_executed;
+            remaining_budget -= initializer_instructions;
+        }
 
         // Initializers intentionally leave the CPU at their return sentinel and
         // may mutate every general-purpose register. Restore the executable
@@ -457,13 +522,23 @@ SessionResult run_macho_session(
         state.tpidrro_el0 = tpidrro_el0;
     }
 
+    // dyld/dyldMain.cpp calls an LC_MAIN entry as
+    // int main(int argc, const char* argv[], const char* envp[], const char* apple[]).
+    // Restore these registers after initializers, which may clobber all of them.
+    // Our return stub provides the freestanding exit path; libSystem atexit and
+    // C++ termination handlers are not modeled by this stub.
+    initialize_main_arguments(state, result.startup.layout);
+
     result.process = run_process(
         state,
         address_space,
         backend,
         host,
         mach_context,
-        config.instruction_budget);
+        remaining_budget,
+        nullptr,
+        config.trace_sink);
+    result.process.instructions_executed += initializer_instructions;
     result.final_state = state;
     return result;
 }
@@ -480,6 +555,8 @@ std::string_view session_error_name(SessionError error) noexcept {
     case SessionError::cpu_init_failure: return "cpu_init_failure";
     case SessionError::bootstrap_config_failure: return "bootstrap_config_failure";
     case SessionError::bootstrap_failure: return "bootstrap_failure";
+    case SessionError::entry_return_failure: return "entry_return_failure";
+    case SessionError::container_failure: return "container_failure";
     }
     return "unknown";
 }
