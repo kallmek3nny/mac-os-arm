@@ -4,9 +4,9 @@
 
 ![mac-os-arm capability and verification status](assets/status.svg)
 
-Snapshot: **2026-12-17**, runtime source [`7bd6bee`](https://github.com/kallmek3nny/mac-os-arm/commit/7bd6bee7b4236cf488380e8f2050d1e83dde9052). Local verification: Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3.
+Snapshot: **2026-12-17**, runtime source [`9aa16b0`](https://github.com/kallmek3nny/mac-os-arm/commit/9aa16b0a57b0bd7258a21379ecbdd03b9460ed5f). Local verification: Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3.
 
-**50/50 scoped capability checks (100.0%)** have fixture/model evidence; **0 remain pending**. **130/130 registered CTest suites passed** in the full JIT-enabled build, which includes the 57 core suites. The separate core build also passed 57/57.
+**50/50 scoped capability checks (100.0%)** have fixture/model evidence; **0 remain pending**. **131/131 registered CTest suites passed** in the full JIT-enabled build, which includes the 58 core suites. The separate core build also passed 58/58.
 
 ## What the percentage means
 
@@ -108,7 +108,7 @@ The [GitHub CI workflow](https://github.com/kallmek3nny/mac-os-arm/actions/workf
 | G1 | **Verified**: Implement a guest graphics API translation path | Guest Metal driver plugin (MacOSArmMetal.bundle subclassing stock _MTLDevice <MTLDevice, MTLDeviceSPI>) is discovered automatically by unmodified stock macOS 27 Metal.framework MTLCreateSystemDefaultDevice() via IOKit IOAccelerator + libsystem_sandbox _gpu_bundle_find_trusted. Both MSL source translation (src/msl_translator.cpp) and zero-dependency Apple MTLB .metallib + LLVM/AIR bitcode binary shader decoding/translation (src/air_metallib.cpp, [device newLibraryWithFile:/URL:/Data:]) compile real compute/vertex/fragment shaders into both HLSL SM 5.0 (DXBC) and portable compute IR, driving MTLBuffer, zero-copy IOSurface-backed MTLTexture, Blit, Compute, and 3D depth-tested Render passes (verified in host-gpu-translation and macho-run-stock-metal). [Source / fixture](../src/msl_translator.cpp); `host-gpu-translation`, `darwin-iokit` |
 | G2 | **Verified**: Connect the architecture-neutral GPU handoff | Architecture-neutral HostGpuDevice (include/macosarm/host_gpu.hpp, src/host_gpu.cpp) connects guest IOAccelerator IOConnectCallMethod RPCs to unified GuestAddressSpace buffers, zero-copy IOSurface-backed textures, portable software compute/rasterizer reference execution, and a dynamic hardware Direct3D 11 + DXBC backend (src/host_gpu_d3d11.cpp, verified live on NVIDIA GeForce RTX 4060 with automatic software fallback on non-Windows/headless hosts) plus HostFramebuffer presentation (verified in host-gpu-translation, darwin-iokit, macho-run-stock-iokit-skylight, and macho-run-stock-metal). [Source / fixture](../src/host_gpu.cpp); `host-gpu-translation`, `darwin-iokit` |
 | G3 | **Verified**: Present guest windows through the required display services | Full SkyLight WindowServer (com.apple.windowserver.active: 1280x800@60Hz CGSDisplaySystemState OOL encoder, display shmem, CGSNewWindowWithOpaqueShape, SLSCreateLayerContext, SLSTransactionCommitSync/PostCommit completion notifications, _CGSSnarfAndDispatchDatagrams TokenizedCoding v2 event delivery, client_event_port pings) + com.apple.CARenderServer (_CASRegisterClient, _CASCreateFencePort, CA::Render::Layer/Image/Shmem compositor reading live CABackingStore buffers via mach_make_memory_entry_64) + bidirectional host Mach display/Win32/PNG presentation (--save-png, --present, --inject-click, --inject-close) are verified in mach-bootstrap-services, macho-run-stock-unmodified-appkit, macho-run-stock-nswindow, and macho-run-stock-iokit-skylight. [Source / fixture](../src/host_windowserver.cpp); `mach-bootstrap-services`, `darwin-iokit` |
-| G4 | **Verified**: Demonstrate an unmodified graphical application end to end | Unmodified macOS 27 AppKit graphical application (tests/guest/unmodified_appkit_probe.m, zero custom display/event hooks) boots into [NSApp run], renders a real CoreGraphics NSView drawRect: banner + stock NSButton through QuartzCore CABackingStore -> com.apple.CARenderServer -> HostWindowServer, receives a live injected host mouse click through SkyLight -> HIToolbox -> NSEvent -> NSButton target/action, redraws the banner from blue to emerald green (verified pixel-for-pixel in the presented 420x288 RGBA PNG), and exits [NSApp run] cleanly with status 43 in macho-run-stock-unmodified-appkit. [Source / fixture](../tests/guest/unmodified_appkit_probe.m); `mach-bootstrap-services`, `dynarmic-arm64-jit`, `darwin-iokit`, `host-gpu-translation` |
+| G4 | **Verified**: Demonstrate an unmodified graphical application end to end | Unmodified macOS 27 AppKit graphical application (tests/guest/unmodified_appkit_probe.m, zero custom display/event hooks) boots into [NSApp run], renders a real CoreGraphics NSView drawRect: banner + stock NSButton through QuartzCore CABackingStore -> com.apple.CARenderServer -> HostWindowServer, receives a live injected host mouse click through SkyLight -> HIToolbox -> NSEvent -> NSButton target/action, redraws the banner from blue to emerald green (verified pixel-for-pixel in the presented 420x288 RGBA PNG), and exits [NSApp run] cleanly with status 43 in macho-run-stock-unmodified-appkit. [Source / fixture](../tests/guest/unmodified_appkit_probe.m); `mach-bootstrap-services`, `dynarmic-arm64-jit`, `darwin-iokit`, `host-gpu-translation`, `host-audio-output` |
 
 ## Passing test inventory
 
@@ -160,92 +160,93 @@ IDs match the numbered tiles in the verification map.
 | 42 | `mach-bootstrap-services` | Core contracts | Pass |
 | 43 | `darwin-iokit` | Core contracts | Pass |
 | 44 | `host-gpu-translation` | Core contracts | Pass |
-| 45 | `mach-host-discovery` | Core contracts | Pass |
-| 46 | `mach-clock-services` | Core contracts | Pass |
-| 47 | `mach-deadline-waits` | Core contracts | Pass |
-| 48 | `mach-semaphore-services` | Core contracts | Pass |
-| 49 | `darwin-semwait-signal` | Core contracts | Pass |
-| 50 | `cooperative-semaphore-waits` | Core contracts | Pass |
-| 51 | `guest-thread-scheduler` | Core contracts | Pass |
-| 52 | `cooperative-clock-waits` | Core contracts | Pass |
-| 53 | `continuous-time-services` | Core contracts | Pass |
-| 54 | `mach-port-rights` | Core contracts | Pass |
-| 55 | `process-runner` | Core contracts | Pass |
-| 56 | `macho-session-bootstrap` | Core contracts | Pass |
-| 57 | `dynarmic-clock-counter` | Translated execution | Pass |
-| 58 | `dynarmic-yield-hint` | Translated execution | Pass |
-| 59 | `dynarmic-arm64-jit` | Translated execution | Pass |
-| 60 | `raw-macho-dynarmic-session` | Translated execution | Pass |
-| 61 | `raw-macho-dynarmic-session-program-vars` | Translated execution | Pass |
-| 62 | `dynarmic-mach-msg-transport` | Translated execution | Pass |
-| 63 | `macho-run-compiled-args` | CLI fixtures | Pass |
-| 64 | `macho-run-compiled-env` | CLI fixtures | Pass |
-| 65 | `macho-run-compiled-echo` | CLI fixtures | Pass |
-| 66 | `macho-run-compiled-enosys` | CLI fixtures | Pass |
-| 67 | `macho-run-compiled-budget` | CLI fixtures | Pass |
-| 68 | `macho-run-compiled-universal` | CLI fixtures | Pass |
-| 69 | `macho-run-compiled-dylib` | CLI fixtures | Pass |
-| 70 | `macho-run-compiled-file-read` | CLI fixtures | Pass |
-| 71 | `macho-run-compiled-file-write` | CLI fixtures | Pass |
-| 72 | `macho-run-compiled-cwd` | CLI fixtures | Pass |
-| 73 | `macho-run-compiled-directory` | CLI fixtures | Pass |
-| 74 | `macho-run-compiled-namespace` | CLI fixtures | Pass |
-| 75 | `macho-run-compiled-unlink` | CLI fixtures | Pass |
-| 76 | `macho-run-compiled-rename` | CLI fixtures | Pass |
-| 77 | `macho-run-compiled-symlinks` | CLI fixtures | Pass |
-| 78 | `macho-run-compiled-at-filesystem` | CLI fixtures | Pass |
-| 79 | `macho-run-compiled-resize` | CLI fixtures | Pass |
-| 80 | `macho-run-compiled-hardlinks` | CLI fixtures | Pass |
-| 81 | `macho-run-compiled-symlink-create` | CLI fixtures | Pass |
-| 82 | `macho-run-compiled-file-map` | CLI fixtures | Pass |
-| 83 | `macho-run-compiled-shared-map` | CLI fixtures | Pass |
-| 84 | `macho-run-compiled-memory-advice` | CLI fixtures | Pass |
-| 85 | `macho-run-compiled-file-metadata` | CLI fixtures | Pass |
-| 86 | `macho-run-compiled-filesystem-info` | CLI fixtures | Pass |
-| 87 | `macho-run-compiled-sysctl` | CLI fixtures | Pass |
-| 88 | `macho-run-compiled-mach-host` | CLI fixtures | Pass |
-| 89 | `macho-run-compiled-time` | CLI fixtures | Pass |
-| 90 | `macho-run-compiled-mach-clock` | CLI fixtures | Pass |
-| 91 | `macho-run-compiled-wait` | CLI fixtures | Pass |
-| 92 | `macho-run-compiled-sleep` | CLI fixtures | Pass |
-| 93 | `macho-run-compiled-wait-startup` | CLI fixtures | Pass |
-| 94 | `macho-run-compiled-semaphore` | CLI fixtures | Pass |
-| 95 | `macho-run-compiled-semwait` | CLI fixtures | Pass |
-| 96 | `macho-run-compiled-semwait-startup` | CLI fixtures | Pass |
-| 97 | `dynarmic-compiled-semaphore-threads` | Translated execution | Pass |
-| 98 | `dynarmic-scheduled-semaphore-threads` | Translated execution | Pass |
-| 99 | `dynarmic-scheduled-clock-threads` | Translated execution | Pass |
-| 100 | `dynarmic-interrupted-clock-threads` | Translated execution | Pass |
-| 101 | `macho-run-compiled-continuous-clock` | CLI fixtures | Pass |
-| 102 | `macho-run-compiled-continuous-clock-startup` | CLI fixtures | Pass |
-| 103 | `dynarmic-compiled-continuous-clock` | Translated execution | Pass |
-| 104 | `macho-run-compiled-mach-ports` | CLI fixtures | Pass |
-| 105 | `dynarmic-compiled-mach-port-threads` | Translated execution | Pass |
-| 106 | `macho-run-hello-exit-status` | CLI fixtures | Pass |
-| 107 | `macho-run-guest-argc` | CLI fixtures | Pass |
-| 108 | `macho-run-stdin-echo` | CLI fixtures | Pass |
-| 109 | `macho-run-stdin-eof` | CLI fixtures | Pass |
-| 110 | `macho-run-close-stdout` | CLI fixtures | Pass |
-| 111 | `macho-run-fstat-stdin` | CLI fixtures | Pass |
-| 112 | `macho-run-ioctl-stdin` | CLI fixtures | Pass |
-| 113 | `macho-run-writev-stdout` | CLI fixtures | Pass |
-| 114 | `macho-run-readv-stdin` | CLI fixtures | Pass |
-| 115 | `macho-run-lseek-stdin` | CLI fixtures | Pass |
-| 116 | `macho-run-pread-stdin` | CLI fixtures | Pass |
-| 117 | `macho-run-fcntl-stdio` | CLI fixtures | Pass |
-| 118 | `macho-run-fcntl-setfl-stdio` | CLI fixtures | Pass |
-| 119 | `macho-run-getrlimit-stack` | CLI fixtures | Pass |
-| 120 | `macho-run-setrlimit-stack` | CLI fixtures | Pass |
-| 121 | `macho-run-getdtablesize` | CLI fixtures | Pass |
-| 122 | `macho-run-dup-stdout` | CLI fixtures | Pass |
-| 123 | `macho-run-dup2-stdout` | CLI fixtures | Pass |
-| 124 | `macho-run-fcntl-dupfd-stdout` | CLI fixtures | Pass |
-| 125 | `macho-run-ioctl-fioclex-stdio` | CLI fixtures | Pass |
-| 126 | `macho-run-ioctl-fionbio-stdio` | CLI fixtures | Pass |
-| 127 | `macho-run-fcntl-nosigpipe-stdio` | CLI fixtures | Pass |
-| 128 | `macho-run-fsync-stdio` | CLI fixtures | Pass |
-| 129 | `darwin-commpage-bootstrap` | Core contracts | Pass |
-| 130 | `raw-macho-dynarmic-session-commpage` | Translated execution | Pass |
+| 45 | `host-audio-output` | Core contracts | Pass |
+| 46 | `mach-host-discovery` | Core contracts | Pass |
+| 47 | `mach-clock-services` | Core contracts | Pass |
+| 48 | `mach-deadline-waits` | Core contracts | Pass |
+| 49 | `mach-semaphore-services` | Core contracts | Pass |
+| 50 | `darwin-semwait-signal` | Core contracts | Pass |
+| 51 | `cooperative-semaphore-waits` | Core contracts | Pass |
+| 52 | `guest-thread-scheduler` | Core contracts | Pass |
+| 53 | `cooperative-clock-waits` | Core contracts | Pass |
+| 54 | `continuous-time-services` | Core contracts | Pass |
+| 55 | `mach-port-rights` | Core contracts | Pass |
+| 56 | `process-runner` | Core contracts | Pass |
+| 57 | `macho-session-bootstrap` | Core contracts | Pass |
+| 58 | `dynarmic-clock-counter` | Translated execution | Pass |
+| 59 | `dynarmic-yield-hint` | Translated execution | Pass |
+| 60 | `dynarmic-arm64-jit` | Translated execution | Pass |
+| 61 | `raw-macho-dynarmic-session` | Translated execution | Pass |
+| 62 | `raw-macho-dynarmic-session-program-vars` | Translated execution | Pass |
+| 63 | `dynarmic-mach-msg-transport` | Translated execution | Pass |
+| 64 | `macho-run-compiled-args` | CLI fixtures | Pass |
+| 65 | `macho-run-compiled-env` | CLI fixtures | Pass |
+| 66 | `macho-run-compiled-echo` | CLI fixtures | Pass |
+| 67 | `macho-run-compiled-enosys` | CLI fixtures | Pass |
+| 68 | `macho-run-compiled-budget` | CLI fixtures | Pass |
+| 69 | `macho-run-compiled-universal` | CLI fixtures | Pass |
+| 70 | `macho-run-compiled-dylib` | CLI fixtures | Pass |
+| 71 | `macho-run-compiled-file-read` | CLI fixtures | Pass |
+| 72 | `macho-run-compiled-file-write` | CLI fixtures | Pass |
+| 73 | `macho-run-compiled-cwd` | CLI fixtures | Pass |
+| 74 | `macho-run-compiled-directory` | CLI fixtures | Pass |
+| 75 | `macho-run-compiled-namespace` | CLI fixtures | Pass |
+| 76 | `macho-run-compiled-unlink` | CLI fixtures | Pass |
+| 77 | `macho-run-compiled-rename` | CLI fixtures | Pass |
+| 78 | `macho-run-compiled-symlinks` | CLI fixtures | Pass |
+| 79 | `macho-run-compiled-at-filesystem` | CLI fixtures | Pass |
+| 80 | `macho-run-compiled-resize` | CLI fixtures | Pass |
+| 81 | `macho-run-compiled-hardlinks` | CLI fixtures | Pass |
+| 82 | `macho-run-compiled-symlink-create` | CLI fixtures | Pass |
+| 83 | `macho-run-compiled-file-map` | CLI fixtures | Pass |
+| 84 | `macho-run-compiled-shared-map` | CLI fixtures | Pass |
+| 85 | `macho-run-compiled-memory-advice` | CLI fixtures | Pass |
+| 86 | `macho-run-compiled-file-metadata` | CLI fixtures | Pass |
+| 87 | `macho-run-compiled-filesystem-info` | CLI fixtures | Pass |
+| 88 | `macho-run-compiled-sysctl` | CLI fixtures | Pass |
+| 89 | `macho-run-compiled-mach-host` | CLI fixtures | Pass |
+| 90 | `macho-run-compiled-time` | CLI fixtures | Pass |
+| 91 | `macho-run-compiled-mach-clock` | CLI fixtures | Pass |
+| 92 | `macho-run-compiled-wait` | CLI fixtures | Pass |
+| 93 | `macho-run-compiled-sleep` | CLI fixtures | Pass |
+| 94 | `macho-run-compiled-wait-startup` | CLI fixtures | Pass |
+| 95 | `macho-run-compiled-semaphore` | CLI fixtures | Pass |
+| 96 | `macho-run-compiled-semwait` | CLI fixtures | Pass |
+| 97 | `macho-run-compiled-semwait-startup` | CLI fixtures | Pass |
+| 98 | `dynarmic-compiled-semaphore-threads` | Translated execution | Pass |
+| 99 | `dynarmic-scheduled-semaphore-threads` | Translated execution | Pass |
+| 100 | `dynarmic-scheduled-clock-threads` | Translated execution | Pass |
+| 101 | `dynarmic-interrupted-clock-threads` | Translated execution | Pass |
+| 102 | `macho-run-compiled-continuous-clock` | CLI fixtures | Pass |
+| 103 | `macho-run-compiled-continuous-clock-startup` | CLI fixtures | Pass |
+| 104 | `dynarmic-compiled-continuous-clock` | Translated execution | Pass |
+| 105 | `macho-run-compiled-mach-ports` | CLI fixtures | Pass |
+| 106 | `dynarmic-compiled-mach-port-threads` | Translated execution | Pass |
+| 107 | `macho-run-hello-exit-status` | CLI fixtures | Pass |
+| 108 | `macho-run-guest-argc` | CLI fixtures | Pass |
+| 109 | `macho-run-stdin-echo` | CLI fixtures | Pass |
+| 110 | `macho-run-stdin-eof` | CLI fixtures | Pass |
+| 111 | `macho-run-close-stdout` | CLI fixtures | Pass |
+| 112 | `macho-run-fstat-stdin` | CLI fixtures | Pass |
+| 113 | `macho-run-ioctl-stdin` | CLI fixtures | Pass |
+| 114 | `macho-run-writev-stdout` | CLI fixtures | Pass |
+| 115 | `macho-run-readv-stdin` | CLI fixtures | Pass |
+| 116 | `macho-run-lseek-stdin` | CLI fixtures | Pass |
+| 117 | `macho-run-pread-stdin` | CLI fixtures | Pass |
+| 118 | `macho-run-fcntl-stdio` | CLI fixtures | Pass |
+| 119 | `macho-run-fcntl-setfl-stdio` | CLI fixtures | Pass |
+| 120 | `macho-run-getrlimit-stack` | CLI fixtures | Pass |
+| 121 | `macho-run-setrlimit-stack` | CLI fixtures | Pass |
+| 122 | `macho-run-getdtablesize` | CLI fixtures | Pass |
+| 123 | `macho-run-dup-stdout` | CLI fixtures | Pass |
+| 124 | `macho-run-dup2-stdout` | CLI fixtures | Pass |
+| 125 | `macho-run-fcntl-dupfd-stdout` | CLI fixtures | Pass |
+| 126 | `macho-run-ioctl-fioclex-stdio` | CLI fixtures | Pass |
+| 127 | `macho-run-ioctl-fionbio-stdio` | CLI fixtures | Pass |
+| 128 | `macho-run-fcntl-nosigpipe-stdio` | CLI fixtures | Pass |
+| 129 | `macho-run-fsync-stdio` | CLI fixtures | Pass |
+| 130 | `darwin-commpage-bootstrap` | Core contracts | Pass |
+| 131 | `raw-macho-dynarmic-session-commpage` | Translated execution | Pass |
 
 ## Updating the snapshot
 
