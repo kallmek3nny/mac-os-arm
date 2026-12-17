@@ -760,12 +760,26 @@ void composite_ca_commit(
         }
     }
 
-    // 1c. Third pass: resolve zero-copy IOSurface Mach ports attached to CARenderServer
-    //     commits (e.g. CALayer.contents = (id)ioSurface / Metal-rendered IOSurface textures).
+    // 1c. Third pass: resolve zero-copy IOSurface layers attached to CARenderServer
+    //     commits (CALayer.contents = IOSurface) AND CAMetalLayer drawables presented
+    //     via MTLCommandBuffer presentDrawable:.
     if (req.address_space != nullptr) {
+        std::vector<MachContext::GuestIoSurfaceEntry> surfaces_to_composite;
+        const auto add_surface = [&](const MachContext::GuestIoSurfaceEntry& s) {
+            for (const auto& existing : surfaces_to_composite) {
+                if (existing.surface_id == s.surface_id) return;
+            }
+            surfaces_to_composite.push_back(s);
+        };
         for (const std::uint32_t port : attached_ports) {
-            const auto surf = ctx.guest_iosurface_for_port(port);
-            if (!surf || surf->guest_address == 0U || surf->width == 0U || surf->height == 0U ||
+            if (const auto surf = ctx.guest_iosurface_for_port(port)) add_surface(*surf);
+        }
+        for (const std::uint32_t sid : ctx.presented_iosurfaces()) {
+            if (const auto surf = ctx.guest_iosurface(sid)) add_surface(*surf);
+        }
+        for (const auto& surf_val : surfaces_to_composite) {
+            const auto* surf = &surf_val;
+            if (surf->guest_address == 0U || surf->width == 0U || surf->height == 0U ||
                 surf->bytes_per_row < surf->width * 4U) {
                 continue;
             }

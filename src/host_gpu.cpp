@@ -117,6 +117,96 @@ struct ClipVertex {
     return out;
 }
 
+void run_portable_float_ir(
+    std::span<const GpuIrInstruction> instructions,
+    std::span<float* const, 8> bufs,
+    std::span<const std::size_t, 8> counts) noexcept {
+    std::array<std::uint32_t, 128> r{};
+    std::array<float, 128> f{};
+    std::uint32_t steps = 0U;
+    for (std::size_t pc = 0U; pc < instructions.size() && steps < kMaxComputeSteps; ++pc, ++steps) {
+        const auto& ins = instructions[pc];
+        const std::uint8_t d = ins.dst & 127U;
+        const std::uint8_t s1 = ins.src1 & 127U;
+        const std::uint8_t s2 = ins.src2 & 127U;
+        switch (ins.op) {
+        case GpuIrOp::nop: break;
+        case GpuIrOp::ret: return;
+        case GpuIrOp::mov_imm_u32: r[d] = ins.imm; break;
+        case GpuIrOp::mov_imm_f32: f[d] = std::bit_cast<float>(ins.imm); break;
+        case GpuIrOp::get_tid_x:
+        case GpuIrOp::get_tid_y:
+        case GpuIrOp::get_tid_z: r[d] = 0U; break;
+        case GpuIrOp::get_grid_x: r[d] = 1U; break;
+        case GpuIrOp::load_f32: {
+            const std::size_t slot = s1 & 7U;
+            const std::size_t idx = r[s2];
+            if (bufs[slot] != nullptr && idx < counts[slot]) f[d] = bufs[slot][idx];
+            break;
+        }
+        case GpuIrOp::store_f32: {
+            const std::size_t slot = d & 7U;
+            const std::size_t idx = r[s1];
+            if (bufs[slot] != nullptr && idx < counts[slot]) bufs[slot][idx] = f[s2];
+            break;
+        }
+        case GpuIrOp::load_u32: {
+            const std::size_t slot = s1 & 7U;
+            const std::size_t idx = r[s2];
+            if (bufs[slot] != nullptr && idx < counts[slot]) r[d] = std::bit_cast<std::uint32_t>(bufs[slot][idx]);
+            break;
+        }
+        case GpuIrOp::store_u32: {
+            const std::size_t slot = d & 7U;
+            const std::size_t idx = r[s1];
+            if (bufs[slot] != nullptr && idx < counts[slot]) bufs[slot][idx] = std::bit_cast<float>(r[s2]);
+            break;
+        }
+        case GpuIrOp::add_f32: f[d] = f[s1] + f[s2]; break;
+        case GpuIrOp::sub_f32: f[d] = f[s1] - f[s2]; break;
+        case GpuIrOp::mul_f32: f[d] = f[s1] * f[s2]; break;
+        case GpuIrOp::div_f32: f[d] = f[s2] != 0.0f ? (f[s1] / f[s2]) : 0.0f; break;
+        case GpuIrOp::fma_f32: f[d] = f[s1] * f[s2] + f[d]; break;
+        case GpuIrOp::sqrt_f32: f[d] = f[s1] >= 0.0f ? std::sqrt(f[s1]) : 0.0f; break;
+        case GpuIrOp::min_f32: f[d] = std::min(f[s1], f[s2]); break;
+        case GpuIrOp::max_f32: f[d] = std::max(f[s1], f[s2]); break;
+        case GpuIrOp::add_u32: r[d] = r[s1] + r[s2]; break;
+        case GpuIrOp::sub_u32: r[d] = r[s1] - r[s2]; break;
+        case GpuIrOp::mul_u32: r[d] = r[s1] * r[s2]; break;
+        case GpuIrOp::and_u32: r[d] = r[s1] & r[s2]; break;
+        case GpuIrOp::or_u32:  r[d] = r[s1] | r[s2]; break;
+        case GpuIrOp::xor_u32: r[d] = r[s1] ^ r[s2]; break;
+        case GpuIrOp::shr_u32: r[d] = r[s1] >> (r[s2] & 31U); break;
+        case GpuIrOp::shl_u32: r[d] = r[s1] << (r[s2] & 31U); break;
+        case GpuIrOp::u32_to_f32: f[d] = static_cast<float>(r[s1]); break;
+        case GpuIrOp::f32_to_u32: r[d] = static_cast<std::uint32_t>(std::max(0.0f, f[s1])); break;
+        case GpuIrOp::load_uniform_f32: f[d] = 0.0f; break;
+        case GpuIrOp::abs_f32: f[d] = std::fabs(f[s1]); break;
+        case GpuIrOp::neg_f32: f[d] = -f[s1]; break;
+        case GpuIrOp::sin_f32: f[d] = std::sin(f[s1]); break;
+        case GpuIrOp::cos_f32: f[d] = std::cos(f[s1]); break;
+        case GpuIrOp::floor_f32: f[d] = std::floor(f[s1]); break;
+        case GpuIrOp::ceil_f32: f[d] = std::ceil(f[s1]); break;
+        case GpuIrOp::cmp_f32: {
+            const float a = f[s1], b = f[s2];
+            bool res = false;
+            switch (ins.imm) {
+            case 0U: res = (a == b); break;
+            case 1U: res = (a != b); break;
+            case 2U: res = (a < b); break;
+            case 3U: res = (a <= b); break;
+            case 4U: res = (a > b); break;
+            case 5U: res = (a >= b); break;
+            default: break;
+            }
+            r[d] = res ? 1U : 0U;
+            break;
+        }
+        case GpuIrOp::select_f32: f[d] = (r[ins.imm & 127U] != 0U) ? f[s1] : f[s2]; break;
+        }
+    }
+}
+
 [[nodiscard]] float edge_fn(float ax, float ay, float bx, float by, float cx, float cy) noexcept {
     return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
 }
@@ -339,14 +429,14 @@ std::uint32_t HostGpuDevice::execute_compute(
     for (std::uint32_t tz = 0U; tz < grid_z; ++tz) {
         for (std::uint32_t ty = 0U; ty < grid_y; ++ty) {
             for (std::uint32_t tx = 0U; tx < grid_x; ++tx) {
-                std::array<std::uint32_t, 32> r{};
-                std::array<float, 32> f{};
+                std::array<std::uint32_t, 128> r{};
+                std::array<float, 128> f{};
                 std::uint32_t steps = 0U;
                 for (std::size_t pc = 0U; pc < kernel.instructions.size() && steps < kMaxComputeSteps; ++pc, ++steps) {
                     const auto& ins = kernel.instructions[pc];
-                    const std::uint8_t d = ins.dst & 31U;
-                    const std::uint8_t s1 = ins.src1 & 31U;
-                    const std::uint8_t s2 = ins.src2 & 31U;
+                    const std::uint8_t d = ins.dst & 127U;
+                    const std::uint8_t s1 = ins.src1 & 127U;
+                    const std::uint8_t s2 = ins.src2 & 127U;
                     switch (ins.op) {
                     case GpuIrOp::nop: break;
                     case GpuIrOp::ret: pc = kernel.instructions.size(); break;
@@ -404,6 +494,8 @@ std::uint32_t HostGpuDevice::execute_compute(
                     case GpuIrOp::and_u32: r[d] = r[s1] & r[s2]; break;
                     case GpuIrOp::or_u32:  r[d] = r[s1] | r[s2]; break;
                     case GpuIrOp::xor_u32: r[d] = r[s1] ^ r[s2]; break;
+                    case GpuIrOp::shr_u32: r[d] = r[s1] >> (r[s2] & 31U); break;
+                    case GpuIrOp::shl_u32: r[d] = r[s1] << (r[s2] & 31U); break;
                     case GpuIrOp::u32_to_f32: f[d] = static_cast<float>(r[s1]); break;
                     case GpuIrOp::f32_to_u32: r[d] = static_cast<std::uint32_t>(std::max(0.0f, f[s1])); break;
                     case GpuIrOp::load_uniform_f32: f[d] = uniforms[ins.imm & 15U]; break;
@@ -428,7 +520,7 @@ std::uint32_t HostGpuDevice::execute_compute(
                         r[d] = res ? 1U : 0U;
                         break;
                     }
-                    case GpuIrOp::select_f32: f[d] = (r[ins.imm & 31U] != 0U) ? f[s1] : f[s2]; break;
+                    case GpuIrOp::select_f32: f[d] = (r[ins.imm & 127U] != 0U) ? f[s1] : f[s2]; break;
                     }
                 }
             }
@@ -479,6 +571,22 @@ std::uint32_t HostGpuDevice::execute_draw_triangles(
         }
     }
 
+    // Resolve optional portable AIR vertex / fragment IR from active render pipeline.
+    const std::vector<GpuIrInstruction>* vs_ir = nullptr;
+    const std::vector<GpuIrInstruction>* ps_ir = nullptr;
+    if (pass.frag_pipeline_id != 0U) {
+        if (const auto pit = render_pipelines_.find(pass.frag_pipeline_id); pit != render_pipelines_.end()) {
+            if (const auto vit = kernels_.find(pit->second.vs_shader_id);
+                vit != kernels_.end() && vit->second.stage == 1U && !vit->second.instructions.empty()) {
+                vs_ir = &vit->second.instructions;
+            }
+            if (const auto fit = kernels_.find(pit->second.ps_shader_id);
+                fit != kernels_.end() && fit->second.stage == 2U && !fit->second.instructions.empty()) {
+                ps_ir = &fit->second.instructions;
+            }
+        }
+    }
+
     // Read vertex buffer.
     std::vector<std::byte> vb_bytes(static_cast<std::size_t>(vbuf->length));
     if (!memory.read(vbuf->guest_address, vb_bytes)) return kGpuErrBadArg;
@@ -499,6 +607,23 @@ std::uint32_t HostGpuDevice::execute_draw_triangles(
                 v.u = read_f32(vb_bytes, off + 32U);
                 v.v = read_f32(vb_bytes, off + 36U);
             }
+        }
+        if (vs_ir != nullptr) {
+            std::array<float, 4> in_pos{v.x, v.y, v.z, v.w};
+            std::array<float, 4> in_col{v.r, v.g, v.b, v.a};
+            std::array<float, 2> in_uv{v.u, v.v};
+            std::array<float, 4> out_pos = in_pos;
+            std::array<float, 4> out_col = in_col;
+            std::array<float, 2> out_uv = in_uv;
+            std::array<float*, 8> ptrs{
+                in_pos.data(), in_col.data(), in_uv.data(), mvp.data(),
+                out_pos.data(), out_col.data(), out_uv.data(), nullptr};
+            constexpr std::array<std::size_t, 8> lens{4U, 4U, 2U, 16U, 4U, 4U, 2U, 0U};
+            run_portable_float_ir(*vs_ir, ptrs, lens);
+            return ClipVertex{
+                out_pos[0], out_pos[1], out_pos[2], out_pos[3],
+                out_col[0], out_col[1], out_col[2], out_col[3],
+                out_uv[0], out_uv[1]};
         }
         return transform_vertex(v, mvp);
     };
@@ -670,20 +795,33 @@ std::uint32_t HostGpuDevice::execute_draw_triangles(
                 float g = (p0 * v0.g + p1 * v1.g + p2 * v2.g) * inv_p;
                 float b = (p0 * v0.b + p1 * v1.b + p2 * v2.b) * inv_p;
                 float a = (p0 * v0.a + p1 * v1.a + p2 * v2.a) * inv_p;
-                if (frag_tex != nullptr) {
-                    const float u = (p0 * v0.u + p1 * v1.u + p2 * v2.u) * inv_p;
-                    const float v = (p0 * v0.v + p1 * v1.v + p2 * v2.v) * inv_p;
-                    float tr = 1.0f, tg = 1.0f, tb = 1.0f, ta = 1.0f;
-                    sample_frag_tex(u, v, tr, tg, tb, ta);
-                    r *= tr;
-                    g *= tg;
-                    b *= tb;
-                    a *= ta;
+                const float u = (p0 * v0.u + p1 * v1.u + p2 * v2.u) * inv_p;
+                const float v = (p0 * v0.v + p1 * v1.v + p2 * v2.v) * inv_p;
+                if (ps_ir != nullptr) {
+                    std::array<float, 4> in_col{r, g, b, a};
+                    std::array<float, 2> in_uv{u, v};
+                    std::array<float, 4> tint = pass.frag_tint;
+                    std::array<float, 4> out_col = in_col;
+                    std::array<float*, 8> ptrs{
+                        in_col.data(), in_uv.data(), tint.data(), out_col.data(),
+                        nullptr, nullptr, nullptr, nullptr};
+                    constexpr std::array<std::size_t, 8> lens{4U, 2U, 4U, 4U, 0U, 0U, 0U, 0U};
+                    run_portable_float_ir(*ps_ir, ptrs, lens);
+                    r = out_col[0]; g = out_col[1]; b = out_col[2]; a = out_col[3];
+                } else {
+                    if (frag_tex != nullptr) {
+                        float tr = 1.0f, tg = 1.0f, tb = 1.0f, ta = 1.0f;
+                        sample_frag_tex(u, v, tr, tg, tb, ta);
+                        r *= tr;
+                        g *= tg;
+                        b *= tb;
+                        a *= ta;
+                    }
+                    r *= pass.frag_tint[0];
+                    g *= pass.frag_tint[1];
+                    b *= pass.frag_tint[2];
+                    a *= pass.frag_tint[3];
                 }
-                r *= pass.frag_tint[0];
-                g *= pass.frag_tint[1];
-                b *= pass.frag_tint[2];
-                a *= pass.frag_tint[3];
 
                 const std::size_t off = static_cast<std::size_t>(y) * color_tex->bytes_per_row +
                     static_cast<std::size_t>(x) * 4U;
@@ -1040,6 +1178,16 @@ std::uint32_t HostGpuDevice::submit_command_stream(
                     }
                 }
                 on_present_(std::move(fb));
+            }
+            break;
+        }
+        case GpuCommandOp::present_drawable: {
+            if (payload.size() < 4U) return kGpuErrBadArg;
+            const auto tex_id = read_u32(payload, 0U);
+            const auto* tex = find_texture(tex_id);
+            if (!tex) return kGpuErrNotFound;
+            if (tex->iosurface_id != 0U && on_present_drawable_) {
+                on_present_drawable_(tex->iosurface_id);
             }
             break;
         }

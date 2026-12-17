@@ -54,6 +54,7 @@ constexpr std::uint32_t kIoIteratorIsValid = 2834U;
 constexpr std::uint32_t kIoServiceOpenExtended = 2862U;
 constexpr std::uint32_t kIoConnectMapMemoryIntoTask = 2863U;
 constexpr std::uint32_t kIoConnectMethod = 2865U;
+constexpr std::uint32_t kIoConnectAsyncMethod = 2866U;
 constexpr std::uint32_t kIoServiceAddNotification = 2868U;
 constexpr std::uint32_t kIoServiceAddInterestNotification = 2869U;
 constexpr std::uint32_t kIoServiceAddNotificationOol = 2870U;
@@ -496,6 +497,7 @@ struct IoKitKernelState {
         std::vector<std::byte> out(kIoSurfaceLockResultSinglePlaneSize, std::byte{0});
         write_u64(out, 0x00U, s.guest_address);
         write_u64(out, 0x08U, s.shared_rw_address);
+        write_u64(out, 0x10U, s.shared_rw_address + 0x800U); // shared_ro_address (IOSurfaceClient+0x80)
         write_u32(out, 0x18U, s.surface_id);
         write_u64(out, 0x20U, s.alloc_size);
         write_u64(out, 0x28U, s.width);
@@ -1259,6 +1261,23 @@ std::uint32_t dispatch_iokit_message(
         return kMachMsgSuccess;
     }
 
+    if (id == kIoConnectAsyncMethod) {
+        if (!state->connect_ports.contains(req.destination_port)) {
+            send_simple_ret(ctx, req.reply_port, id, kIoReturnBadArgument);
+            return kMachMsgSuccess;
+        }
+        // Standard MIG reply for io_connect_async_method (reply ID 2966):
+        // [header 24][NDR 8][RetCode 4][inband_cnt 4][scalar_cnt 4][ool_out_size 8] = 52 bytes.
+        std::vector<std::byte> reply(52U, std::byte{0});
+        write_mig_reply_header(reply, req.reply_port, id, false);
+        write_u32(reply, 32U, kIoReturnSuccess);
+        write_u32(reply, 36U, 0U);
+        write_u32(reply, 40U, 0U);
+        write_u64(reply, 44U, 0U);
+        (void)ctx.enqueue_host_reply(req.reply_port, std::move(reply));
+        return kMachMsgSuccess;
+    }
+
     if (id == kIoConnectMethod) {
         const auto it = state->connect_ports.find(req.destination_port);
         if (it == state->connect_ports.end() || bytes.size() < 44U) {
@@ -1425,7 +1444,10 @@ std::uint32_t dispatch_iokit_message(
                 return kMachMsgSuccess;
             }
             case kGpuMethodSubmitCommandBuffer: {
+                gpu.set_on_present_drawable(
+                    [&ctx](std::uint32_t sid) { ctx.record_presented_iosurface(sid); });
                 const auto status = gpu.submit_command_stream(*req.address_space, struct_in);
+                gpu.set_on_present_drawable({});
                 std::array<std::uint64_t, 1> out{gpu.submitted_command_buffers()};
                 const auto cnt = std::min<std::size_t>(scalar_out_cap, out.size());
                 send_connect_method_reply(ctx, req.reply_port, status, {},

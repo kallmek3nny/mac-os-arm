@@ -675,7 +675,7 @@ def main():
                     "_mach_task_self_", "_malloc", "_realloc", "_free", "_memcpy", "_strlen", "_strstr",
                     "_open", "_read", "_close", "_dispatch_data_create_map", "_dispatch_release"]),
                 write_stub(root, "/usr/lib/libobjc.A.dylib", [
-                    "_objc_alloc", "_objc_release", "_objc_msgSend", "_objc_msgSendSuper2", "__objc_empty_cache",
+                    "_objc_alloc", "_objc_alloc_init", "_objc_release", "_objc_msgSend", "_objc_msgSendSuper2", "__objc_empty_cache",
                     "_OBJC_CLASS_$_NSObject", "_OBJC_METACLASS_$_NSObject"]),
                 write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
                     "_OBJC_CLASS_$_NSString"]),
@@ -719,6 +719,59 @@ def main():
             struct.pack_into("<QQQ", hdr, 16, total_sz, flist_off, len(flist))
             struct.pack_into("<QQ", hdr, 72, bc_off, len(bc_bytes))
             (root / "shaders.metallib").write_bytes(bytes(hdr) + flist + bc_bytes)
+            # Also compile real LLVM/AIR Vertex + Fragment graphics shaders into /graphics.metallib!
+            gfx_src = root / "air_gfx.c"
+            gfx_bc = root / "air_gfx.bc"
+            gfx_src.write_text(
+                "void air_vs(const float *pos, const float *col, const float *uv, const float *mvp,\n"
+                "            float *out_pos, float *out_col, float *out_uv) {\n"
+                "    float x = pos[0], y = pos[1], z = pos[2], w = pos[3];\n"
+                "    out_pos[0] = mvp[0]*x + mvp[4]*y + mvp[8]*z + mvp[12]*w;\n"
+                "    out_pos[1] = mvp[1]*x + mvp[5]*y + mvp[9]*z + mvp[13]*w;\n"
+                "    out_pos[2] = mvp[2]*x + mvp[6]*y + mvp[10]*z + mvp[14]*w;\n"
+                "    out_pos[3] = mvp[3]*x + mvp[7]*y + mvp[11]*z + mvp[15]*w;\n"
+                "    out_col[0] = col[0]; out_col[1] = col[1]; out_col[2] = col[2]; out_col[3] = col[3];\n"
+                "    out_uv[0] = uv[0]; out_uv[1] = uv[1];\n"
+                "}\n"
+                "void air_fs(const float *col, const float *uv, const float *tint, float *out_col) {\n"
+                "    out_col[0] = col[0] * tint[0];\n"
+                "    out_col[1] = col[1] * tint[1];\n"
+                "    out_col[2] = col[2] * tint[2];\n"
+                "    out_col[3] = col[3] * tint[3];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run([str(args.clang.resolve()), "-target", "arm64-apple-macos15", "-O2",
+                            "-emit-llvm", "-c", str(gfx_src), "-o", str(gfx_bc)], check=True, timeout=30)
+            gbc = gfx_bc.read_bytes()
+            grp_vs = (
+                mtlb_tag(b"NAME", b"air_vs\x00")
+                + mtlb_tag(b"TYPE", b"\x00")
+                + mtlb_tag(b"MDSZ", struct.pack("<Q", len(gbc)))
+                + mtlb_tag(b"OFFT", struct.pack("<QQQ", 0, 0, 0))
+                + b"ENDT"
+            )
+            grp_fs = (
+                mtlb_tag(b"NAME", b"air_fs\x00")
+                + mtlb_tag(b"TYPE", b"\x01")
+                + mtlb_tag(b"MDSZ", struct.pack("<Q", len(gbc)))
+                + mtlb_tag(b"OFFT", struct.pack("<QQQ", 0, 0, len(gbc)))
+                + b"ENDT"
+            )
+            gflist = (
+                struct.pack("<I", 2)
+                + struct.pack("<I", len(grp_vs) + 4) + grp_vs
+                + struct.pack("<I", len(grp_fs) + 4) + grp_fs
+            )
+            gblob = gbc + gbc
+            g_flist_off = 88
+            g_bc_off = g_flist_off + len(gflist)
+            ghdr = bytearray(88)
+            ghdr[0:4] = b"MTLB"
+            struct.pack_into("<HHHBBHH", ghdr, 4, 0x8000, 2, 7, 0, 1, 15, 0)
+            struct.pack_into("<QQQ", ghdr, 16, g_bc_off + len(gblob), g_flist_off, len(gflist))
+            struct.pack_into("<QQ", ghdr, 72, g_bc_off, len(gblob))
+            (root / "graphics.metallib").write_bytes(bytes(ghdr) + gflist + gblob)
             subprocess.run([*compiler, "-O2", "-fPIC", "-ffreestanding", "-fno-stack-protector", "-c",
                             str(plugin_src), "-o", str(plugin_obj)], check=True, timeout=30)
             linker = args.linker.resolve()
@@ -751,9 +804,10 @@ def main():
                         "_kIOSurfaceBytesPerElement", "_kIOSurfacePixelFormat"]),
                     write_stub(root, "/System/Library/Frameworks/Metal.framework/Versions/A/Metal", [
                         "_MTLCreateSystemDefaultDevice",
-                        "_OBJC_CLASS_$_MTLTextureDescriptor", "_OBJC_CLASS_$_MTLRenderPassDescriptor"]),
+                        "_OBJC_CLASS_$_MTLTextureDescriptor", "_OBJC_CLASS_$_MTLRenderPassDescriptor",
+                        "_OBJC_CLASS_$_MTLRenderPipelineDescriptor"]),
                     write_stub(root, "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore", [
-                        "_OBJC_CLASS_$_CATransaction"]),
+                        "_OBJC_CLASS_$_CATransaction", "_OBJC_CLASS_$_CAMetalLayer"]),
                     write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", [
                         "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow", "_OBJC_CLASS_$_NSView"]),
                 ]

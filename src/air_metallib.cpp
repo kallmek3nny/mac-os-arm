@@ -759,8 +759,25 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
     std::vector<GpuIrInstruction> ir;
     std::uint8_t next_freg = 0U;
     std::uint8_t next_rreg = 1U; // r[0] reserved for tid.x
-    const auto alloc_freg = [&]() -> std::uint8_t { return next_freg < 31U ? next_freg++ : 31U; };
-    const auto alloc_rreg = [&]() -> std::uint8_t { return next_rreg < 31U ? next_rreg++ : 31U; };
+    bool ir_valid = true;
+    const auto alloc_freg = [&]() -> std::uint8_t {
+        if (next_freg < 127U) return next_freg++;
+        ir_valid = false;
+        return 127U;
+    };
+    const auto alloc_rreg = [&]() -> std::uint8_t {
+        if (next_rreg < 127U) return next_rreg++;
+        ir_valid = false;
+        return 127U;
+    };
+    std::unordered_map<std::uint32_t, std::uint8_t> const_rregs;
+    const auto get_const_rreg = [&](std::uint32_t v) -> std::uint8_t {
+        if (const auto it = const_rregs.find(v); it != const_rregs.end()) return it->second;
+        const std::uint8_t reg = alloc_rreg();
+        ir.push_back({GpuIrOp::mov_imm_u32, reg, 0U, 0U, v});
+        const_rregs[v] = reg;
+        return reg;
+    };
     ir.push_back({GpuIrOp::get_tid_x, 0U, 0U, 0U, 0U});
 
     std::uint32_t bound_buf_mask = 0U;
@@ -798,8 +815,7 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
     const auto ensure_rreg = [&](AirValue& v) -> std::uint8_t {
         if (v.ir_reg != 255U) return v.ir_reg;
         if (v.kind == AirValue::Kind::const_int) {
-            v.ir_reg = alloc_rreg();
-            ir.push_back({GpuIrOp::mov_imm_u32, v.ir_reg, 0U, 0U, static_cast<std::uint32_t>(v.int_val)});
+            v.ir_reg = get_const_rreg(static_cast<std::uint32_t>(v.int_val));
             return v.ir_reg;
         }
         return 0U;
@@ -813,7 +829,6 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
 
     std::ostringstream hlsl_body;
     std::uint32_t temp_id = 0U;
-    bool ir_valid = true;
     bool emitted_store = false;
 
     for (const auto& rec : target_fn_block->records) {
@@ -836,10 +851,7 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
             hlsl_body << "    buf" << slot << "[" << idx_h << "] = " << val_v->hlsl_expr << ";\n";
             if (ir_valid) {
                 std::uint8_t ireg = ptr_v->idx_reg;
-                if (ireg == 255U) {
-                    ireg = alloc_rreg();
-                    ir.push_back({GpuIrOp::mov_imm_u32, ireg, 0U, 0U, 0U});
-                }
+                if (ireg == 255U) ireg = get_const_rreg(0U);
                 const std::uint8_t vreg = ensure_freg(*val_v);
                 ir.push_back({GpuIrOp::store_f32, static_cast<std::uint8_t>(slot), ireg, vreg, 0U});
             }
@@ -884,14 +896,30 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
             }
         } else if ((rec.code == 43U && rec.ops.size() >= 4U) || (rec.code == 4U && rec.ops.size() >= 2U)) { // GEP
             const bool modern = (rec.code == 43U);
+            const bool byte_gep = modern && rec.ops[1] < types.size() &&
+                types[rec.ops[1]].kind == AirType::Kind::int_ty && types[rec.ops[1]].bit_width == 8U;
             AirValue* ptr_v = resolve_rel(cur_id, rec.ops[modern ? 2U : 0U]);
             AirValue* idx_v = resolve_rel(cur_id, rec.ops[modern ? 3U : 1U]);
             if (!ptr_v || !idx_v) return std::nullopt;
             out_val.kind = AirValue::Kind::gep_ptr;
             out_val.buf_slot = ptr_v->buf_slot;
-            out_val.idx_hlsl = idx_v->hlsl_expr;
-            out_val.idx_reg = ensure_rreg(*idx_v);
             out_val.hlsl_expr = ptr_v->hlsl_expr;
+            if (byte_gep) {
+                if (idx_v->kind == AirValue::Kind::const_int) {
+                    const auto elem_idx = static_cast<std::uint32_t>(idx_v->int_val / 4);
+                    out_val.idx_hlsl = std::to_string(elem_idx);
+                    out_val.idx_reg = get_const_rreg(elem_idx);
+                } else {
+                    out_val.idx_hlsl = "((" + idx_v->hlsl_expr + ") >> 2)";
+                    const std::uint8_t sr = ensure_rreg(*idx_v);
+                    const std::uint8_t sh = get_const_rreg(2U);
+                    out_val.idx_reg = alloc_rreg();
+                    ir.push_back({GpuIrOp::shr_u32, out_val.idx_reg, sr, sh, 0U});
+                }
+            } else {
+                out_val.idx_hlsl = idx_v->hlsl_expr;
+                out_val.idx_reg = ensure_rreg(*idx_v);
+            }
         } else if (rec.code == 20U && rec.ops.size() >= 2U) { // LOAD: [ptr, ty, align, vol]
             AirValue* ptr_v = resolve_rel(cur_id, rec.ops[0]);
             if (!ptr_v) return std::nullopt;
@@ -909,10 +937,7 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
                 out_val.hlsl_expr = tname;
                 if (ir_valid) {
                     std::uint8_t ireg = ptr_v->idx_reg;
-                    if (ireg == 255U) {
-                        ireg = alloc_rreg();
-                        ir.push_back({GpuIrOp::mov_imm_u32, ireg, 0U, 0U, 0U});
-                    }
+                    if (ireg == 255U) ireg = get_const_rreg(0U);
                     out_val.ir_reg = alloc_rreg();
                     ir.push_back({GpuIrOp::load_u32, out_val.ir_reg, static_cast<std::uint8_t>(slot), ireg, 0U});
                 }
@@ -922,10 +947,7 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
                 out_val.hlsl_expr = tname;
                 if (ir_valid) {
                     std::uint8_t ireg = ptr_v->idx_reg;
-                    if (ireg == 255U) {
-                        ireg = alloc_rreg();
-                        ir.push_back({GpuIrOp::mov_imm_u32, ireg, 0U, 0U, 0U});
-                    }
+                    if (ireg == 255U) ireg = get_const_rreg(0U);
                     out_val.ir_reg = alloc_freg();
                     ir.push_back({GpuIrOp::load_f32, out_val.ir_reg, static_cast<std::uint8_t>(slot), ireg, 0U});
                 }
@@ -1135,25 +1157,70 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
     if (!emitted_store) return std::nullopt;
 
     std::ostringstream hlsl;
-    hlsl << "cbuffer _MslUniforms : register(b0) { float4 _u[4]; uint4 _grid; };\n";
-    for (std::uint32_t slot = 0U; slot < 8U; ++slot) {
-        if ((bound_buf_mask & (1U << slot)) != 0U) {
-            hlsl << "RWStructuredBuffer<float> buf" << slot << " : register(u" << slot << ");\n";
-        }
-    }
-    hlsl << "[numthreads(1, 1, 1)]\n"
-         << "void CSMain(uint3 _dtid : SV_DispatchThreadID) {\n"
-         << "    uint _tid = _dtid.x;\n"
-         << hlsl_body.str()
-         << "}\n";
-
     MslTranslatedShader res{};
     res.stage = stage;
     res.entry_name = target_decl->name;
-    res.hlsl_source = hlsl.str();
-    res.hlsl_entry = "CSMain";
-    res.hlsl_target = "cs_5_0";
     res.bound_buffer_mask = bound_buf_mask;
+
+    if (stage == GpuShaderStage::vertex) {
+        // AIR vertex shader lowering -> HLSL vs_5_0 matching D3D11GpuBackend's VSIn/VSOut/_MvpBuf ABI.
+        // Slot convention: buf0=in_pos[4], buf1=in_col[4], buf2=in_uv[2], buf3=mvp[16],
+        //                  buf4=out_pos[4], buf5=out_col[4], buf6=out_uv[2].
+        hlsl << "cbuffer _MvpBuf : register(b0) { float4 _m0; float4 _m1; float4 _m2; float4 _m3; float4 _tint; };\n"
+             << "struct VSIn { float4 pos : POSITION; float4 col : COLOR; float2 uv : TEXCOORD0; };\n"
+             << "struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR; float2 uv : TEXCOORD0; };\n"
+             << "VSOut VSMain(VSIn input) {\n"
+             << "    float buf0[4] = { input.pos.x, input.pos.y, input.pos.z, input.pos.w };\n"
+             << "    float buf1[4] = { input.col.x, input.col.y, input.col.z, input.col.w };\n"
+             << "    float buf2[2] = { input.uv.x, input.uv.y };\n"
+             << "    float buf3[16] = { _m0.x, _m0.y, _m0.z, _m0.w, _m1.x, _m1.y, _m1.z, _m1.w,\n"
+             << "                       _m2.x, _m2.y, _m2.z, _m2.w, _m3.x, _m3.y, _m3.z, _m3.w };\n"
+             << "    float buf4[4] = { input.pos.x, input.pos.y, input.pos.z, input.pos.w };\n"
+             << "    float buf5[4] = { input.col.x, input.col.y, input.col.z, input.col.w };\n"
+             << "    float buf6[2] = { input.uv.x, input.uv.y };\n"
+             << hlsl_body.str()
+             << "    VSOut _out;\n"
+             << "    _out.pos = float4(buf4[0], buf4[1], buf4[2], buf4[3]);\n"
+             << "    _out.col = float4(buf5[0], buf5[1], buf5[2], buf5[3]);\n"
+             << "    _out.uv = float2(buf6[0], buf6[1]);\n"
+             << "    return _out;\n"
+             << "}\n";
+        res.hlsl_entry = "VSMain";
+        res.hlsl_target = "vs_5_0";
+    } else if (stage == GpuShaderStage::fragment) {
+        // AIR fragment shader lowering -> HLSL ps_5_0 matching D3D11GpuBackend's PSIn/_MvpBuf ABI.
+        // Slot convention: buf0=in_col[4], buf1=in_uv[2], buf2=tint[4], buf3=out_col[4].
+        hlsl << "cbuffer _MvpBuf : register(b0) { float4 _m0; float4 _m1; float4 _m2; float4 _m3; float4 _tint; };\n"
+             << "Texture2D _tex0 : register(t0);\n"
+             << "SamplerState _samp0 : register(s0);\n"
+             << "struct PSIn { float4 pos : SV_POSITION; float4 col : COLOR; float2 uv : TEXCOORD0; };\n"
+             << "float4 PSMain(PSIn input) : SV_TARGET {\n"
+             << "    float buf0[4] = { input.col.x, input.col.y, input.col.z, input.col.w };\n"
+             << "    float buf1[2] = { input.uv.x, input.uv.y };\n"
+             << "    float buf2[4] = { _tint.x, _tint.y, _tint.z, _tint.w };\n"
+             << "    float buf3[4] = { input.col.x, input.col.y, input.col.z, input.col.w };\n"
+             << hlsl_body.str()
+             << "    return float4(buf3[0], buf3[1], buf3[2], buf3[3]);\n"
+             << "}\n";
+        res.hlsl_entry = "PSMain";
+        res.hlsl_target = "ps_5_0";
+    } else {
+        hlsl << "cbuffer _MslUniforms : register(b0) { float4 _u[4]; uint4 _grid; };\n";
+        for (std::uint32_t slot = 0U; slot < 8U; ++slot) {
+            if ((bound_buf_mask & (1U << slot)) != 0U) {
+                hlsl << "RWStructuredBuffer<float> buf" << slot << " : register(u" << slot << ");\n";
+            }
+        }
+        hlsl << "[numthreads(1, 1, 1)]\n"
+             << "void CSMain(uint3 _dtid : SV_DispatchThreadID) {\n"
+             << "    uint _tid = _dtid.x;\n"
+             << hlsl_body.str()
+             << "}\n";
+        res.hlsl_entry = "CSMain";
+        res.hlsl_target = "cs_5_0";
+    }
+
+    res.hlsl_source = hlsl.str();
     if (ir_valid) {
         ir.push_back({GpuIrOp::ret, 0U, 0U, 0U, 0U});
         res.portable_compute_ir = std::move(ir);

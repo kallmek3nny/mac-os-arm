@@ -294,6 +294,7 @@ void test_iokit_accelerator_property_and_csrctl() {
 }
 
 #include "test_air_blend_bc.inc"
+#include "test_air_graphics_bc.inc"
 
 void test_metallib_and_air_bitcode(bool enable_hw) {
     const auto bc_span = std::as_bytes(std::span{kAirBlendBitcode});
@@ -488,6 +489,111 @@ void test_textured_indexed_blended_render(bool enable_hw) {
                      : "software reference sampled & alpha-blended magenta checkerboard cell");
 }
 
+void test_metallib_vertex_fragment_pipeline(bool enable_hw) {
+    const auto bc_span = std::as_bytes(std::span{kAirGraphicsBitcode});
+    MetallibFunctionInfo vs_fn{"air_vs", GpuShaderStage::vertex, {bc_span.begin(), bc_span.end()}};
+    MetallibFunctionInfo fs_fn{"air_fs", GpuShaderStage::fragment, {bc_span.begin(), bc_span.end()}};
+    const std::array<MetallibFunctionInfo, 2> funcs{vs_fn, fs_fn};
+    const auto mtlb = build_metallib(funcs);
+
+    const auto parsed = parse_metallib(mtlb);
+    expect(parsed.has_value() && parsed->functions.size() == 2U &&
+           parsed->functions[0].stage == GpuShaderStage::vertex &&
+           parsed->functions[1].stage == GpuShaderStage::fragment,
+           "parse_metallib decodes multi-stage vertex + fragment MTLB archive");
+
+    GuestAddressSpace vm;
+    HostGpuDevice gpu({}, enable_hw);
+    const auto vs_id = gpu.compile_metallib_shader(mtlb, "air_vs");
+    const auto fs_id = gpu.compile_metallib_shader(mtlb, "air_fs");
+    expect(vs_id != 0U && fs_id != 0U, "compile AIR vertex and fragment shaders from MTLB archive");
+    const auto pipe_id = gpu.create_render_pipeline(vs_id, fs_id, 1U);
+    expect(pipe_id != 0U, "create render pipeline from compiled AIR .metallib VS + PS");
+
+    std::uint64_t target_va = 0U;
+    std::uint32_t target_bpr = 0U;
+    const auto target_tid = gpu.create_texture(
+        vm, 64U, 64U, GpuPixelFormat::rgba8_unorm, 0U, 0U, 0U, 0U, target_va, target_bpr);
+    expect(target_tid != 0U, "create target texture for AIR graphics pass");
+
+    struct VertexUv { float x, y, z, w, r, g, b, a, u, v; };
+    const std::array<VertexUv, 6> qv{{
+        {-1.0f,  1.0f, 0.25f, 1.0f,  0.80f, 0.20f, 0.10f, 1.0f,  0.0f, 0.0f},
+        { 1.0f,  1.0f, 0.25f, 1.0f,  0.80f, 0.20f, 0.10f, 1.0f,  1.0f, 0.0f},
+        { 1.0f, -1.0f, 0.25f, 1.0f,  0.80f, 0.20f, 0.10f, 1.0f,  1.0f, 1.0f},
+        {-1.0f,  1.0f, 0.25f, 1.0f,  0.80f, 0.20f, 0.10f, 1.0f,  0.0f, 0.0f},
+        { 1.0f, -1.0f, 0.25f, 1.0f,  0.80f, 0.20f, 0.10f, 1.0f,  1.0f, 1.0f},
+        {-1.0f, -1.0f, 0.25f, 1.0f,  0.80f, 0.20f, 0.10f, 1.0f,  0.0f, 1.0f},
+    }};
+    const std::array<float, 16> mvp{
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    std::uint64_t vb_va = 0U, ub_va = 0U;
+    const auto vb = gpu.create_buffer(vm, sizeof(qv), vb_va);
+    const auto ub = gpu.create_buffer(vm, sizeof(mvp), ub_va);
+    expect(vb && ub, "create vertex & MVP buffers for AIR graphics test");
+    expect(static_cast<bool>(vm.write(vb_va, std::as_bytes(std::span{qv}))), "write AIR quad vertices");
+    expect(static_cast<bool>(vm.write(ub_va, std::as_bytes(std::span{mvp}))), "write AIR MVP matrix");
+
+    std::vector<std::byte> cmd;
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_begin_pass));
+    append_u32(cmd, 8U + 32U);
+    append_u32(cmd, target_tid);
+    append_u32(cmd, static_cast<std::uint32_t>(GpuLoadAction::clear));
+    append_f32(cmd, 0.0f); append_f32(cmd, 0.0f); append_f32(cmd, 0.0f); append_f32(cmd, 1.0f);
+    append_u32(cmd, 0U);
+    append_f32(cmd, 1.0f);
+
+    // air_fs computes: out.r = col.r*tint.r, out.g = col.g*tint.g + 0.25*u, out.b = col.b*tint.b + 0.25*v!
+    // With col=(0.8, 0.2, 0.1, 1.0), tint=(0.5, 1.0, 1.0, 1.0):
+    //   at center (u=0.5, v=0.5): R = 0.40 (~102), G = 0.20 + 0.125 = 0.325 (~83), B = 0.10 + 0.125 = 0.225 (~57)!
+    //   at bottom-right (u~0.9, v~0.9): G ~ 0.425 (~108), B ~ 0.325 (~83)!
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_set_fragment_state));
+    append_u32(cmd, 8U + 28U);
+    append_u32(cmd, pipe_id);
+    append_u32(cmd, 0U);
+    append_u32(cmd, 0U);
+    append_f32(cmd, 0.5f); append_f32(cmd, 1.0f); append_f32(cmd, 1.0f); append_f32(cmd, 1.0f);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_draw_primitives));
+    append_u32(cmd, 8U + 28U);
+    append_u32(cmd, static_cast<std::uint32_t>(GpuPrimitiveType::triangle));
+    append_u32(cmd, vb);
+    append_u32(cmd, 40U);
+    append_u32(cmd, 0U);
+    append_u32(cmd, 6U);
+    append_u32(cmd, ub);
+    append_u32(cmd, 1U);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_end_pass));
+    append_u32(cmd, 8U);
+
+    expect(gpu.submit_command_stream(vm, cmd) == 0U, "submit AIR .metallib VS+PS render pass");
+    std::vector<std::byte> out(static_cast<std::size_t>(target_bpr) * 64U);
+    expect(static_cast<bool>(vm.read(target_va, out)), "read AIR VS+PS rendered texture");
+
+    const auto px_at = [&](std::uint32_t x, std::uint32_t y) {
+        const std::size_t p = static_cast<std::size_t>(y) * target_bpr + static_cast<std::size_t>(x) * 4U;
+        return std::array<std::uint8_t, 4>{
+            std::to_integer<std::uint8_t>(out[p + 0U]),
+            std::to_integer<std::uint8_t>(out[p + 1U]),
+            std::to_integer<std::uint8_t>(out[p + 2U]),
+            std::to_integer<std::uint8_t>(out[p + 3U]),
+        };
+    };
+    const auto mid = px_at(32U, 32U);
+    const auto br = px_at(58U, 58U);
+    expect(mid[0] >= 94U && mid[0] <= 110U && mid[1] >= 75U && mid[1] <= 92U && mid[2] >= 50U && mid[2] <= 66U,
+           enable_hw ? "hardware D3D11 AIR .metallib VS+PS center pixel matches exact shader math"
+                     : "software reference AIR .metallib VS+PS center pixel matches exact shader math");
+    expect(br[1] > mid[1] + 15U && br[2] > mid[2] + 15U,
+           enable_hw ? "hardware D3D11 AIR .metallib PS UV gradient verified"
+                     : "software reference AIR .metallib PS UV gradient verified");
+}
+
 } // namespace
 
 int main() {
@@ -497,6 +603,8 @@ int main() {
     test_metallib_and_air_bitcode(true);          // Hardware D3D11 + MTLB/AIR->HLSL->DXBC (when available)
     test_textured_indexed_blended_render(false);  // Portable software reference textured/indexed/blended
     test_textured_indexed_blended_render(true);   // Hardware D3D11 custom VS+PS textured/indexed/blended
+    test_metallib_vertex_fragment_pipeline(false);// Portable software reference AIR .metallib VS+PS
+    test_metallib_vertex_fragment_pipeline(true); // Hardware D3D11 AIR .metallib VS+PS DXBC
     test_iokit_accelerator_property_and_csrctl();
     if (g_failures != 0) return 1;
     std::cout << "host gpu translation tests passed\n";

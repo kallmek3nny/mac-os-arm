@@ -772,6 +772,17 @@ public:
     void register_guest_iosurface_port(std::uint32_t port, std::uint32_t surface_id) {
         guest_iosurface_ports_[port] = surface_id;
     }
+    void record_presented_iosurface(std::uint32_t surface_id) {
+        if (surface_id == 0U) return;
+        std::erase(presented_iosurfaces_, surface_id);
+        presented_iosurfaces_.push_back(surface_id);
+        if (presented_iosurfaces_.size() > 16U) {
+            presented_iosurfaces_.erase(presented_iosurfaces_.begin());
+        }
+    }
+    [[nodiscard]] const std::vector<std::uint32_t>& presented_iosurfaces() const noexcept {
+        return presented_iosurfaces_;
+    }
     [[nodiscard]] std::optional<GuestIoSurfaceEntry> guest_iosurface(std::uint32_t surface_id) const noexcept {
         if (const auto it = guest_iosurfaces_.find(surface_id); it != guest_iosurfaces_.end()) {
             return it->second;
@@ -889,6 +900,7 @@ private:
     std::unordered_map<std::uint32_t, GuestMemoryEntry> guest_memory_entries_;
     std::unordered_map<std::uint32_t, GuestIoSurfaceEntry> guest_iosurfaces_;
     std::unordered_map<std::uint32_t, std::uint32_t> guest_iosurface_ports_;
+    std::vector<std::uint32_t> presented_iosurfaces_;
     std::uint32_t next_host_service_port_{kFirstHostServicePort};
     std::array<GuestExceptionHandler, 16> task_exception_handlers_{};
     std::unordered_map<std::uint32_t, std::array<GuestExceptionHandler, 16>> thread_exception_handlers_;

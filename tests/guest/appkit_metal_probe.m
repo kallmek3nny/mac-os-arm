@@ -21,24 +21,14 @@ extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *);
 
 extern void *MTLCreateSystemDefaultDevice(void);
-extern void *CFDictionaryCreateMutable(void *, long, const void *, const void *);
-extern void CFDictionarySetValue(void *, const void *, const void *);
-extern void *CFNumberCreate(void *, long, const void *);
-extern void CFRelease(void *);
-extern const void *kCFTypeDictionaryKeyCallBacks;
-extern const void *kCFTypeDictionaryValueCallBacks;
-extern const void *kIOSurfaceWidth;
-extern const void *kIOSurfaceHeight;
-extern const void *kIOSurfaceBytesPerElement;
-extern const void *kIOSurfacePixelFormat;
-extern void *IOSurfaceCreate(void *);
 extern int puts(const char *);
 extern int fflush(void *);
 
 typedef struct {
     float x, y, z, w;
     float r, g, b, a;
-} Vertex;
+    float u, v;
+} VertexUv;
 
 static id g_app = 0;
 static int g_got_close = 0;
@@ -71,31 +61,49 @@ int main(void) {
     id queue = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("newCommandQueue"));
     if (!queue) return 2;
 
-    // 2. Create 128x128 BGRA IOSurface and wrap zero-copy as an MTLTexture.
-    void *sprops = CFDictionaryCreateMutable(0, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    int w = 128, h = 128, bpe = 4;
-    uint32_t pf = 0x42475241U; // 'BGRA'
-    CFDictionarySetValue(sprops, kIOSurfaceWidth, CFNumberCreate(0, 3, &w));
-    CFDictionarySetValue(sprops, kIOSurfaceHeight, CFNumberCreate(0, 3, &h));
-    CFDictionarySetValue(sprops, kIOSurfaceBytesPerElement, CFNumberCreate(0, 3, &bpe));
-    CFDictionarySetValue(sprops, kIOSurfacePixelFormat, CFNumberCreate(0, 3, &pf));
-    void *surf = IOSurfaceCreate(sprops);
-    CFRelease(sprops);
-    if (!surf) return 3;
+    // 2. Load precompiled Apple MTLB /graphics.metallib containing real LLVM/AIR Vertex + Fragment shaders!
+    id err = 0;
+    id binLib = ((id (*)(id, SEL, id, id *))objc_msgSend)(
+        dev, sel_registerName("newLibraryWithFile:error:"), make_str("/graphics.metallib"), &err);
+    if (!binLib) return 3;
+    id vsFn = ((id (*)(id, SEL, id))objc_msgSend)(binLib, sel_registerName("newFunctionWithName:"), make_str("air_vs"));
+    id fsFn = ((id (*)(id, SEL, id))objc_msgSend)(binLib, sel_registerName("newFunctionWithName:"), make_str("air_fs"));
+    if (!vsFn || !fsFn) return 4;
 
-    id tdesc = ((id (*)(id, SEL, unsigned long, size_t, size_t, BOOL))objc_msgSend)(
-        (id)objc_getClass("MTLTextureDescriptor"),
-        sel_registerName("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
-        80UL /* BGRA8Unorm */, 128, 128, 0);
-    id tex = ((id (*)(id, SEL, id, void *, size_t))objc_msgSend)(
-        dev, sel_registerName("newTextureWithDescriptor:iosurface:plane:"), tdesc, surf, 0);
-    if (!tex) return 4;
+    id rpdDesc = ((id (*)(id, SEL))objc_msgSend)(
+        (id)objc_getClass("MTLRenderPipelineDescriptor"), sel_registerName("alloc"));
+    rpdDesc = ((id (*)(id, SEL))objc_msgSend)(rpdDesc, sel_registerName("init"));
+    ((void (*)(id, SEL, id))objc_msgSend)(rpdDesc, sel_registerName("setVertexFunction:"), vsFn);
+    ((void (*)(id, SEL, id))objc_msgSend)(rpdDesc, sel_registerName("setFragmentFunction:"), fsFn);
+    id psoColorArr = ((id (*)(id, SEL))objc_msgSend)(rpdDesc, sel_registerName("colorAttachments"));
+    id psoAtt0 = ((id (*)(id, SEL, size_t))objc_msgSend)(psoColorArr, sel_registerName("objectAtIndexedSubscript:"), 0);
+    ((void (*)(id, SEL, unsigned long))objc_msgSend)(psoAtt0, sel_registerName("setPixelFormat:"), 80UL /* BGRA8Unorm */);
+    id pso = ((id (*)(id, SEL, id, id *))objc_msgSend)(
+        dev, sel_registerName("newRenderPipelineStateWithDescriptor:error:"), rpdDesc, &err);
+    if (!pso) return 5;
 
-    // 3. Render a vibrant 3D RGB triangle onto the IOSurface via Metal on the host GPU!
-    Vertex tri[3] = {
-        { 0.0f,  0.82f, 0.25f, 1.0f,  1.0f, 0.08f, 0.08f, 1.0f}, // top: bright red
-        {-0.82f, -0.78f, 0.25f, 1.0f,  0.08f, 1.0f, 0.16f, 1.0f}, // bottom-left: bright green
-        { 0.82f, -0.78f, 0.25f, 1.0f,  0.10f, 0.28f, 1.0f, 1.0f}, // bottom-right: bright blue
+    // 3. Create real stock QuartzCore CAMetalLayer + acquire CAMetalDrawable via nextDrawable!
+    id metalLayer = ((id (*)(id, SEL))objc_msgSend)(
+        (id)objc_getClass("CAMetalLayer"), sel_registerName("layer"));
+    if (!metalLayer) return 6;
+    ((void (*)(id, SEL, id))objc_msgSend)(metalLayer, sel_registerName("setDevice:"), dev);
+    ((void (*)(id, SEL, unsigned long))objc_msgSend)(metalLayer, sel_registerName("setPixelFormat:"), 80UL /* BGRA8Unorm */);
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(metalLayer, sel_registerName("setFramebufferOnly:"), 0);
+    CGSize dsize = {128.0, 128.0};
+    ((void (*)(id, SEL, CGSize))objc_msgSend)(metalLayer, sel_registerName("setDrawableSize:"), dsize);
+
+    id drawable = ((id (*)(id, SEL))objc_msgSend)(metalLayer, sel_registerName("nextDrawable"));
+    if (!drawable) return 7;
+    id tex = ((id (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("texture"));
+    if (!tex) return 8;
+    void *surf = ((void *(*)(id, SEL))objc_msgSend)(tex, sel_registerName("iosurface"));
+    if (!surf) return 9;
+
+    // 4. Render a vibrant 3D RGB triangle using our precompiled .metallib AIR VS+PS onto CAMetalDrawable!
+    VertexUv tri[3] = {
+        { 0.0f,  0.82f, 0.25f, 1.0f,  1.0f, 0.08f, 0.08f, 1.0f,  0.5f, 0.0f}, // top: bright red
+        {-0.82f, -0.78f, 0.25f, 1.0f,  0.08f, 1.0f, 0.16f, 1.0f,  0.0f, 1.0f}, // bottom-left: bright green
+        { 0.82f, -0.78f, 0.25f, 1.0f,  0.10f, 0.28f, 1.0f, 1.0f,  1.0f, 1.0f}, // bottom-right: bright blue
     };
     float identity[16] = {
         1.0f, 0.0f, 0.0f, 0.0f,
@@ -103,11 +111,12 @@ int main(void) {
         0.0f, 0.0f, 1.0f, 0.0f,
         0.0f, 0.0f, 0.0f, 1.0f,
     };
+    float tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     id vbuf = ((id (*)(id, SEL, const void *, size_t, unsigned long))objc_msgSend)(
         dev, sel_registerName("newBufferWithBytes:length:options:"), tri, sizeof(tri), 0UL);
     id ubuf = ((id (*)(id, SEL, const void *, size_t, unsigned long))objc_msgSend)(
         dev, sel_registerName("newBufferWithBytes:length:options:"), identity, sizeof(identity), 0UL);
-    if (!vbuf || !ubuf) return 5;
+    if (!vbuf || !ubuf) return 10;
 
     id rpd = ((id (*)(id, SEL))objc_msgSend)(
         (id)objc_getClass("MTLRenderPassDescriptor"), sel_registerName("renderPassDescriptor"));
@@ -121,15 +130,19 @@ int main(void) {
 
     id cmd = ((id (*)(id, SEL))objc_msgSend)(queue, sel_registerName("commandBuffer"));
     id enc = ((id (*)(id, SEL, id))objc_msgSend)(cmd, sel_registerName("renderCommandEncoderWithDescriptor:"), rpd);
+    ((void (*)(id, SEL, id))objc_msgSend)(enc, sel_registerName("setRenderPipelineState:"), pso);
     ((void (*)(id, SEL, id, size_t, size_t))objc_msgSend)(enc, sel_registerName("setVertexBuffer:offset:atIndex:"), vbuf, 0, 0);
     ((void (*)(id, SEL, id, size_t, size_t))objc_msgSend)(enc, sel_registerName("setVertexBuffer:offset:atIndex:"), ubuf, 0, 1);
+    ((void (*)(id, SEL, const void *, size_t, size_t))objc_msgSend)(
+        enc, sel_registerName("setFragmentBytes:length:atIndex:"), tint, sizeof(tint), 0);
     ((void (*)(id, SEL, unsigned long, size_t, size_t))objc_msgSend)(
         enc, sel_registerName("drawPrimitives:vertexStart:vertexCount:"), 3UL /* Triangle */, 0, 3);
     ((void (*)(id, SEL))objc_msgSend)(enc, sel_registerName("endEncoding"));
+    ((void (*)(id, SEL, id))objc_msgSend)(cmd, sel_registerName("presentDrawable:"), drawable);
     ((void (*)(id, SEL))objc_msgSend)(cmd, sel_registerName("commit"));
     ((void (*)(id, SEL))objc_msgSend)(cmd, sel_registerName("waitUntilCompleted"));
 
-    // 4. Create unmodified AppKit NSWindow + CALayer-backed NSView hosting the live Metal IOSurface!
+    // 5. Create unmodified AppKit NSWindow + NSView hosting the presented CAMetalDrawable IOSurface!
     Class gpuViewCls = objc_allocateClassPair(objc_getClass("NSView"), "MetalViewportView", 0);
     class_addMethod(gpuViewCls, sel_registerName("acceptsFirstResponder"), (IMP)gpu_view_accepts_first_responder, "c@:");
     class_addMethod(gpuViewCls, sel_registerName("keyDown:"), (IMP)gpu_view_key_down, "v@:@");
@@ -149,10 +162,8 @@ int main(void) {
     id gpuView = ((id (*)(id, SEL))objc_msgSend)((id)gpuViewCls, sel_registerName("alloc"));
     CGRect viewRect = {{146.0, 56.0}, {128.0, 128.0}};
     gpuView = ((id (*)(id, SEL, CGRect))objc_msgSend)(gpuView, sel_registerName("initWithFrame:"), viewRect);
+    ((void (*)(id, SEL, id))objc_msgSend)(gpuView, sel_registerName("setLayer:"), metalLayer);
     ((void (*)(id, SEL, signed char))objc_msgSend)(gpuView, sel_registerName("setWantsLayer:"), 1);
-    id layer = ((id (*)(id, SEL))objc_msgSend)(gpuView, sel_registerName("layer"));
-    if (!layer) return 6;
-    ((void (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"), (id)surf);
     ((void (*)(id, SEL, id))objc_msgSend)(cv, sel_registerName("addSubview:"), gpuView);
 
     ((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("makeKeyAndOrderFront:"), 0);
@@ -160,7 +171,7 @@ int main(void) {
     ((void (*)(id, SEL))objc_msgSend)(win, sel_registerName("display"));
     ((void (*)(id, SEL))objc_msgSend)((id)objc_getClass("CATransaction"), sel_registerName("flush"));
 
-    // 5. Run unmodified AppKit event loop until host closes window.
+    // 6. Run unmodified AppKit event loop until host closes window.
     ((void (*)(id, SEL))objc_msgSend)(g_app, sel_registerName("run"));
 
     if (g_got_close) {
@@ -171,5 +182,5 @@ int main(void) {
     }
 
     objc_autoreleasePoolPop(pool);
-    return 7;
+    return 12;
 }

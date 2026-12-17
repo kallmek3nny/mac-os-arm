@@ -79,7 +79,9 @@ enum class GpuIrOp : std::uint8_t {
     floor_f32 = 33,    // f[dst] = floorf(f[src1])
     ceil_f32 = 34,     // f[dst] = ceilf(f[src1])
     cmp_f32 = 35,      // r[dst] = cmp(f[src1], f[src2], pred=imm) ? 1 : 0
-    select_f32 = 36,   // f[dst] = r[imm & 31] ? f[src1] : f[src2]
+    select_f32 = 36,   // f[dst] = r[imm & 127] ? f[src1] : f[src2]
+    shr_u32 = 37,      // r[dst] = r[src1] >> (r[src2] & 31)
+    shl_u32 = 38,      // r[dst] = r[src1] << (r[src2] & 31)
 };
 
 struct GpuIrInstruction {
@@ -104,6 +106,7 @@ enum class GpuCommandOp : std::uint32_t {
     render_end_pass = 9U,
     present_texture = 10U,
     render_set_fragment_state = 11U,
+    present_drawable = 12U,
 };
 
 // External method selectors for MacOSArmGPUAccelerator user client.
@@ -180,6 +183,9 @@ public:
     explicit HostGpuDevice(HostFramebufferCallback on_present = {}, bool enable_hardware = true);
     ~HostGpuDevice();
 
+    using DrawablePresentCallback = std::function<void(std::uint32_t iosurface_id)>;
+    void set_on_present_drawable(DrawablePresentCallback cb) { on_present_drawable_ = std::move(cb); }
+
     [[nodiscard]] std::string device_name() const;
     [[nodiscard]] std::uint64_t recommended_working_set_size() const noexcept;
     [[nodiscard]] bool is_hardware_accelerated() const noexcept;
@@ -248,6 +254,7 @@ private:
         std::uint32_t flags);
 
     HostFramebufferCallback on_present_;
+    DrawablePresentCallback on_present_drawable_;
     std::unique_ptr<HostGpuHardwareBackend> hw_backend_;
     std::unordered_map<std::uint32_t, GpuBuffer> buffers_;
     std::unordered_map<std::uint32_t, GpuTexture> textures_;

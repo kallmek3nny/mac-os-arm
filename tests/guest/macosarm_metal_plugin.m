@@ -76,6 +76,7 @@ enum {
     kGpuCmdRenderEndPass = 9,
     kGpuCmdPresentTexture = 10,
     kGpuCmdRenderSetFragmentState = 11,
+    kGpuCmdPresentDrawable = 12,
 };
 
 enum {
@@ -188,19 +189,38 @@ static void cmd_f32(CmdBuf *c, float v) {
     unsigned long _pixelFormat;
     uint32_t _bytesPerRow;
     void *_baseAddress;
+    void *_iosurface;
+    size_t _iosurfacePlane;
+    id _device;
+    id _label;
 }
 - (id)initWithConnect:(uint32_t)conn textureID:(uint32_t)tid width:(size_t)w height:(size_t)h
-          pixelFormat:(unsigned long)pf bytesPerRow:(uint32_t)bpr baseAddress:(void *)base;
+          pixelFormat:(unsigned long)pf bytesPerRow:(uint32_t)bpr baseAddress:(void *)base
+            iosurface:(void *)surf plane:(size_t)plane device:(id)dev;
 - (size_t)width;
 - (size_t)height;
+- (size_t)depth;
+- (size_t)mipmapLevelCount;
+- (size_t)sampleCount;
+- (size_t)arrayLength;
+- (unsigned long)textureType;
 - (unsigned long)pixelFormat;
+- (unsigned long)usage;
+- (unsigned long)storageMode;
+- (BOOL)isFramebufferOnly;
+- (BOOL)allowGPUOptimizedContents;
+- (void *)iosurface;
+- (size_t)iosurfacePlane;
+- (id)device;
 - (uint32_t)gpuTextureID;
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(size_t)level withBytes:(const void *)bytes bytesPerRow:(size_t)bpr;
+- (void)getBytes:(void *)pixelBytes bytesPerRow:(size_t)bpr fromRegion:(MTLRegion)region mipmapLevel:(size_t)level;
 @end
 
 @implementation MacOSArmMTLTexture
 - (id)initWithConnect:(uint32_t)conn textureID:(uint32_t)tid width:(size_t)w height:(size_t)h
-          pixelFormat:(unsigned long)pf bytesPerRow:(uint32_t)bpr baseAddress:(void *)base {
+          pixelFormat:(unsigned long)pf bytesPerRow:(uint32_t)bpr baseAddress:(void *)base
+            iosurface:(void *)surf plane:(size_t)plane device:(id)dev {
     self = [super init];
     if (self) {
         _connect = conn;
@@ -210,13 +230,45 @@ static void cmd_f32(CmdBuf *c, float v) {
         _pixelFormat = pf;
         _bytesPerRow = bpr;
         _baseAddress = base;
+        _iosurface = surf;
+        _iosurfacePlane = plane;
+        _device = dev;
     }
     return self;
 }
 - (size_t)width { return _width; }
 - (size_t)height { return _height; }
+- (size_t)depth { return 1; }
+- (size_t)mipmapLevelCount { return 1; }
+- (size_t)sampleCount { return 1; }
+- (size_t)arrayLength { return 1; }
+- (unsigned long)textureType { return 2UL; /* MTLTextureType2D */ }
 - (unsigned long)pixelFormat { return _pixelFormat; }
+- (unsigned long)usage { return 5UL; /* ShaderRead | RenderTarget */ }
+- (unsigned long)storageMode { return 0UL; /* MTLStorageModeShared */ }
+- (BOOL)isFramebufferOnly { return NO; }
+- (BOOL)allowGPUOptimizedContents { return NO; }
+- (void *)iosurface { return _iosurface; }
+- (size_t)iosurfacePlane { return _iosurfacePlane; }
+- (id)device { return _device; }
+- (id)label { return _label; }
+- (void)setLabel:(id)l { _label = l; }
 - (uint32_t)gpuTextureID { return _textureID; }
+- (void)getBytes:(void *)pixelBytes bytesPerRow:(size_t)bpr fromRegion:(MTLRegion)region mipmapLevel:(size_t)level {
+    (void)level;
+    if (!_baseAddress || !pixelBytes) return;
+    size_t max_w = region.origin.x < _width ? _width - region.origin.x : 0;
+    size_t max_h = region.origin.y < _height ? _height - region.origin.y : 0;
+    size_t copy_w = region.size.width < max_w ? region.size.width : max_w;
+    size_t copy_h = region.size.height < max_h ? region.size.height : max_h;
+    size_t row_bytes = copy_w * 4;
+    const uint8_t *src = (const uint8_t *)_baseAddress;
+    uint8_t *dst = (uint8_t *)pixelBytes;
+    for (size_t y = 0; y < copy_h; ++y) {
+        memcpy(dst + y * bpr,
+               src + (region.origin.y + y) * _bytesPerRow + region.origin.x * 4, row_bytes);
+    }
+}
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(size_t)level withBytes:(const void *)bytes bytesPerRow:(size_t)bpr {
     (void)level;
     if (!_baseAddress || !bytes) return;
@@ -433,14 +485,24 @@ static void cmd_f32(CmdBuf *c, float v) {
     uint32_t _connect;
     CmdBuf _cmds;
     unsigned long _status;
+    id _presentDrawable;
+    id _device;
+    id _queue;
 }
-- (id)initWithConnect:(uint32_t)conn;
+- (id)initWithConnect:(uint32_t)conn device:(id)dev queue:(id)q;
 - (CmdBuf *)cmdStream;
+- (id)device;
+- (id)commandQueue;
 - (id)blitCommandEncoder;
 - (id)computeCommandEncoder;
 - (id)renderCommandEncoderWithDescriptor:(id)desc;
 - (void)presentTexture:(id)texture;
+- (void)presentDrawable:(id)drawable;
+- (void)presentDrawable:(id)drawable atTime:(double)presentationTime;
+- (void)presentDrawable:(id)drawable afterMinimumDuration:(double)duration;
+- (void)enqueue;
 - (void)commit;
+- (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
 - (unsigned long)status;
 @end
@@ -709,8 +771,14 @@ static void cmd_f32(CmdBuf *c, float v) {
 }
 @end
 
+@interface MTLDrawableLike : NSObject
+- (id)texture;
+- (void)present;
+- (void)addPresentedHandler:(id)block;
+@end
+
 @implementation MacOSArmMTLCommandBuffer
-- (id)initWithConnect:(uint32_t)conn {
+- (id)initWithConnect:(uint32_t)conn device:(id)dev queue:(id)q {
     self = [super init];
     if (self) {
         _connect = conn;
@@ -718,10 +786,15 @@ static void cmd_f32(CmdBuf *c, float v) {
         _cmds.size = 0;
         _cmds.cap = 0;
         _status = 0; // MTLCommandBufferStatusNotEnqueued
+        _presentDrawable = 0;
+        _device = dev;
+        _queue = q;
     }
     return self;
 }
 - (CmdBuf *)cmdStream { return &_cmds; }
+- (id)device { return _device; }
+- (id)commandQueue { return _queue; }
 - (id)blitCommandEncoder { return [[MacOSArmMTLBlitEncoder alloc] initWithCommandBuffer:self]; }
 - (id)computeCommandEncoder { return [[MacOSArmMTLComputeEncoder alloc] initWithCommandBuffer:self]; }
 - (id)renderCommandEncoderWithDescriptor:(id)desc {
@@ -732,6 +805,28 @@ static void cmd_f32(CmdBuf *c, float v) {
     cmd_u32(&_cmds, 12);
     cmd_u32(&_cmds, texture ? [(MacOSArmMTLTexture *)texture gpuTextureID] : 0);
 }
+- (void)presentDrawable:(id)drawable {
+    _presentDrawable = drawable;
+    if (drawable) {
+        id tex = [(MTLDrawableLike *)drawable texture];
+        if (tex) {
+            cmd_u32(&_cmds, kGpuCmdPresentDrawable);
+            cmd_u32(&_cmds, 12);
+            cmd_u32(&_cmds, [(MacOSArmMTLTexture *)tex gpuTextureID]);
+        }
+    }
+}
+- (void)presentDrawable:(id)drawable atTime:(double)presentationTime {
+    (void)presentationTime;
+    [self presentDrawable:drawable];
+}
+- (void)presentDrawable:(id)drawable afterMinimumDuration:(double)duration {
+    (void)duration;
+    [self presentDrawable:drawable];
+}
+- (void)enqueue {
+    if (_status == 0UL) _status = 1UL;
+}
 - (void)commit {
     uint64_t out_s[1] = {0};
     uint32_t out_cnt = 1;
@@ -739,8 +834,14 @@ static void cmd_f32(CmdBuf *c, float v) {
         _connect, kGpuMethodSubmitCommandBuffer, 0, 0,
         _cmds.data, _cmds.size, out_s, &out_cnt, 0, 0);
     _status = (kr == 0) ? 4UL /* MTLCommandBufferStatusCompleted */ : 5UL /* Error */;
+    if (kr == 0 && _presentDrawable) {
+        [(MTLDrawableLike *)_presentDrawable present];
+    }
 }
+- (void)waitUntilScheduled {}
 - (void)waitUntilCompleted {}
+- (id)label { return 0; }
+- (void)setLabel:(id)l { (void)l; }
 - (unsigned long)status { return _status; }
 - (void)dealloc {
     if (_cmds.data) free(_cmds.data);
@@ -765,7 +866,7 @@ static void cmd_f32(CmdBuf *c, float v) {
     return self;
 }
 - (id)device { return _device; }
-- (id)commandBuffer { return [[MacOSArmMTLCommandBuffer alloc] initWithConnect:_connect]; }
+- (id)commandBuffer { return [[MacOSArmMTLCommandBuffer alloc] initWithConnect:_connect device:_device queue:self]; }
 @end
 
 // Stock MTLTextureDescriptor accessors.
@@ -860,6 +961,9 @@ static void cmd_f32(CmdBuf *c, float v) {
 - (BOOL)supportsPrimitiveMotionBlur { return NO; }
 - (BOOL)supportsFamily:(long)family { return (family == 1001 || family == 2001 || family == 2002 || family == 3001) ? YES : NO; }
 - (BOOL)supportsFeatureSet:(unsigned long)fs { return (fs == 10000UL || fs == 10001UL || fs == 10002UL) ? YES : NO; }
+- (BOOL)supportsTextureSampleCount:(size_t)sampleCount { return sampleCount == 1 ? YES : NO; }
+- (unsigned long)readWriteTextureSupport { return 0UL; }
+- (id)newDepthStencilStateWithDescriptor:(id)desc { (void)desc; return [[NSObject alloc] init]; }
 - (uint64_t)recommendedMaxWorkingSetSize { return _maxBufLen ? _maxBufLen : (256ULL << 20); }
 - (id)newCommandQueue { return [[MacOSArmMTLCommandQueue alloc] initWithConnect:_connect device:self]; }
 
@@ -901,7 +1005,10 @@ static void cmd_f32(CmdBuf *c, float v) {
                                                 height:h
                                            pixelFormat:pf
                                            bytesPerRow:(uint32_t)out_s[2]
-                                           baseAddress:(void *)(uintptr_t)out_s[1]];
+                                           baseAddress:(void *)(uintptr_t)out_s[1]
+                                             iosurface:surf
+                                                 plane:plane
+                                                device:self];
 }
 
 - (id)newTextureWithDescriptor:(id)desc {
