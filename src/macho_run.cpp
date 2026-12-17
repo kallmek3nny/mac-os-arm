@@ -2,6 +2,7 @@
 #include "macosarm/dynarmic_backend.hpp"
 #include "macosarm/guest_threads.hpp"
 #include "macosarm/darwin_iokit.hpp"
+#include "macosarm/host_audio.hpp"
 #include "macosarm/host_display.hpp"
 #include "macosarm/mach_bootstrap.hpp"
 #include "macosarm/macho_container.hpp"
@@ -1291,8 +1292,12 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     std::map<std::uint64_t, FileMetaOverride> file_meta_overrides_;
     std::uint64_t next_swap_seq_{1};
     // Virtual read-only .framework directories synthesized from the loaded dyld shared cache
-    // so Foundation NSSoftLinking / NSFileManager locate cache-resident frameworks on disk.
+    // Virtual read-only directories, symlinks, and canonical image paths synthesized from
+    // dyld_shared_cache so Foundation NSSoftLinking, dyld dlopen, and realpath resolve
+    // cache-resident un-versioned macOS .framework paths automatically.
     std::unordered_set<std::string> virtual_framework_dirs_;
+    std::unordered_map<std::string, std::string> virtual_framework_symlinks_;
+    std::unordered_set<std::string> virtual_cache_images_;
     std::string controlling_tty_;
 
     [[nodiscard]] bool is_virtual_char_device(std::string_view path) const {
@@ -1310,10 +1315,54 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
         return std::string(path);
     }
 
+    [[nodiscard]] std::string expand_virtual_framework_symlinks(std::string_view path, bool follow_leaf) const {
+        std::string cur = normalize_virtual_dir(path);
+        if (cur.empty() || virtual_framework_symlinks_.empty()) return cur;
+        for (int hops = 0; hops < 8; ++hops) {
+            bool changed = false;
+            std::size_t pos = 1U;
+            while (pos <= cur.size()) {
+                const std::size_t slash = cur.find('/', pos);
+                const bool at_leaf = (slash == std::string::npos);
+                if (at_leaf && !follow_leaf) break;
+                const std::string prefix = at_leaf ? cur : cur.substr(0U, slash);
+                if (const auto it = virtual_framework_symlinks_.find(prefix); it != virtual_framework_symlinks_.end()) {
+                    const std::size_t parent_slash = prefix.rfind('/');
+                    const std::string parent = (parent_slash == std::string::npos) ? "" : prefix.substr(0U, parent_slash);
+                    std::string next = parent + "/" + it->second;
+                    if (!at_leaf) next += cur.substr(slash);
+                    cur = std::move(next);
+                    changed = true;
+                    break;
+                }
+                if (at_leaf) break;
+                pos = slash + 1U;
+            }
+            if (!changed) break;
+        }
+        return cur;
+    }
+
+    [[nodiscard]] std::optional<std::string> virtual_framework_symlink_target(std::string_view path) const {
+        if (virtual_framework_symlinks_.empty()) return std::nullopt;
+        const std::string expanded = expand_virtual_framework_symlinks(path, false);
+        if (const auto it = virtual_framework_symlinks_.find(expanded); it != virtual_framework_symlinks_.end()) {
+            return it->second;
+        }
+        return std::nullopt;
+    }
+
     [[nodiscard]] bool is_virtual_framework_dir(std::string_view path) const {
         if (virtual_framework_dirs_.empty()) return false;
-        const std::string norm = normalize_virtual_dir(path);
+        const std::string norm = expand_virtual_framework_symlinks(path, true);
         return !norm.empty() && virtual_framework_dirs_.contains(norm);
+    }
+
+    [[nodiscard]] std::optional<std::string> virtual_cache_image_path(std::string_view path) const {
+        if (virtual_cache_images_.empty()) return std::nullopt;
+        const std::string norm = expand_virtual_framework_symlinks(path, true);
+        if (!norm.empty() && virtual_cache_images_.contains(norm)) return norm;
+        return std::nullopt;
     }
     // FG_NOSIGPIPE of each host standard stream's open file description,
     // indexed by stream (0, 1 or 2). fcntl(2) F_SETNOSIGPIPE through any
@@ -1685,6 +1734,7 @@ public:
     void register_shared_cache_framework_dirs(const std::vector<macosarm::dyld::SharedCacheIndex>& indexes) {
         if (indexes.empty()) return;
         for (const auto& img : indexes.front().images) {
+            virtual_cache_images_.insert(img.path);
             if (img.path.find(".framework/") == std::string::npos) continue;
             std::size_t pos = img.path.rfind('/');
             while (pos != std::string::npos && pos > 0U) {
@@ -1692,6 +1742,30 @@ public:
                 if (dir == "/System" || dir == "/System/Library") break;
                 virtual_framework_dirs_.insert(std::move(dir));
                 pos = img.path.rfind('/', pos - 1U);
+            }
+            // Synthesize macOS bundle symlinks for every ".framework/Versions/<V>/<child>" segment:
+            //   <fw>/Versions/Current -> <V>
+            //   <fw>/<child>          -> Versions/<V>/<child>
+            constexpr std::string_view kMarker = ".framework/Versions/";
+            std::size_t search = 0U;
+            while (true) {
+                const std::size_t hit = img.path.find(kMarker, search);
+                if (hit == std::string::npos) break;
+                const std::string fw_root = img.path.substr(0U, hit + 10U); // includes ".framework"
+                const std::size_t ver_start = hit + kMarker.size();
+                const std::size_t ver_end = img.path.find('/', ver_start);
+                if (ver_end == std::string::npos) break;
+                const std::string ver = img.path.substr(ver_start, ver_end - ver_start);
+                const std::size_t child_start = ver_end + 1U;
+                const std::size_t child_end = img.path.find('/', child_start);
+                const std::string child = child_end == std::string::npos
+                    ? img.path.substr(child_start)
+                    : img.path.substr(child_start, child_end - child_start);
+                if (!ver.empty() && !child.empty()) {
+                    virtual_framework_symlinks_.emplace(fw_root + "/Versions/Current", ver);
+                    virtual_framework_symlinks_.emplace(fw_root + "/" + child, "Versions/" + ver + "/" + child);
+                }
+                search = ver_end + 1U;
             }
         }
     }
@@ -1890,7 +1964,22 @@ public:
             ? ((flags & macosarm::kDarwinOpenExclusive) != 0 ? LeafMode::create_exclusive : LeafMode::create_file)
             : LeafMode::follow, (flags & macosarm::kDarwinOpenNoFollowAny) != 0,
             (flags & macosarm::kDarwinOpenNoFollow) != 0);
-        if (location.error != 0) return {0, location.error};
+        if (location.error != 0) {
+            if (location.error == macosarm::kDarwinErrnoEnoent &&
+                (flags & (macosarm::kDarwinOpenCreate | macosarm::kDarwinOpenWriteOnly | macosarm::kDarwinOpenReadWrite)) == 0U &&
+                is_virtual_framework_dir(path)) {
+                const std::string canonical = expand_virtual_framework_symlinks(path, true);
+                auto file = std::make_shared<GuestFile>();
+                file->status_flags = macosarm::kDarwinOpenReadOnly | (nb ? macosarm::kDarwinOpenNonblock : 0U);
+                file->directory = true;
+                file->guest_path = canonical;
+                file->identity = identity_for(canonical);
+                const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, cloexec, std::move(file)});
+                if (fd < 0) return {0, kGuestErrnoEmfile};
+                return {fd, 0};
+            }
+            return {0, location.error};
+        }
         if (!location.creating && (flags & (macosarm::kDarwinOpenCreate | macosarm::kDarwinOpenExclusive)) ==
             (macosarm::kDarwinOpenCreate | macosarm::kDarwinOpenExclusive)) return {0, 17};
         const auto& resolved = location.host;
@@ -2447,7 +2536,7 @@ public:
         const auto resolved = resolve_path(path);
         if (resolved.error != 0) {
             if (resolved.error == macosarm::kDarwinErrnoEnoent && is_virtual_framework_dir(path)) {
-                auto status = status_for(true, 0, identity_for(normalize_virtual_dir(path)));
+                auto status = status_for(true, 0, identity_for(expand_virtual_framework_symlinks(path, true)));
                 status.mode = macosarm::kDarwinModeDirectory | 0555U;
                 return {status, 0};
             }
@@ -2477,7 +2566,14 @@ public:
 
     macosarm::HostReadlinkResult read_link(std::string_view path) override {
         const auto location = resolve_path(path, LeafMode::no_follow);
-        if (location.error != 0) return {{}, location.error};
+        if (location.error != 0) {
+            if (location.error == macosarm::kDarwinErrnoEnoent) {
+                if (const auto target = virtual_framework_symlink_target(path)) {
+                    return {*target, 0};
+                }
+            }
+            return {{}, location.error};
+        }
         std::error_code error;
         const auto status = host_symlink_status(location.host, error);
         if (error) return {{}, guest_file_error(error)};
@@ -2500,10 +2596,17 @@ public:
         }
         const auto location = resolve_path(path, LeafMode::no_follow);
         if (location.error != 0) {
-            if (location.error == macosarm::kDarwinErrnoEnoent && is_virtual_framework_dir(path)) {
-                auto status = status_for(true, 0, identity_for(normalize_virtual_dir(path)));
-                status.mode = macosarm::kDarwinModeDirectory | 0555U;
-                return {status, 0};
+            if (location.error == macosarm::kDarwinErrnoEnoent) {
+                if (const auto target = virtual_framework_symlink_target(path)) {
+                    auto status = status_for(false, target->size(), identity_for(expand_virtual_framework_symlinks(path, false)));
+                    status.mode = static_cast<std::uint16_t>(0120000U | 0755U); // S_IFLNK | 0755
+                    return {status, 0};
+                }
+                if (is_virtual_framework_dir(path)) {
+                    auto status = status_for(true, 0, identity_for(expand_virtual_framework_symlinks(path, true)));
+                    status.mode = macosarm::kDarwinModeDirectory | 0555U;
+                    return {status, 0};
+                }
             }
             return {{}, location.error};
         }
@@ -2855,8 +2958,10 @@ public:
         }
         if (auto* file = file_of(fd)) {
             if (file->directory) {
-                if (file->virtual_dev_dir) {
-                    return {status_for(true, 0, file->identity), 0};
+                if (file->virtual_dev_dir || file->native_fd < 0) {
+                    auto status = status_for(true, 0, file->identity);
+                    if (!file->virtual_dev_dir) status.mode = macosarm::kDarwinModeDirectory | 0555U;
+                    return {status, 0};
                 }
                 if (!file->unlinked) {
                     const auto location = resolve_path(file->guest_path);
@@ -2868,6 +2973,11 @@ public:
                 auto status = status_for(true, 0, file->identity);
                 if (file->unlinked) status.link_count = 0;
                 file->directory_times.copy_to(status);
+                return {status, 0};
+            }
+            if (file->native_fd < 0) {
+                auto status = status_for(false, 4096U, file->identity);
+                status.mode = static_cast<std::uint16_t>(0100000U | 0555U);
                 return {status, 0};
             }
             const auto native = regular_status_fd(file->native_fd);
@@ -3828,6 +3938,8 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
         io_engine_->allow_external_network(), io_engine_);
     child_host.current_directory_ = current_directory_;
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
+    child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
+    child_host.virtual_cache_images_ = virtual_cache_images_;
     child_host.controlling_tty_ = controlling_tty_;
     SpawnEnvironment child_env = *spawn_env_;
     ++child_env.spawn_depth;
@@ -3983,6 +4095,8 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
         io_engine_->allow_external_network(), io_engine_);
     child_host.current_directory_ = current_directory_;
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
+    child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
+    child_host.virtual_cache_images_ = virtual_cache_images_;
     child_host.controlling_tty_ = controlling_tty_;
     child_host.descriptors_ = descriptors_; // fork preserves all descriptors including O_CLOEXEC
     SpawnEnvironment child_env = *spawn_env_;
@@ -4049,6 +4163,8 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
         io_engine_->allow_external_network(), io_engine_);
     exec_host.current_directory_ = current_directory_;
     exec_host.virtual_framework_dirs_ = virtual_framework_dirs_;
+    exec_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
+    exec_host.virtual_cache_images_ = virtual_cache_images_;
     exec_host.controlling_tty_ = controlling_tty_;
     exec_host.descriptors_.clear();
     for (auto it = descriptors_.begin(); it != descriptors_.end();) {
@@ -4201,7 +4317,7 @@ private:
 int usage() {
     std::cerr << "usage: macho-run [--budget <instructions>] [--wait-budget-ms <milliseconds>] [--trace-syscalls] "
                  "[--sysroot <directory>] [--shared-cache <cache-file>] [--native-dyld] [--writable-files] "
-                 "[--allow-network] [--host-bootstrap] [--host-windowserver] [--host-gpu] [--save-png <file>] [--present] [--present-ms <ms>] "
+                 "[--allow-network] [--host-bootstrap] [--host-windowserver] [--host-gpu] [--save-png <file>] [--save-wav <file>] [--play-audio] [--present] [--present-ms <ms>] "
                  "[--inject-click X,Y]... [--inject-text STR]... [--inject-scroll X,Y,DY]... [--inject-close] [--env NAME=VALUE]... [--] <arm64-mach-o> [guest-args...]\n";
     return 2;
 }
@@ -4222,8 +4338,10 @@ int run_cli(int argc, char** argv) {
     bool host_windowserver = false;
     bool host_gpu = false;
     bool present_display = false;
+    bool play_audio = false;
     std::uint32_t present_ms = 0;
     std::optional<std::filesystem::path> save_png_path;
+    std::optional<std::filesystem::path> save_wav_path;
     std::vector<macosarm::HostInputEvent> injected_events;
     std::uint64_t wait_budget_ms = 5000;
     std::optional<std::filesystem::path> sysroot;
@@ -4280,6 +4398,15 @@ int run_cli(int argc, char** argv) {
             save_png_path = utf8_host_path(argv[index + 1]);
             host_bootstrap = true;
             index += 2;
+        } else if (option == "--save-wav") {
+            if (index + 1 >= argc) return usage();
+            save_wav_path = utf8_host_path(argv[index + 1]);
+            host_bootstrap = true;
+            index += 2;
+        } else if (option == "--play-audio") {
+            play_audio = true;
+            host_bootstrap = true;
+            index += 1;
         } else if (option == "--inject-click") {
             if (index + 1 >= argc) return usage();
             const std::string_view text(argv[index + 1]);
@@ -4538,11 +4665,16 @@ int run_cli(int argc, char** argv) {
     }
 #endif
 
-    std::optional<macosarm::MachContext> host_mach_context;
+    std::optional<macosarm::HostAudioSession> audio_session;
     std::optional<macosarm::HostDisplaySession> display_session;
+    std::optional<macosarm::MachContext> host_mach_context;
     if (host_bootstrap) {
         host_mach_context.emplace();
         macosarm::install_host_bootstrap(*host_mach_context);
+        if (save_wav_path || play_audio) {
+            audio_session.emplace(play_audio);
+            (void)macosarm::install_host_audio_service(*host_mach_context, *audio_session);
+        }
         if (save_png_path || present_display || !injected_events.empty()) {
             display_session.emplace(present_display);
             for (const auto& ev : injected_events) {
@@ -4680,6 +4812,21 @@ int run_cli(int argc, char** argv) {
                 return 1;
             }
         }
+        if (save_wav_path) {
+            if (!audio_session || audio_session->captured_pcm16().empty()) {
+                std::cerr << "macho-run: --save-wav requested, but guest did not submit audio (exit="
+                          << process.exit_status << ")\n";
+                return process.exit_status != 0 ? process.exit_status : 1;
+            }
+            std::string wav_error;
+            if (!macosarm::write_wav_pcm16(*save_wav_path, audio_session->format().sample_rate,
+                                           audio_session->format().channels,
+                                           audio_session->captured_pcm16(), &wav_error)) {
+                std::cerr << "macho-run: failed to save WAV: " << wav_error << '\n';
+                return 1;
+            }
+        }
+        if (audio_session) audio_session->flush_playback();
         if (present_display && display_session && captured_framebuffer) {
             display_session->hold_open(present_ms);
         }
@@ -4707,6 +4854,7 @@ int run_cli(int argc, char** argv) {
                   << " lr=0x" << result.final_state.x[30]
                   << " fp=0x" << result.final_state.x[29]
                   << " x0=0x" << result.final_state.x[0]
+                  << " x8=0x" << result.final_state.x[8]
                   << " x16=0x" << result.final_state.x[16]
                   << " x17=0x" << result.final_state.x[17]
                   << std::dec;

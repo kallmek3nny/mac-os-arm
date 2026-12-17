@@ -203,6 +203,7 @@ def main():
     modes.add_argument("--io-sockets", action="store_true", help="Exercise stock pipe, poll, select, kqueue and AF_UNIX/AF_INET/AF_INET6 sockets")
     modes.add_argument("--fs-b7", action="store_true", help="Exercise stock renameatx_np SWAP/EXCL, exchangedata, chown, chflags, setattrlist/fsetattrlist and fsgetpath")
     modes.add_argument("--pty", action="store_true", help="Exercise stock posix_openpt, grantpt, unlockpt, ptsname, ttyname, termios, winsize, setsid/TIOCSCTTY, /dev/tty and /dev/null|zero|urandom")
+    modes.add_argument("--audio-security", action="store_true", help="Exercise stock Security ECDSA P-256, CoreImage CIFilter/CIContext, AudioToolboxCore AudioConverter and HostAudioSession WAV output")
     modes.add_argument("--objc", action="store_true", help="Allocate and message an NSObject through libobjc")
     modes.add_argument("--foundation", action="store_true", help="Read and decode a JSON file through stock Foundation")
     modes.add_argument("--graphics", choices=("coregraphics", "appkit", "dispatch", "png"), help="Render an offscreen bitmap")
@@ -277,7 +278,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.appkit_metal or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
-        args.io_sockets or args.fs_b7 or args.pty or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -406,6 +407,11 @@ def main():
         inspect_name = "/usr/lib/system/libsystem_c.dylib"
         symbol = "_posix_openpt"
         expected_stdout = b"stock pty and devices\n"
+    elif args.audio_security:
+        install_name = "/System/Library/Frameworks/Security.framework/Versions/A/Security"
+        inspect_name = install_name
+        symbol = "_SecKeyCreateRandomKey"
+        expected_stdout = b"stock audio coreimage security\n"
     elif args.graphics:
         core_graphics = "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
         appkit = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
@@ -843,6 +849,38 @@ def main():
                 "_tcgetattr", "_tcsetattr", "_tcsetpgrp", "_tcgetpgrp",
                 "_setsid", "_setpgid", "_getpgid", "_getsid", "_getpid",
                 "_fork", "_waitpid", "__exit", "_strcmp", "_memcmp", "_puts"])]
+        elif args.audio_security:
+            test_source = Path(__file__).resolve().parent / "guest" / "audio_security_probe.m"
+            compiler.extend(["-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_bootstrap_port", "_mach_task_self_", "_bootstrap_look_up",
+                    "_mach_port_allocate", "_mach_msg", "_sin", "_puts"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_getClass", "_sel_registerName", "_objc_msgSend",
+                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "_CFDictionaryCreateMutable", "_CFDictionarySetValue", "_CFNumberCreate",
+                    "_CFDataCreate", "_CFRelease",
+                    "_kCFBooleanTrue", "_kCFBooleanFalse",
+                    "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),
+                write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
+                    "_CGColorSpaceCreateDeviceRGB", "_CGColorSpaceRelease",
+                    "_CGBitmapContextCreate", "_CGContextRelease"]),
+                write_stub(root, "/System/Library/Frameworks/Security.framework/Versions/A/Security", [
+                    "_SecRandomCopyBytes", "_kSecRandomDefault", "_kSecAttrKeyType",
+                    "_kSecAttrKeyTypeECSECPrimeRandom", "_kSecAttrKeySizeInBits",
+                    "_kSecAttrIsPermanent", "_kSecUseDataProtectionKeychain",
+                    "_kSecKeyAlgorithmECDSASignatureMessageX962SHA256",
+                    "_SecKeyCreateRandomKey", "_SecKeyCopyPublicKey",
+                    "_SecKeyCreateSignature", "_SecKeyVerifySignature"]),
+                write_stub(root, "/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage", [
+                    "_OBJC_CLASS_$_CIContext", "_OBJC_CLASS_$_CIImage",
+                    "_OBJC_CLASS_$_CIFilter", "_OBJC_CLASS_$_CIColor",
+                    "_kCIContextUseSoftwareRenderer"]),
+                write_stub(root, "/System/Library/PrivateFrameworks/AudioToolboxCore.framework/Versions/A/AudioToolboxCore", [
+                    "_AudioConverterNew", "_AudioConverterConvertBuffer", "_AudioConverterDispose"]),
+            ]
         elif args.fork_exec:
             test_source = Path(__file__).resolve().parent / "guest" / "fork_exec_probe.c"
             dst = root / "usr" / "bin" / "sort"
@@ -1037,7 +1075,7 @@ def main():
             budget = 50000000 if args.graphics else 20000000
             if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc:
                 budget = 100000000
-            elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal:
+            elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.audio_security:
                 budget = 200000000
             elif args.jsc:
                 budget = 400000000
@@ -1052,6 +1090,10 @@ def main():
                 runner.append("--writable-files")
             if args.iokit_skylight:
                 runner.append("--host-windowserver")
+            audio_wav = None
+            if args.audio_security:
+                audio_wav = root / "audio_output.wav"
+                runner.extend(["--host-bootstrap", "--save-wav", str(audio_wav)])
             metal_png = None
             if args.appkit_metal:
                 appkit_metal_png = root / "appkit_metal.png"
@@ -1059,7 +1101,7 @@ def main():
                     "--wait-budget-ms", "15000",
                     "--host-bootstrap", "--host-windowserver", "--host-gpu",
                     "--save-png", str(appkit_metal_png),
-                    "--inject-text", "q",
+                    "--inject-text", "rq",
                 ])
             if args.metal:
                 metal_png = root / "metal_presented.png"
@@ -1143,22 +1185,36 @@ def main():
                 # Verify live RTX 4060 Metal GPU triangle pixels were composited inside the AppKit window!
                 # Check the 128x128 viewport region (or whole window) for bright red, green, AND blue GPU pixels!
                 px = img.load()
-                saw_red = saw_green = saw_blue = False
+                saw_red_bottom = saw_green = saw_blue = False
                 for y in range(28, img.height):
                     for x in range(100, min(img.width, 320)):
                         r, g, b, a = px[x, y]
-                        if r > 180 and g < 80 and b < 80:
-                            saw_red = True
+                        if r > 180 and g < 80 and b < 80 and y >= 168:
+                            saw_red_bottom = True
                         if g > 180 and r < 80 and b < 90:
                             saw_green = True
                         if b > 180 and r < 80 and g < 110:
                             saw_blue = True
-                if not (saw_red and saw_green and saw_blue):
+                if not (saw_red_bottom and saw_green and saw_blue):
                     raise AssertionError(
-                        f"AppKit+Metal PNG missing zero-copy Metal GPU triangle colors "
-                        f"(red={saw_red}, green={saw_green}, blue={saw_blue})")
+                        f"AppKit+Metal PNG missing live Frame-2 rotated Metal GPU triangle colors "
+                        f"(red_bottom={saw_red_bottom}, green={saw_green}, blue={saw_blue})")
             if args.save_png:
                 shutil.copyfile(appkit_metal_png, args.save_png)
+        if args.audio_security and result.returncode == 43:
+            import wave
+            if not audio_wav.is_file() or audio_wav.stat().st_size < 44:
+                raise AssertionError("audio_security guest did not produce output WAV")
+            with wave.open(str(audio_wav), "rb") as wf:
+                if wf.getnchannels() != 2 or wf.getsampwidth() != 2 or wf.getframerate() != 44100 or wf.getnframes() != 2048:
+                    raise AssertionError(
+                        f"unexpected WAV params: ch={wf.getnchannels()} sw={wf.getsampwidth()} "
+                        f"rate={wf.getframerate()} frames={wf.getnframes()}")
+                raw_pcm = wf.readframes(2048)
+                samples = struct.unpack(f"<{2048 * 2}h", raw_pcm)
+                peak = max(abs(s) for s in samples)
+                if peak < 10000:
+                    raise AssertionError(f"WAV audio looks silent (peak={peak})")
         if args.metal and result.returncode == 43:
             if not metal_png.is_file() or metal_png.stat().st_size == 0:
                 raise AssertionError("Metal GPU guest did not present rendered PNG")

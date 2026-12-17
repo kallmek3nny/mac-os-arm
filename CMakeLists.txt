@@ -47,6 +47,7 @@ add_library(macosarm_macho
     src/host_gpu_d3d11.cpp
     src/msl_translator.cpp
     src/air_metallib.cpp
+    src/host_audio.cpp
     src/host_display.cpp
     src/mach_wait.cpp
     src/mach_continuation.cpp
@@ -367,6 +368,14 @@ if(BUILD_TESTING)
     target_link_libraries(test_host_gpu PRIVATE macosarm_macho)
     macosarm_enable_warnings(test_host_gpu)
     add_test(NAME host-gpu-translation COMMAND test_host_gpu)
+
+    add_executable(test_host_audio tests/test_host_audio.cpp)
+    target_link_libraries(test_host_audio PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_host_audio)
+    if(MINGW)
+        target_link_options(test_host_audio PRIVATE -static -static-libstdc++ -static-libgcc)
+    endif()
+    add_test(NAME host-audio-output COMMAND test_host_audio)
 
     add_executable(test_mach_host tests/test_mach_host.cpp)
     target_link_libraries(test_mach_host PRIVATE macosarm_macho)

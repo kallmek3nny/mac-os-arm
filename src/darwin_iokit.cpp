@@ -1445,7 +1445,9 @@ std::uint32_t dispatch_iokit_message(
             }
             case kGpuMethodSubmitCommandBuffer: {
                 gpu.set_on_present_drawable(
-                    [&ctx](std::uint32_t sid) { ctx.record_presented_iosurface(sid); });
+                    [&ctx, vm = req.address_space](std::uint32_t sid) {
+                        if (vm != nullptr) ctx.record_presented_iosurface(*vm, sid);
+                    });
                 const auto status = gpu.submit_command_stream(*req.address_space, struct_in);
                 gpu.set_on_present_drawable({});
                 std::array<std::uint64_t, 1> out{gpu.submitted_command_buffers()};

@@ -772,12 +772,19 @@ public:
     void register_guest_iosurface_port(std::uint32_t port, std::uint32_t surface_id) {
         guest_iosurface_ports_[port] = surface_id;
     }
-    void record_presented_iosurface(std::uint32_t surface_id) {
+    using IoSurfacePresentCallback = std::function<void(GuestAddressSpace&, std::uint32_t)>;
+    void set_on_iosurface_presented(IoSurfacePresentCallback cb) {
+        on_iosurface_presented_ = std::move(cb);
+    }
+    void record_presented_iosurface(GuestAddressSpace& address_space, std::uint32_t surface_id) {
         if (surface_id == 0U) return;
         std::erase(presented_iosurfaces_, surface_id);
         presented_iosurfaces_.push_back(surface_id);
         if (presented_iosurfaces_.size() > 16U) {
             presented_iosurfaces_.erase(presented_iosurfaces_.begin());
+        }
+        if (on_iosurface_presented_) {
+            on_iosurface_presented_(address_space, surface_id);
         }
     }
     [[nodiscard]] const std::vector<std::uint32_t>& presented_iosurfaces() const noexcept {
@@ -901,6 +908,7 @@ private:
     std::unordered_map<std::uint32_t, GuestIoSurfaceEntry> guest_iosurfaces_;
     std::unordered_map<std::uint32_t, std::uint32_t> guest_iosurface_ports_;
     std::vector<std::uint32_t> presented_iosurfaces_;
+    IoSurfacePresentCallback on_iosurface_presented_;
     std::uint32_t next_host_service_port_{kFirstHostServicePort};
     std::array<GuestExceptionHandler, 16> task_exception_handlers_{};
     std::unordered_map<std::uint32_t, std::array<GuestExceptionHandler, 16>> thread_exception_handlers_;

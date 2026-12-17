@@ -587,6 +587,171 @@ struct WindowServerState {
     return ports;
 }
 
+void refresh_iosurface_images(
+    WindowServerState& state,
+    MachContext& ctx,
+    GuestAddressSpace& address_space,
+    std::span<const std::uint32_t> attached_ports,
+    std::uint32_t win_h) {
+    std::vector<MachContext::GuestIoSurfaceEntry> surfaces_to_composite;
+    const auto add_surface = [&](const MachContext::GuestIoSurfaceEntry& s) {
+        for (const auto& existing : surfaces_to_composite) {
+            if (existing.surface_id == s.surface_id) return;
+        }
+        surfaces_to_composite.push_back(s);
+    };
+    for (const std::uint32_t port : attached_ports) {
+        if (const auto surf = ctx.guest_iosurface_for_port(port)) add_surface(*surf);
+    }
+    for (const std::uint32_t sid : ctx.presented_iosurfaces()) {
+        if (const auto surf = ctx.guest_iosurface(sid)) add_surface(*surf);
+    }
+    for (const auto& surf_val : surfaces_to_composite) {
+        const auto* surf = &surf_val;
+        if (surf->guest_address == 0U || surf->width == 0U || surf->height == 0U ||
+            surf->bytes_per_row < surf->width * 4U) {
+            continue;
+        }
+        const std::size_t need = static_cast<std::size_t>(surf->bytes_per_row) * surf->height;
+        if (need == 0U || need > 16U * 1024U * 1024U) continue;
+        std::vector<std::byte> px_data(need);
+        if (!address_space.read(surf->guest_address, px_data)) continue;
+
+        ParsedCaImage img{};
+        img.width = surf->width;
+        img.height = surf->height;
+        img.format = (surf->pixel_format == 0x52474241U /* 'RGBA' */) ? 16U : 2U /* BGRA */;
+        img.rowbytes = surf->bytes_per_row;
+        img.dst_x = -1;
+        img.dst_y = -1;
+        for (int pass = 0; pass < 2 && img.dst_x < 0; ++pass) {
+            for (const auto& rl : state.retained_layers) {
+                if (pass == 0 && rl.label.empty()) continue;
+                if (static_cast<std::uint32_t>(std::lround(rl.width)) == surf->width &&
+                    static_cast<std::uint32_t>(std::lround(rl.height)) == surf->height) {
+                    img.dst_x = static_cast<std::int32_t>(std::lround(rl.pos_x));
+                    img.dst_y = static_cast<std::int32_t>(win_h) -
+                        static_cast<std::int32_t>(std::lround(rl.pos_y + rl.height));
+                    break;
+                }
+            }
+        }
+        img.pixels = std::move(px_data);
+        bool replaced = false;
+        for (auto& existing : state.retained_images) {
+            if (existing.dst_x == img.dst_x && existing.dst_y == img.dst_y &&
+                existing.width == img.width && existing.height == img.height) {
+                existing.format = img.format;
+                existing.rowbytes = img.rowbytes;
+                existing.pixels = std::move(img.pixels);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            state.retained_images.push_back(std::move(img));
+            if (state.retained_images.size() > 32U) {
+                state.retained_images.erase(state.retained_images.begin());
+            }
+        }
+    }
+}
+
+void present_window_framebuffer(
+    WindowServerState& state,
+    std::uint32_t win_w,
+    std::uint32_t win_h) {
+    if (!state.on_present) return;
+    if (const auto it = state.windows.find(state.primary_wid); it != state.windows.end()) {
+        it->second.width = win_w;
+        it->second.height = win_h;
+    }
+
+    // 2. Composite the macOS 27 Aqua NSWindow + sublayers + real CoreAnimation pixel bitmaps.
+    HostFramebuffer fb{};
+    fb.width = std::clamp(win_w, 64U, 1920U);
+    fb.height = std::clamp(win_h, 64U, 1200U);
+    fb.stride = fb.width * 4U;
+    fb.title = "macOS 27 SkyLight Window";
+    fb.rgba.assign(static_cast<std::size_t>(fb.stride) * fb.height, 255U);
+
+    // Base macOS Aqua window surface (#ECECEF)
+    fill_rounded_rect(fb.rgba, fb.width, fb.height, 0, 0,
+                      static_cast<std::int32_t>(fb.width), static_cast<std::int32_t>(fb.height),
+                      0, 236U, 236U, 239U, 255U);
+    // Titlebar band (top 28px) + hairline divider
+    fill_rounded_rect(fb.rgba, fb.width, fb.height, 0, 0,
+                      static_cast<std::int32_t>(fb.width), 28, 0, 226U, 226U, 232U, 255U);
+    fill_rounded_rect(fb.rgba, fb.width, fb.height, 0, 28,
+                      static_cast<std::int32_t>(fb.width), 1, 0, 200U, 200U, 208U, 255U);
+    // macOS traffic-light window controls (close / minimize / zoom)
+    fill_circle(fb.rgba, fb.width, fb.height, 16, 14, 6, 255U, 95U, 86U);
+    fill_circle(fb.rgba, fb.width, fb.height, 36, 14, 6, 255U, 189U, 46U);
+    fill_circle(fb.rgba, fb.width, fb.height, 56, 14, 6, 39U, 201U, 63U);
+
+    // Render retained AppKit control layers (NSButton / bezels) at their exact Cocoa-flipped coordinates.
+    for (const auto& layer : state.retained_layers) {
+        if (layer.width >= static_cast<double>(fb.width) - 2.0 &&
+            layer.height >= static_cast<double>(fb.height) - 32.0) {
+            continue;
+        }
+        if (layer.label == "NSButton") {
+            const std::int32_t bx = static_cast<std::int32_t>(std::lround(layer.pos_x));
+            const std::int32_t by = static_cast<std::int32_t>(fb.height) -
+                static_cast<std::int32_t>(std::lround(layer.pos_y + layer.height));
+            const std::int32_t bw = static_cast<std::int32_t>(std::lround(layer.width));
+            const std::int32_t bh = static_cast<std::int32_t>(std::lround(layer.height));
+            if (by >= 28 && by + bh <= static_cast<std::int32_t>(fb.height)) {
+                fill_rounded_rect(fb.rgba, fb.width, fb.height, bx, by, bw, bh, 6, 174U, 176U, 184U, 255U);
+                fill_rounded_rect(fb.rgba, fb.width, fb.height, bx + 1, by + 1, bw - 2, bh - 2, 5, 250U, 250U, 252U, 255U);
+            }
+        }
+    }
+
+    // Blit every real decoded CoreAnimation pixel bitmap (CA::Render::Image / Shmem / IOSurface)!
+    for (const auto& img : state.retained_images) {
+        std::int32_t ox = img.dst_x;
+        std::int32_t oy = img.dst_y;
+        if (img.format == 9U && img.height <= 32U) {
+            if (ox < 0 || oy < 0 || oy > static_cast<std::int32_t>(fb.height)) {
+                ox = std::max<std::int32_t>(72, (static_cast<std::int32_t>(fb.width) - static_cast<std::int32_t>(img.width)) / 2);
+                oy = std::max<std::int32_t>(2, (28 - static_cast<std::int32_t>(img.height)) / 2);
+            }
+        } else if (ox < 0 || oy < 0) {
+            ox = 0;
+            oy = 0;
+        }
+        for (std::uint32_t y = 0U; y < img.height; ++y) {
+            const std::size_t row_off = static_cast<std::size_t>(y) * img.rowbytes;
+            if (row_off >= img.pixels.size()) break;
+            for (std::uint32_t x = 0U; x < img.width; ++x) {
+                if (img.format == 9U) {
+                    if (row_off + x >= img.pixels.size()) break;
+                    const auto a = std::to_integer<std::uint8_t>(img.pixels[row_off + x]);
+                    blend_pixel(fb.rgba, fb.width, fb.height, ox + static_cast<std::int32_t>(x),
+                                oy + static_cast<std::int32_t>(y), 32U, 32U, 36U, a);
+                } else if (row_off + static_cast<std::size_t>(x) * 4U + 3U < img.pixels.size()) {
+                    const std::size_t p = row_off + static_cast<std::size_t>(x) * 4U;
+                    const auto b0 = std::to_integer<std::uint8_t>(img.pixels[p + 0U]);
+                    const auto b1 = std::to_integer<std::uint8_t>(img.pixels[p + 1U]);
+                    const auto b2 = std::to_integer<std::uint8_t>(img.pixels[p + 2U]);
+                    const auto b3 = std::to_integer<std::uint8_t>(img.pixels[p + 3U]);
+                    std::uint8_t r = b2, g = b1, b = b0, a = b3;
+                    if (img.format == 16U || img.format == 18U) {
+                        r = b0; g = b1; b = b2; a = (img.format == 18U) ? 255U : b3;
+                    } else if (img.format == 1U || img.format == 3U) {
+                        a = 255U;
+                    }
+                    blend_pixel(fb.rgba, fb.width, fb.height, ox + static_cast<std::int32_t>(x),
+                                oy + static_cast<std::int32_t>(y), r, g, b, a);
+                }
+            }
+        }
+    }
+
+    state.on_present(std::move(fb));
+}
+
 void composite_ca_commit(
     WindowServerState& state,
     MachContext& ctx,
@@ -764,164 +929,12 @@ void composite_ca_commit(
     //     commits (CALayer.contents = IOSurface) AND CAMetalLayer drawables presented
     //     via MTLCommandBuffer presentDrawable:.
     if (req.address_space != nullptr) {
-        std::vector<MachContext::GuestIoSurfaceEntry> surfaces_to_composite;
-        const auto add_surface = [&](const MachContext::GuestIoSurfaceEntry& s) {
-            for (const auto& existing : surfaces_to_composite) {
-                if (existing.surface_id == s.surface_id) return;
-            }
-            surfaces_to_composite.push_back(s);
-        };
-        for (const std::uint32_t port : attached_ports) {
-            if (const auto surf = ctx.guest_iosurface_for_port(port)) add_surface(*surf);
-        }
-        for (const std::uint32_t sid : ctx.presented_iosurfaces()) {
-            if (const auto surf = ctx.guest_iosurface(sid)) add_surface(*surf);
-        }
-        for (const auto& surf_val : surfaces_to_composite) {
-            const auto* surf = &surf_val;
-            if (surf->guest_address == 0U || surf->width == 0U || surf->height == 0U ||
-                surf->bytes_per_row < surf->width * 4U) {
-                continue;
-            }
-            const std::size_t need = static_cast<std::size_t>(surf->bytes_per_row) * surf->height;
-            if (need == 0U || need > 16U * 1024U * 1024U) continue;
-            std::vector<std::byte> px_data(need);
-            if (!req.address_space->read(surf->guest_address, px_data)) continue;
-
-            ParsedCaImage img{};
-            img.width = surf->width;
-            img.height = surf->height;
-            img.format = (surf->pixel_format == 0x52474241U /* 'RGBA' */) ? 16U : 2U /* BGRA */;
-            img.rowbytes = surf->bytes_per_row;
-            img.dst_x = -1;
-            img.dst_y = -1;
-            // Match against a CALayer of identical dimensions (preferring named views, then any layer).
-            for (int pass = 0; pass < 2 && img.dst_x < 0; ++pass) {
-                for (const auto& rl : state.retained_layers) {
-                    if (pass == 0 && rl.label.empty()) continue;
-                    if (static_cast<std::uint32_t>(std::lround(rl.width)) == surf->width &&
-                        static_cast<std::uint32_t>(std::lround(rl.height)) == surf->height) {
-                        img.dst_x = static_cast<std::int32_t>(std::lround(rl.pos_x));
-                        img.dst_y = static_cast<std::int32_t>(win_h) -
-                            static_cast<std::int32_t>(std::lround(rl.pos_y + rl.height));
-                        break;
-                    }
-                }
-            }
-            img.pixels = std::move(px_data);
-            bool replaced = false;
-            for (auto& existing : state.retained_images) {
-                if (existing.dst_x == img.dst_x && existing.dst_y == img.dst_y &&
-                    existing.width == img.width && existing.height == img.height) {
-                    existing.format = img.format;
-                    existing.rowbytes = img.rowbytes;
-                    existing.pixels = std::move(img.pixels);
-                    replaced = true;
-                    break;
-                }
-            }
-            if (!replaced) {
-                state.retained_images.push_back(std::move(img));
-                if (state.retained_images.size() > 32U) {
-                    state.retained_images.erase(state.retained_images.begin());
-                }
-            }
-        }
+        refresh_iosurface_images(state, ctx, *req.address_space, attached_ports, win_h);
     }
 
     if (layers.empty() && state.retained_layers.empty() && state.retained_images.empty()) return;
 
-    if (const auto it = state.windows.find(state.primary_wid); it != state.windows.end()) {
-        it->second.width = win_w;
-        it->second.height = win_h;
-    }
-
-    // 2. Composite the macOS 27 Aqua NSWindow + sublayers + real CoreAnimation pixel bitmaps.
-    HostFramebuffer fb{};
-    fb.width = std::clamp(win_w, 64U, 1920U);
-    fb.height = std::clamp(win_h, 64U, 1200U);
-    fb.stride = fb.width * 4U;
-    fb.title = "macOS 27 SkyLight Window";
-    fb.rgba.assign(static_cast<std::size_t>(fb.stride) * fb.height, 255U);
-
-    // Base macOS Aqua window surface (#ECECEF)
-    fill_rounded_rect(fb.rgba, fb.width, fb.height, 0, 0,
-                      static_cast<std::int32_t>(fb.width), static_cast<std::int32_t>(fb.height),
-                      0, 236U, 236U, 239U, 255U);
-    // Titlebar band (top 28px) + hairline divider
-    fill_rounded_rect(fb.rgba, fb.width, fb.height, 0, 0,
-                      static_cast<std::int32_t>(fb.width), 28, 0, 226U, 226U, 232U, 255U);
-    fill_rounded_rect(fb.rgba, fb.width, fb.height, 0, 28,
-                      static_cast<std::int32_t>(fb.width), 1, 0, 200U, 200U, 208U, 255U);
-    // macOS traffic-light window controls (close / minimize / zoom)
-    fill_circle(fb.rgba, fb.width, fb.height, 16, 14, 6, 255U, 95U, 86U);
-    fill_circle(fb.rgba, fb.width, fb.height, 36, 14, 6, 255U, 189U, 46U);
-    fill_circle(fb.rgba, fb.width, fb.height, 56, 14, 6, 39U, 201U, 63U);
-
-    // Render retained AppKit control layers (NSButton / bezels) at their exact Cocoa-flipped coordinates.
-    for (const auto& layer : state.retained_layers) {
-        if (layer.width >= static_cast<double>(fb.width) - 2.0 &&
-            layer.height >= static_cast<double>(fb.height) - 32.0) {
-            continue;
-        }
-        if (layer.label == "NSButton") {
-            const std::int32_t bx = static_cast<std::int32_t>(std::lround(layer.pos_x));
-            const std::int32_t by = static_cast<std::int32_t>(fb.height) -
-                static_cast<std::int32_t>(std::lround(layer.pos_y + layer.height));
-            const std::int32_t bw = static_cast<std::int32_t>(std::lround(layer.width));
-            const std::int32_t bh = static_cast<std::int32_t>(std::lround(layer.height));
-            if (by >= 28 && by + bh <= static_cast<std::int32_t>(fb.height)) {
-                fill_rounded_rect(fb.rgba, fb.width, fb.height, bx, by, bw, bh, 6, 174U, 176U, 184U, 255U);
-                fill_rounded_rect(fb.rgba, fb.width, fb.height, bx + 1, by + 1, bw - 2, bh - 2, 5, 250U, 250U, 252U, 255U);
-            }
-        }
-    }
-
-    // Blit every real decoded CoreAnimation pixel bitmap (CA::Render::Image / Shmem)!
-    for (const auto& img : state.retained_images) {
-        std::int32_t ox = img.dst_x;
-        std::int32_t oy = img.dst_y;
-        if (img.format == 9U && img.height <= 32U) {
-            // CoreText A8 title / label glyph mask: place centered in titlebar.
-            if (ox < 0 || oy < 0 || oy > static_cast<std::int32_t>(fb.height)) {
-                ox = std::max<std::int32_t>(72, (static_cast<std::int32_t>(fb.width) - static_cast<std::int32_t>(img.width)) / 2);
-                oy = std::max<std::int32_t>(2, (28 - static_cast<std::int32_t>(img.height)) / 2);
-            }
-        } else if (ox < 0 || oy < 0) {
-            ox = 0;
-            oy = 0;
-        }
-        for (std::uint32_t y = 0U; y < img.height; ++y) {
-            const std::size_t row_off = static_cast<std::size_t>(y) * img.rowbytes;
-            if (row_off >= img.pixels.size()) break;
-            for (std::uint32_t x = 0U; x < img.width; ++x) {
-                if (img.format == 9U) {
-                    // A8 alpha mask -> crisp dark macOS label ink
-                    if (row_off + x >= img.pixels.size()) break;
-                    const auto a = std::to_integer<std::uint8_t>(img.pixels[row_off + x]);
-                    blend_pixel(fb.rgba, fb.width, fb.height, ox + static_cast<std::int32_t>(x),
-                                oy + static_cast<std::int32_t>(y), 32U, 32U, 36U, a);
-                } else if (row_off + static_cast<std::size_t>(x) * 4U + 3U < img.pixels.size()) {
-                    const std::size_t p = row_off + static_cast<std::size_t>(x) * 4U;
-                    const auto b0 = std::to_integer<std::uint8_t>(img.pixels[p + 0U]);
-                    const auto b1 = std::to_integer<std::uint8_t>(img.pixels[p + 1U]);
-                    const auto b2 = std::to_integer<std::uint8_t>(img.pixels[p + 2U]);
-                    const auto b3 = std::to_integer<std::uint8_t>(img.pixels[p + 3U]);
-                    // macOS ARM64 little-endian ARGB32 (fmt 0=BGRA8888, 1=BGRX8888, 2=BGRA8888, 3=BGRX8888).
-                    std::uint8_t r = b2, g = b1, b = b0, a = b3;
-                    if (img.format == 16U || img.format == 18U) { // RGBA8 / RGBX8
-                        r = b0; g = b1; b = b2; a = (img.format == 18U) ? 255U : b3;
-                    } else if (img.format == 1U || img.format == 3U) { // XRGB32 / BGRX8888 opaque
-                        a = 255U;
-                    }
-                    blend_pixel(fb.rgba, fb.width, fb.height, ox + static_cast<std::int32_t>(x),
-                                oy + static_cast<std::int32_t>(y), r, g, b, a);
-                }
-            }
-        }
-    }
-
-    state.on_present(std::move(fb));
+    present_window_framebuffer(state, win_w, win_h);
 }
 
 } // namespace
@@ -938,6 +951,20 @@ std::uint32_t install_host_windowserver(
     auto state = std::make_shared<WindowServerState>();
     state->on_present = std::move(on_present);
     state->on_poll_event = std::move(on_poll_event);
+
+    // Live CAMetalLayer multi-frame swapchain hook: whenever MTLCommandBuffer presentDrawable:
+    // completes while an AppKit window is active, re-read the IOSurface and re-composite immediately!
+    context.set_on_iosurface_presented(
+        [state, ctx_ptr = &context](GuestAddressSpace& vm, std::uint32_t) {
+            if (!state->on_present || state->retained_layers.empty()) return;
+            std::uint32_t win_w = 420U, win_h = 288U;
+            if (const auto it = state->windows.find(state->primary_wid); it != state->windows.end()) {
+                win_w = it->second.width;
+                win_h = it->second.height;
+            }
+            refresh_iosurface_images(*state, *ctx_ptr, vm, {}, win_h);
+            present_window_framebuffer(*state, win_w, win_h);
+        });
 
     auto ca_client_handler = [state](MachContext& ctx, const HostMachRequest& req) -> std::uint32_t {
         if (req.message_id == kCaCommitOolMsgId && !req.out_of_line_memory.empty()) {
