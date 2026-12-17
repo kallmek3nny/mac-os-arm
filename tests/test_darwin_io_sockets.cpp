@@ -863,6 +863,17 @@ int test_necp_connectx_and_evfilt_sock() {
     s = {}; s.x[0] = static_cast<std::uint64_t>(cli); s.x[1] = kDarwinSolSocket;
     s.x[2] = 0x1111U; /* SO_NECP_CLIENTUUID */ s.x[3] = cid_addr; s.x[4] = 16U;
     CHECK(call(s, vm, host, mach, kDarwinSysSetsockopt) && (s.pstate & kA64PstateCarry) == 0);
+    s = {}; s.x[0] = static_cast<std::uint64_t>(srv); s.x[1] = kDarwinSolSocket;
+    s.x[2] = 0x1120U; /* SO_NECP_LISTENUUID */ s.x[3] = cid_addr; s.x[4] = 16U;
+    CHECK(call(s, vm, host, mach, kDarwinSysSetsockopt) && (s.pstate & kA64PstateCarry) == 0);
+    s = {}; s.x[0] = static_cast<std::uint64_t>(srv); s.x[1] = 0; /* IPPROTO_IP */
+    s.x[2] = 25U; /* IP_BOUND_IF */ s.x[3] = 0x101040; s.x[4] = 4U;
+    CHECK(call(s, vm, host, mach, kDarwinSysSetsockopt) && (s.pstate & kA64PstateCarry) == 0);
+    put_u32(vm, 0x101044, 0U); put_u32(vm, 0x101048, 4U);
+    s = {}; s.x[0] = static_cast<std::uint64_t>(srv); s.x[1] = 0;
+    s.x[2] = 25U; s.x[3] = 0x101044; s.x[4] = 0x101048;
+    CHECK(call(s, vm, host, mach, kDarwinSysGetsockopt) && (s.pstate & kA64PstateCarry) == 0);
+    CHECK(get_u32(vm, 0x101044) == 1U);
 
     // sa_endpoints_t: { sae_srcif=0, sae_srcaddr=0, sae_srcaddrlen=0, sae_dstaddr=0x101000, sae_dstaddrlen=16 }
     std::array<std::byte, 40> sae{};

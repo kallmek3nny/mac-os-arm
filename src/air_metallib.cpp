@@ -814,6 +814,15 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
         ir_valid = false;
         return 127U;
     };
+    const auto alloc_freg4 = [&]() -> std::uint8_t {
+        if (next_freg + 4U <= 127U) {
+            const std::uint8_t base = next_freg;
+            next_freg = static_cast<std::uint8_t>(next_freg + 4U);
+            return base;
+        }
+        ir_valid = false;
+        return 123U;
+    };
     const auto alloc_rreg = [&]() -> std::uint8_t {
         if (next_rreg < 127U) return next_rreg++;
         ir_valid = false;
@@ -825,6 +834,15 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
         const std::uint8_t reg = alloc_rreg();
         ir.push_back({GpuIrOp::mov_imm_u32, reg, 0U, 0U, v});
         const_rregs[v] = reg;
+        return reg;
+    };
+    std::unordered_map<std::uint32_t, std::uint8_t> const_fregs;
+    const auto get_const_freg = [&](float v) -> std::uint8_t {
+        const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+        if (const auto it = const_fregs.find(bits); it != const_fregs.end()) return it->second;
+        const std::uint8_t reg = alloc_freg();
+        ir.push_back({GpuIrOp::mov_imm_f32, reg, 0U, 0U, bits});
+        const_fregs[bits] = reg;
         return reg;
     };
     ir.push_back({GpuIrOp::get_tid_x, 0U, 0U, 0U, 0U});
@@ -1168,6 +1186,9 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
                 case 0U: op_str = "+"; ir_op = GpuIrOp::add_u32; break;
                 case 1U: op_str = "-"; ir_op = GpuIrOp::sub_u32; break;
                 case 2U: op_str = "*"; ir_op = GpuIrOp::mul_u32; break;
+                case 7U: op_str = "<<"; ir_op = GpuIrOp::shl_u32; break;
+                case 8U:
+                case 9U: op_str = ">>"; ir_op = GpuIrOp::shr_u32; break;
                 case 10U: op_str = "&"; ir_op = GpuIrOp::and_u32; break;
                 case 11U: op_str = "|"; ir_op = GpuIrOp::or_u32; break;
                 case 12U: op_str = "^"; ir_op = GpuIrOp::xor_u32; break;
@@ -1187,15 +1208,30 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
         } else if (rec.code == 56U && rec.ops.size() >= 2U) { // UNOP: [val, opc] (0 = FNEG)
             AirValue* src = resolve_rel(cur_id, rec.ops[0]);
             if (!src) return std::nullopt;
-            const std::string tname = "_t" + std::to_string(++temp_id);
-            hlsl_body << "    float " << tname << " = -(" << src->hlsl_expr << ");\n";
-            out_val.kind = AirValue::Kind::ssa_f32;
             out_val.type_id = src->type_id;
-            out_val.hlsl_expr = tname;
-            if (ir_valid) {
-                const std::uint8_t r1 = ensure_freg(*src);
-                out_val.ir_reg = alloc_freg();
-                ir.push_back({GpuIrOp::neg_f32, out_val.ir_reg, r1, 0U, 0U});
+            if (src->kind == AirValue::Kind::vec_f32) {
+                out_val.kind = AirValue::Kind::vec_f32;
+                out_val.vec_len = src->vec_len;
+                for (std::uint32_t lane = 0U; lane < src->vec_len; ++lane) {
+                    const std::string tname = "_t" + std::to_string(++temp_id);
+                    hlsl_body << "    float " << tname << " = -(" << lane_hlsl_expr(*src, lane) << ");\n";
+                    out_val.lane_hlsl[lane] = tname;
+                    if (ir_valid) {
+                        const std::uint8_t r1 = ensure_lane_freg(*src, lane);
+                        out_val.lane_ir[lane] = alloc_freg();
+                        ir.push_back({GpuIrOp::neg_f32, out_val.lane_ir[lane], r1, 0U, 0U});
+                    }
+                }
+            } else {
+                const std::string tname = "_t" + std::to_string(++temp_id);
+                hlsl_body << "    float " << tname << " = -(" << src->hlsl_expr << ");\n";
+                out_val.kind = AirValue::Kind::ssa_f32;
+                out_val.hlsl_expr = tname;
+                if (ir_valid) {
+                    const std::uint8_t r1 = ensure_freg(*src);
+                    out_val.ir_reg = alloc_freg();
+                    ir.push_back({GpuIrOp::neg_f32, out_val.ir_reg, r1, 0U, 0U});
+                }
             }
         } else if (rec.code == 28U && rec.ops.size() >= 3U) { // CMP2: [lhs, rhs, pred]
             AirValue* lhs = resolve_rel(cur_id, rec.ops[0]);
@@ -1288,7 +1324,52 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
                 }
             };
 
-            if ((fname.find("sqrt") != std::string_view::npos) && args.size() == 1U) {
+            if (fname.find("sample_texture_2d") != std::string_view::npos ||
+                fname.find("sample2d") != std::string_view::npos) {
+                // Accepts either (<2 x float> uv) or (float u, float v), with optional leading opaque tex/sampler pointers.
+                std::string u_hlsl, v_hlsl;
+                std::uint8_t u_reg = 0U, v_reg = 0U;
+                bool found_uv = false;
+                for (std::size_t ai = 0U; ai < args.size(); ++ai) {
+                    if (args[ai]->kind == AirValue::Kind::vec_f32 && args[ai]->vec_len >= 2U) {
+                        u_hlsl = lane_hlsl_expr(*args[ai], 0U);
+                        v_hlsl = lane_hlsl_expr(*args[ai], 1U);
+                        if (ir_valid) {
+                            u_reg = ensure_lane_freg(*args[ai], 0U);
+                            v_reg = ensure_lane_freg(*args[ai], 1U);
+                        }
+                        found_uv = true;
+                        break;
+                    }
+                    if ((args[ai]->kind == AirValue::Kind::ssa_f32 || args[ai]->kind == AirValue::Kind::const_f32) &&
+                        ai + 1U < args.size() &&
+                        (args[ai + 1U]->kind == AirValue::Kind::ssa_f32 || args[ai + 1U]->kind == AirValue::Kind::const_f32)) {
+                        u_hlsl = args[ai]->hlsl_expr;
+                        v_hlsl = args[ai + 1U]->hlsl_expr;
+                        if (ir_valid) {
+                            u_reg = ensure_freg(*args[ai]);
+                            v_reg = ensure_freg(*args[ai + 1U]);
+                        }
+                        found_uv = true;
+                        break;
+                    }
+                }
+                if (!found_uv) return std::nullopt;
+                const std::string tname = "_tx" + std::to_string(++temp_id);
+                hlsl_body << "    float4 " << tname << " = _tex0.Sample(_samp0, float2("
+                          << u_hlsl << ", " << v_hlsl << "));\n";
+                out_val.kind = AirValue::Kind::vec_f32;
+                out_val.vec_len = 4U;
+                out_val.lane_hlsl = {tname + ".x", tname + ".y", tname + ".z", tname + ".w"};
+                if (ir_valid) {
+                    const std::uint8_t base = alloc_freg4();
+                    ir.push_back({GpuIrOp::sample_2d_rgba, base, u_reg, v_reg, 0U});
+                    out_val.lane_ir = {base, static_cast<std::uint8_t>(base + 1U),
+                                       static_cast<std::uint8_t>(base + 2U), static_cast<std::uint8_t>(base + 3U)};
+                }
+            } else if ((fname.find("rsqrt") != std::string_view::npos) && args.size() == 1U) {
+                emit_unary_call("rsqrt", GpuIrOp::rsqrt_f32);
+            } else if ((fname.find("sqrt") != std::string_view::npos) && args.size() == 1U) {
                 emit_unary_call("sqrt", GpuIrOp::sqrt_f32);
             } else if ((fname.find("fmuladd") != std::string_view::npos || fname.find("fma") != std::string_view::npos) &&
                        args.size() == 3U) {
@@ -1310,8 +1391,74 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
                         else out_val.ir_reg = dr;
                     }
                 }
+            } else if ((fname.find("clamp") != std::string_view::npos) && args.size() == 3U) {
+                for (std::uint32_t l = 0U; l < call_lanes; ++l) {
+                    const std::string tn = "_t" + std::to_string(++temp_id);
+                    hlsl_body << "    float " << tn << " = clamp(" << lane_hlsl_expr(*args[0], l) << ", "
+                              << lane_hlsl_expr(*args[1], l) << ", " << lane_hlsl_expr(*args[2], l) << ");\n";
+                    if (is_vec_call) out_val.lane_hlsl[l] = tn;
+                    else out_val.hlsl_expr = tn;
+                    if (ir_valid) {
+                        const std::uint8_t rx = ensure_lane_freg(*args[0], l);
+                        const std::uint8_t rlo = ensure_lane_freg(*args[1], l);
+                        const std::uint8_t rhi = ensure_lane_freg(*args[2], l);
+                        const std::uint8_t m = alloc_freg();
+                        ir.push_back({GpuIrOp::max_f32, m, rx, rlo, 0U});
+                        const std::uint8_t dr = alloc_freg();
+                        ir.push_back({GpuIrOp::min_f32, dr, m, rhi, 0U});
+                        if (is_vec_call) out_val.lane_ir[l] = dr;
+                        else out_val.ir_reg = dr;
+                    }
+                }
+            } else if ((fname.find("saturate") != std::string_view::npos) && args.size() == 1U) {
+                for (std::uint32_t l = 0U; l < call_lanes; ++l) {
+                    const std::string tn = "_t" + std::to_string(++temp_id);
+                    hlsl_body << "    float " << tn << " = saturate(" << lane_hlsl_expr(*args[0], l) << ");\n";
+                    if (is_vec_call) out_val.lane_hlsl[l] = tn;
+                    else out_val.hlsl_expr = tn;
+                    if (ir_valid) {
+                        const std::uint8_t rx = ensure_lane_freg(*args[0], l);
+                        const std::uint8_t m = alloc_freg();
+                        ir.push_back({GpuIrOp::max_f32, m, rx, get_const_freg(0.0f), 0U});
+                        const std::uint8_t dr = alloc_freg();
+                        ir.push_back({GpuIrOp::min_f32, dr, m, get_const_freg(1.0f), 0U});
+                        if (is_vec_call) out_val.lane_ir[l] = dr;
+                        else out_val.ir_reg = dr;
+                    }
+                }
+            } else if ((fname.find("dot") != std::string_view::npos) && args.size() == 2U && is_vec_call) {
+                const std::string tn = "_t" + std::to_string(++temp_id);
+                hlsl_body << "    float " << tn << " = (";
+                for (std::uint32_t l = 0U; l < call_lanes; ++l) {
+                    if (l != 0U) hlsl_body << " + ";
+                    hlsl_body << "(" << lane_hlsl_expr(*args[0], l) << " * " << lane_hlsl_expr(*args[1], l) << ")";
+                }
+                hlsl_body << ");\n";
+                out_val.kind = AirValue::Kind::ssa_f32;
+                out_val.vec_len = 1U;
+                out_val.hlsl_expr = tn;
+                if (ir_valid) {
+                    std::uint8_t acc = alloc_freg();
+                    ir.push_back({GpuIrOp::mul_f32, acc, ensure_lane_freg(*args[0], 0U), ensure_lane_freg(*args[1], 0U), 0U});
+                    for (std::uint32_t l = 1U; l < call_lanes; ++l) {
+                        const std::uint8_t prod = alloc_freg();
+                        ir.push_back({GpuIrOp::mul_f32, prod, ensure_lane_freg(*args[0], l), ensure_lane_freg(*args[1], l), 0U});
+                        const std::uint8_t next_acc = alloc_freg();
+                        ir.push_back({GpuIrOp::add_f32, next_acc, acc, prod, 0U});
+                        acc = next_acc;
+                    }
+                    out_val.ir_reg = acc;
+                }
             } else if ((fname.find("fabs") != std::string_view::npos) && args.size() == 1U) {
                 emit_unary_call("abs", GpuIrOp::abs_f32);
+            } else if ((fname.find("exp2") != std::string_view::npos) && args.size() == 1U) {
+                emit_unary_call("exp2", GpuIrOp::exp2_f32);
+            } else if ((fname.find("log2") != std::string_view::npos) && args.size() == 1U) {
+                emit_unary_call("log2", GpuIrOp::log2_f32);
+            } else if ((fname.find("pow") != std::string_view::npos) && args.size() == 2U) {
+                emit_binary_call("pow", GpuIrOp::pow_f32);
+            } else if ((fname.find("fract") != std::string_view::npos) && args.size() == 1U) {
+                emit_unary_call("frac", GpuIrOp::fract_f32);
             } else if ((fname.find("minnum") != std::string_view::npos || fname.find("fmin") != std::string_view::npos) &&
                        args.size() == 2U) {
                 emit_binary_call("min", GpuIrOp::min_f32);

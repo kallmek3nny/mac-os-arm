@@ -441,6 +441,7 @@ public:
     bool connected_{};
     bool shut_wr_{};
     std::uint32_t pending_error_{};
+    std::uint32_t bound_if_{};
 };
 
 // ---------- General kqueue ----------
@@ -2191,9 +2192,9 @@ std::uint32_t GuestIoEngine::set_option(
     auto& sock = static_cast<InetSocketObject&>(object);
     if (level == kDarwinSolSocket) {
         if (option == kDarwinSoReuseport || option == 0x1109 /* SO_NECP_ATTRIBUTES */ ||
-            option == 0x1111 /* SO_NECP_CLIENTUUID */ || option == 0x1105 /* SO_NET_SERVICE_TYPE */ ||
-            option == 0x1106 /* SO_RECV_ANYIF */ || option == 0x1022 /* SO_NOSIGPIPE */ ||
-            option == 0x20000 /* SO_NOAPNFALLBK */) {
+            option == 0x1111 /* SO_NECP_CLIENTUUID */ || option == 0x1120 /* SO_NECP_LISTENUUID */ ||
+            option == 0x1105 /* SO_NET_SERVICE_TYPE */ || option == 0x1106 /* SO_RECV_ANYIF */ ||
+            option == 0x1022 /* SO_NOSIGPIPE */ || option == 0x20000 /* SO_NOAPNFALLBK */) {
             return 0;
         }
         if (option == kDarwinSoLinger || option == kDarwinSoLingerSec) {
@@ -2240,6 +2241,12 @@ std::uint32_t GuestIoEngine::set_option(
                          reinterpret_cast<const char*>(&optval), sizeof(optval)) != 0) {
             return last_native_socket_error();
         }
+        return 0;
+    }
+    if ((level == kDarwinIpprotoIpv6 && option == 125 /* IPV6_BOUND_IF */) ||
+        (level == 0 /* IPPROTO_IP */ && option == 25 /* IP_BOUND_IF */)) {
+        if (value.size() < 4U) return kDarwinErrnoEinval;
+        sock.bound_if_ = read_u32_le(value, 0);
         return 0;
     }
     return kDarwinErrnoEnoprotoopt;
@@ -2325,6 +2332,12 @@ DarwinHostServices::HostSocketTransferResult GuestIoEngine::get_option(
             return result;
         }
         result.option_value = encode_u32(static_cast<std::uint32_t>(optval));
+        if (result.option_value.size() > max_len) result.option_value.resize(max_len);
+        return result;
+    }
+    if ((level == kDarwinIpprotoIpv6 && option == 125 /* IPV6_BOUND_IF */) ||
+        (level == 0 /* IPPROTO_IP */ && option == 25 /* IP_BOUND_IF */)) {
+        result.option_value = encode_u32(sock.bound_if_);
         if (result.option_value.size() > max_len) result.option_value.resize(max_len);
         return result;
     }

@@ -117,10 +117,14 @@ struct ClipVertex {
     return out;
 }
 
+using PortableSample2dFn = void (*)(void* ctx, float u, float v, float& r, float& g, float& b, float& a) noexcept;
+
 void run_portable_float_ir(
     std::span<const GpuIrInstruction> instructions,
     std::span<float* const, 8> bufs,
-    std::span<const std::size_t, 8> counts) noexcept {
+    std::span<const std::size_t, 8> counts,
+    PortableSample2dFn sampler = nullptr,
+    void* sampler_ctx = nullptr) noexcept {
     std::array<std::uint32_t, 128> r{};
     std::array<float, 128> f{};
     std::uint32_t steps = 0U;
@@ -203,6 +207,22 @@ void run_portable_float_ir(
             break;
         }
         case GpuIrOp::select_f32: f[d] = (r[ins.imm & 127U] != 0U) ? f[s1] : f[s2]; break;
+        case GpuIrOp::sample_2d_rgba: {
+            float sr = 1.0f, sg = 1.0f, sb = 1.0f, sa = 1.0f;
+            if (sampler != nullptr) sampler(sampler_ctx, f[s1], f[s2], sr, sg, sb, sa);
+            if (d <= 124U) {
+                f[d + 0U] = sr;
+                f[d + 1U] = sg;
+                f[d + 2U] = sb;
+                f[d + 3U] = sa;
+            }
+            break;
+        }
+        case GpuIrOp::exp2_f32: f[d] = std::exp2(f[s1]); break;
+        case GpuIrOp::log2_f32: f[d] = f[s1] > 0.0f ? std::log2(f[s1]) : 0.0f; break;
+        case GpuIrOp::pow_f32: f[d] = std::pow(f[s1], f[s2]); break;
+        case GpuIrOp::fract_f32: f[d] = f[s1] - std::floor(f[s1]); break;
+        case GpuIrOp::rsqrt_f32: f[d] = f[s1] > 0.0f ? (1.0f / std::sqrt(f[s1])) : 0.0f; break;
         }
     }
 }
@@ -521,6 +541,14 @@ std::uint32_t HostGpuDevice::execute_compute(
                         break;
                     }
                     case GpuIrOp::select_f32: f[d] = (r[ins.imm & 127U] != 0U) ? f[s1] : f[s2]; break;
+                    case GpuIrOp::sample_2d_rgba:
+                        if (d <= 124U) { f[d] = 1.0f; f[d + 1U] = 1.0f; f[d + 2U] = 1.0f; f[d + 3U] = 1.0f; }
+                        break;
+                    case GpuIrOp::exp2_f32: f[d] = std::exp2(f[s1]); break;
+                    case GpuIrOp::log2_f32: f[d] = f[s1] > 0.0f ? std::log2(f[s1]) : 0.0f; break;
+                    case GpuIrOp::pow_f32: f[d] = std::pow(f[s1], f[s2]); break;
+                    case GpuIrOp::fract_f32: f[d] = f[s1] - std::floor(f[s1]); break;
+                    case GpuIrOp::rsqrt_f32: f[d] = f[s1] > 0.0f ? (1.0f / std::sqrt(f[s1])) : 0.0f; break;
                     }
                 }
             }
@@ -806,7 +834,15 @@ std::uint32_t HostGpuDevice::execute_draw_triangles(
                         in_col.data(), in_uv.data(), tint.data(), out_col.data(),
                         nullptr, nullptr, nullptr, nullptr};
                     constexpr std::array<std::size_t, 8> lens{4U, 2U, 4U, 4U, 0U, 0U, 0U, 0U};
-                    run_portable_float_ir(*ps_ir, ptrs, lens);
+                    const auto sample_trampoline = [](void* ctx, float su, float sv,
+                                                      float& sr, float& sg, float& sb, float& sa) noexcept {
+                        const auto& fn = *static_cast<const decltype(sample_frag_tex)*>(ctx);
+                        fn(su, sv, sr, sg, sb, sa);
+                    };
+                    run_portable_float_ir(
+                        *ps_ir, ptrs, lens,
+                        frag_tex != nullptr ? sample_trampoline : nullptr,
+                        frag_tex != nullptr ? const_cast<void*>(static_cast<const void*>(&sample_frag_tex)) : nullptr);
                     r = out_col[0]; g = out_col[1]; b = out_col[2]; a = out_col[3];
                 } else {
                     if (frag_tex != nullptr) {

@@ -7,6 +7,7 @@
 #include "macosarm/mach_trap.hpp"
 #include "macosarm/msl_translator.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -296,6 +297,7 @@ void test_iokit_accelerator_property_and_csrctl() {
 #include "test_air_blend_bc.inc"
 #include "test_air_graphics_bc.inc"
 #include "test_air_vec4_bc.inc"
+#include "test_air_textured_bc.inc"
 
 void test_metallib_and_air_bitcode(bool enable_hw) {
     const auto bc_span = std::as_bytes(std::span{kAirBlendBitcode});
@@ -664,6 +666,174 @@ void test_metallib_vec4_simd(bool enable_hw) {
                          : "software IR <4 x float> fmuladd + shufflevector exact results");
 }
 
+void test_metallib_textured_and_math(bool enable_hw) {
+    const auto g_bc = std::as_bytes(std::span{kAirGraphicsBitcode});
+    const auto t_bc = std::as_bytes(std::span{kAirTexturedBitcode});
+    const std::array<MetallibFunctionInfo, 3> funcs{{
+        {"air_vs", GpuShaderStage::vertex, {g_bc.begin(), g_bc.end()}},
+        {"air_tex_frag", GpuShaderStage::fragment, {t_bc.begin(), t_bc.end()}},
+        {"air_math_kernel", GpuShaderStage::compute, {t_bc.begin(), t_bc.end()}},
+    }};
+    const auto mtlb = build_metallib(funcs);
+
+    GuestAddressSpace vm;
+    HostGpuDevice gpu({}, enable_hw);
+    const auto vs_id = gpu.compile_metallib_shader(mtlb, "air_vs");
+    const auto fs_id = gpu.compile_metallib_shader(mtlb, "air_tex_frag");
+    const auto cs_id = gpu.compile_metallib_shader(mtlb, "air_math_kernel");
+    expect(vs_id != 0U && fs_id != 0U && cs_id != 0U,
+           enable_hw ? "compile AIR 2D-textured PS + math CS from MTLB (D3D11)"
+                     : "compile AIR 2D-textured PS + math CS from MTLB (software)");
+    const auto pipe_id = gpu.create_render_pipeline(vs_id, fs_id, 1U);
+    expect(pipe_id != 0U, "create textured AIR .metallib render pipeline");
+
+    // 1. 2x2 RGBA checkerboard source texture:
+    //    (0,0)=Red (255,0,0,255), (1,0)=Green (0,255,0,255),
+    //    (0,1)=Blue (0,0,255,255), (1,1)=Yellow (255,255,0,255).
+    std::uint64_t src_va = 0U, target_va = 0U;
+    std::uint32_t src_bpr = 0U, target_bpr = 0U;
+    const auto src_tid = gpu.create_texture(
+        vm, 2U, 2U, GpuPixelFormat::rgba8_unorm, 0U, 0U, 0U, 0U, src_va, src_bpr);
+    const auto target_tid = gpu.create_texture(
+        vm, 64U, 64U, GpuPixelFormat::rgba8_unorm, 0U, 0U, 0U, 0U, target_va, target_bpr);
+    expect(src_tid != 0U && target_tid != 0U, "create 2x2 source & 64x64 target textures");
+
+    std::vector<std::byte> checker(static_cast<std::size_t>(src_bpr) * 2U, std::byte{0});
+    const auto set_px = [&](std::uint32_t x, std::uint32_t y, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
+        const std::size_t p = static_cast<std::size_t>(y) * src_bpr + static_cast<std::size_t>(x) * 4U;
+        checker[p + 0U] = std::byte{r};
+        checker[p + 1U] = std::byte{g};
+        checker[p + 2U] = std::byte{b};
+        checker[p + 3U] = std::byte{a};
+    };
+    set_px(0U, 0U, 255U, 0U, 0U, 255U);
+    set_px(1U, 0U, 0U, 255U, 0U, 255U);
+    set_px(0U, 1U, 0U, 0U, 255U, 255U);
+    set_px(1U, 1U, 255U, 255U, 0U, 255U);
+    expect(static_cast<bool>(vm.write(src_va, checker)), "write 2x2 checkerboard texture");
+
+    struct VertexUv { float x, y, z, w, r, g, b, a, u, v; };
+    const std::array<VertexUv, 6> qv{{
+        {-1.0f,  1.0f, 0.25f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  0.0f, 0.0f},
+        { 1.0f,  1.0f, 0.25f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  1.0f, 0.0f},
+        { 1.0f, -1.0f, 0.25f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  1.0f, 1.0f},
+        {-1.0f,  1.0f, 0.25f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  0.0f, 0.0f},
+        { 1.0f, -1.0f, 0.25f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  1.0f, 1.0f},
+        {-1.0f, -1.0f, 0.25f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  0.0f, 1.0f},
+    }};
+    const std::array<float, 16> mvp{
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    std::uint64_t vb_va = 0U, ub_va = 0U;
+    const auto vb = gpu.create_buffer(vm, sizeof(qv), vb_va);
+    const auto ub = gpu.create_buffer(vm, sizeof(mvp), ub_va);
+    expect(vb && ub, "create vertex & MVP buffers for textured AIR test");
+    expect(static_cast<bool>(vm.write(vb_va, std::as_bytes(std::span{qv}))), "write quad verts");
+    expect(static_cast<bool>(vm.write(ub_va, std::as_bytes(std::span{mvp}))), "write identity MVP");
+
+    std::vector<std::byte> cmd;
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_begin_pass));
+    append_u32(cmd, 8U + 32U);
+    append_u32(cmd, target_tid);
+    append_u32(cmd, static_cast<std::uint32_t>(GpuLoadAction::clear));
+    append_f32(cmd, 0.0f); append_f32(cmd, 0.0f); append_f32(cmd, 0.0f); append_f32(cmd, 1.0f);
+    append_u32(cmd, 0U);
+    append_f32(cmd, 1.0f);
+
+    // Bind 2x2 texture + nearest sampler (flags=0), tint=(0.5, 1.0, 1.0, 1.0) so Red becomes ~128!
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_set_fragment_state));
+    append_u32(cmd, 8U + 28U);
+    append_u32(cmd, pipe_id);
+    append_u32(cmd, src_tid);
+    append_u32(cmd, 0U); // nearest, clamp
+    append_f32(cmd, 0.5f); append_f32(cmd, 1.0f); append_f32(cmd, 1.0f); append_f32(cmd, 1.0f);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_draw_primitives));
+    append_u32(cmd, 8U + 28U);
+    append_u32(cmd, static_cast<std::uint32_t>(GpuPrimitiveType::triangle));
+    append_u32(cmd, vb);
+    append_u32(cmd, 40U);
+    append_u32(cmd, 0U);
+    append_u32(cmd, 6U);
+    append_u32(cmd, ub);
+    append_u32(cmd, 1U);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_end_pass));
+    append_u32(cmd, 8U);
+
+    expect(gpu.submit_command_stream(vm, cmd) == 0U, "submit textured AIR .metallib render pass");
+    std::vector<std::byte> out(static_cast<std::size_t>(target_bpr) * 64U);
+    expect(static_cast<bool>(vm.read(target_va, out)), "read textured AIR render target");
+
+    const auto px_at = [&](std::uint32_t x, std::uint32_t y) {
+        const std::size_t p = static_cast<std::size_t>(y) * target_bpr + static_cast<std::size_t>(x) * 4U;
+        return std::array<std::uint8_t, 4>{
+            std::to_integer<std::uint8_t>(out[p + 0U]),
+            std::to_integer<std::uint8_t>(out[p + 1U]),
+            std::to_integer<std::uint8_t>(out[p + 2U]),
+            std::to_integer<std::uint8_t>(out[p + 3U]),
+        };
+    };
+    const auto tl = px_at(16U, 16U); // tinted Red -> (~128, 0, 0, 255)
+    const auto tr = px_at(48U, 16U); // Green -> (0, 255, 0, 255)
+    const auto bl = px_at(16U, 48U); // Blue -> (0, 0, 255, 255)
+    const auto br = px_at(48U, 48U); // tinted Yellow -> (~128, 255, 0, 255)
+    expect(tl[0] >= 120U && tl[0] <= 136U && tl[1] <= 8U && tl[2] <= 8U &&
+               tr[0] <= 8U && tr[1] >= 245U && tr[2] <= 8U &&
+               bl[0] <= 8U && bl[1] <= 8U && bl[2] >= 245U &&
+               br[0] >= 120U && br[0] <= 136U && br[1] >= 245U && br[2] <= 8U,
+           enable_hw ? "hardware D3D11 AIR sample_texture_2d + saturate 4 quadrants exact"
+                     : "software IR AIR sample_texture_2d + saturate 4 quadrants exact");
+
+    // 2. air_math_kernel: dot + clamp + fract + rsqrt
+    constexpr std::size_t kM = 8U;
+    std::uint64_t ma_va = 0U, mb_va = 0U, mo_va = 0U;
+    const auto ma = gpu.create_buffer(vm, kM * 16U, ma_va);
+    const auto mb = gpu.create_buffer(vm, kM * 16U, mb_va);
+    const auto mo = gpu.create_buffer(vm, kM * 4U, mo_va);
+    std::array<float, kM * 4U> ha{}, hb{};
+    for (std::size_t i = 0U; i < kM; ++i) {
+        const float x = static_cast<float>(i);
+        ha[i * 4U + 0U] = x; ha[i * 4U + 1U] = 1.0f; ha[i * 4U + 2U] = 0.5f; ha[i * 4U + 3U] = 0.25f;
+        hb[i * 4U + 0U] = 2.0f; hb[i * 4U + 1U] = 1.0f; hb[i * 4U + 2U] = 2.0f; hb[i * 4U + 3U] = 4.0f;
+    }
+    expect(static_cast<bool>(vm.write(ma_va, std::as_bytes(std::span{ha}))), "write math a");
+    expect(static_cast<bool>(vm.write(mb_va, std::as_bytes(std::span{hb}))), "write math b");
+
+    cmd.clear();
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+    append_u32(cmd, 8U + 48U + 64U);
+    append_u32(cmd, cs_id);
+    append_u32(cmd, static_cast<std::uint32_t>(kM));
+    append_u32(cmd, 1U);
+    append_u32(cmd, 1U);
+    append_u32(cmd, ma);
+    append_u32(cmd, mb);
+    append_u32(cmd, mo);
+    for (int i = 3; i < 8; ++i) append_u32(cmd, 0U);
+    for (int i = 0; i < 16; ++i) append_u32(cmd, 0U);
+    expect(gpu.submit_command_stream(vm, cmd) == 0U, "submit AIR math intrinsics compute dispatch");
+
+    std::array<float, kM> ho{};
+    expect(static_cast<bool>(vm.read(mo_va, std::as_writable_bytes(std::span{ho}))), "read math out");
+    bool math_ok = true;
+    for (std::size_t i = 0U; i < kM; ++i) {
+        const float d = static_cast<float>(i) * 2.0f + 1.0f + 1.0f + 1.0f;
+        const float c = std::clamp(d, 0.0f, 10.0f);
+        const float fr = (c * 0.25f) - std::floor(c * 0.25f);
+        const float want = c + fr + 0.5f;
+        if (std::fabs(ho[i] - want) > 0.005f) {
+            math_ok = false;
+            break;
+        }
+    }
+    expect(math_ok, enable_hw ? "hardware D3D11 AIR dot/clamp/fract/rsqrt exact"
+                              : "software IR AIR dot/clamp/fract/rsqrt exact");
+}
+
 } // namespace
 
 int main() {
@@ -677,6 +847,8 @@ int main() {
     test_metallib_vertex_fragment_pipeline(true); // Hardware D3D11 AIR .metallib VS+PS DXBC
     test_metallib_vec4_simd(false);               // Portable software reference AIR <4 x float> SIMD
     test_metallib_vec4_simd(true);                // Hardware D3D11 AIR <4 x float> SIMD DXBC
+    test_metallib_textured_and_math(false);       // Portable software reference AIR 2D texture + math intrinsics
+    test_metallib_textured_and_math(true);        // Hardware D3D11 AIR 2D texture + math intrinsics DXBC
     test_iokit_accelerator_property_and_csrctl();
     if (g_failures != 0) return 1;
     std::cout << "host gpu translation tests passed\n";
