@@ -112,6 +112,21 @@ int main() {
                named("hw.machine", 5) && error(kDarwinErrnoEnomem) && word(length) == 0 && word(output) == marker,
            "string sizing includes NUL and short buffers do not truncate data values");
     expect(named("hw.machine", 6) && ok() && word(output, 6) == 0x0034366d7261ULL, "guest architecture is arm64, not the host ISA");
+    const auto string_result = [&](std::string_view expected) {
+        std::array<char, 128> bytes{};
+        return ok() && word(length) == expected.size() + 1 && word(length) <= bytes.size() &&
+               memory.read(output, std::as_writable_bytes(std::span{bytes}).first(expected.size() + 1)) &&
+               std::string_view(bytes.data(), expected.size()) == expected && bytes[expected.size()] == '\0';
+    };
+    expect(numeric({1, 10}, 128) && string_result("macosarm") && named("kern.hostname", 128) && string_result("macosarm"),
+           "gethostname and named queries expose the same virtual host");
+    expect(numeric({1, 18}, 4) && ok() && word(length) == 4 && word(output, 4) == 16 &&
+               named("kern.ngroups", 8) && ok() && word(length) == 4 && word(output, 4) == 16,
+           "sysconf(_SC_NGROUPS_MAX) and kern.ngroups agree on Darwin's group list capacity");
+    expect(numeric({1, 2}, 128) && string_result("26.0.0") && named("kern.osproductversion", 128) && string_result("27.0"),
+           "Darwin release and macOS product version have distinct major numbers");
+    expect(numeric({1, 4}, 128) && string_result("Darwin Kernel Version 26.0.0: macosarm/ARM64"),
+           "uname can retrieve a NUL-terminated guest kernel description");
     expect(named("hw", 8) && error(kDarwinErrnoEnoent) && numeric({6, 7, 99}, 8) && error(kDarwinErrnoEisdir) &&
                named("hw.pagesize_compat.extra", 8) && error(kDarwinErrnoEnoent), "branch and extra-component lookups preserve XNU error distinctions");
     expect(named("hw.pagesize.", 8) && ok() && named(std::string_view{"hw.pagesize\0ignored", 19}, 8) && ok(),

@@ -165,6 +165,29 @@ struct ChainedFixupsApplyResult {
     }
 };
 
+namespace fixup_detail {
+
+struct ImportResolution {
+    bool success{};
+    bool weak_null{};
+    std::uint64_t address{};
+    ChainedFixupsApplyError error{ChainedFixupsApplyError::none};
+    SymbolResolutionError symbol_error{SymbolResolutionError::none};
+};
+
+[[nodiscard]] ImportResolution resolve_import(
+    const LoadedImageGraph& graph,
+    std::size_t image_index,
+    std::int32_t ordinal,
+    std::string_view symbol,
+    bool weak_import,
+    const SymbolResolutionConfig& config);
+
+[[nodiscard]] bool add_signed(
+    std::uint64_t value, std::int64_t addend, std::uint64_t& output) noexcept;
+
+} // namespace fixup_detail
+
 // Parse an LC_DYLD_CHAINED_FIXUPS payload without mutating guest memory.
 // `image_segments` is used only for structural validation of seg_count and
 // 32-bit-vs-64-bit pointer formats; phase 19 does not walk or apply chains.

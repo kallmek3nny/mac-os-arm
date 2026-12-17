@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -170,6 +171,8 @@ struct Image {
     EncryptionInfo encryption_info;
     std::uint64_t entry_file_offset{};
     bool has_entry_point{};
+    std::uint64_t dylinker_entry_address{};
+    bool has_dylinker_entry{};
     std::string dynamic_linker;
     bool has_dynamic_linker{};
     DylibIdentity dylib_identity;
@@ -243,6 +246,12 @@ struct ParseResult {
 };
 
 [[nodiscard]] ParseResult parse(std::span<const std::byte> bytes);
+// Decode an embedded header and its commands. File offsets refer to the
+// container and need validation against its mappings before use.
+[[nodiscard]] ParseResult parse_load_command_metadata(std::span<const std::byte> header_and_commands);
+// Unslid LC_FUNCTION_STARTS records can include data such as jump tables.
+[[nodiscard]] std::optional<std::vector<std::uint64_t>> decode_function_starts(
+    const Image& image, std::span<const std::byte> payload);
 [[nodiscard]] std::string_view error_name(ErrorCode error) noexcept;
 [[nodiscard]] std::string_view dylib_load_kind_name(DylibLoadKind kind) noexcept;
 

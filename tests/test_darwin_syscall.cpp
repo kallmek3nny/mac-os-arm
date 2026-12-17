@@ -1322,6 +1322,40 @@ int main() {
     constexpr std::uint64_t buffer_base = 0x200000000ULL;
 
     {
+        using namespace macosarm;
+        constexpr auto page = GuestAddressSpace::kPageSize;
+        constexpr auto cache = 0x180000000ULL;
+        GuestAddressSpace vm;
+        EntropyHost host;
+        CpuState state{};
+        const ExecutionResult svc{StopReason::supervisor_call, 1, kDarwinSvcImmediate};
+        const auto check = [&](std::uint64_t output) {
+            state.x[16] = kDarwinSysSharedRegionCheck;
+            state.x[0] = output;
+            return dispatch_darwin_syscall(state, vm, svc, host);
+        };
+        expect(check(buffer_base) && state.x[0] == kDarwinErrnoEinval && carry_is_set(state),
+               "shared_region_check reports an absent cache");
+        expect(vm.map(cache, page, Protection::read) &&
+                   vm.map(buffer_base, page, Protection::read | Protection::write),
+               "shared_region_check maps cache and copyout fixtures");
+        vm.set_shared_cache_base(cache);
+        expect(check(cache) && state.x[0] == kDarwinErrnoEfault && carry_is_set(state),
+               "shared_region_check rejects a read-only copyout pointer");
+        std::array<std::byte, 8> bytes{};
+        const std::array<std::byte, 8> expected{
+            std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0x80}, std::byte{1}};
+        expect(check(buffer_base) && state.x[0] == 0 && !carry_is_set(state) &&
+                   vm.read(buffer_base, bytes) && bytes == expected,
+               "shared_region_check copies the cache header address and clears carry");
+        expect(vm.unmap(cache, page) && vm.map(cache, page, Protection::read) &&
+                   check(buffer_base) && state.x[0] == kDarwinErrnoEinval && carry_is_set(state),
+               "shared_region_check ignores a replacement mapping at the same address");
+        expect(check(UINT64_MAX) && state.x[0] == 0 && !carry_is_set(state),
+               "shared_region_check acknowledges disabling page-in linking without a copyout");
+    }
+
+    {
         // getentropy(2) success fills exactly the requested guest bytes,
         // returns 0 in x0 and clears a stale carry flag.
         macosarm::GuestAddressSpace vm;
@@ -1717,9 +1751,10 @@ int main() {
                    newer->copyout_size == 56U && !newer->copyout_writable,
                "forward record version uses bounded 56-byte copyout plan");
 
-        // Neither a source-visible entrypoint nor a valid copyin grants
-        // pthread registration. Check executable ARM64 veneers separately
-        // from the record's copyout permissions.
+        // Restore valid TSD offsets before isolating the copyout failure.
+        write32(24U, 224U);
+        write32(52U, 960U);
+        expect(static_cast<bool>(vm.load_bytes(buffer_base, record)), "valid registration restored on read-only VM");
         constexpr std::uint64_t executable_base = 0x190000000ULL;
         std::array<std::byte, 4> nop{std::byte{0x1f}, std::byte{0x20},
                                      std::byte{0x03}, std::byte{0xd5}};
@@ -1739,11 +1774,11 @@ int main() {
             state, vm, svc(), host, owner);
         const auto& executable = owner.pthread_registration_preflight();
         expect(static_cast<bool>(executable_result) &&
-                   state.x[0] == macosarm::kDarwinErrnoEnosys &&
+                   state.x[0] == macosarm::kDarwinErrnoEfault &&
                    executable && executable->threadstart_executable &&
                    executable->wqthread_executable && !executable->copyout_writable &&
                    !owner.pthread_registered(),
-               "executable veneers are observed but cannot commit registration");
+               "registration copyout to a read-only page faults before committing");
         state.x[0] = executable_base + 1U;
         state.x[1] = 0xdead00000000ULL;
         state.x[2] = 16384U;
@@ -1813,6 +1848,120 @@ int main() {
     }
 
     {
+        using namespace macosarm;
+        constexpr auto page = GuestAddressSpace::kPageSize;
+        constexpr auto code = buffer_base + page;
+        constexpr auto output = buffer_base + 128;
+        GuestAddressSpace vm;
+        MachContext context;
+        CaptureHost host;
+        expect(vm.map(buffer_base, page, Protection::read | Protection::write) &&
+                   vm.map(code, page, Protection::read | Protection::execute), "workqueue fixture maps");
+        const auto call = [&](std::uint64_t number, std::array<std::uint64_t, 8> args) {
+            CpuState cpu{};
+            cpu.x[16] = number;
+            std::copy(args.begin(), args.end(), cpu.x.begin());
+            const auto result = dispatch_darwin_syscall(cpu, vm, svc(), host, context);
+            expect(static_cast<bool>(result), "workqueue syscall dispatches");
+            return carry_is_set(cpu) ? -static_cast<int>(cpu.x[0]) : static_cast<int>(cpu.x[0]);
+        };
+        std::array<std::byte, 72> record{};
+        const auto put = [&](unsigned offset, std::uint64_t value) {
+            for (unsigned i = 0; i < 8; ++i) record[offset + i] = std::byte(value >> (8 * i));
+        };
+        const auto field = [&](unsigned offset) {
+            std::array<std::byte, 8> bytes{};
+            expect(static_cast<bool>(vm.read(output + offset, bytes)), "kevent result field is readable");
+            std::uint64_t value = 0;
+            for (unsigned i = 0; i < 8; ++i) value |= std::to_integer<std::uint64_t>(bytes[i]) << (8 * i);
+            return value;
+        };
+        put(0, 60);
+        put(24, 224);
+        expect(call(kDarwinSysWorkqOpen, {}) == -22 && vm.write(buffer_base, record) &&
+                   call(kDarwinSysBsdthreadRegister, {code, code + 4, page, buffer_base, 60}) > 0,
+               "workqueue setup requires successful pthread registration");
+        put(0, 2); put(8, 48); put(16, 72);
+        expect(vm.write(buffer_base, record) && call(kDarwinSysWorkqKernreturn, {0x400, buffer_base, 24}) == 0 &&
+                   context.workqueue().serial_number_offset == 48 && context.workqueue().label_offset == 72 &&
+                   call(kDarwinSysWorkqOpen, {}) == 0, "libdispatch configures queue offsets before opening the queue");
+        const auto change = [&](std::uint32_t kind, std::uint64_t cookie, std::uint32_t notes, unsigned capacity = 0) {
+            record = {};
+            put(0, 1); put(8, kind); put(16, cookie); put(24, notes); put(32, 123);
+            expect(static_cast<bool>(vm.write(buffer_base, record)), "kevent change is writable");
+            return call(kDarwinSysKeventQos, {UINT32_MAX, buffer_base, 1, output, capacity, 0, 0, 0x23});
+        };
+        const auto poll = [&](std::uint64_t address) {
+            return call(kDarwinSysKeventQos, {UINT32_MAX, 0, 0, address, 1, 0, 0, 0x21});
+        };
+        constexpr std::uint64_t cookie = 0xffffffff00000042ULL;
+        expect(change(0x0021fff6, cookie, 2) == 0 && change(0x0185fff2, 11, 0xf0000037, 16) == 0 &&
+                   change(0x0185fff2, 12, 1) == 0 && poll(output) == 0,
+               "user and memory-status subscriptions sharing an identifier start inactive");
+        expect(change(0xfff6, cookie, 0x81000004) == 0 && poll(code) == -14 && poll(output) == 1 &&
+                   field(0) == 1 && field(8) == 0x0021fff6 && field(16) == cookie && field(24) == 6 &&
+                   field(32) == 123 && poll(output) == 0,
+               "EV_CLEAR preserves a triggered user event across failed copyout, then consumes it once");
+        context.workqueue().notify_memory_status(4);
+        expect(poll(output) == 1 && field(16) == 11 && field(24) == 4 && field(32) == 0 && poll(output) == 0,
+               "memory pressure reports only matching subscriptions and clears the notification");
+        context.workqueue().notify_memory_status(1);
+        expect(poll(output) == 1 && field(16) == 12 && poll(output) == 0 &&
+                   change(0x0104fff2, 11, 7) == 0 && poll(output) == 1 && field(16) == 11 && field(24) == 1,
+               "EV_DISPATCH waits for re-enable and EV_UDATA_SPECIFIC identifies independent subscriptions");
+        expect(change(0x0002fff6, cookie, 0) == 0 && change(0xfff6, cookie, 0x01000000, 1) == 1 &&
+                   field(8) == 0x4000fff6 && field(32) == 2 && change(0xfff6, cookie, 0) == -2,
+               "deleted events return ENOENT as a change error or directly when no event slot is available");
+        constexpr auto loop = 0x100000001ULL;
+        constexpr auto buffer = output + 256;
+        const auto endpoint = context.allocate_port(kMachPortRightReceive);
+        const auto monitor = [&](unsigned action, unsigned capacity) {
+            record = {};
+            put(0, endpoint.value); put(8, 0xfff8U | (action << 16)); put(16, cookie);
+            put(24, 0x07000a0e); put(40, buffer); put(48, capacity);
+            expect(static_cast<bool>(vm.write(buffer_base, record)), "Mach workloop change writes");
+            return call(kDarwinSysKeventId, {loop, buffer_base, 1, output, 16, 0, 0, 0x403});
+        };
+        const auto read_loop = [&](std::uint64_t id, std::uint64_t target) {
+            return call(kDarwinSysKeventId, {id, 0, 0, target, 1, 0, 0, 0x401});
+        };
+        std::vector<std::byte> message(24);
+        message[4] = std::byte{24};
+        message[20] = std::byte{0xab};
+        expect(endpoint && monitor(0x385, 16) == 0 && context.enqueue_message(endpoint.value, message) &&
+                   poll(output) == 0 && read_loop(1, output) == 0 && read_loop(loop, output) == 1 &&
+                   field(24) == kMachRcvTooLarge && field(32) == endpoint.value && field(48) == 24 &&
+                   context.queued_message_count(endpoint.value) == 1 && read_loop(loop, output) == 0,
+               "kevent_id separates full-width workloop IDs and reports a short Mach buffer without dequeueing");
+        expect(monitor(0x104, 92) == 0 && read_loop(loop, code) == -14 &&
+                   context.queued_message_count(endpoint.value) == 1 && read_loop(loop, output) == 1 &&
+                   field(24) == 0 && field(32) == 0 && field(40) == buffer && field(48) == 92 &&
+                   field(256 + 20) == 0xab && field(256 + 24) == (68ULL << 32) &&
+                   context.queued_message_count(endpoint.value) == 0,
+               "Mach workloop retry copies the queued payload and AV trailer once into the supplied buffer");
+        expect(monitor(0x104, 92) == 0 && context.destroy_port(endpoint.value) == 0 &&
+                   read_loop(loop, output) == 1 && (field(8) & 0x02000000U) && read_loop(loop, output) == 0,
+               "a vanished receive right produces one terminal event");
+        const auto request_thread = [&](unsigned notes, std::uint64_t expected) {
+            record = {};
+            put(0, loop); put(8, 0x800008ff0005ffefULL); put(16, loop); put(24, notes);
+            put(48, buffer); put(56, 1); put(64, expected);
+            expect(static_cast<bool>(vm.write(buffer_base, record)), "workloop request writes");
+            return call(kDarwinSysKeventId, {loop, buffer_base, 1, output, 1, 0, 0, 0x403});
+        };
+        expect(request_thread(0x11, 1) == 1 && field(32) == 70 && field(64) == (24ULL << 32) &&
+                   request_thread(0x111, 1) == 0 && read_loop(loop, output) == 0,
+               "a stale queue state prevents a thread request even if ESTALE reporting is suppressed");
+        expect(request_thread(0x111, 0) == 0 && read_loop(loop, output) == 1 && field(0) == loop &&
+                   field(24) == 0x111 && read_loop(loop, output) == 0,
+               "a matching masked state arms a single workloop request for polling");
+        expect(call(kDarwinSysKeventId, {loop, 0, 0, output, 1, 0, 0, 0x20401}) == 0 &&
+                   call(kDarwinSysKeventId, {loop + 1, 0, 0, output, 1, 0, 0, 0x20401}) == -2 &&
+                   call(kDarwinSysKeventId, {loop, 0, 0, output, 1, 0, 0, 0x40401}) == -17,
+               "dynamic workloop lookup distinguishes missing, idle and duplicate registrations");
+    }
+
+    {
         // XNU syscalls.master #20: getpid is a successful 32-bit BSD return,
         // independent of host pid and stable across a process's syscalls.
         macosarm::GuestAddressSpace vm;
@@ -1866,6 +2015,38 @@ int main() {
         expect(static_cast<bool>(after_rejection) &&
                    state.x[0] == pid && !carry_is_set(state),
                "failed registration leaves process pid unchanged");
+        constexpr auto page = macosarm::GuestAddressSpace::kPageSize;
+        constexpr auto rw = macosarm::Protection::read | macosarm::Protection::write;
+        expect(static_cast<bool>(vm.map(buffer_base, page, rw)), "proc_info destination maps");
+        const auto query = [&](std::uint64_t target, std::uint64_t output, std::uint64_t size, unsigned flavor = 17) {
+            state = {};
+            state.x[16] = macosarm::kDarwinSysProcInfo;
+            state.x[0] = 2;
+            state.x[1] = target;
+            state.x[2] = flavor;
+            state.x[3] = 1;
+            state.x[4] = output;
+            state.x[5] = size;
+            const auto result = macosarm::dispatch_darwin_syscall(state, vm, svc(), host, first_process);
+            expect(static_cast<bool>(result), "proc_info dispatches");
+            return carry_is_set(state) ? -static_cast<int>(state.x[0]) : static_cast<int>(state.x[0]);
+        };
+        first_process.set_executable_uuid({0x42, 0x12, 0x34});
+        std::array<std::byte, 64> info{};
+        info.fill(std::byte{0xcc});
+        expect(vm.write(buffer_base, info) && query(pid, buffer_base, info.size()) == 56 && vm.read(buffer_base, info),
+               "proc_pidinfo returns the 56-byte unique identity record");
+        const auto field = [&](unsigned offset) {
+            std::uint64_t value = 0;
+            for (unsigned i = 0; i < 8; ++i) value |= std::to_integer<std::uint64_t>(info[offset + i]) << (8 * i);
+            return value;
+        };
+        expect(field(0) == 0x341242 && field(8) == 0 && field(16) == pid && field(24) == 1 &&
+                   field(32) == 0x100000001ULL && field(40) == 0 && field(48) == 0 && field(56) == 0xccccccccccccccccULL,
+               "process identity carries the executable UUID, synthetic IDs, versions and zero padding");
+        expect(query(pid, buffer_base, 55) == -12 && query(second_process.process_id(), buffer_base, 56) == -3 &&
+                   query(pid, buffer_base, 56, 99) == -22 && query(pid, buffer_base + page - 32, 56) == -14,
+               "proc_info rejects short output, foreign IDs, unknown flavors and invalid ranges");
         expect(host.fds.empty(), "identity calls never invoke host writes");
     }
 
@@ -1960,6 +2141,61 @@ int main() {
         query(other, macosarm::kDarwinSysGetegid, gid, "getegid in another process");
         query(other, macosarm::kDarwinSysGetppid, ppid, "getppid in another process");
         expect(host.fds.empty(), "credential queries never invoke host writes");
+    }
+
+    {
+        expect(macosarm::kDarwinSysGetgroups == 79U, "getgroups uses XNU BSD syscall 79");
+        macosarm::GuestAddressSpace vm;
+        CaptureHost host;
+        macosarm::MachContext context;
+        constexpr auto page = macosarm::GuestAddressSpace::kPageSize;
+        constexpr auto rw = macosarm::Protection::read | macosarm::Protection::write;
+        constexpr auto readonly_base = buffer_base + page;
+        constexpr auto output = readonly_base - 8U;
+        std::array<std::byte, 8> sentinel{};
+        sentinel.fill(std::byte{0xcc});
+        expect(vm.map(buffer_base, page, rw) && vm.write(output, sentinel),
+               "getgroups maps two writable gid_t slots at the end of a page");
+        load_readable(vm, readonly_base, sentinel);
+
+        const auto getgroups = [&](std::uint64_t size, std::uint64_t address, std::uint32_t error = 0U) {
+            macosarm::CpuState state{};
+            state.x[0] = size;
+            state.x[1] = address;
+            state.x[16] = macosarm::kDarwinSysGetgroups;
+            state.pstate = error == 0U ? macosarm::kA64PstateCarry : 0U;
+            const auto result = macosarm::dispatch_darwin_syscall(state, vm, svc(), host, context);
+            return result && result.action == macosarm::SyscallAction::resume &&
+                   result.syscall_number == macosarm::kDarwinSysGetgroups &&
+                   state.x[0] == (error == 0U ? 1U : error) && carry_is_set(state) == (error != 0U);
+        };
+
+        // XNU kern_prot.c assigns the u_int gidsetsize to a signed int before copyout.
+        std::array<std::byte, 8> bytes{};
+        expect(getgroups(0U, 0U) && getgroups(0xffffffff00000000ULL, output) &&
+                   vm.read(output, bytes) && bytes == sentinel,
+               "getgroups with zero in w0 returns one without accessing the list");
+        expect(getgroups(UINT32_MAX, 0U, macosarm::kDarwinErrnoEinval) &&
+                   getgroups(0x80000000U, output, macosarm::kDarwinErrnoEinval) &&
+                   vm.read(output, bytes) && bytes == sentinel,
+               "negative getgroups sizes return EINVAL before checking or writing the list");
+        expect(getgroups(1U, 0U, macosarm::kDarwinErrnoEfault) &&
+                   getgroups(1U, readonly_base, macosarm::kDarwinErrnoEfault) &&
+                   getgroups(1U, readonly_base - 2U, macosarm::kDarwinErrnoEfault) &&
+                   vm.read(output, bytes) && bytes == sentinel &&
+                   vm.read(readonly_base, bytes) && bytes == sentinel,
+               "getgroups rejects unmapped or partially writable lists with EFAULT and no partial gid");
+
+        std::uint64_t gid = 0;
+        std::uint64_t tail = 0;
+        expect(getgroups(1U, output) && read_guest_le(vm, output, 4U, gid) &&
+                   gid == macosarm::kDarwinSyntheticGroupId &&
+                   read_guest_le(vm, output + 4U, 4U, tail) && tail == 0xccccccccU,
+               "getgroups returns one and writes exactly one 32-bit synthetic gid");
+        expect(getgroups(32U, output + 4U) && read_guest_le(vm, output + 4U, 4U, gid) &&
+                   gid == macosarm::kDarwinSyntheticGroupId,
+               "getgroups needs only the actual group count writable even with excess capacity");
+        expect(host.fds.empty(), "getgroups never invokes host writes");
     }
 
     {
@@ -2163,10 +2399,17 @@ int main() {
                     "invalid protection bits");
         check_error(page, 3, flags | 0x80000000U, -1, 0,
                     macosarm::kDarwinErrnoEinval, "unknown mmap flags");
-        check_error(page, 3, flags | macosarm::kDarwinMapJit, -1, 0,
-                    macosarm::kDarwinErrnoEnosys, "unimplemented MAP_JIT");
+        check_error(page, 3, macosarm::kDarwinMapShared | macosarm::kDarwinMapAnonymous | macosarm::kDarwinMapJit, -1, 0,
+                    macosarm::kDarwinErrnoEinval, "MAP_JIT rejects MAP_SHARED");
+        std::array<std::byte, 4> jit_insn{};
+        const auto jit_page = request(0, page, 7, flags | macosarm::kDarwinMapJit, -1, 0);
+        expect(!carry_is_set(state) && jit_page != 0 &&
+                   static_cast<bool>(vm.probe_write(jit_page, 4)) &&
+                   static_cast<bool>(vm.fetch_code(jit_page, jit_insn)),
+               "MAP_JIT creates an RWX anonymous guest mapping");
+        expect(static_cast<bool>(vm.unmap(jit_page, page)), "unmap MAP_JIT page");
         check_error(page, 4, flags, -1, 0, macosarm::kDarwinErrnoEnosys,
-                    "unimplemented executable mapping and code-signing");
+                    "unimplemented non-JIT anonymous executable mapping");
         check_error(page, 3, macosarm::kDarwinMapAnonymous | 1U, -1, 0,
                     macosarm::kDarwinErrnoEnosys, "unimplemented anonymous MAP_SHARED");
         check_error(page, 3, macosarm::kDarwinMapPrivate, 3, 0,

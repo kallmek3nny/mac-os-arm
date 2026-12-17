@@ -56,7 +56,7 @@ def main():
     parser.add_argument("--runner", required=True, type=Path)
     parser.add_argument("--image", required=True, type=Path)
     parser.add_argument("--inspector", required=True, type=Path)
-    parser.add_argument("--case", required=True, choices=("args", "echo", "enosys", "budget", "universal"))
+    parser.add_argument("--case", required=True, choices=("args", "env", "echo", "enosys", "budget", "universal"))
     args = parser.parse_args()
     if args.case == "universal":
         check_universal(args)
@@ -68,6 +68,16 @@ def main():
         guest_args = ["args", "first", "", "two words", "arm64", "caf\u00e9 \u96ea \U0001f680"]
         expected_stdout = "first\n\ntwo words\narm64\ncaf\u00e9 \u96ea \U0001f680\n".encode("utf-8")
         expected_exit = 5
+    elif args.case == "env":
+        for invalid in ("no_separator", "=empty_name"):
+            rejected = subprocess.run([str(args.runner.resolve()), "--env", invalid, str(args.image.resolve()), "env"],
+                                      input=b"", capture_output=True, timeout=20, check=False)
+            if rejected.returncode != 2 or rejected.stdout or b"NAME=VALUE" not in rejected.stderr:
+                raise AssertionError(f"malformed environment assignment accepted: {rejected}")
+        options.extend(["--env", "A=first", "--env", "AB=", "--env", "A=snow \u96ea=x"])
+        guest_args = ["env"]
+        expected_stdout = "A=snow \u96ea=x\nAB=\n".encode("utf-8")
+        expected_exit = 0
     elif args.case == "echo":
         guest_args = ["echo"]
         # Includes NUL, Windows text-mode EOF (0x1a), CRLF and every other byte;

@@ -7,6 +7,7 @@
 #include <iostream>
 #include <limits>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -190,6 +191,47 @@ int main() {
         expect(static_cast<bool>(vm.unmap_range(base, 4U * page)) &&
                    vm.mappings().empty() && vm.resident_page_count() == 0U,
                "range unmap spans split mappings and deallocates all resident pages");
+    }
+
+    {
+        using Range = std::pair<std::uint64_t, std::uint64_t>;
+        GuestAddressSpace vm;
+        constexpr std::uint64_t page = GuestAddressSpace::kPageSize;
+        constexpr std::uint64_t base = 0x600000000ULL;
+        constexpr std::uint64_t data = base + 6U * page;
+        const auto rx = Protection::read | Protection::execute;
+        const std::array<std::byte, 1> marker{std::byte{0x5a}};
+        expect(vm.map(base, 6U * page, rx) && vm.map(data, page, Protection::read) &&
+                   vm.load_bytes(base + page, marker),
+               "batch-unmap fixture maps code and neighboring data");
+        const auto code_id = vm.allocation_id_at(base);
+        const auto data_id = vm.allocation_id_at(data);
+        const auto generation = vm.code_generation();
+
+        const std::array invalid{Range{base + page, page}, Range{data + 1U, page}};
+        expect(vm.unmap_ranges(invalid).error == VmError::unaligned,
+               "batch unmap rejects an invalid second range");
+        const auto intact = vm.mappings();
+        std::array<std::byte, 1> readback{};
+        expect(intact.size() == 2U &&
+                   intact[0].base == base && intact[0].size == 6U * page && intact[0].protection == rx &&
+                   intact[1].base == data && intact[1].size == page && intact[1].protection == Protection::read &&
+                   vm.fetch_code(base + page, readback) && readback == marker &&
+                   vm.code_generation() == generation,
+               "rejected batch preserves both mappings, code bytes, and generation");
+
+        // The two overlapping ranges and their adjacent range cover pages 1 through 4.
+        const std::array ranges{Range{base + 4U * page, page}, Range{base + page, 2U * page},
+                                Range{base + 2U * page, 2U * page}};
+        expect(static_cast<bool>(vm.unmap_ranges(ranges)), "overlapping and adjacent unmaps succeed as a batch");
+        const auto split = vm.mappings();
+        expect(split.size() == 3U && split[0].base == base && split[0].size == page &&
+                   split[1].base == base + 5U * page && split[1].size == page &&
+                   split[2].base == data && split[2].size == page && vm.code_generation() > generation,
+               "batch unmap removes the union and advances the code generation");
+        expect(code_id && data_id && vm.allocation_id_at(base) == code_id &&
+                   vm.allocation_id_at(base + 5U * page) == code_id && vm.allocation_id_at(data) == data_id,
+               "batch unmap preserves allocation identity of the surviving fragments and neighbor");
     }
 
 

@@ -55,6 +55,7 @@ enum class ExportTrieError {
     child_offset_out_of_bounds,
     cycle,
     too_deep,
+    visit_limit,
     symbol_name_too_long,
     unknown_flags,
     unsupported_kind,
@@ -75,6 +76,8 @@ struct ExportTrieResult {
 
 // Decode a raw LC_DYLD_EXPORTS_TRIE payload.
 [[nodiscard]] ExportTrieResult parse_exports_trie(std::span<const std::byte> trie_bytes);
+
+[[nodiscard]] const macho::FileRange& image_export_range(const macho::Image& image) noexcept;
 
 // Decode the range recorded in a parsed Mach-O image. An absent or zero-sized
 // exports trie is valid and produces an empty symbol set.

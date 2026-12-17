@@ -141,9 +141,7 @@ private:
     return file_type == kMhExecute || file_type == kMhDylib || file_type == kMhDylinker;
 }
 
-} // namespace
-
-ParseResult parse(std::span<const std::byte> bytes) {
+ParseResult parse_image(std::span<const std::byte> bytes, bool standalone) {
     constexpr std::size_t kHeaderSize = 32;
     constexpr std::size_t kLoadCommandHeaderSize = 8;
     constexpr std::size_t kSegment64Size = 72;
@@ -300,7 +298,7 @@ ParseResult parse(std::span<const std::byte> bytes) {
             }
             if (segment.file_size != 0) {
                 if (add_overflows(segment.file_offset, segment.file_size) ||
-                    segment.file_offset + segment.file_size > bytes.size()) {
+                    (standalone && segment.file_offset + segment.file_size > bytes.size())) {
                     return fail(ErrorCode::malformed_segment, "segment file range exceeds image size");
                 }
             }
@@ -318,7 +316,7 @@ ParseResult parse(std::span<const std::byte> bytes) {
                 if (ranges_overlap(earlier.vm_address, earlier.vm_size, segment.vm_address, segment.vm_size)) {
                     return fail(ErrorCode::malformed_segment, "LC_SEGMENT_64 vm range overlaps an earlier segment");
                 }
-                if (ranges_overlap(earlier.file_offset, earlier.file_size, segment.file_offset, segment.file_size)) {
+                if (standalone && ranges_overlap(earlier.file_offset, earlier.file_size, segment.file_offset, segment.file_size)) {
                     return fail(ErrorCode::malformed_segment, "LC_SEGMENT_64 file range overlaps an earlier segment");
                 }
             }
@@ -336,10 +334,27 @@ ParseResult parse(std::span<const std::byte> bytes) {
             if (!reader.read_u64(cursor + 8, result.image.entry_file_offset)) {
                 return fail(ErrorCode::malformed_load_commands, "truncated LC_MAIN");
             }
-            if (result.image.entry_file_offset >= bytes.size()) {
+            if (standalone && result.image.entry_file_offset >= bytes.size()) {
                 return fail(ErrorCode::malformed_load_commands, "LC_MAIN entry offset exceeds image size");
             }
             result.image.has_entry_point = true;
+        } else if (command == kLcUnixThread && file_type == kMhDylinker) {
+            constexpr std::uint32_t arm_thread_state64 = 6;
+            constexpr std::uint32_t register_words = 68;
+            constexpr std::size_t pc_offset = 16 + 32 * sizeof(std::uint64_t);
+            std::uint32_t flavor = 0;
+            std::uint32_t count = 0;
+            if (result.image.has_dylinker_entry) {
+                return fail(ErrorCode::duplicate_entry_point, "multiple dylinker LC_UNIXTHREAD commands");
+            }
+            if (command_size != 16 + register_words * sizeof(std::uint32_t) ||
+                !reader.read_u32(cursor + 8, flavor) || flavor != arm_thread_state64 ||
+                !reader.read_u32(cursor + 12, count) || count != register_words ||
+                !reader.read_u64(cursor + pc_offset, result.image.dylinker_entry_address) ||
+                (result.image.dylinker_entry_address & 3U) != 0) {
+                return fail(ErrorCode::malformed_entry_point, "invalid ARM64 dylinker LC_UNIXTHREAD");
+            }
+            result.image.has_dylinker_entry = true;
         } else if (command == kLcIdDylib) {
             if (result.image.file_type != kMhDylib) {
                 return fail(ErrorCode::malformed_dylib_identity, "LC_ID_DYLIB is only valid in MH_DYLIB images");
@@ -416,8 +431,8 @@ ParseResult parse(std::span<const std::byte> bytes) {
             }
             const std::uint64_t symbols_end = static_cast<std::uint64_t>(table.symbol_offset) +
                                               static_cast<std::uint64_t>(table.symbol_count) * kNlist64Size;
-            if (symbols_end > bytes.size() ||
-                !linkedit_range_valid(bytes.size(), table.string_offset, table.string_size)) {
+            if (standalone && (symbols_end > bytes.size() ||
+                !linkedit_range_valid(bytes.size(), table.string_offset, table.string_size))) {
                 return fail(ErrorCode::malformed_symbol_table, "LC_SYMTAB range exceeds image size");
             }
             table.present = true;
@@ -472,7 +487,7 @@ ParseResult parse(std::span<const std::byte> bytes) {
                 }
                 const std::uint64_t table_end = static_cast<std::uint64_t>(table_offset) +
                                                 static_cast<std::uint64_t>(entry_count) * file_table.entry_size;
-                if (table_end > bytes.size()) {
+                if (standalone && table_end > bytes.size()) {
                     return fail(ErrorCode::malformed_dynamic_symbol_table, file_table.message);
                 }
             }
@@ -614,7 +629,7 @@ ParseResult parse(std::span<const std::byte> bytes) {
                     !reader.read_u32(cursor + field + 4, stream_size)) {
                     return fail(ErrorCode::malformed_linkedit_data, "truncated LC_DYLD_INFO");
                 }
-                if (stream_size != 0 && !linkedit_range_valid(bytes.size(), stream_offset, stream_size)) {
+                if (standalone && stream_size != 0 && !linkedit_range_valid(bytes.size(), stream_offset, stream_size)) {
                     return fail(ErrorCode::malformed_linkedit_data, "LC_DYLD_INFO stream range exceeds image size");
                 }
                 stream->offset = stream_offset;
@@ -637,7 +652,7 @@ ParseResult parse(std::span<const std::byte> bytes) {
             std::uint32_t data_size = 0;
             if (!reader.read_u32(cursor + 8, data_offset) ||
                 !reader.read_u32(cursor + 12, data_size) ||
-                !linkedit_range_valid(bytes.size(), data_offset, data_size)) {
+                (standalone && !linkedit_range_valid(bytes.size(), data_offset, data_size))) {
                 return fail(ErrorCode::malformed_linkedit_data, "dyld linkedit range exceeds image size");
             }
 
@@ -759,6 +774,9 @@ ParseResult parse(std::span<const std::byte> bytes) {
 
     if (cursor != commands_end) {
         return fail(ErrorCode::malformed_load_commands, "load-command count does not consume declared command region");
+    }
+    if (!standalone) {
+        return result;
     }
     // The linkedit checks after the platform block below need the enforcement epoch dyld's Policy takes from the
     // image's platform and SDK, so that block records it here. It starts at 0, below every epoch.
@@ -1418,6 +1436,16 @@ ParseResult parse(std::span<const std::byte> bytes) {
     }
 
     return result;
+}
+
+} // namespace
+
+ParseResult parse(std::span<const std::byte> bytes) {
+    return parse_image(bytes, true);
+}
+
+ParseResult parse_load_command_metadata(std::span<const std::byte> header_and_commands) {
+    return parse_image(header_and_commands, false);
 }
 
 std::string_view error_name(ErrorCode error) noexcept {

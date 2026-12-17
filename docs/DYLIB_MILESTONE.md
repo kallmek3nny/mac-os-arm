@@ -7,7 +7,8 @@ The compiler-built acceptance program consists of [`dependent.c`](../tests/guest
 ## Runtime contracts
 
 - Colliding preferred dylib addresses can be relocated into a bounded free guest interval. The default allocation interval is `0x200000000`–`0x600000000`. Already occupied mappings are skipped and failures roll back newly loaded images.
-- Runtime segment and initializer addresses follow the slide. Chained absolute rebases add the slide; image-relative rebases add the mapped image base. Bound symbols resolve against mapped dependency addresses. Legacy dyld opcode relocations cannot be used for a relocated image yet.
+- Runtime segment and initializer addresses follow the slide. Chained absolute rebases add the slide, and image-relative rebases add the mapped image base. The graph transaction also applies legacy ARM64 pointer rebases and regular bind streams in writable data. Legacy binds support dependency, self, and main-executable ordinals, checked signed addends, and missing weak imports with a zero addend. Flat and weak lookup, weak-bind and lazy-bind streams, threaded binds, and text relocations remain pending.
+- A dependency can supply exports through `LC_DYLD_EXPORTS_TRIE` or the export stream in `LC_DYLD_INFO` / `LC_DYLD_INFO_ONLY`. Both use the same trie validation and address resolution. The standalone trie takes precedence when it is nonempty.
 - Modern `S_INIT_FUNC_OFFSETS` tables contain unsigned 32-bit offsets from the mapped Mach-O header. Both initializer planners decode these read-only tables alongside legacy 64-bit pointer tables, with bounded reads, overflow checks and aligned executable targets.
 - The CLI shares its instruction budget across constructors and `main`. `--trace-syscalls` includes constructor calls, and initializer BSD calls share the session's Mach/process identity.
 - Missing libraries stop before guest execution and identify the dependency-graph failure in CLI diagnostics.
@@ -25,6 +26,8 @@ cp build-jit/compiled-guest/libguest.dylib build-jit/guest-root/usr/lib/
 ```
 
 The program prints `compiled dylib` and returns 43: the constructor installs 40 and the imported function adds argc (3). The trace contains the constructor's getpid call before the program's write and exit. The CTest case repeats execution with a universal dylib container, then checks a one-instruction constructor budget, an invalid guest path and a missing dylib.
+
+The same test runs the executable against an unmodified LLD-built dylib with a pointer rebase and an export trie in `LC_DYLD_INFO_ONLY`. It then runs a second executable whose classic bind stream populates the imported function pointers. The output uses the rebased string pointer, and the exit status confirms that the constructor ran.
 
 ## Artifact provenance
 

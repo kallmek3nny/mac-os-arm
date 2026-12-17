@@ -41,6 +41,8 @@ MachTrapDispatchError wait_error(const HostWaitResult& result, std::uint64_t dea
     return MachTrapDispatchError::host_contract_violation;
 }
 
+} // namespace
+
 MachWaitContinuation capture_wait(const CpuState& state, MachThreadIdentity thread, std::int64_t number,
                                   MachWaitKind kind, std::uint64_t deadline) {
     MachWaitContinuation saved{};
@@ -52,8 +54,6 @@ MachWaitContinuation capture_wait(const CpuState& state, MachThreadIdentity thre
     std::copy_n(state.x.begin(), saved.arguments.size(), saved.arguments.begin());
     return saved;
 }
-
-} // namespace
 
 MachTrapDispatchResult dispatch_mach_wait(
     CpuState& state, GuestAddressSpace& memory, MachContext& context,

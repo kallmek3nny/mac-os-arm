@@ -50,7 +50,13 @@ constexpr Node nodes[] = {
     {{0, 5}, 2, "sysctl.oiddescr", Action::description, 0, "", "Read an OID's description"},
     {{1}, 1, "kern", Action::branch, 0, "", "Modeled Darwin kernel interface"},
     {{1, 1}, 2, "kern.ostype", Action::string, 0, "Darwin", "Guest operating-system interface"},
+    // The macOS 27 guest sees a Darwin 26 kernel and a virtual node name.
+    {{1, 2}, 2, "kern.osrelease", Action::string, 0, "26.0.0", "Guest kernel release"},
+    {{1, 4}, 2, "kern.version", Action::string, 0, "Darwin Kernel Version 26.0.0: macosarm/ARM64", "Guest kernel version"},
+    {{1, 10}, 2, "kern.hostname", Action::string, 0, "macosarm", "Guest host name"},
+    {{1, 18}, 2, "kern.ngroups", Action::integer, 16, "", "Maximum supplementary group IDs"},
     {{1, 29}, 2, "kern.maxfilesperproc", Action::integer, std::numeric_limits<std::int32_t>::max(), "", "Guest descriptor-table integer ceiling"},
+    {{1, 1000}, 2, "kern.osproductversion", Action::string, 0, "27.0", "Guest macOS product version"},
     {{6}, 1, "hw", Action::branch, 0, "", "Guest machine and backing capacity"},
     {{6, 1}, 2, "hw.machine", Action::string, 0, "arm64", "Guest machine architecture", true},
     {{6, 2}, 2, "hw.model", Action::string, 0, "macosarm", "Virtual machine model", true},

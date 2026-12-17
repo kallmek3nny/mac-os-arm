@@ -1,7 +1,13 @@
 #include "macosarm/darwin_syscall.hpp"
 #include "macosarm/mach_trap.hpp"
+#include "darwin_io_syscalls.hpp"
+#include "darwin_psynch.hpp"
+#include "darwin_signal.hpp"
 #include "darwin_sysctl.hpp"
+#include "darwin_machine.hpp"
+#include "mach_port.hpp"
 #include "mach_semaphore.hpp"
+#include "mach_wait.hpp"
 
 #include <algorithm>
 #include <array>
@@ -272,6 +278,123 @@ struct AttributeWriter {
     }
 }
 
+constexpr auto common_mask = kDarwinAttrCmnName | kDarwinAttrCmnDevid | kDarwinAttrCmnFsid | kDarwinAttrCmnObjtype |
+    kDarwinAttrCmnObjid | kDarwinAttrCmnCrtime | kDarwinAttrCmnModtime | kDarwinAttrCmnChgtime | kDarwinAttrCmnAcctime |
+    kDarwinAttrCmnOwnerid | kDarwinAttrCmnGrpid | kDarwinAttrCmnAccessmask | kDarwinAttrCmnFlags |
+    kDarwinAttrCmnFileid | kDarwinAttrCmnError | kDarwinAttrCmnReturned;
+constexpr auto file_mask = kDarwinAttrFileLinkcount | kDarwinAttrFileTotalsize | kDarwinAttrFileAllocsize |
+    kDarwinAttrFileIoblocksize | kDarwinAttrFileDevtype | kDarwinAttrFileDatalength | kDarwinAttrFileDataallocsize;
+constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirIoblocksize;
+
+[[nodiscard]] bool valid_attribute_status(const HostFileStatus& status) {
+    const auto valid_time = [](const DarwinTimespec& time) { return time.nanoseconds >= 0 && time.nanoseconds < 1000000000; };
+    return attribute_vtype(status.mode) && status.size >= 0 && status.blocks >= 0 && status.block_size >= 0 &&
+        valid_time(status.birth_time) && valid_time(status.modification_time) &&
+        valid_time(status.change_time) && valid_time(status.access_time);
+}
+
+// Attributes after the common name, device and filesystem fields have the
+// same four-byte packed layout in single-object and directory batch requests.
+[[nodiscard]] std::uint32_t pack_vnode_fields(AttributeWriter& packed, const HostFileStatus& status,
+    std::uint32_t common, std::uint32_t directory, std::uint32_t file) {
+    if ((common & kDarwinAttrCmnObjid) && status.inode > UINT32_MAX) return kDarwinErrnoEoverflow;
+    std::uint64_t allocated = 0;
+    if (file & (kDarwinAttrFileAllocsize | kDarwinAttrFileDataallocsize)) {
+        if (status.blocks > INT64_MAX / 512) return kDarwinErrnoEoverflow;
+        allocated = static_cast<std::uint64_t>(status.blocks) * 512;
+    }
+    if (common & kDarwinAttrCmnObjtype) packed.number(attribute_vtype(status.mode));
+    if (common & kDarwinAttrCmnObjid) { packed.number(status.inode); packed.number(0); }
+    if (common & kDarwinAttrCmnCrtime) packed.time(status.birth_time);
+    if (common & kDarwinAttrCmnModtime) packed.time(status.modification_time);
+    if (common & kDarwinAttrCmnChgtime) packed.time(status.change_time);
+    if (common & kDarwinAttrCmnAcctime) packed.time(status.access_time);
+    if (common & kDarwinAttrCmnOwnerid) packed.number(status.user_id);
+    if (common & kDarwinAttrCmnGrpid) packed.number(status.group_id);
+    if (common & kDarwinAttrCmnAccessmask) packed.number(status.mode);
+    if (common & kDarwinAttrCmnFlags) packed.number(status.flags);
+    if (common & kDarwinAttrCmnFileid) packed.number(status.inode, 8);
+    if (directory & kDarwinAttrDirLinkcount) packed.number(status.link_count);
+    if (directory & kDarwinAttrDirIoblocksize) packed.number(static_cast<std::uint32_t>(status.block_size));
+    if (file & kDarwinAttrFileLinkcount) packed.number(status.link_count);
+    if (file & kDarwinAttrFileTotalsize) packed.number(static_cast<std::uint64_t>(status.size), 8);
+    if (file & kDarwinAttrFileAllocsize) packed.number(allocated, 8);
+    if (file & kDarwinAttrFileIoblocksize) packed.number(static_cast<std::uint32_t>(status.block_size));
+    if (file & kDarwinAttrFileDevtype) packed.number(static_cast<std::uint32_t>(status.special_device));
+    if (file & kDarwinAttrFileDatalength) packed.number(static_cast<std::uint64_t>(status.size), 8);
+    if (file & kDarwinAttrFileDataallocsize) packed.number(allocated, 8);
+    return 0;
+}
+
+[[nodiscard]] SyscallDispatchResult dispatch_bulk_attributes(CpuState& state, GuestAddressSpace& memory,
+    DarwinHostServices& host, std::int32_t fd, std::uint32_t common, std::uint32_t directory, std::uint32_t file) {
+    constexpr auto number = kDarwinSysGetattrlistbulk;
+    constexpr auto required = kDarwinAttrCmnName | kDarwinAttrCmnReturned;
+    const auto finish = [&](std::uint32_t error, std::size_t count = 0) {
+        if (error) set_error(state, error);
+        else set_success(state, count);
+        return SyscallDispatchResult{SyscallDispatchError::none, SyscallAction::resume, number, 0};
+    };
+    const auto invalid = SyscallDispatchResult{SyscallDispatchError::host_contract_violation, SyscallAction::resume, number, 0};
+    if ((common & required) != required) return finish(kDarwinErrnoEinval);
+    if ((common & ~(common_mask & ~kDarwinAttrCmnFsid)) || (directory & ~directory_mask) || (file & ~file_mask) ||
+        (state.x[4] & ~(kDarwinFsoptPackInvalid | kDarwinFsoptNofollow | kDarwinFsoptExtended))) return finish(kDarwinErrnoEnotsup);
+
+    const auto capacity = static_cast<std::size_t>(std::min<std::uint64_t>(state.x[3], kDarwinDirectoryReadLimit));
+    const auto batch = host.peek_directory_entries(fd, kDarwinDirectoryReadLimit);
+    if (!batch) return finish(batch.error);
+    if (batch.base_offset < 0 || batch.entries.size() > kDarwinDirectoryReadLimit / 32 ||
+        (batch.entries.empty() && !batch.end_of_directory)) return invalid;
+    std::vector<std::byte> records;
+    std::size_t count = 0;
+    auto cursor = batch.base_offset;
+    for (const auto& entry : batch.entries) {
+        if (entry.seek_offset <= static_cast<std::uint64_t>(cursor) || entry.seek_offset > INT64_MAX ||
+            entry.name.empty() || !valid_wire_string(entry.name, kDarwinMaxPathLength) ||
+            entry.name.find('/') != std::string::npos) return invalid;
+        if (entry.name == "." || entry.name == ".." || !entry.inode) {
+            cursor = static_cast<std::int64_t>(entry.seek_offset);
+            continue;
+        }
+        const auto info = host.path_status_at(fd, entry.name, kDarwinAtSymlinkNofollow);
+        if (info && !valid_attribute_status(info.status)) return invalid;
+        const bool is_dir = info && attribute_vtype(info.status.mode) == 2;
+        const auto active_dir = is_dir ? directory : 0U;
+        const auto active_file = info && !is_dir ? file : 0U;
+        const auto actual_common = info ? common : common & (required | kDarwinAttrCmnError);
+        const auto fields = (state.x[4] & kDarwinFsoptPackInvalid) ? common : actual_common;
+        AttributeWriter record(true);
+        if (common & kDarwinAttrCmnError) record.number(info.error);
+        record.text(entry.name);
+        const auto& status = info ? info.status : HostFileStatus{};
+        if (fields & kDarwinAttrCmnDevid) record.number(static_cast<std::uint32_t>(status.device));
+        if (const auto error = pack_vnode_fields(record, status, fields, active_dir, active_file)) {
+            if (!count) return finish(error);
+            break;
+        }
+        record.finish();
+        const auto remaining = capacity - records.size();
+        if (record.bytes.size() > remaining) {
+            if (!count) return finish(kDarwinErrnoErange);
+            break;
+        }
+        // XNU aligns the next record to eight bytes, allowing a final record
+        // without the extra padding when only its four-byte layout fits.
+        const auto padded = (record.bytes.size() + 7) & ~std::size_t{7};
+        if (padded <= remaining) record.bytes.resize(padded);
+        store_guest_word(record.bytes, 0, record.bytes.size(), 4);
+        store_guest_word(record.bytes, 4, actual_common, 4);
+        store_guest_word(record.bytes, 12, active_dir, 4);
+        store_guest_word(record.bytes, 16, active_file, 4);
+        records.insert(records.end(), record.bytes.begin(), record.bytes.end());
+        cursor = static_cast<std::int64_t>(entry.seek_offset);
+        ++count;
+    }
+    if (!records.empty() && !memory.write(state.x[2], records)) return finish(kDarwinErrnoEfault);
+    if (cursor != batch.base_offset && !host.set_offset(fd, cursor)) return invalid;
+    return finish(0, count);
+}
+
 [[nodiscard]] SyscallDispatchResult dispatch_attributes(
     CpuState& state, GuestAddressSpace& memory, DarwinHostServices& host, std::uint64_t number) {
     const auto finish = [&](std::uint32_t error) {
@@ -282,26 +405,29 @@ struct AttributeWriter {
     const auto bad_host = [&]() {
         return SyscallDispatchResult{SyscallDispatchError::host_contract_violation, SyscallAction::resume, number, 0};
     };
-    constexpr auto common_mask = kDarwinAttrCmnName | kDarwinAttrCmnDevid | kDarwinAttrCmnFsid | kDarwinAttrCmnObjtype |
-        kDarwinAttrCmnObjid | kDarwinAttrCmnCrtime | kDarwinAttrCmnModtime | kDarwinAttrCmnChgtime | kDarwinAttrCmnAcctime |
-        kDarwinAttrCmnOwnerid | kDarwinAttrCmnGrpid | kDarwinAttrCmnAccessmask | kDarwinAttrCmnFlags |
-        kDarwinAttrCmnFileid | kDarwinAttrCmnError | kDarwinAttrCmnReturned;
-    constexpr auto file_mask = kDarwinAttrFileLinkcount | kDarwinAttrFileTotalsize | kDarwinAttrFileAllocsize |
-        kDarwinAttrFileIoblocksize | kDarwinAttrFileDevtype | kDarwinAttrFileDatalength | kDarwinAttrFileDataallocsize;
     constexpr auto volume_mask = kDarwinAttrVolFstype | kDarwinAttrVolSize | kDarwinAttrVolSpacefree | kDarwinAttrVolSpaceavail |
         kDarwinAttrVolMinallocation | kDarwinAttrVolAllocationclump | kDarwinAttrVolIoblocksize | kDarwinAttrVolMountpoint |
         kDarwinAttrVolName | kDarwinAttrVolMountflags | kDarwinAttrVolMounteddevice | kDarwinAttrVolFstypename |
         kDarwinAttrVolFssubtype | kDarwinAttrVolOwner | kDarwinAttrVolSpaceused | kDarwinAttrVolInfo;
     constexpr auto volume_common_mask = kDarwinAttrCmnName | kDarwinAttrCmnDevid | kDarwinAttrCmnFsid |
         kDarwinAttrCmnError | kDarwinAttrCmnReturned;
-    const bool by_fd = number == kDarwinSysFgetattrlist;
+    const bool bulk = number == kDarwinSysGetattrlistbulk;
+    const bool by_fd = bulk || number == kDarwinSysFgetattrlist;
     const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
     const auto output = state.x[2], capacity = state.x[3], options = state.x[4];
     try {
         HostAttributesResult info;
         // fgetattrlist resolves its vnode before copyin; getattrlist copies the
         // request first, then resolves its path before validating the layout.
-        if (by_fd) {
+        if (bulk) {
+            if (fd < 0) return finish(kDarwinErrnoEbadf);
+            const auto descriptor = host.descriptor_flags(fd);
+            if (!descriptor) return finish(descriptor.error);
+            if ((descriptor.status_flags & kDarwinOpenAccessMode) == kDarwinOpenWriteOnly) return finish(kDarwinErrnoEbadf);
+            const auto status = host.file_status(fd);
+            if (!status) return finish(status.error);
+            if ((status.status.mode & kDarwinModeTypeMask) != kDarwinModeDirectory) return finish(kDarwinErrnoEnotdir);
+        } else if (by_fd) {
             if (fd < 0) return finish(kDarwinErrnoEbadf);
             info = host.attributes_fd(fd);
             if (!info) return finish(info.error);
@@ -327,22 +453,24 @@ struct AttributeWriter {
         if ((options & (kDarwinFsoptRealdev | kDarwinFsoptResolveBeneath)) != 0) return finish(kDarwinErrnoEnotsup);
         auto common = word(4);
         const auto volume = word(8), directory = word(12), file = word(16), fork = word(20);
+        if (bulk) {
+            if (volume) return finish(kDarwinErrnoEinval);
+            if (fork) return finish(kDarwinErrnoEnotsup);
+            return dispatch_bulk_attributes(state, memory, host, fd, common, directory, file);
+        }
         const bool returned = (common & kDarwinAttrCmnReturned) != 0, pack_invalid = (options & kDarwinFsoptPackInvalid) != 0;
         if (pack_invalid && !returned) return finish(kDarwinErrnoEinval);
         if (volume != 0 && (directory != 0 || file != 0 || fork != 0)) return finish(kDarwinErrnoEinval);
         if (fork != 0) return finish((options & kDarwinFsoptExtended) != 0 ? kDarwinErrnoEnotsup : kDarwinErrnoEinval);
         const auto& status = info.status;
         const auto vtype = attribute_vtype(status.mode);
-        const auto valid_time = [](const DarwinTimespec& time) { return time.nanoseconds >= 0 && time.nanoseconds < 1000000000; };
-        if (vtype == 0 || status.size < 0 || status.blocks < 0 || status.block_size < 0 ||
-            !valid_time(status.birth_time) || !valid_time(status.modification_time) ||
-            !valid_time(status.change_time) || !valid_time(status.access_time) ||
+        if (!valid_attribute_status(status) ||
             (info.name && !valid_wire_string(*info.name, kDarwinMaxPathLength))) return bad_host();
         const bool is_dir = vtype == 2;
         const auto active_dir = volume == 0 && is_dir ? directory : 0U;
         const auto active_file = volume == 0 && !is_dir ? file : 0U;
         if ((common & ~(volume != 0 ? volume_common_mask : common_mask)) != 0 ||
-            (active_dir & ~(kDarwinAttrDirLinkcount | kDarwinAttrDirIoblocksize)) != 0 ||
+            (active_dir & ~directory_mask) != 0 ||
             (active_file & ~file_mask) != 0 || (volume & ~volume_mask) != 0) return finish(kDarwinErrnoEnotsup);
         HostFilesystemResult filesystem;
         if (volume != 0) {
@@ -359,12 +487,6 @@ struct AttributeWriter {
             actual_common &= ~kDarwinAttrCmnName;
             if (!pack_invalid) common &= ~kDarwinAttrCmnName;
         }
-        if ((common & kDarwinAttrCmnObjid) != 0 && status.inode > std::numeric_limits<std::uint32_t>::max()) return finish(kDarwinErrnoEoverflow);
-        std::uint64_t allocated = 0;
-        if ((active_file & (kDarwinAttrFileAllocsize | kDarwinAttrFileDataallocsize)) != 0) {
-            if (status.blocks > std::numeric_limits<std::int64_t>::max() / 512) return finish(kDarwinErrnoEoverflow);
-            allocated = static_cast<std::uint64_t>(status.blocks) * 512;
-        }
         AttributeWriter packed(returned);
         if ((common & kDarwinAttrCmnError) != 0) packed.number(0);
         if ((common & kDarwinAttrCmnName) != 0) packed.text(name);
@@ -373,26 +495,7 @@ struct AttributeWriter {
             const auto id = volume != 0 ? filesystem.status.id : info.filesystem_id;
             packed.number(static_cast<std::uint32_t>(id[0])); packed.number(static_cast<std::uint32_t>(id[1]));
         }
-        if ((common & kDarwinAttrCmnObjtype) != 0) packed.number(vtype);
-        if ((common & kDarwinAttrCmnObjid) != 0) { packed.number(status.inode); packed.number(0); }
-        if ((common & kDarwinAttrCmnCrtime) != 0) packed.time(status.birth_time);
-        if ((common & kDarwinAttrCmnModtime) != 0) packed.time(status.modification_time);
-        if ((common & kDarwinAttrCmnChgtime) != 0) packed.time(status.change_time);
-        if ((common & kDarwinAttrCmnAcctime) != 0) packed.time(status.access_time);
-        if ((common & kDarwinAttrCmnOwnerid) != 0) packed.number(status.user_id);
-        if ((common & kDarwinAttrCmnGrpid) != 0) packed.number(status.group_id);
-        if ((common & kDarwinAttrCmnAccessmask) != 0) packed.number(status.mode);
-        if ((common & kDarwinAttrCmnFlags) != 0) packed.number(status.flags);
-        if ((common & kDarwinAttrCmnFileid) != 0) packed.number(status.inode, 8);
-        if ((active_dir & kDarwinAttrDirLinkcount) != 0) packed.number(status.link_count);
-        if ((active_dir & kDarwinAttrDirIoblocksize) != 0) packed.number(static_cast<std::uint32_t>(status.block_size));
-        if ((active_file & kDarwinAttrFileLinkcount) != 0) packed.number(status.link_count);
-        if ((active_file & kDarwinAttrFileTotalsize) != 0) packed.number(static_cast<std::uint64_t>(status.size), 8);
-        if ((active_file & kDarwinAttrFileAllocsize) != 0) packed.number(allocated, 8);
-        if ((active_file & kDarwinAttrFileIoblocksize) != 0) packed.number(static_cast<std::uint32_t>(status.block_size));
-        if ((active_file & kDarwinAttrFileDevtype) != 0) packed.number(static_cast<std::uint32_t>(status.special_device));
-        if ((active_file & kDarwinAttrFileDatalength) != 0) packed.number(static_cast<std::uint64_t>(status.size), 8);
-        if ((active_file & kDarwinAttrFileDataallocsize) != 0) packed.number(allocated, 8);
+        if (const auto error = pack_vnode_fields(packed, status, common, active_dir, active_file)) return finish(error);
         if (volume != 0) {
             const auto& fs = filesystem.status;
             const auto capacity_field = [&](std::uint32_t bit, std::uint64_t blocks) {
@@ -486,7 +589,23 @@ struct AttributeWriter {
 
 [[nodiscard]] SyscallDispatchResult dispatch_rename(
     CpuState& state, const GuestAddressSpace& address_space, DarwinHostServices& host, std::uint64_t number) {
-    const bool at = number == kDarwinSysRenameat;
+    const bool at = number == kDarwinSysRenameat || number == kDarwinSysRenameatxNp;
+    const bool xnp = number == kDarwinSysRenameatxNp;
+    const bool exch = number == kDarwinSysExchangedata;
+    if (exch && state.x[2] != 0U) {
+        set_error(state, kDarwinErrnoEinval);
+        return {SyscallDispatchError::none, SyscallAction::resume, number, 0};
+    }
+    const auto flags = xnp ? static_cast<std::uint32_t>(state.x[4]) : (exch ? kDarwinRenameSwap : 0U);
+    if (xnp) {
+        constexpr std::uint32_t kAllowed =
+            kDarwinRenameSeclude | kDarwinRenameSwap | kDarwinRenameExcl | kDarwinRenameNofollowAny;
+        if ((flags & ~kAllowed) != 0U ||
+            ((flags & kDarwinRenameSwap) != 0U && (flags & kDarwinRenameExcl) != 0U)) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, number, 0};
+        }
+    }
     const auto from = copy_guest_path(address_space, state.x[at ? 1 : 0]);
     if (from.error != 0) {
         set_error(state, from.error);
@@ -494,15 +613,183 @@ struct AttributeWriter {
         const auto to = copy_guest_path(address_space, state.x[at ? 3 : 1]);
         if (to.error != 0) set_error(state, to.error);
         else {
-            const auto changed = at ? host.rename_path_at(
-                static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0])), from.path,
-                static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[2])), to.path)
-                : host.rename_path(from.path, to.path);
+            HostPathOperationResult changed{};
+            if (xnp || exch) {
+                const auto fromfd = at ? static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0])) : kDarwinAtFdcwd;
+                const auto tofd = at ? static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[2])) : kDarwinAtFdcwd;
+                changed = host.rename_path_at_ex(fromfd, from.path, tofd, to.path, flags);
+            } else if (at) {
+                changed = host.rename_path_at(
+                    static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0])), from.path,
+                    static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[2])), to.path);
+            } else {
+                changed = host.rename_path(from.path, to.path);
+            }
             if (!changed) set_error(state, changed.error);
             else set_success(state, 0);
         }
     }
     return {SyscallDispatchError::none, SyscallAction::resume, number, 0};
+}
+
+[[nodiscard]] SyscallDispatchResult dispatch_setattrlist(
+    CpuState& state, const GuestAddressSpace& address_space, DarwinHostServices& host, std::uint64_t number) {
+    const auto finish = [&]() {
+        return SyscallDispatchResult{SyscallDispatchError::none, SyscallAction::resume, number, 0};
+    };
+    const bool by_fd = number == kDarwinSysFsetattrlist;
+    const std::int32_t fd = by_fd ? static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0])) : -1;
+    std::string path;
+    if (!by_fd) {
+        const auto copied = copy_guest_path(address_space, state.x[0]);
+        if (copied.error != 0U) {
+            set_error(state, copied.error);
+            return finish();
+        }
+        path = std::move(copied.path);
+    } else if (fd < 0) {
+        set_error(state, kDarwinErrnoEbadf);
+        return finish();
+    }
+    const auto alist_addr = state.x[1];
+    const auto buf_addr = state.x[2];
+    const auto buf_size = state.x[3];
+    const auto options = static_cast<std::uint32_t>(state.x[4]);
+    constexpr std::uint32_t kAllowedOpts = 0x00000001U /* FSOPT_NOFOLLOW */ | 0x00000800U /* FSOPT_NOFOLLOW_ANY */;
+    if ((options & ~kAllowedOpts) != 0U || buf_size > kDarwinAttrMaxBuffer) {
+        set_error(state, kDarwinErrnoEinval);
+        return finish();
+    }
+    std::array<std::byte, kDarwinAttrlistSize> raw_alist{};
+    if (!address_space.read(alist_addr, raw_alist)) {
+        set_error(state, kDarwinErrnoEfault);
+        return finish();
+    }
+    const auto read_u16 = [](std::span<const std::byte> b, std::size_t off) noexcept {
+        return static_cast<std::uint16_t>(
+            static_cast<std::uint16_t>(std::to_integer<unsigned char>(b[off])) |
+            (static_cast<std::uint16_t>(std::to_integer<unsigned char>(b[off + 1U])) << 8U));
+    };
+    const auto read_u32 = [](std::span<const std::byte> b, std::size_t off) noexcept {
+        return static_cast<std::uint32_t>(std::to_integer<unsigned char>(b[off])) |
+            (static_cast<std::uint32_t>(std::to_integer<unsigned char>(b[off + 1U])) << 8U) |
+            (static_cast<std::uint32_t>(std::to_integer<unsigned char>(b[off + 2U])) << 16U) |
+            (static_cast<std::uint32_t>(std::to_integer<unsigned char>(b[off + 3U])) << 24U);
+    };
+    const auto read_i64 = [](std::span<const std::byte> b, std::size_t off) noexcept {
+        std::uint64_t v = 0U;
+        for (std::size_t i = 0U; i < 8U; ++i) {
+            v |= static_cast<std::uint64_t>(std::to_integer<unsigned char>(b[off + i])) << (i * 8U);
+        }
+        return static_cast<std::int64_t>(v);
+    };
+    if (read_u16(raw_alist, 0U) != 5U) {
+        set_error(state, kDarwinErrnoEinval);
+        return finish();
+    }
+    const std::uint32_t common = read_u32(raw_alist, 4U);
+    const std::uint32_t vol = read_u32(raw_alist, 8U);
+    const std::uint32_t dir = read_u32(raw_alist, 12U);
+    const std::uint32_t file = read_u32(raw_alist, 16U);
+    const std::uint32_t fork = read_u32(raw_alist, 20U);
+    if (vol != 0U || dir != 0U || file != 0U || fork != 0U) {
+        set_error(state, kDarwinErrnoEnotsup);
+        return finish();
+    }
+    constexpr std::uint32_t kSettableCommon =
+        kDarwinAttrCmnCrtime | kDarwinAttrCmnModtime | kDarwinAttrCmnChgtime | kDarwinAttrCmnAcctime |
+        kDarwinAttrCmnOwnerid | kDarwinAttrCmnGrpid | kDarwinAttrCmnAccessmask | kDarwinAttrCmnFlags;
+    if ((common & ~kSettableCommon) != 0U) {
+        set_error(state, kDarwinErrnoEinval);
+        return finish();
+    }
+    std::vector<std::byte> attr_buf(static_cast<std::size_t>(buf_size));
+    if (buf_size > 0U && !address_space.read(buf_addr, attr_buf)) {
+        set_error(state, kDarwinErrnoEfault);
+        return finish();
+    }
+    std::size_t cursor = 0U;
+    const auto take_timespec = [&](DarwinTimespec& ts) -> bool {
+        if (cursor + 16U > attr_buf.size()) return false;
+        ts.seconds = read_i64(attr_buf, cursor);
+        ts.nanoseconds = read_i64(attr_buf, cursor + 8U);
+        cursor += 16U;
+        return ts.nanoseconds >= 0 && ts.nanoseconds < 1000000000LL;
+    };
+    const auto take_u32 = [&](std::uint32_t& out) -> bool {
+        if (cursor + 4U > attr_buf.size()) return false;
+        out = read_u32(attr_buf, cursor);
+        cursor += 4U;
+        return true;
+    };
+
+    DarwinTimespec crtime{}, modtime{}, chgtime{}, acctime{};
+    bool has_mod = false, has_acc = false;
+    std::optional<std::uint32_t> new_uid, new_gid, new_mode, new_flags;
+    if ((common & kDarwinAttrCmnCrtime) != 0U && !take_timespec(crtime)) { set_error(state, kDarwinErrnoEinval); return finish(); }
+    if ((common & kDarwinAttrCmnModtime) != 0U) {
+        if (!take_timespec(modtime)) { set_error(state, kDarwinErrnoEinval); return finish(); }
+        has_mod = true;
+    }
+    if ((common & kDarwinAttrCmnChgtime) != 0U && !take_timespec(chgtime)) { set_error(state, kDarwinErrnoEinval); return finish(); }
+    if ((common & kDarwinAttrCmnAcctime) != 0U) {
+        if (!take_timespec(acctime)) { set_error(state, kDarwinErrnoEinval); return finish(); }
+        has_acc = true;
+    }
+    if ((common & kDarwinAttrCmnOwnerid) != 0U) {
+        std::uint32_t v = 0U;
+        if (!take_u32(v)) { set_error(state, kDarwinErrnoEinval); return finish(); }
+        new_uid = v;
+    }
+    if ((common & kDarwinAttrCmnGrpid) != 0U) {
+        std::uint32_t v = 0U;
+        if (!take_u32(v)) { set_error(state, kDarwinErrnoEinval); return finish(); }
+        new_gid = v;
+    }
+    if ((common & kDarwinAttrCmnAccessmask) != 0U) {
+        std::uint32_t v = 0U;
+        if (!take_u32(v)) { set_error(state, kDarwinErrnoEinval); return finish(); }
+        new_mode = v & 07777U;
+    }
+    if ((common & kDarwinAttrCmnFlags) != 0U) {
+        std::uint32_t v = 0U;
+        if (!take_u32(v)) { set_error(state, kDarwinErrnoEinval); return finish(); }
+        if ((v & 0xffff0000U) != 0U) { set_error(state, kDarwinErrnoEperm); return finish(); }
+        new_flags = v;
+    }
+    static_cast<void>(crtime);
+    static_cast<void>(chgtime);
+
+    const bool follow = (options & 0x1U) == 0U;
+    const std::uint32_t at_flags = follow ? 0U : kDarwinAtSymlinkNofollow;
+    if (has_mod || has_acc) {
+        const auto cur = by_fd ? host.file_status(fd) : (follow ? host.path_status(path) : host.link_status(path));
+        if (!cur) { set_error(state, cur.error); return finish(); }
+        HostFileTimeUpdate upd{};
+        upd.access_time = has_acc ? acctime : cur.status.access_time;
+        upd.modification_time = has_mod ? modtime : cur.status.modification_time;
+        const auto r = by_fd ? host.set_file_times(fd, upd) : host.set_path_times(path, upd);
+        if (!r) { set_error(state, r.error); return finish(); }
+    }
+    if (new_uid || new_gid) {
+        const std::uint32_t u = new_uid.value_or(0xffffffffU);
+        const std::uint32_t g = new_gid.value_or(0xffffffffU);
+        const auto r = by_fd ? host.change_fd_owner(fd, u, g)
+                             : host.change_path_owner(kDarwinAtFdcwd, path, u, g, at_flags);
+        if (!r) { set_error(state, r.error); return finish(); }
+    }
+    if (new_mode) {
+        const auto r = by_fd ? host.change_fd_mode(fd, *new_mode)
+                             : host.change_path_mode(kDarwinAtFdcwd, path, *new_mode, at_flags);
+        if (!r) { set_error(state, r.error); return finish(); }
+    }
+    if (new_flags) {
+        const auto r = by_fd ? host.change_fd_flags(fd, *new_flags)
+                             : host.change_path_flags(path, *new_flags, follow);
+        if (!r) { set_error(state, r.error); return finish(); }
+    }
+    set_success(state, 0U);
+    return finish();
 }
 
 [[nodiscard]] SyscallDispatchResult dispatch_link(
@@ -701,6 +988,9 @@ struct AttributeWriter {
     CpuState& state,
     GuestAddressSpace& address_space,
     DarwinHostServices& host,
+    MachContext& context,
+    const MachThreadIdentity* current_thread,
+    bool cooperative,
     std::uint64_t syscall_number) {
 
     const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
@@ -729,6 +1019,29 @@ struct AttributeWriter {
             std::span<const std::byte>(chunk.data(), requested));
         if (!host_result) {
             if (total_written == 0) {
+                if (host_result.error == kDarwinErrnoEagain && cooperative && current_thread != nullptr) {
+                    const auto dflags = host.descriptor_flags(fd);
+                    if (dflags && (dflags.status_flags & kDarwinOpenNonblock) == 0U) {
+                        DarwinHostServices::HostPollQuery q{};
+                        q.fd = fd;
+                        q.events = kDarwinPollOut;
+                        std::array<DarwinHostServices::HostPollQuery, 1> arr{q};
+                        (void)host.query_descriptor_readiness(arr);
+                        MachWaitContinuation saved{};
+                        saved.thread = *current_thread;
+                        saved.resume_pc = state.pc;
+                        saved.call_number = static_cast<std::int64_t>(syscall_number);
+                        for (std::size_t i = 0; i < saved.arguments.size(); ++i) saved.arguments[i] = state.x[i];
+                        saved.kind = MachWaitKind::io_wait;
+                        saved.io_wait = GuestIoWaitSpec{true, GuestIoWaitMode::fd_write, fd, {}, arr[0].is_host_socket, false, 0};
+                        if (context.begin_io_wait(saved) == 0U) {
+                            return {SyscallDispatchError::none, SyscallAction::block_thread, syscall_number, 0};
+                        }
+                    }
+                }
+                if (host_result.error == kDarwinErrnoEpipe) {
+                    post_sigpipe_if_enabled(host, context, current_thread, fd);
+                }
                 set_error(state, host_result.error);
             } else {
                 set_success(state, total_written);
@@ -1016,6 +1329,9 @@ struct AttributeWriter {
     CpuState& state,
     GuestAddressSpace& address_space,
     DarwinHostServices& host,
+    MachContext& context,
+    const MachThreadIdentity* current_thread,
+    bool cooperative,
     std::uint64_t syscall_number) {
 
     const auto finish = [&]() {
@@ -1066,6 +1382,26 @@ struct AttributeWriter {
     const HostReadResult host_result = host.read(
         fd, std::span<std::byte>(chunk.data(), requested));
     if (!host_result) {
+        if (host_result.error == kDarwinErrnoEagain && cooperative && current_thread != nullptr) {
+            const auto dflags = host.descriptor_flags(fd);
+            if (dflags && (dflags.status_flags & kDarwinOpenNonblock) == 0U) {
+                DarwinHostServices::HostPollQuery q{};
+                q.fd = fd;
+                q.events = kDarwinPollIn;
+                std::array<DarwinHostServices::HostPollQuery, 1> arr{q};
+                (void)host.query_descriptor_readiness(arr);
+                MachWaitContinuation saved{};
+                saved.thread = *current_thread;
+                saved.resume_pc = state.pc;
+                saved.call_number = static_cast<std::int64_t>(syscall_number);
+                for (std::size_t i = 0; i < saved.arguments.size(); ++i) saved.arguments[i] = state.x[i];
+                saved.kind = MachWaitKind::io_wait;
+                saved.io_wait = GuestIoWaitSpec{true, GuestIoWaitMode::fd_read, fd, {}, arr[0].is_host_socket, false, 0};
+                if (context.begin_io_wait(saved) == 0U) {
+                    return {SyscallDispatchError::none, SyscallAction::block_thread, syscall_number, 0};
+                }
+            }
+        }
         set_error(state, host_result.error);
         return finish();
     }
@@ -1297,10 +1633,12 @@ struct AttributeWriter {
     constexpr std::uint64_t page_size = GuestAddressSpace::kPageSize;
     constexpr std::uint64_t allocation_base = 0x2000000000ULL;
     constexpr std::uint64_t max_allocation_size = 256ULL * 1024ULL * 1024ULL;
+    constexpr std::uint64_t max_noaccess_reserve_size = 64ULL * 1024ULL * 1024ULL * 1024ULL;
     constexpr std::size_t max_mappings = 4096;
     constexpr std::uint32_t prot_mask = 7U;
+    constexpr std::uint32_t kDarwinMapNoreserve = 0x0040U;
     constexpr std::uint32_t valid_flags =
-        kDarwinMapPrivate | kDarwinMapFixed | kDarwinMapJit |
+        kDarwinMapPrivate | kDarwinMapFixed | kDarwinMapNoreserve | kDarwinMapJit |
         kDarwinMapAnonymous | kDarwinMapUnix03 | kDarwinMapShared;
 
     const std::uint64_t length = state.x[1];
@@ -1329,7 +1667,12 @@ struct AttributeWriter {
     }
     const std::uint64_t rounded_size =
         (length + page_offset + page_size - 1U) & ~(page_size - 1U);
-    if (rounded_size > max_allocation_size) {
+    const bool jit = (flags & kDarwinMapJit) != 0;
+    constexpr std::uint64_t max_jit_allocation_size = 1024ULL * 1024ULL * 1024ULL;
+    const std::uint64_t size_limit = (anonymous && prot == 0U)
+        ? max_noaccess_reserve_size
+        : (jit ? max_jit_allocation_size : max_allocation_size);
+    if (rounded_size > size_limit) {
         return reject(kDarwinErrnoEnomem);
     }
     const auto hint = state.x[0];
@@ -1337,17 +1680,28 @@ struct AttributeWriter {
                   hint - page_offset > std::numeric_limits<std::uint64_t>::max() - rounded_size)) {
         return reject(kDarwinErrnoEinval);
     }
+    // XNU bsd/kern/kern_mman.c: MAP_JIT requires MAP_ANON | MAP_PRIVATE (never MAP_SHARED).
+    if (jit && (!anonymous || shared || !(flags & kDarwinMapPrivate))) {
+        return reject(kDarwinErrnoEinval);
+    }
 
     // XNU chooses sharing whenever MAP_SHARED is set, even with MAP_PRIVATE.
     // Without MAP_UNIX03 a missing sharing flag defaults to a private map.
-    if ((flags & kDarwinMapJit) != 0 || (prot & 4U) != 0U ||
-        (anonymous && (shared || fd != -1 || position != 0U))) {
+    // For MAP_ANON, Darwin accepts fd == -1 or VM_MAKE_TAG(tag) == (tag << 24).
+    const bool executable = (prot & 4U) != 0;
+    const bool valid_anon_fd = fd == -1 ||
+        ((static_cast<std::uint32_t>(fd) & 0x00ffffffU) == 0U && fd != 0);
+    if ((!jit && executable && (anonymous || shared || prot != 5 || page_offset || !(flags & kDarwinMapPrivate))) ||
+        (anonymous && (shared || !valid_anon_fd || position != 0U))) {
         return reject(kDarwinErrnoEnosys);
     }
     const std::uint64_t file_base = position - page_offset;
     std::uint64_t data_size = 0;
     std::uint64_t backed_size = rounded_size;
-    Protection maximum_protection = Protection::read | Protection::write;
+    Protection maximum_protection = jit
+        ? (Protection::read | Protection::write | Protection::execute)
+        : (Protection::read | Protection::write);
+    std::shared_ptr<const std::byte> image_bytes;
     if (!anonymous) {
         if (fd < 0) return reject(kDarwinErrnoEbadf);
         const auto descriptor = host.descriptor_flags(fd);
@@ -1367,7 +1721,24 @@ struct AttributeWriter {
         const auto random = host.random_access_status(fd, false);
         if (!random) return reject(random.error);
         if (random.character_device) return contract_violation();
-        if (!shared) {
+        // dyld maps individual segments using offsets in the enclosing file.
+        // Serve them from the same immutable snapshot that passed the guest's
+        // signature registration, including zero padding in the last page.
+        // Non-fixed, non-executable mappings can inspect the entire universal
+        // file, including its header and the other architectures' slices.
+        const auto* snapshot = !shared && (fixed || executable) ? host.dylib_snapshot(fd) : nullptr;
+        if (snapshot && *snapshot) {
+            const auto& image = **snapshot;
+            if (!image.contents || image.text_size > image.size || image.size % page_size) return contract_violation();
+            if (file_base < image.file_start) return reject(kDarwinErrnoEacces);
+            const auto offset = file_base - image.file_start;
+            const auto limit = executable ? image.text_size : image.size;
+            if (offset > limit || rounded_size > limit - offset) return reject(kDarwinErrnoEacces);
+            image_bytes = {image.contents, image.contents.get() + offset};
+            if (executable) maximum_protection = Protection::read | Protection::execute;
+        } else if (executable) {
+            return reject(kDarwinErrnoEacces);
+        } else if (!shared) {
             const auto file_size = static_cast<std::uint64_t>(status.status.size);
             data_size = file_size <= file_base ? 0 : std::min(rounded_size, file_size - file_base);
             backed_size = data_size == 0 ? 0 : (data_size + page_size - 1U) & ~(page_size - 1U);
@@ -1436,6 +1807,7 @@ struct AttributeWriter {
     if ((prot & 2U) != 0U) {
         protection = protection | Protection::write;
     }
+    if (executable) protection = protection | Protection::execute;
     try {
         GuestAddressSpace prepared;
         const auto map_region = [&](std::uint64_t base, std::uint64_t size, bool available) {
@@ -1443,7 +1815,10 @@ struct AttributeWriter {
                 base, size, protection, maximum_protection, available,
                 anonymous ? MappingSource::anonymous : MappingSource::file_snapshot));
         };
-        if (shared) {
+        if (image_bytes) {
+            if (!prepared.map_private_file(*address, rounded_size, protection, maximum_protection,
+                                           std::move(image_bytes))) return reject(kDarwinErrnoEnomem);
+        } else if (shared) {
             auto backing = host.shared_file_mapping(fd);
             if (!backing) return reject(backing.error);
             if (!backing.backing) return contract_violation();
@@ -1692,8 +2067,8 @@ struct RoundedMemoryRange {
 
 // Apple libpthread/kern/kern_internal.h: fixed, packed 56-byte record.
 // Extract little-endian input fields after the copyin and size-version check.
-[[nodiscard]] std::uint64_t pthread_record_u64(
-    const std::array<std::byte, 56>& bytes, std::size_t offset) noexcept {
+[[nodiscard]] std::uint64_t guest_record_u64(
+    std::span<const std::byte> bytes, std::size_t offset) noexcept {
     std::uint64_t value = 0;
     for (std::size_t i = 0; i < 8U; ++i) {
         value |= static_cast<std::uint64_t>(
@@ -1703,7 +2078,7 @@ struct RoundedMemoryRange {
 }
 
 [[nodiscard]] std::uint32_t pthread_record_u32(
-    const std::array<std::byte, 56>& bytes, std::size_t offset) noexcept {
+    std::span<const std::byte> bytes, std::size_t offset) noexcept {
     std::uint32_t value = 0;
     for (std::size_t i = 0; i < 4U; ++i) {
         value |= static_cast<std::uint32_t>(
@@ -1712,19 +2087,476 @@ struct RoundedMemoryRange {
     return value;
 }
 
-// Preflight *never* commits registration or edits guest bytes. A valid
-// request still returns ENOSYS instead of pretending support for pthread
-// creation, registration copyout, workqueue scheduling, or QoS policies.
-[[nodiscard]] SyscallDispatchResult dispatch_bsdthread_register_preflight(
+// Private user locks are keyed by guest address within this Mach context.
+// The compare and insertion share one serialized guest syscall boundary.
+[[nodiscard]] SyscallDispatchResult dispatch_user_lock(CpuState& state, GuestAddressSpace& memory,
+    DarwinHostServices& host, MachContext& context, const MachThreadIdentity* thread, bool cooperative,
+    std::uint64_t number) {
+    constexpr auto deadline_flag = 0x02000000U;
+    const auto operation = static_cast<std::uint32_t>(state.x[0]);
+    const auto opcode = operation & 0xffU;
+    const auto address = state.x[1];
+    const auto caller = thread ? *thread : context.main_thread_identity();
+    const auto finish = [&](std::uint32_t error) {
+        if (error && !(operation & kDarwinUlockNoErrno)) set_error(state, error);
+        else set_success(state, 0ULL - error);
+        return SyscallDispatchResult{SyscallDispatchError::none, SyscallAction::resume, number, 0};
+    };
+    if (!address || (opcode != 1 && opcode != 2 && opcode != 5)) return finish(kDarwinErrnoEinval);
+    if (number == kDarwinSysUlockWake) {
+        if ((operation & ~0x010007ffU) || ((operation & 0x200U) && ((operation & 0x100U) || opcode == 2)) ||
+            ((operation & 0x400U) && opcode != 2)) return finish(kDarwinErrnoEinval);
+        const auto error = refresh_wait_deadlines(context, &host);
+        if (error != MachTrapDispatchError::none) return {SyscallDispatchError::host_clock_failure, SyscallAction::resume, number, 0};
+        return finish(context.wake_user_lock(address, operation, caller, static_cast<std::uint32_t>(state.x[2])));
+    }
+    const auto width = opcode == 5 ? 8U : 4U;
+    if ((operation & ~0x0307'00ffU) || (address & (width - 1))) return finish(kDarwinErrnoEinval);
+    std::array<std::byte, 8> bytes{};
+    if (!memory.read(address, std::span{bytes}.first(width))) return finish(kDarwinErrnoEfault);
+    const std::uint64_t expected = width == 4U ? static_cast<std::uint32_t>(state.x[2]) : state.x[2];
+    if (guest_record_u64(bytes, 0) != expected) return finish(0);
+    if (!cooperative) return finish(kDarwinErrnoEnotsup);
+    const auto timeout = number == kDarwinSysUlockWait ? static_cast<std::uint32_t>(state.x[3]) * 1000ULL : state.x[3];
+    std::uint64_t deadline = 0;
+    if (timeout) {
+        const auto now = host.monotonic_time();
+        if (!now) return {SyscallDispatchError::host_clock_failure, SyscallAction::resume, number, 0};
+        deadline = (operation & deadline_flag) ? timeout :
+            (timeout > UINT64_MAX - now.nanoseconds ? UINT64_MAX : now.nanoseconds + timeout);
+        if (deadline <= now.nanoseconds) return finish(kDarwinErrnoEtimedout);
+    }
+    const auto wait = capture_wait(state, caller, static_cast<std::int64_t>(number), MachWaitKind::user_lock, deadline);
+    if (const auto error = context.begin_user_lock_wait(wait)) return finish(error);
+    return {SyscallDispatchError::none, SyscallAction::block_thread, number, 0};
+}
+
+// XNU bsd/sys/event_private.h packs a kevent_qos_s into 72 bytes.
+constexpr unsigned ev_add = 1, ev_delete = 2, ev_enable = 4, ev_disable = 8;
+constexpr unsigned ev_oneshot = 16, ev_clear = 32, ev_receipt = 64, ev_dispatch = 128;
+constexpr unsigned ev_udata_specific = 0x100, ev_vanished = 0x200, ev_error = 0x4000, ev_eof = 0x8000;
+
+[[nodiscard]] std::uint64_t workq_timer_duration_ns(std::uint32_t fflags, std::uint64_t count) noexcept {
+    constexpr auto max_u64 = std::numeric_limits<std::uint64_t>::max();
+    if (count == 0) return 0;
+    if ((fflags & (kDarwinNoteNseconds | kDarwinNoteMachtime)) != 0U) return count;
+    if ((fflags & kDarwinNoteUseconds) != 0U) return count > max_u64 / 1000ULL ? max_u64 : count * 1000ULL;
+    if ((fflags & kDarwinNoteSeconds) != 0U) return count > max_u64 / 1000000000ULL ? max_u64 : count * 1000000000ULL;
+    return count > max_u64 / 1000000ULL ? max_u64 : count * 1000000ULL;
+}
+
+[[nodiscard]] std::uint32_t change_workq_event(MachContext& context, GuestAddressSpace& memory,
+                                               DarwinHostServices& host,
+                                               std::uint64_t workloop, std::array<std::byte, 72>& record,
+                                               std::optional<std::pair<std::uint64_t, std::uint64_t>>& sync_wait_out) {
+    const auto id = guest_record_u64(record, 0);
+    const auto kind = pthread_record_u32(record, 8);
+    const auto filter = static_cast<std::uint16_t>(kind);
+    const auto action = kind >> 16;
+    const auto notes = pthread_record_u32(record, 24);
+    const bool thread_request = filter == GuestWorkqueue::workloop_filter;
+    const bool fd_filter = filter == GuestWorkqueue::read_filter || filter == GuestWorkqueue::write_filter;
+    const bool proc_filter = filter == GuestWorkqueue::proc_filter;
+    const bool timer_filter = filter == GuestWorkqueue::timer_filter;
+    const bool signal_filter = filter == GuestWorkqueue::signal_filter;
+    if (!thread_request && !fd_filter && !proc_filter && !timer_filter && !signal_filter &&
+        filter != GuestWorkqueue::user_filter && filter != GuestWorkqueue::memory_filter &&
+        filter != GuestWorkqueue::mach_filter) return kDarwinErrnoEnotsup;
+    if (action & ~0x3ffU) return kDarwinErrnoEnotsup;
+    constexpr auto vanish_required = ev_add | ev_dispatch | ev_udata_specific;
+    if ((action & ev_vanished) && (action & vanish_required) != vanish_required) return kDarwinErrnoEinval;
+    std::optional<std::uint64_t> specific;
+    if (action & ev_udata_specific) specific = guest_record_u64(record, 16);
+    auto& events = context.workqueue().events;
+    auto it = std::find_if(events.begin(), events.end(), [&](const auto& event) {
+        return event.workloop == workloop && event.ident == id && event.filter == filter && event.specific_udata == specific;
+    });
+    const bool creating = it == events.end();
+    // NOTE_WL_THREAD_REQUEST is a single outstanding request per workloop.
+    // NOTE_WL_SYNC_WAKE / NOTE_WL_SYNC_WAIT coordinate synchronous workloop handoffs.
+    // Compare the masked queue state before committing any change, including
+    // deletion. The serialized guest cannot switch threads during this read.
+    constexpr auto note_thread_request = 0x001U, note_sync_wait = 0x004U, note_sync_wake = 0x008U;
+    constexpr auto update_qos = 0x010U, end_ownership = 0x020U, discover_owner = 0x080U;
+    constexpr auto ignore_stale = 0x100U, discover_lock_owner = 0x200U;
+    if (thread_request) {
+        if (!workloop) return kDarwinErrnoEnotsup;
+        const std::uint32_t wl_cmd = notes & 0x8000000fU;
+        const std::uint32_t wl_mods = notes & ~0x8000000fU;
+        if (wl_cmd == note_sync_wake || wl_cmd == note_sync_wait) {
+            constexpr std::uint32_t allowed_sync_mods =
+                update_qos | end_ownership | discover_owner | ignore_stale | discover_lock_owner;
+            if ((wl_mods & ~allowed_sync_mods) != 0U) return kDarwinErrnoEnotsup;
+            const auto address = guest_record_u64(record, 48);
+            if (address) {
+                if (address & 7U) return kDarwinErrnoEinval;
+                std::array<std::byte, 8> word{};
+                if (!memory.read(address, word)) return kDarwinErrnoEfault;
+                const auto current = guest_record_u64(word, 0);
+                const auto mismatch = (current ^ guest_record_u64(record, 64)) & guest_record_u64(record, 56);
+                store_guest_word(record, 64, current, 8);
+                if (mismatch) return (notes & ignore_stale) ? 0 : 70; // ESTALE
+            }
+            if (wl_cmd == note_sync_wake) {
+                context.wake_workloop_sync(workloop, id, (action & ev_delete) == 0U);
+            } else if ((action & ev_delete) != 0U) {
+                context.wake_workloop_sync(workloop, id, false);
+            } else {
+                auto& prewakes = context.workqueue().sync_wakes;
+                const auto pair = std::pair<std::uint64_t, std::uint64_t>{workloop, id};
+                if (const auto pit = std::find(prewakes.begin(), prewakes.end(), pair); pit != prewakes.end()) {
+                    prewakes.erase(pit);
+                } else {
+                    sync_wait_out = pair;
+                }
+            }
+            return 0;
+        }
+        if ((notes & ~(update_qos | ignore_stale | end_ownership | discover_owner | discover_lock_owner)) != note_thread_request) {
+            return kDarwinErrnoEnotsup;
+        }
+        if (id != workloop || specific || ((action & ev_delete) && (notes & update_qos))) return kDarwinErrnoEinval;
+        if ((creating && (action & ev_add) && !(action & ev_delete)) || (notes & update_qos)) {
+            const auto qos = (pthread_record_u32(record, 12) >> 8) & 0x3fU;
+            if (!qos || (qos & (qos - 1))) return kDarwinErrnoErange;
+        }
+        const auto address = guest_record_u64(record, 48);
+        if (address) {
+            if (address & 7U) return kDarwinErrnoEinval;
+            std::array<std::byte, 8> word{};
+            if (!memory.read(address, word)) return kDarwinErrnoEfault;
+            const auto current = guest_record_u64(word, 0);
+            const auto mismatch = (current ^ guest_record_u64(record, 64)) & guest_record_u64(record, 56);
+            store_guest_word(record, 64, current, 8);
+            if (mismatch) return (notes & ignore_stale) ? 0 : 70; // ESTALE
+        }
+    }
+    if (action & ev_delete) {
+        if (creating) return kDarwinErrnoEnoent;
+        events.erase(it);
+        return 0;
+    }
+    if (creating && !(action & ev_add)) return kDarwinErrnoEnoent;
+    if (fd_filter) {
+        if (id > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) return kDarwinErrnoEbadf;
+        DarwinHostServices::HostPollQuery q{};
+        q.fd = static_cast<std::int32_t>(id);
+        q.events = filter == GuestWorkqueue::read_filter ? kDarwinPollIn : kDarwinPollOut;
+        std::array<DarwinHostServices::HostPollQuery, 1> arr{q};
+        if (host.query_descriptor_readiness(arr) == 0U && (arr[0].revents & kDarwinPollNval) != 0) {
+            return kDarwinErrnoEbadf;
+        }
+    } else if (proc_filter) {
+        if (id == 0 || id > UINT32_MAX) return kDarwinErrnoEsrch;
+        if (!host.peek_child_exit(static_cast<std::uint32_t>(id))) return kDarwinErrnoEsrch;
+    } else if (signal_filter) {
+        if (id == 0 || id >= kDarwinNsig) return kDarwinErrnoEinval;
+    } else if (filter == GuestWorkqueue::mach_filter) {
+        const auto name = static_cast<std::uint32_t>(id);
+        if (name != id || (!context.is_receive_port(name) && !context.is_port_set(name))) return kDarwinErrnoEnoent;
+        if (context.is_special_reply_port(name)) return kDarwinErrnoEnotsup;
+        if (!creating && ((notes ^ it->interests) & kMachRcvMsg)) return kDarwinErrnoEinval;
+        if ((notes & kMachRcvMsg) && !mach_trailer_size(notes)) return kDarwinErrnoEnotsup;
+    }
+    if (creating) {
+        if (filter == GuestWorkqueue::memory_filter && (notes & ~0xf000003fU)) return kDarwinErrnoEnotsup;
+        if (events.size() >= GuestWorkqueue::max_events) return kDarwinErrnoEnomem;
+        try {
+            events.emplace_back();
+        } catch (const std::bad_alloc&) {
+            return kDarwinErrnoEnomem;
+        }
+        it = events.end() - 1;
+        it->workloop = workloop;
+        it->ident = id;
+        it->filter = filter;
+        it->specific_udata = specific;
+        it->record = record;
+        it->report_vanish = (action & ev_vanished) != 0;
+        auto behavior = action & ~ev_vanished;
+        if (behavior & ev_disable) behavior &= ~ev_enable;
+        if (thread_request) behavior |= ev_clear;
+        if (filter == GuestWorkqueue::memory_filter) {
+            behavior |= ev_clear;
+            std::fill(it->record.begin() + 32, it->record.end(), std::byte{});
+        }
+        store_guest_word(it->record, 10, behavior, 2);
+    }
+    if (action & (ev_enable | ev_add)) it->disabled = false;
+    if (action & ev_disable) it->disabled = true;
+    store_guest_word(it->record, 16, guest_record_u64(record, 16), 8);
+    if (thread_request) {
+        if (notes & update_qos) store_guest_word(it->record, 12, pthread_record_u32(record, 12), 4);
+        store_guest_word(it->record, 32, 0, 8);
+        std::copy(record.begin() + 40, record.end(), it->record.begin() + 40);
+        it->value = notes;
+        it->ready = true;
+    } else if (fd_filter) {
+        it->interests = notes;
+        store_guest_word(it->record, 12, pthread_record_u32(record, 12), 4);
+    } else if (timer_filter) {
+        it->interests = notes;
+        store_guest_word(it->record, 10, (action & ~ev_vanished) | ev_clear | ((notes & kDarwinNoteAbsolute) ? ev_oneshot : 0U), 2);
+        store_guest_word(it->record, 12, pthread_record_u32(record, 12), 4);
+        store_guest_word(it->record, 24, notes, 4);
+        store_guest_word(it->record, 28, 0, 4);
+        const auto data = guest_record_u64(record, 32);
+        const auto dur = workq_timer_duration_ns(notes, data);
+        const bool continuous = (notes & 0x80U) != 0U; // NOTE_MACH_CONTINUOUS_TIME
+        const auto now_sample = continuous ? host.continuous_time() : host.monotonic_time();
+        const std::uint64_t now = now_sample ? now_sample.nanoseconds : 0ULL;
+        it->timer_absolute = (notes & kDarwinNoteAbsolute) != 0U;
+        it->timer_period_ns = dur;
+        it->timer_fired_once = false;
+        if (it->timer_absolute) {
+            it->timer_next_ns = dur;
+        } else {
+            it->timer_next_ns = (now > UINT64_MAX - dur) ? UINT64_MAX : now + dur;
+        }
+        // NOTE_BACKGROUND / NOTE_MACH_CONTINUOUS_TIME / NOTE_CRITICAL / NOTE_LEEWAY accepted.
+    } else if (proc_filter) {
+        it->interests = notes;
+        store_guest_word(it->record, 12, pthread_record_u32(record, 12), 4);
+    } else if (signal_filter) {
+        it->interests = notes;
+        store_guest_word(it->record, 12, pthread_record_u32(record, 12), 4);
+    } else if (filter == GuestWorkqueue::mach_filter) {
+        it->interests = notes;
+        std::copy_n(record.begin() + 40, 16, it->record.begin() + 40);
+    } else if (filter == GuestWorkqueue::memory_filter) {
+        it->interests = notes & 0xf000003fU;
+    } else {
+        const auto value = notes & 0x00ffffffU;
+        if (creating) it->value = value;
+        else switch (notes >> 30) {
+        case 1: it->value &= value; break;
+        case 2: it->value |= value; break;
+        case 3: it->value = value; break;
+        }
+        store_guest_word(it->record, 32, guest_record_u64(record, 32), 8);
+        if (notes & 0x01000000U) it->ready = true;
+    }
+    return 0;
+}
+
+// Receive into ext[0..1] or just report the selected port. Inspect the same
+// queue head as mach_msg so reserved messages stay with their waiting thread.
+void deliver_mach_event(MachContext& context, GuestAddressSpace& memory, const MachContext::PendingMessage& pending,
+                        std::uint32_t name, std::uint32_t options, std::array<std::byte, 72>& record) {
+    store_guest_word(record, 24, 0, 8);
+    store_guest_word(record, 56, 0, 8);
+    store_guest_word(record, 64, 0, 8);
+    if (!(options & kMachRcvMsg)) {
+        store_guest_word(record, 32, pending.member, 8);
+        return;
+    }
+    const auto address = guest_record_u64(record, 40);
+    const auto capacity = pthread_record_u32(record, 48);
+    const auto size = ((pending.size + 3) & ~std::size_t{3}) + mach_trailer_size(options);
+    auto result = kMachRcvTooLarge;
+    if (size + pending.auxiliary_size <= capacity) {
+        MachMessageReceiveBuffers buffers{{address, size}, {}, true};
+        if (pending.auxiliary_size) buffers.auxiliary = MachMessageBuffer{address + size, pending.auxiliary_size};
+        result = context.receive_message(name, memory, buffers, options & (kMachMsgReceiveOptions | kMachRcvVoucher), true);
+    }
+    // A short kevent receive reports the size in ext[1], never in the buffer.
+    const bool identify = result == kMachRcvTooLarge && (!capacity || (options & kMachRcvLargeIdentity));
+    store_guest_word(record, 24, result, 4);
+    store_guest_word(record, 32, identify ? pending.member : 0, 8);
+    store_guest_word(record, 48, result == kMachRcvTooLarge ? pending.size : size, 8);
+    store_guest_word(record, 64, pending.auxiliary_size, 8);
+}
+
+// Immediate, single-change operations on the process workqueue or a named workloop.
+[[nodiscard]] SyscallDispatchResult dispatch_workq_event(
+    CpuState& state, GuestAddressSpace& memory, DarwinHostServices& host, MachContext& context,
+    const MachThreadIdentity* thread, bool cooperative, std::uint64_t number) {
+    const auto finish = [&](std::uint32_t error, std::uint32_t count = 0) {
+        if (error) set_error(state, error);
+        else set_success(state, count);
+        return SyscallDispatchResult{SyscallDispatchError::none, SyscallAction::resume, number, 0};
+    };
+    constexpr std::uint32_t immediate = 1, errors_only = 2, workq = 0x20, named = 0x400;
+    auto& queue = context.workqueue();
+    const bool by_id = number == kDarwinSysKeventId;
+    const auto workloop = by_id ? state.x[0] : 0;
+    const auto flags = static_cast<std::uint32_t>(state.x[7]);
+    const auto changes = static_cast<std::int32_t>(state.x[2]);
+    const auto capacity = static_cast<std::int32_t>(state.x[4]);
+    if (changes < 0 || capacity < 0) return finish(kDarwinErrnoEinval);
+    if (by_id && (!workloop || workloop == UINT64_MAX)) return finish(kDarwinErrnoEinval);
+    constexpr std::uint32_t stack_data = 8, must_exist = 0x20000, must_not_exist = 0x40000;
+    const auto lookup_flags = by_id ? must_exist | must_not_exist : 0U;
+    if (!queue.open || (!by_id && static_cast<std::int32_t>(state.x[0]) != -1) ||
+        !(flags & (immediate | errors_only)) || (flags & ~(immediate | errors_only | stack_data | lookup_flags)) != (by_id ? named : workq) ||
+        changes > 16 || (state.x[5] && !state.x[6])) return finish(kDarwinErrnoEnotsup);
+    if (flags & lookup_flags) {
+        if ((flags & lookup_flags) == lookup_flags) return finish(kDarwinErrnoEinval);
+        const bool exists = queue.active_workloop == workloop || std::any_of(queue.events.begin(), queue.events.end(),
+            [workloop](const auto& event) { return event.workloop == workloop; });
+        if (!exists && (flags & must_exist)) return finish(kDarwinErrnoEnoent);
+        if (exists && (flags & must_not_exist)) return finish(17); // EEXIST
+    }
+    std::array<std::byte, 8> available{};
+    if (state.x[6] && (!memory.read(state.x[6], available) || !memory.probe_write(state.x[6], available.size()))) {
+        return finish(kDarwinErrnoEfault);
+    }
+
+    std::uint32_t emitted = 0;
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> sync_wait;
+    for (std::int32_t ci = 0; ci < changes; ++ci) {
+        std::array<std::byte, 72> record{};
+        const auto offset = static_cast<std::uint64_t>(ci) * record.size();
+        if (state.x[1] > UINT64_MAX - offset || !memory.read(state.x[1] + offset, record)) return finish(kDarwinErrnoEfault);
+        const auto error = change_workq_event(context, memory, host, workloop, record, sync_wait);
+        const auto action = pthread_record_u32(record, 8) >> 16;
+        if (static_cast<std::int32_t>(emitted) < capacity && (error || (action & ev_receipt))) {
+            store_guest_word(record, 10, action | ev_error, 2);
+            store_guest_word(record, 32, error, 8);
+            if (!memory.write(state.x[3] + static_cast<std::uint64_t>(emitted) * record.size(), record)) {
+                return finish(kDarwinErrnoEfault);
+            }
+            ++emitted;
+        } else if (error) {
+            return finish(error);
+        }
+    }
+    if (sync_wait && cooperative) {
+        auto& prewakes = queue.sync_wakes;
+        if (const auto pit = std::find(prewakes.begin(), prewakes.end(), *sync_wait); pit != prewakes.end()) {
+            prewakes.erase(pit);
+        } else {
+            const auto caller = thread ? *thread : context.main_thread_identity();
+            MachWaitContinuation wait = capture_wait(
+                state, caller, static_cast<std::int64_t>(number), MachWaitKind::workloop_sync, 0U);
+            wait.arguments[0] = sync_wait->first;
+            wait.arguments[1] = sync_wait->second;
+            wait.arguments[2] = emitted;
+            if (const auto werr = context.begin_workloop_sync_wait(wait)) return finish(werr);
+            return {SyscallDispatchError::none, SyscallAction::block_thread, number, 0};
+        }
+    }
+    if (emitted > 0) return finish(0, emitted);
+    if (!capacity || (flags & errors_only)) return finish(0);
+    auto& events = queue.events;
+    const auto now_sample = host.monotonic_time();
+    const std::uint64_t now = now_sample ? now_sample.nanoseconds : 0ULL;
+    for (auto it = events.begin(); it != events.end(); ++it) {
+        auto& event = *it;
+        if (event.workloop != workloop || event.disabled) continue;
+        auto output = event.record;
+        auto behavior = pthread_record_u32(output, 8) >> 16;
+        store_guest_word(output, 24, event.value, 8);
+        if (event.filter == GuestWorkqueue::mach_filter) {
+            const auto name = static_cast<std::uint32_t>(event.ident);
+            if (!context.is_receive_port(name) && !context.is_port_set(name)) {
+                behavior |= ev_oneshot | (event.report_vanish ? ev_vanished : ev_eof);
+                store_guest_word(output, 10, behavior, 2);
+                store_guest_word(output, 32, 0, 8);
+            } else {
+                const auto pending = context.pending_message(name);
+                if (!pending) continue;
+                if (!memory.probe_write(state.x[3], output.size())) return finish(kDarwinErrnoEfault);
+                // With no fixed receive buffer, kevent can carve the message,
+                // trailer and auxiliary bytes out of the caller's data area.
+                const auto remaining = guest_record_u64(available, 0);
+                const auto size = ((pending->size + 3) & ~std::size_t{3}) + mach_trailer_size(event.interests) + pending->auxiliary_size;
+                const bool carve = (event.interests & kMachRcvMsg) && !pthread_record_u32(output, 48) &&
+                    state.x[5] && size <= remaining;
+                if (carve) {
+                    if (state.x[5] > UINT64_MAX - remaining) return finish(kDarwinErrnoEfault);
+                    store_guest_word(output, 40, state.x[5] + ((flags & stack_data) ? remaining - size : 0), 8);
+                    store_guest_word(output, 48, size, 8);
+                }
+                deliver_mach_event(context, memory, *pending, name, event.interests, output);
+                if (carve && !pthread_record_u32(output, 24)) {
+                    store_guest_word(available, 0, remaining - size, 8);
+                    if (!memory.write(state.x[6], available)) return finish(kDarwinErrnoEfault);
+                }
+            }
+        } else if (event.filter == GuestWorkqueue::read_filter || event.filter == GuestWorkqueue::write_filter) {
+            DarwinHostServices::HostPollQuery q{};
+            q.fd = static_cast<std::int32_t>(event.ident);
+            q.events = (event.filter == GuestWorkqueue::read_filter) ? kDarwinPollIn : kDarwinPollOut;
+            std::array<DarwinHostServices::HostPollQuery, 1> arr{q};
+            if (host.query_descriptor_readiness(arr) != 0U) continue;
+            if (arr[0].revents & kDarwinPollNval) {
+                behavior |= ev_oneshot | (event.report_vanish ? ev_vanished : ev_eof);
+                store_guest_word(output, 10, behavior, 2);
+                store_guest_word(output, 32, 0, 8);
+            } else {
+                const bool hit = (event.filter == GuestWorkqueue::read_filter)
+                    ? ((arr[0].revents & (kDarwinPollIn | kDarwinPollHup | kDarwinPollErr)) != 0)
+                    : ((arr[0].revents & (kDarwinPollOut | kDarwinPollHup | kDarwinPollErr)) != 0);
+                if (!hit) continue;
+                if (arr[0].eof || (arr[0].revents & kDarwinPollHup)) {
+                    behavior |= ev_eof;
+                    store_guest_word(output, 10, behavior, 2);
+                }
+                const auto avail = (event.filter == GuestWorkqueue::read_filter) ? arr[0].read_bytes : arr[0].write_bytes;
+                store_guest_word(output, 24, 0, 8);
+                store_guest_word(output, 32, static_cast<std::uint64_t>(avail), 8);
+            }
+        } else if (event.filter == GuestWorkqueue::timer_filter) {
+            if (event.timer_absolute && event.timer_fired_once) continue;
+            const bool continuous = (event.interests & 0x80U) != 0U;
+            const auto tnow_sample = continuous ? host.continuous_time() : host.monotonic_time();
+            const std::uint64_t tnow = tnow_sample ? tnow_sample.nanoseconds : now;
+            if (tnow < event.timer_next_ns) continue;
+            std::uint64_t expiries = 1;
+            if (event.timer_absolute || event.timer_period_ns == 0) {
+                event.timer_fired_once = true;
+            } else {
+                expiries = 1ULL + (tnow - event.timer_next_ns) / event.timer_period_ns;
+                const auto advance = expiries > (UINT64_MAX - event.timer_next_ns) / event.timer_period_ns
+                    ? UINT64_MAX - event.timer_next_ns : expiries * event.timer_period_ns;
+                event.timer_next_ns += advance;
+            }
+            store_guest_word(output, 24, event.interests, 4);
+            store_guest_word(output, 28, 0, 4);
+            store_guest_word(output, 32, expiries, 8);
+            store_guest_word(output, 40, 0, 8);
+        } else if (event.filter == GuestWorkqueue::proc_filter) {
+            const auto exited = host.peek_child_exit(static_cast<std::uint32_t>(event.ident));
+            if (!exited) continue;
+            constexpr std::uint32_t note_exit = 0x80000000U;
+            constexpr std::uint32_t note_exitstatus = 0x04000000U;
+            const std::uint32_t fflags = note_exit | (event.interests & note_exitstatus);
+            behavior |= ev_eof | ev_oneshot;
+            store_guest_word(output, 10, behavior, 2);
+            store_guest_word(output, 24, fflags, 4);
+            store_guest_word(output, 28, 0, 4);
+            store_guest_word(output, 32, (event.interests & note_exitstatus) ? static_cast<std::uint32_t>(exited.wait_status) : 0U, 8);
+        } else if (event.filter == GuestWorkqueue::signal_filter) {
+            const std::uint32_t bit = 1U << static_cast<std::uint32_t>(event.ident - 1U);
+            if ((context.signals().pending_process & bit) == 0U) continue;
+            context.signals().pending_process &= ~bit;
+            store_guest_word(output, 24, 0, 8);
+            store_guest_word(output, 32, 1, 8);
+        } else if (!event.ready) continue;
+        if (!memory.write(state.x[3], output)) return finish(kDarwinErrnoEfault);
+        if (behavior & ev_oneshot) events.erase(it);
+        else {
+            if (behavior & ev_dispatch) event.disabled = true;
+            if (behavior & ev_clear) event.ready = false;
+            if (event.filter == GuestWorkqueue::memory_filter) event.value = 0;
+        }
+        return finish(0, 1);
+    }
+    return finish(0);
+}
+
+[[nodiscard]] SyscallDispatchResult dispatch_bsdthread_register(
     CpuState& state,
     GuestAddressSpace& address_space,
-    const MachContext& context,
+    MachContext& context,
     std::uint64_t syscall_number) {
     const auto reject = [&](std::uint32_t error) {
         set_error(state, error);
         return SyscallDispatchResult{
             SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     };
+    if (context.pthread_registered()) return reject(kDarwinErrnoEinval);
     const auto pthread_size = static_cast<std::int32_t>(
         static_cast<std::uint32_t>(state.x[2]));
     if (pthread_size < 0 || pthread_size > 64 * 1024) {
@@ -1736,23 +2568,23 @@ struct RoundedMemoryRange {
     candidate.pthread_size = static_cast<std::uint32_t>(pthread_size);
     const std::uint64_t data_address = state.x[3];
     const std::uint64_t data_size = state.x[4];
+    std::array<std::byte, 56> record{};
     if (data_address != 0U) {
         if (data_size < sizeof(std::uint64_t)) {
             return reject(kDarwinErrnoEinval);
         }
-        std::array<std::byte, 56> record{};
         const std::size_t copied = static_cast<std::size_t>(
             std::min<std::uint64_t>(data_size, record.size()));
         if (!address_space.read(data_address, std::span<std::byte>(record).first(copied))) {
             return reject(kDarwinErrnoEfault);
         }
-        if (pthread_record_u64(record, 0U) != data_size) {
+        if (guest_record_u64(record, 0U) != data_size) {
             return reject(kDarwinErrnoEinval);
         }
         candidate.record_size = data_size;
         candidate.record_address = data_address;
         candidate.copyout_size = static_cast<std::uint32_t>(copied);
-        candidate.dispatch_queue_offset = pthread_record_u64(record, 8U);
+        candidate.dispatch_queue_offset = guest_record_u64(record, 8U);
         candidate.tsd_offset = pthread_record_u32(record, 24U);
         candidate.return_to_kernel_offset = pthread_record_u32(record, 28U);
         candidate.mach_thread_self_offset = pthread_record_u32(record, 32U);
@@ -1801,7 +2633,26 @@ struct RoundedMemoryRange {
     candidate.wqthread_executable = executable_entry(candidate.wqthread);
 
     context.observe_pthread_registration_preflight(candidate);
-    return reject(kDarwinErrnoEnosys);
+    if (candidate.copyout_size != record.size() || !candidate.threadstart_executable ||
+        !candidate.wqthread_executable || !candidate.tsd_offset) return reject(kDarwinErrnoEnosys);
+
+    // Consume the packed LP64 prefix from libpthread/kern/kern_internal.h.
+    // Newer callers own the tail. The guest uses unspecified main QoS,
+    // automatic stack placement and the default mutex policy.
+    store_guest_word(record, 0, record.size(), 8);
+    store_guest_word(record, 8, candidate.dispatch_queue_offset, 8);
+    store_guest_word(record, 16, 0, 8);
+    store_guest_word(record, 28, candidate.return_to_kernel_offset, 4);
+    store_guest_word(record, 32, candidate.mach_thread_self_offset, 4);
+    store_guest_word(record, 36, 0, 8);
+    store_guest_word(record, 44, 0, 4);
+    store_guest_word(record, 52, candidate.wq_quantum_expiry_offset, 4);
+    if (!address_space.write(data_address, record)) return reject(kDarwinErrnoEfault);
+    context.commit_pthread_registration();
+    // libdispatch installs its workloop callback only with WORKLOOP (0x80).
+    constexpr std::uint32_t features = 0x4000001e | 0x01 | 0x40 | 0x80;
+    set_success(state, features);
+    return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
 }
 
 // XNU bsd/kern/kern_descrip.c: fstat64(fd, ub) resolves the descriptor
@@ -2006,19 +2857,46 @@ struct RoundedMemoryRange {
     return finish();
 }
 
-// XNU bsd/kern/kern_descrip.c: sys_fcntl_nocancel(fd, cmd, arg) resolves fd
-// through fp_lookup before it looks at cmd, so a negative or unknown
-// descriptor reports EBADF for every command. Only F_DUPFD, F_GETFD,
-// F_SETFD, F_GETFL, F_SETFL, F_DUPFD_CLOEXEC, F_SETNOSIGPIPE and
-// F_GETNOSIGPIPE are modeled; any other command reports ENOSYS once the
-// descriptor resolves, never a fabricated success. The host supplies only
-// the descriptor's close-on-exec flag, OFLAGS(f_flag), the open file
-// description's FG_NOSIGPIPE flag and the soft RLIMIT_NOFILE limit, applies
-// the changes F_SETFD, F_SETFL and F_SETNOSIGPIPE ask for and allocates the
-// duplicate F_DUPFD and F_DUPFD_CLOEXEC ask for; the dispatcher validates
-// the flags, the limit
-// and the duplicate, computes every new flag word and encodes every result
-// itself.
+[[nodiscard]] std::uint32_t register_dylib(GuestAddressSpace& memory, DarwinHostServices& host,
+    std::int32_t fd, std::uint32_t command, std::uint64_t argument) {
+    // LP64 fsignatures_t (original prefix) and fchecklv_t both start with
+    // the slice offset. This model checks page integrity, not publisher trust.
+    auto* snapshot = host.dylib_snapshot(fd);
+    if (!snapshot) return kDarwinErrnoEnotsup;
+    std::array<std::byte, 24> record{};
+    if (!memory.read(argument, record)) return kDarwinErrnoEfault;
+    const auto start = guest_record_u64(record, 0);
+    if (command == kDarwinFcntlCheckLv) {
+        return *snapshot && (*snapshot)->file_start == start ? 0 : kDarwinErrnoEacces;
+    }
+    if (!memory.probe_write(argument, 8)) return kDarwinErrnoEfault;
+    const auto status = host.file_mapping_status(fd);
+    if (!status) return status.error;
+    constexpr std::int64_t max_image = 64LL * 1024 * 1024;
+    if ((status.status.mode & kDarwinModeTypeMask) != kDarwinModeRegular || status.status.size <= 0) return kDarwinErrnoEinval;
+    if (status.status.size > max_image) return kDarwinErrnoEfbig;
+    try {
+        std::vector<std::byte> file(static_cast<std::size_t>(status.status.size));
+        for (std::size_t offset = 0; offset < file.size();) {
+            const auto chunk = std::span{file}.subspan(offset, std::min(file.size() - offset, kIoChunkSize));
+            const auto read = host.read_at(fd, chunk, static_cast<std::int64_t>(offset));
+            if (!read) return read.error;
+            if (!read.bytes_read || read.bytes_read > chunk.size()) return kDarwinErrnoEio;
+            offset += read.bytes_read;
+        }
+        auto verified = macho::verify_dylib(file, start, guest_record_u64(record, 8), guest_record_u64(record, 16));
+        if (!verified) return kDarwinErrnoEacces;
+        store_guest_word(record, 0, verified->covered_end, 8);
+        if (!memory.write(argument, std::span{record}.first(8))) return kDarwinErrnoEfault;
+        *snapshot = std::move(verified);
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return kDarwinErrnoEnomem;
+    }
+}
+
+// XNU bsd/kern/kern_descrip.c resolves fd before inspecting the command.
+// A negative or unknown descriptor reports EBADF even for unsupported commands.
 [[nodiscard]] SyscallDispatchResult dispatch_fcntl(
     CpuState& state,
     GuestAddressSpace& address_space,
@@ -2055,6 +2933,11 @@ struct RoundedMemoryRange {
     }
 
     switch (command) {
+    case kDarwinFcntlAddfilesigsReturn:
+    case kDarwinFcntlCheckLv:
+        if (const auto error = register_dylib(address_space, host, fd, command, argument)) set_error(state, error);
+        else set_success(state, 0);
+        return finish();
     case kDarwinFcntlGetpath: {
         const auto path = host.descriptor_path(fd);
         if (!path) {
@@ -2207,6 +3090,69 @@ struct RoundedMemoryRange {
             return finish();
         }
         set_success(state, current.no_sigpipe ? 1U : 0U);
+        return finish();
+    }
+    case kDarwinFcntlGetlk:
+    case kDarwinFcntlGetlkpid:
+    case kDarwinFcntlSetlk:
+    case kDarwinFcntlSetlkw:
+    case kDarwinFcntlSetlkwTimeout:
+    case kDarwinFcntlOfdGetlk:
+    case kDarwinFcntlOfdSetlk:
+    case kDarwinFcntlOfdSetlkw:
+    case kDarwinFcntlOfdSetlkwTimeout: {
+        const HostDescriptorFlagsResult described = host.descriptor_flags(fd);
+        if (!described) {
+            set_error(state, described.error);
+            return finish();
+        }
+        std::array<std::byte, 24> fl{};
+        if (!address_space.read(argument, fl)) {
+            set_error(state, kDarwinErrnoEfault);
+            return finish();
+        }
+        const auto l_type = static_cast<std::int16_t>(
+            std::to_integer<unsigned char>(fl[20]) | (std::to_integer<unsigned char>(fl[21]) << 8U));
+        const auto l_whence = static_cast<std::int16_t>(
+            std::to_integer<unsigned char>(fl[22]) | (std::to_integer<unsigned char>(fl[23]) << 8U));
+        if ((l_type != 1 && l_type != 2 && l_type != 3) || (l_whence < 0 || l_whence > 2)) {
+            set_error(state, kDarwinErrnoEinval);
+            return finish();
+        }
+        if (command == kDarwinFcntlGetlk || command == kDarwinFcntlGetlkpid || command == kDarwinFcntlOfdGetlk) {
+            // Single-process model: no conflicting advisory lock from another PID.
+            fl[20] = std::byte{2}; // F_UNLCK
+            fl[21] = std::byte{0};
+            if (!address_space.write(argument, fl)) {
+                set_error(state, kDarwinErrnoEfault);
+                return finish();
+            }
+        }
+        set_success(state, 0U);
+        return finish();
+    }
+    case kDarwinFcntlFullfsync:
+    case kDarwinFcntlBarrierfsync: {
+        const HostSyncResult synced = host.synchronize_file(fd, command == kDarwinFcntlBarrierfsync);
+        if (!synced) set_error(state, synced.error);
+        else set_success(state, 0U);
+        return finish();
+    }
+    case kDarwinFcntlGetProtectionClass: {
+        const HostDescriptorFlagsResult described = host.descriptor_flags(fd);
+        if (!described) set_error(state, described.error);
+        else set_success(state, 4U); // PROTECTION_CLASS_D (none)
+        return finish();
+    }
+    case kDarwinFcntlSetProtectionClass:
+    case kDarwinFcntlNocache:
+    case kDarwinFcntlNocacheExt:
+    case kDarwinFcntlSingleWriter:
+    case kDarwinFcntlRdadvise:
+    case kDarwinFcntlPreallocate: {
+        const HostDescriptorFlagsResult described = host.descriptor_flags(fd);
+        if (!described) set_error(state, described.error);
+        else set_success(state, 0U);
         return finish();
     }
     default:
@@ -2707,6 +3653,19 @@ struct RoundedMemoryRange {
         set_success(state, 0U);
         return finish();
     }
+    case kDarwinIoctlFionread: {
+        std::uint32_t avail = 0;
+        const auto err = host.descriptor_bytes_available(fd, avail);
+        if (err != 0U) {
+            set_error(state, err);
+            return finish();
+        }
+        std::array<std::byte, 4> record{};
+        for (std::size_t i = 0; i < 4; ++i) {
+            record[i] = static_cast<std::byte>((avail >> (8U * i)) & 0xffU);
+        }
+        return copy_out(record);
+    }
     case kDarwinIoctlFiogetown:
     case kDarwinIoctlFiosetown:
         set_error(state, kDarwinErrnoEnosys);
@@ -2749,7 +3708,8 @@ SyscallDispatchResult dispatch_darwin_syscall(
     DarwinHostServices& host,
     MachContext& context,
     const MachThreadIdentity* current_thread,
-    bool cooperative) {
+    bool cooperative,
+    GuestPthreadServices* pthreads) {
 
     if (execution.reason != StopReason::supervisor_call) {
         return {SyscallDispatchError::not_supervisor_call, SyscallAction::resume, 0, 0};
@@ -2761,12 +3721,37 @@ SyscallDispatchResult dispatch_darwin_syscall(
     const std::uint64_t syscall_number = static_cast<std::uint32_t>(state.x[16]);
     if (cooperative && current_thread == nullptr) return {SyscallDispatchError::host_contract_violation, SyscallAction::resume, syscall_number, 0};
     switch (syscall_number) {
+    case kDarwinSysUlockWait:
+    case kDarwinSysUlockWait2:
+    case kDarwinSysUlockWake:
+        return dispatch_user_lock(state, address_space, host, context, current_thread, cooperative, syscall_number);
     case kDarwinSysSemwaitSignal:
     case kDarwinSysSemwaitSignalNocancel:
         return dispatch_darwin_semwait(state, context, host, syscall_number, cooperative ? current_thread : nullptr);
     case kDarwinSysSysctl:
     case kDarwinSysSysctlbyname:
         return dispatch_darwin_sysctl(state, address_space, host, syscall_number);
+    case kDarwinSysSharedRegionCheck: {
+        // XNU uses -1 as an acknowledgement to stop kernel page-in linking.
+        // The runtime resolves all supplied shared-cache chains eagerly.
+        const auto output = state.x[0];
+        const auto cache = address_space.shared_cache_base();
+        if (output == UINT64_MAX) {
+            set_success(state, 0);
+        } else if (!cache) {
+            set_error(state, kDarwinErrnoEinval);
+        } else if (output == 0) {
+            set_error(state, kDarwinErrnoEnotsup);
+        } else {
+            std::array<std::byte, 8> bytes{};
+            for (std::size_t index = 0; index < bytes.size(); ++index) {
+                bytes[index] = static_cast<std::byte>((*cache >> (index * 8)) & 0xffU);
+            }
+            if (address_space.write(output, bytes)) set_success(state, 0);
+            else set_error(state, kDarwinErrnoEfault);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysOpen:
     case kDarwinSysOpenNocancel:
     case kDarwinSysOpenat:
@@ -2784,6 +3769,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
         return dispatch_filesystem(state, address_space, host, syscall_number);
     case kDarwinSysGetattrlist:
     case kDarwinSysFgetattrlist:
+    case kDarwinSysGetattrlistbulk:
         return dispatch_attributes(state, address_space, host, syscall_number);
     case kDarwinSysChdir:
     case kDarwinSysFchdir:
@@ -2796,7 +3782,12 @@ SyscallDispatchResult dispatch_darwin_syscall(
         return dispatch_path_mutation(state, address_space, host, syscall_number);
     case kDarwinSysRename:
     case kDarwinSysRenameat:
+    case kDarwinSysRenameatxNp:
+    case kDarwinSysExchangedata:
         return dispatch_rename(state, address_space, host, syscall_number);
+    case kDarwinSysSetattrlist:
+    case kDarwinSysFsetattrlist:
+        return dispatch_setattrlist(state, address_space, host, syscall_number);
     case kDarwinSysLink:
     case kDarwinSysLinkat:
         return dispatch_link(state, address_space, host, syscall_number);
@@ -2823,7 +3814,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
         // XNU syscalls.master #396 read_nocancel shares read's argument and
         // error contract; only the pthread cancellation point differs, and
         // no guest pthread can be cancelled yet.
-        return dispatch_read(state, address_space, host, syscall_number);
+        return dispatch_read(state, address_space, host, context, current_thread, cooperative, syscall_number);
     case kDarwinSysReadv:
     case kDarwinSysReadvNocancel:
         // XNU syscalls.master #120 readv / #411 readv_nocancel scatter one
@@ -2834,7 +3825,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysWrite:
     case kDarwinSysWriteNocancel:
         // XNU syscalls.master #397 write_nocancel likewise aliases write.
-        return dispatch_write(state, address_space, host, syscall_number);
+        return dispatch_write(state, address_space, host, context, current_thread, cooperative, syscall_number);
     case kDarwinSysWritev:
     case kDarwinSysWritevNocancel:
         // XNU syscalls.master #121 writev / #412 writev_nocancel gather the
@@ -3032,15 +4023,825 @@ SyscallDispatchResult dispatch_darwin_syscall(
         }
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
+    case kDarwinSysFork:
+    case kDarwinSysVfork: {
+        // XNU bsd/kern/syscalls.master #2 fork / #66 vfork:
+        // Parent receives x0 = child_pid, x1 = 0; child receives x0 = 0, x1 = 1.
+        const auto forked = host.fork_process(state, address_space, context);
+        if (!forked) {
+            set_error(state, forked.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        state.x[0] = forked.child_pid;
+        state.x[1] = 0U;
+        state.pstate &= ~kA64PstateCarry;
+        const auto& chld = context.signals().actions[kDarwinSigchld];
+        if (chld.handler > kDarwinSigIgn) {
+            context.signals().pending_process |= (1U << (kDarwinSigchld - 1U));
+            context.signals().pending_info[kDarwinSigchld] = {1U, forked.child_pid, kDarwinSyntheticUserId};
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+
+    case kDarwinSysExecve: {
+        // XNU bsd/kern/syscalls.master #59: int execve(const char *path, char **argv, char **envp)
+        const auto copied_path = copy_guest_path(address_space, state.x[0]);
+        if (copied_path.error != 0U) {
+            set_error(state, copied_path.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto read_string_array = [&](std::uint64_t array_ptr, std::size_t max_entries,
+                                           std::vector<std::string>& out) -> std::uint32_t {
+            if (array_ptr == 0U) return 0U;
+            for (std::size_t i = 0; i < max_entries; ++i) {
+                std::array<std::byte, 8> ptr_bytes{};
+                if (!address_space.read(array_ptr + i * 8U, ptr_bytes)) return kDarwinErrnoEfault;
+                const std::uint64_t str_ptr = guest_record_u64(ptr_bytes, 0);
+                if (str_ptr == 0U) return 0U;
+                std::string text;
+                constexpr std::size_t kMaxArgLen = 4096U;
+                for (std::size_t off = 0; off < kMaxArgLen; ++off) {
+                    std::array<std::byte, 1> ch{};
+                    if (!address_space.read(str_ptr + off, ch)) return kDarwinErrnoEfault;
+                    const char c = static_cast<char>(std::to_integer<unsigned char>(ch[0]));
+                    if (c == '\0') break;
+                    text.push_back(c);
+                }
+                out.push_back(std::move(text));
+            }
+            return kDarwinErrnoEinval;
+        };
+        DarwinHostServices::HostSpawnRequest req{};
+        req.path = copied_path.path;
+        if (const auto err = read_string_array(state.x[1], 128U, req.arguments)) {
+            set_error(state, err);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (req.arguments.empty()) req.arguments.push_back(req.path);
+        if (const auto err = read_string_array(state.x[2], 256U, req.environment)) {
+            set_error(state, err);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto exec_res = host.exec_image(req);
+        if (!exec_res.executed || exec_res.error != 0U) {
+            set_error(state, exec_res.error ? exec_res.error : kDarwinErrnoEnoexec);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const std::int32_t exit_code = exec_res.terminating_signal != 0U
+            ? static_cast<std::int32_t>(128U + (exec_res.terminating_signal & 0x7fU))
+            : exec_res.exit_status;
+        return {SyscallDispatchError::none, SyscallAction::exit_process, syscall_number, exit_code};
+    }
+
+    case kDarwinSysPosixSpawn: {
+        // XNU syscalls.master #244: posix_spawn(pid_t *pid, const char *path,
+        // const struct _posix_spawn_args_desc *adesc, char **argv, char **envp)
+        const std::uint64_t pid_ptr = state.x[0];
+        const std::uint64_t path_ptr = state.x[1];
+        const std::uint64_t adesc_ptr = state.x[2];
+        const std::uint64_t argv_ptr = state.x[3];
+        const std::uint64_t envp_ptr = state.x[4];
+
+        const auto copied_path = copy_guest_path(address_space, path_ptr);
+        if (copied_path.error != 0U) {
+            set_error(state, copied_path.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (pid_ptr != 0U && !address_space.probe_write(pid_ptr, 4U)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+
+        const auto read_string_array = [&](std::uint64_t array_ptr, std::size_t max_entries,
+                                           std::vector<std::string>& out) -> std::uint32_t {
+            if (array_ptr == 0U) return 0U;
+            for (std::size_t i = 0; i < max_entries; ++i) {
+                std::array<std::byte, 8> ptr_bytes{};
+                if (!address_space.read(array_ptr + i * 8U, ptr_bytes)) return kDarwinErrnoEfault;
+                const std::uint64_t str_ptr = guest_record_u64(ptr_bytes, 0);
+                if (str_ptr == 0U) return 0U;
+                std::string text;
+                constexpr std::size_t kMaxArgLen = 4096U;
+                for (std::size_t off = 0; off < kMaxArgLen; ++off) {
+                    std::array<std::byte, 1> ch{};
+                    if (!address_space.read(str_ptr + off, ch)) return kDarwinErrnoEfault;
+                    const char c = static_cast<char>(std::to_integer<unsigned char>(ch[0]));
+                    if (c == '\0') break;
+                    text.push_back(c);
+                }
+                out.push_back(std::move(text));
+            }
+            return kDarwinErrnoEinval;
+        };
+
+        DarwinHostServices::HostSpawnRequest req{};
+        req.path = copied_path.path;
+        if (const auto err = read_string_array(argv_ptr, 128U, req.arguments)) {
+            set_error(state, err);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (req.arguments.empty()) req.arguments.push_back(req.path);
+        if (const auto err = read_string_array(envp_ptr, 256U, req.environment)) {
+            set_error(state, err);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+
+        if (adesc_ptr != 0U) {
+            std::array<std::byte, 32> adesc{};
+            if (!address_space.read(adesc_ptr, adesc)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            const std::uint64_t attr_size = guest_record_u64(adesc, 0);
+            const std::uint64_t attr_ptr = guest_record_u64(adesc, 8);
+            const std::uint64_t fa_size = guest_record_u64(adesc, 16);
+            const std::uint64_t fa_ptr = guest_record_u64(adesc, 24);
+            if (attr_size >= 2U && attr_ptr != 0U) {
+                std::array<std::byte, 2> fbytes{};
+                if (!address_space.read(attr_ptr, fbytes)) {
+                    set_error(state, kDarwinErrnoEfault);
+                    return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                }
+                req.flags = static_cast<std::uint16_t>(
+                    std::to_integer<unsigned char>(fbytes[0]) |
+                    (static_cast<std::uint16_t>(std::to_integer<unsigned char>(fbytes[1])) << 8U));
+            }
+            if (fa_size >= 8U && fa_ptr != 0U) {
+                std::array<std::byte, 8> fa_hdr{};
+                if (!address_space.read(fa_ptr, fa_hdr)) {
+                    set_error(state, kDarwinErrnoEfault);
+                    return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                }
+                const auto count = static_cast<std::int32_t>(pthread_record_u32(fa_hdr, 4));
+                constexpr std::size_t kPsfaActionSize = 0x410U;
+                if (count < 0 || count > 64 ||
+                    static_cast<std::uint64_t>(count) * kPsfaActionSize + 8U > fa_size) {
+                    set_error(state, kDarwinErrnoEinval);
+                    return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                }
+                for (std::int32_t i = 0; i < count; ++i) {
+                    std::array<std::byte, kPsfaActionSize> act{};
+                    const auto act_addr = fa_ptr + 8U + static_cast<std::uint64_t>(i) * kPsfaActionSize;
+                    if (!address_space.read(act_addr, act)) {
+                        set_error(state, kDarwinErrnoEfault);
+                        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                    }
+                    DarwinHostServices::HostSpawnFileAction fa{};
+                    fa.type = pthread_record_u32(act, 0);
+                    fa.fd = static_cast<std::int32_t>(pthread_record_u32(act, 4));
+                    if (fa.type == 0U) { // PSFA_OPEN
+                        fa.open_flags = pthread_record_u32(act, 8);
+                        fa.open_mode = static_cast<std::uint32_t>(
+                            std::to_integer<unsigned char>(act[12]) |
+                            (static_cast<std::uint32_t>(std::to_integer<unsigned char>(act[13])) << 8U));
+                        std::size_t len = 0;
+                        while (len < 1024U && act[14U + len] != std::byte{0}) ++len;
+                        fa.path.assign(reinterpret_cast<const char*>(act.data() + 14U), len);
+                    } else if (fa.type == 2U) { // PSFA_DUP2
+                        fa.new_fd = static_cast<std::int32_t>(pthread_record_u32(act, 8));
+                    } else if (fa.type == 5U) { // PSFA_CHDIR
+                        std::size_t len = 0;
+                        while (len < 1024U && act[8U + len] != std::byte{0}) ++len;
+                        fa.path.assign(reinterpret_cast<const char*>(act.data() + 8U), len);
+                    }
+                    req.file_actions.push_back(std::move(fa));
+                }
+            }
+        }
+
+        const auto spawned = host.spawn_process(req);
+        if (!spawned) {
+            set_error(state, spawned.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (pid_ptr != 0U) {
+            std::array<std::byte, 4> pbytes{};
+            store_guest_word(pbytes, 0, spawned.child_pid, 4);
+            if (!address_space.write(pid_ptr, pbytes)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
+        // Notify SIGCHLD if a handler is installed (default SIGCHLD is ignored).
+        const auto& chld = context.signals().actions[kDarwinSigchld];
+        if (chld.handler > kDarwinSigIgn) {
+            context.signals().pending_process |= (1U << (kDarwinSigchld - 1U));
+            context.signals().pending_info[kDarwinSigchld] = {1U, spawned.child_pid, kDarwinSyntheticUserId};
+        }
+        set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysWait4:
+    case kDarwinSysWait4Nocancel: {
+        const auto pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const std::uint64_t status_ptr = state.x[1];
+        const auto options = static_cast<std::uint32_t>(state.x[2]);
+        const std::uint64_t rusage_ptr = state.x[3];
+        if (status_ptr != 0U && !address_space.probe_write(status_ptr, 4U)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (rusage_ptr != 0U && !address_space.probe_write(rusage_ptr, 144U)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto waited = host.wait_child(pid, options);
+        if (!waited) {
+            set_error(state, waited.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (status_ptr != 0U) {
+            std::array<std::byte, 4> sbytes{};
+            store_guest_word(sbytes, 0, static_cast<std::uint32_t>(waited.wait_status), 4);
+            if (!address_space.write(status_ptr, sbytes)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
+        if (rusage_ptr != 0U) {
+            std::array<std::byte, 144> zero_ru{};
+            if (!address_space.write(rusage_ptr, zero_ru)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
+        set_success(state, waited.child_pid);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysProcInfo: {
+        constexpr std::uint32_t pid_info = 2;
+        constexpr std::uint32_t bsd_info = 3, pid_path_info = 11, unique_identifier = 17;
+        const auto callnum = static_cast<std::uint32_t>(state.x[0]);
+        const auto pid = static_cast<std::uint32_t>(state.x[1]);
+        const auto flavor = static_cast<std::uint32_t>(state.x[2]);
+        const std::uint64_t buffer = state.x[4];
+        const auto bufsize = static_cast<std::int32_t>(state.x[5]);
+        if (callnum != pid_info) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (pid != context.process_id()) {
+            set_error(state, kDarwinErrnoEsrch);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (flavor == unique_identifier) {
+            std::array<std::byte, 56> info{};
+            if (bufsize < static_cast<std::int32_t>(info.size())) {
+                set_error(state, kDarwinErrnoEnomem);
+            } else {
+                const auto uuid = std::as_bytes(std::span{context.executable_uuid()});
+                std::copy(uuid.begin(), uuid.end(), info.begin());
+                store_guest_word(info, 16, context.process_id(), 8);
+                store_guest_word(info, 24, kDarwinSyntheticParentProcessId, 8);
+                store_guest_word(info, 32, 1, 4);
+                store_guest_word(info, 36, 1, 4);
+                if (address_space.write(buffer, info)) set_success(state, info.size());
+                else set_error(state, kDarwinErrnoEfault);
+            }
+        } else if (flavor == pid_path_info) {
+            if (bufsize < 1024) {
+                set_error(state, kDarwinErrnoEnomem);
+            } else {
+                const auto path = context.executable_path();
+                const std::size_t n = std::min<std::size_t>(path.size(), static_cast<std::size_t>(bufsize) - 1U);
+                std::vector<std::byte> out(n + 1U, std::byte{0});
+                for (std::size_t i = 0; i < n; ++i) out[i] = static_cast<std::byte>(static_cast<unsigned char>(path[i]));
+                if (address_space.write(buffer, out)) set_success(state, n);
+                else set_error(state, kDarwinErrnoEfault);
+            }
+        } else if (flavor == bsd_info) {
+            std::array<std::byte, 136> info{};
+            if (bufsize < static_cast<std::int32_t>(info.size())) {
+                set_error(state, kDarwinErrnoEnomem);
+            } else {
+                store_guest_word(info, 0, 0x4U, 4); // PROC_FLAG_LP64
+                store_guest_word(info, 4, 2U, 4);   // SRUN
+                store_guest_word(info, 12, context.process_id(), 4);
+                store_guest_word(info, 16, kDarwinSyntheticParentProcessId, 4);
+                store_guest_word(info, 20, kDarwinSyntheticUserId, 4);
+                store_guest_word(info, 24, kDarwinSyntheticGroupId, 4);
+                store_guest_word(info, 28, kDarwinSyntheticUserId, 4);
+                store_guest_word(info, 32, kDarwinSyntheticGroupId, 4);
+                store_guest_word(info, 36, kDarwinSyntheticUserId, 4);
+                store_guest_word(info, 40, kDarwinSyntheticGroupId, 4);
+                const auto full = context.executable_path();
+                const auto slash = full.rfind('/');
+                const auto base = slash == std::string_view::npos ? full : full.substr(slash + 1);
+                const std::size_t comm_n = std::min<std::size_t>(base.size(), 15U);
+                const std::size_t name_n = std::min<std::size_t>(base.size(), 31U);
+                for (std::size_t i = 0; i < comm_n; ++i) info[48 + i] = static_cast<std::byte>(static_cast<unsigned char>(base[i]));
+                for (std::size_t i = 0; i < name_n; ++i) info[64 + i] = static_cast<std::byte>(static_cast<unsigned char>(base[i]));
+                store_guest_word(info, 100, context.process_id(), 4); // pbi_pgid
+                if (address_space.write(buffer, info)) set_success(state, info.size());
+                else set_error(state, kDarwinErrnoEfault);
+            }
+        } else {
+            set_error(state, kDarwinErrnoEinval);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysUmask: {
+        const auto next = static_cast<std::uint32_t>(state.x[0]);
+        set_success(state, context.set_umask(next));
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysGetpgrp:
+        set_success(state, context.process_id());
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysGetpgid:
+    case kDarwinSysGetsid: {
+        const auto pid = static_cast<std::uint32_t>(state.x[0]);
+        if (pid == 0U || pid == context.process_id()) set_success(state, context.process_id());
+        else set_error(state, kDarwinErrnoEsrch);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysGetpriority:
+    case kDarwinSysSetpriority: {
+        const auto which = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        if (which != 0 && which != 1 && which != 2 && which != 3 && which != 4 &&
+            which != 0x1000 && which != 0x1001) {
+            set_error(state, kDarwinErrnoEinval);
+        } else {
+            set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysGetrusage: {
+        const auto who = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        if (who != 0 && who != -1) {
+            set_error(state, kDarwinErrnoEinval);
+        } else {
+            std::array<std::byte, 144> usage{};
+            if (address_space.write(state.x[1], usage)) set_success(state, 0U);
+            else set_error(state, kDarwinErrnoEfault);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysFlock: {
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const auto op = static_cast<std::uint32_t>(state.x[1]);
+        if (fd < 0) {
+            set_error(state, kDarwinErrnoEbadf);
+        } else if ((op & ~0x0fU) != 0U || (op & 0x0bU) == 0U) {
+            set_error(state, kDarwinErrnoEinval);
+        } else if (const auto desc = host.descriptor_flags(fd); !desc) {
+            set_error(state, desc.error);
+        } else {
+            set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysChmod:
+    case kDarwinSysFchmodat: {
+        const bool at = syscall_number == kDarwinSysFchmodat;
+        const auto dirfd = at ? static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0])) : kDarwinAtFdcwd;
+        const auto copied = copy_guest_path(address_space, state.x[at ? 1 : 0]);
+        if (copied.error != 0U) {
+            set_error(state, copied.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto mode = static_cast<std::uint32_t>(state.x[at ? 2 : 1]) & 07777U;
+        const auto flags = at ? static_cast<std::uint32_t>(state.x[3]) : 0U;
+        const auto res = host.change_path_mode(dirfd, copied.path, mode, flags);
+        if (!res) set_error(state, res.error);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysFchmod: {
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        if (fd < 0) {
+            set_error(state, kDarwinErrnoEbadf);
+        } else {
+            const auto res = host.change_fd_mode(fd, static_cast<std::uint32_t>(state.x[1]) & 07777U);
+            if (!res) set_error(state, res.error);
+            else set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysChown:
+    case kDarwinSysLchown:
+    case kDarwinSysFchownat: {
+        const bool at = syscall_number == kDarwinSysFchownat;
+        const auto dirfd = at ? static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0])) : kDarwinAtFdcwd;
+        const auto copied = copy_guest_path(address_space, state.x[at ? 1 : 0]);
+        if (copied.error != 0U) {
+            set_error(state, copied.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto uid = static_cast<std::uint32_t>(state.x[at ? 2 : 1]);
+        const auto gid = static_cast<std::uint32_t>(state.x[at ? 3 : 2]);
+        const auto flags = at ? static_cast<std::uint32_t>(state.x[4])
+                              : (syscall_number == kDarwinSysLchown ? kDarwinAtSymlinkNofollow : 0U);
+        const auto res = host.change_path_owner(dirfd, copied.path, uid, gid, flags);
+        if (!res) set_error(state, res.error);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysFchown: {
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        if (fd < 0) {
+            set_error(state, kDarwinErrnoEbadf);
+        } else {
+            const auto res = host.change_fd_owner(
+                fd, static_cast<std::uint32_t>(state.x[1]), static_cast<std::uint32_t>(state.x[2]));
+            if (!res) set_error(state, res.error);
+            else set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysChflags: {
+        const auto copied = copy_guest_path(address_space, state.x[0]);
+        const auto flags = static_cast<std::uint32_t>(state.x[1]);
+        if (copied.error != 0U) {
+            set_error(state, copied.error);
+        } else if ((flags & 0xffff0000U) != 0U) {
+            set_error(state, kDarwinErrnoEperm);
+        } else {
+            const auto res = host.change_path_flags(copied.path, flags, true);
+            if (!res) set_error(state, res.error);
+            else set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysFchflags: {
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const auto flags = static_cast<std::uint32_t>(state.x[1]);
+        if (fd < 0) {
+            set_error(state, kDarwinErrnoEbadf);
+        } else if ((flags & 0xffff0000U) != 0U) {
+            set_error(state, kDarwinErrnoEperm);
+        } else {
+            const auto res = host.change_fd_flags(fd, flags);
+            if (!res) set_error(state, res.error);
+            else set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysFsgetpath: {
+        const std::uint64_t buf_addr = state.x[0];
+        const std::uint64_t buf_size = state.x[1];
+        const std::uint64_t fsid_addr = state.x[2];
+        const std::uint64_t objid = state.x[3];
+        std::array<std::byte, 8> fsid_bytes{};
+        if (!address_space.read(fsid_addr, fsid_bytes)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto fsid0 = static_cast<std::int32_t>(pthread_record_u32(fsid_bytes, 0));
+        const auto fsid1 = static_cast<std::int32_t>(pthread_record_u32(fsid_bytes, 4));
+        const auto found = host.path_by_object_id(fsid0, fsid1, objid);
+        if (!found) {
+            set_error(state, found.error);
+        } else if (buf_size < found.path.size() + 1U) {
+            set_error(state, kDarwinErrnoErange);
+        } else {
+            std::vector<std::byte> out(found.path.size() + 1U, std::byte{0});
+            for (std::size_t i = 0U; i < found.path.size(); ++i) {
+                out[i] = static_cast<std::byte>(static_cast<unsigned char>(found.path[i]));
+            }
+            if (!address_space.write(buf_addr, out)) set_error(state, kDarwinErrnoEfault);
+            else set_success(state, out.size());
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysCsops:
+    case kDarwinSysCsopsAudittoken: {
+        const auto pid = static_cast<std::uint32_t>(state.x[0]);
+        const auto ops = static_cast<std::uint32_t>(state.x[1]);
+        const std::uint64_t addr = state.x[2];
+        const std::uint64_t size = state.x[3];
+        if (pid != 0U && pid != context.process_id()) {
+            set_error(state, kDarwinErrnoEsrch);
+        } else if (ops == 0U) { // CS_OPS_STATUS
+            if (size < 4U) set_error(state, kDarwinErrnoErange);
+            else {
+                std::array<std::byte, 4> flags{};
+                store_guest_word(flags, 0, 0x00000003U, 4); // CS_VALID | CS_ADHOC
+                if (address_space.write(addr, flags)) set_success(state, 0U);
+                else set_error(state, kDarwinErrnoEfault);
+            }
+        } else if (ops == 6U) { // CS_OPS_PIDOFFSET
+            if (size < 8U) set_error(state, kDarwinErrnoErange);
+            else {
+                std::array<std::byte, 8> zero{};
+                if (address_space.write(addr, zero)) set_success(state, 0U);
+                else set_error(state, kDarwinErrnoEfault);
+            }
+        } else if (ops == 7U) { // CS_OPS_ENTITLEMENTS_BLOB (CSMAGIC_EMBEDDED_ENTITLEMENTS = 0xfade7171)
+            constexpr std::string_view kDefaultEntitlementsXml =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                "<plist version=\"1.0\"><dict>"
+                "<key>com.apple.security.cs.allow-jit</key><true/>"
+                "</dict></plist>\n";
+            const std::uint32_t total_len = static_cast<std::uint32_t>(8U + kDefaultEntitlementsXml.size());
+            std::vector<std::byte> blob(total_len);
+            // Big-endian CS_GenericBlob header: magic + length.
+            blob[0] = std::byte{0xfa}; blob[1] = std::byte{0xde};
+            blob[2] = std::byte{0x71}; blob[3] = std::byte{0x71};
+            blob[4] = static_cast<std::byte>((total_len >> 24U) & 0xffU);
+            blob[5] = static_cast<std::byte>((total_len >> 16U) & 0xffU);
+            blob[6] = static_cast<std::byte>((total_len >> 8U) & 0xffU);
+            blob[7] = static_cast<std::byte>(total_len & 0xffU);
+            for (std::size_t i = 0; i < kDefaultEntitlementsXml.size(); ++i) {
+                blob[8U + i] = static_cast<std::byte>(static_cast<unsigned char>(kDefaultEntitlementsXml[i]));
+            }
+            if (size < 8U) {
+                set_error(state, kDarwinErrnoErange);
+            } else if (size < total_len) {
+                if (!address_space.write(addr, std::span<const std::byte>(blob.data(), 8U))) {
+                    set_error(state, kDarwinErrnoEfault);
+                } else {
+                    set_error(state, kDarwinErrnoErange);
+                }
+            } else if (address_space.write(addr, blob)) {
+                set_success(state, 0U);
+            } else {
+                set_error(state, kDarwinErrnoEfault);
+            }
+        } else if (ops == 16U) { // CS_OPS_DER_ENTITLEMENTS_BLOB (CSMAGIC_EMBEDDED_DER_ENTITLEMENTS = 0xfade7172)
+            constexpr std::string_view kKey = "com.apple.security.cs.allow-jit";
+            // CoreEntitlements v1 DER: APPLICATION[16] { INT 1, CONTEXT[16] { SEQ { UTF8String key, BOOL true } } }
+            const std::uint8_t key_len = static_cast<std::uint8_t>(kKey.size());
+            const std::uint8_t seq_len = static_cast<std::uint8_t>(2U + key_len + 3U);
+            const std::uint8_t dict_len = static_cast<std::uint8_t>(2U + seq_len);
+            const std::uint8_t outer_len = static_cast<std::uint8_t>(3U + 2U + dict_len);
+            const std::uint32_t total_len = static_cast<std::uint32_t>(8U + 2U + outer_len);
+            std::vector<std::byte> blob;
+            blob.reserve(total_len);
+            const auto push = [&](std::uint8_t b) { blob.push_back(static_cast<std::byte>(b)); };
+            push(0xfa); push(0xde); push(0x71); push(0x72);
+            push(static_cast<std::uint8_t>((total_len >> 24U) & 0xffU));
+            push(static_cast<std::uint8_t>((total_len >> 16U) & 0xffU));
+            push(static_cast<std::uint8_t>((total_len >> 8U) & 0xffU));
+            push(static_cast<std::uint8_t>(total_len & 0xffU));
+            push(0x70); push(outer_len);
+            push(0x02); push(0x01); push(0x01);
+            push(0xb0); push(dict_len);
+            push(0x30); push(seq_len);
+            push(0x0c); push(key_len);
+            for (const char ch : kKey) push(static_cast<std::uint8_t>(static_cast<unsigned char>(ch)));
+            push(0x01); push(0x01); push(0xff);
+            if (size < 8U) {
+                set_error(state, kDarwinErrnoErange);
+            } else if (size < total_len) {
+                if (!address_space.write(addr, std::span<const std::byte>(blob.data(), 8U))) {
+                    set_error(state, kDarwinErrnoEfault);
+                } else {
+                    set_error(state, kDarwinErrnoErange);
+                }
+            } else if (address_space.write(addr, blob)) {
+                set_success(state, 0U);
+            } else {
+                set_error(state, kDarwinErrnoEfault);
+            }
+        } else if (ops == 5U || ops == 10U || ops == 11U || ops == 14U || ops == 18U) {
+            set_error(state, kDarwinErrnoEnoent);
+        } else {
+            set_error(state, kDarwinErrnoEinval);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysPathconf:
+    case kDarwinSysFpathconf: {
+        const auto name = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
+        if (syscall_number == kDarwinSysPathconf) {
+            const auto copied = copy_guest_path(address_space, state.x[0]);
+            if (copied.error != 0U) { set_error(state, copied.error); return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0}; }
+            const auto st = host.path_status(copied.path);
+            if (!st) { set_error(state, st.error); return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0}; }
+        } else {
+            const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            if (fd < 0) { set_error(state, kDarwinErrnoEbadf); return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0}; }
+            const auto desc = host.descriptor_flags(fd);
+            if (!desc) { set_error(state, desc.error); return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0}; }
+        }
+        std::int64_t val = -1;
+        switch (name) {
+        case 1: val = 32767; break;      // _PC_LINK_MAX
+        case 2: case 3: val = 1024; break;
+        case 4: case 10: val = 255; break; // _PC_NAME_MAX
+        case 5: case 24: val = 1024; break; // _PC_PATH_MAX / _PC_SYMLINK_MAX
+        case 6: val = 512; break;        // _PC_PIPE_BUF
+        case 7: case 8: case 12: case 15: val = 1; break;
+        case 11: case 13: case 14: case 17: case 19: val = 0; break;
+        case 16: case 20: case 22: case 23: case 27: val = 4096; break;
+        case 18: val = 64; break;        // _PC_FILESIZEBITS
+        case 21: val = 1048576; break;
+        case 25: val = 1; break;
+        case 26: val = 32; break;
+        default: set_error(state, kDarwinErrnoEinval); return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        set_success(state, static_cast<std::uint64_t>(val));
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysGetxattr:
+    case kDarwinSysFgetxattr:
+    case kDarwinSysListxattr:
+    case kDarwinSysFlistxattr:
+    case kDarwinSysSetxattr:
+    case kDarwinSysFsetxattr:
+    case kDarwinSysRemovexattr:
+    case kDarwinSysFremovexattr: {
+        const bool by_fd =
+            syscall_number == kDarwinSysFgetxattr || syscall_number == kDarwinSysFlistxattr ||
+            syscall_number == kDarwinSysFsetxattr || syscall_number == kDarwinSysFremovexattr;
+        if (by_fd) {
+            const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            if (fd < 0) { set_error(state, kDarwinErrnoEbadf); return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0}; }
+            const auto desc = host.descriptor_flags(fd);
+            if (!desc) { set_error(state, desc.error); return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0}; }
+        } else {
+            const auto copied = copy_guest_path(address_space, state.x[0]);
+            if (copied.error != 0U) { set_error(state, copied.error); return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0}; }
+            const auto st = host.path_status(copied.path);
+            if (!st) { set_error(state, st.error); return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0}; }
+        }
+        if (syscall_number == kDarwinSysListxattr || syscall_number == kDarwinSysFlistxattr) {
+            set_success(state, 0U);
+        } else if (syscall_number == kDarwinSysSetxattr || syscall_number == kDarwinSysFsetxattr) {
+            set_error(state, kDarwinErrnoEnotsup);
+        } else {
+            set_error(state, kDarwinErrnoEnoattr);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysGuardedOpenNp:
+    case kDarwinSysGuardedOpenDprotectedNp: {
+        const bool dprot = syscall_number == kDarwinSysGuardedOpenDprotectedNp;
+        std::array<std::byte, 8> gbytes{};
+        if (!address_space.read(state.x[1], gbytes)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto guard = guest_record_u64(gbytes, 0);
+        const auto gflags = static_cast<std::uint32_t>(state.x[2]);
+        if (guard == 0U || gflags == 0U || (gflags & ~kDarwinGuardAll) != 0U) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto copied = copy_guest_path(address_space, state.x[0]);
+        if (copied.error != 0U) {
+            set_error(state, copied.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        // Strip O_CLOFORK (0x08000000) and O_NOCTTY (0x00020000) which are harmless for regular files.
+        const auto flags = (static_cast<std::uint32_t>(state.x[3]) & ~(0x08000000U | 0x00020000U)) | kDarwinOpenCloseOnExec;
+        const auto mode = static_cast<std::uint32_t>(state.x[dprot ? 6 : 4]);
+        const HostOpenResult opened = host.open_file(copied.path, flags, mode);
+        if (!opened) {
+            set_error(state, opened.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto guarded = host.set_descriptor_guard(opened.descriptor, guard, gflags);
+        if (!guarded) {
+            (void)host.close(opened.descriptor);
+            set_error(state, guarded.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        set_success(state, static_cast<std::uint64_t>(opened.descriptor));
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysGuardedCloseNp: {
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        std::array<std::byte, 8> gbytes{};
+        if (!address_space.read(state.x[1], gbytes)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (fd < 0) {
+            set_error(state, kDarwinErrnoEbadf);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto closed = host.guarded_close(fd, guest_record_u64(gbytes, 0));
+        if (!closed) set_error(state, closed.error);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysGuardedWriteNp:
+    case kDarwinSysGuardedPwriteNp:
+    case kDarwinSysGuardedWritevNp: {
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        std::array<std::byte, 8> gbytes{};
+        if (!address_space.read(state.x[1], gbytes)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (fd < 0) {
+            set_error(state, kDarwinErrnoEbadf);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto ok = host.check_descriptor_guard(fd, guest_record_u64(gbytes, 0), kDarwinGuardWrite);
+        if (!ok) {
+            set_error(state, ok.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        CpuState shifted = state;
+        shifted.x[1] = state.x[2];
+        shifted.x[2] = state.x[3];
+        shifted.x[3] = state.x[4];
+        SyscallDispatchResult res{};
+        if (syscall_number == kDarwinSysGuardedWriteNp) {
+            res = dispatch_write(shifted, address_space, host, context, current_thread, cooperative, syscall_number);
+        } else if (syscall_number == kDarwinSysGuardedPwriteNp) {
+            res = dispatch_pwrite(shifted, address_space, host, syscall_number);
+        } else {
+            res = dispatch_writev(shifted, address_space, host, syscall_number);
+        }
+        state.x[0] = shifted.x[0];
+        state.pstate = shifted.pstate;
+        return res;
+    }
+    case kDarwinSysGettid:
+        // No per-thread credential override is active; XNU reports ESRCH.
+        set_error(state, kDarwinErrnoEsrch);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysCsrctl: {
+        const auto op = static_cast<std::uint32_t>(state.x[0]);
+        const std::uint64_t addr = state.x[1];
+        const std::uint64_t size = state.x[2];
+        if (op == 0U) { // CSR_SYSCALL_CHECK
+            if (size < 4U) set_error(state, kDarwinErrnoEinval);
+            else {
+                std::array<std::byte, 4> mask{};
+                if (!address_space.read(addr, mask)) set_error(state, kDarwinErrnoEfault);
+                else {
+                    const std::uint32_t req =
+                        static_cast<std::uint32_t>(std::to_integer<unsigned char>(mask[0])) |
+                        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(mask[1])) << 8U) |
+                        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(mask[2])) << 16U) |
+                        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(mask[3])) << 24U);
+                    if (req != 0U && (context.csr_active_config() & req) == req) {
+                        set_success(state, 0U);
+                    } else {
+                        set_error(state, kDarwinErrnoEperm);
+                    }
+                }
+            }
+        } else if (op == 1U) { // CSR_SYSCALL_GET_ACTIVE_CONFIG
+            if (size < 4U) set_error(state, kDarwinErrnoEinval);
+            else {
+                const std::uint32_t cfg = context.csr_active_config();
+                std::array<std::byte, 4> cfg_bytes{
+                    static_cast<std::byte>(cfg & 0xffU),
+                    static_cast<std::byte>((cfg >> 8U) & 0xffU),
+                    static_cast<std::byte>((cfg >> 16U) & 0xffU),
+                    static_cast<std::byte>((cfg >> 24U) & 0xffU),
+                };
+                if (address_space.write(addr, cfg_bytes)) set_success(state, 0U);
+                else set_error(state, kDarwinErrnoEfault);
+            }
+        } else {
+            set_error(state, kDarwinErrnoEinval);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysGetauid: {
+        std::array<std::byte, 4> auid{};
+        store_guest_word(auid, 0, kDarwinSyntheticUserId, 4);
+        if (address_space.write(state.x[0], auid)) set_success(state, 0U);
+        else set_error(state, kDarwinErrnoEfault);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysGetauditAddr:
+    case kDarwinSysAuditon: {
+        constexpr std::uint32_t synthetic_asid = 100000U;
+        constexpr std::uint64_t session_flags = 0x0010ULL | 0x0020ULL | 0x2000ULL | 0x4000ULL;
+        const bool is_auditon = syscall_number == kDarwinSysAuditon;
+        if (is_auditon && static_cast<std::uint32_t>(state.x[0]) != 32U) { // A_GETSINFO_ADDR
+            set_error(state, kDarwinErrnoEnotsup);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const std::uint64_t addr = state.x[is_auditon ? 1 : 0];
+        const auto length = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[is_auditon ? 2 : 1]));
+        if (length < 48) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        std::array<std::byte, 48> info{};
+        store_guest_word(info, 0, kDarwinSyntheticUserId, 4); // ai_auid
+        store_guest_word(info, 16, 4U, 4);                    // AU_IPv4
+        store_guest_word(info, 36, synthetic_asid, 4);        // ai_asid
+        store_guest_word(info, 40, session_flags, 8);         // ai_flags
+        if (address_space.write(addr, info)) set_success(state, 0U);
+        else set_error(state, kDarwinErrnoEfault);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysAuditSessionSelf: {
+        // Return a synthetic send right name (0 if unavailable; non-zero placeholder via task_self).
+        set_success(state, context.task_self_port());
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysGetpid:
         // XNU bsd/kern/syscalls.master: BSD #20, int getpid(void).
         // Process identity belongs to the shared context, never to the host.
         set_success(state, context.process_id());
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     case kDarwinSysGetppid:
-        // XNU syscalls.master #39: int getppid(void). A translated process is
-        // reported as a child of launchd, never of the host parent process.
-        set_success(state, kDarwinSyntheticParentProcessId);
+        // XNU syscalls.master #39: int getppid(void). Root translated processes
+        // report synthetic launchd (1); forked/spawned children report their parent.
+        set_success(state, context.parent_process_id());
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     case kDarwinSysGetuid:
     case kDarwinSysGeteuid:
@@ -3054,6 +4855,17 @@ SyscallDispatchResult dispatch_darwin_syscall(
         // XNU syscalls.master #47 getgid / #43 getegid: synthetic "staff".
         set_success(state, kDarwinSyntheticGroupId);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysGetgroups: {
+        // Darwin includes the effective GID in the credential's group list.
+        // A count query ignores the output address, even when non-null.
+        const auto capacity = static_cast<std::int32_t>(state.x[0]);
+        std::array<std::byte, 4> gid{};
+        store_guest_word(gid, 0, kDarwinSyntheticGroupId, gid.size());
+        if (capacity < 0) set_error(state, kDarwinErrnoEinval);
+        else if (capacity && !address_space.write(state.x[1], gid)) set_error(state, kDarwinErrnoEfault);
+        else set_success(state, 1);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysIssetugid:
         // XNU syscalls.master #327: int issetugid(void). The synthetic
         // credentials never change and no image is launched set-id, so the
@@ -3061,36 +4873,231 @@ SyscallDispatchResult dispatch_darwin_syscall(
         set_success(state, 0U);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     case kDarwinSysBsdthreadRegister:
-        return dispatch_bsdthread_register_preflight(
+        return dispatch_bsdthread_register(
             state, address_space, context, syscall_number);
+    case kDarwinSysKeventQos:
+    case kDarwinSysKeventId:
+        return dispatch_workq_event(state, address_space, host, context, current_thread, cooperative, syscall_number);
+    case kDarwinSysWorkqOpen:
+        if (!context.pthread_registered()) set_error(state, kDarwinErrnoEinval);
+        else {
+            context.workqueue().open = true;
+            set_success(state, 0);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysWorkqKernreturn: {
+        auto& queue = context.workqueue();
+        const auto op = static_cast<std::uint32_t>(state.x[0]);
+        const auto argument = static_cast<std::uint32_t>(state.x[2]);
+        if (!context.pthread_registered()) set_error(state, kDarwinErrnoEinval);
+        else if (op == 0x20) { // WQOPS_QUEUE_REQTHREADS
+            const auto priority = static_cast<std::uint32_t>(state.x[3]);
+            const auto qos = (priority >> 8) & 0x3fU;
+            if (!queue.open || !argument || argument > UINT16_MAX || !qos || (qos & (qos - 1))) {
+                set_error(state, kDarwinErrnoEinval);
+            } else if (argument > GuestWorkqueue::max_requests - queue.pending_priorities.size()) {
+                set_error(state, kDarwinErrnoEnomem);
+            } else {
+                try {
+                    queue.pending_priorities.insert(queue.pending_priorities.end(), argument, priority);
+                    set_success(state, 0);
+                } catch (const std::bad_alloc&) {
+                    set_error(state, kDarwinErrnoEnomem);
+                }
+            }
+        } else if ((op == 0x100 || op == 0x40 || op == 4) && current_thread && queue.worker_port == current_thread->thread_self_port) {
+            // WQOPS_THREAD_WORKLOOP_RETURN (0x100), WQOPS_THREAD_KEVENT_RETURN (0x40),
+            // and WQOPS_THREAD_RETURN (4) park the libpthread upcall after applying
+            // any deferred kevent changes.
+            const bool valid =
+                (op == 0x100 && argument <= 16 && queue.active_workloop != 0) ||
+                (op == 0x40 && argument <= 16 && queue.active_workloop == 0) ||
+                (op == 4 && argument == 0);
+            if (!valid) set_error(state, kDarwinErrnoEinval);
+            else {
+                const std::uint64_t target_loop = (op == 0x100) ? queue.active_workloop : 0ULL;
+                for (std::uint32_t i = 0; i < argument; ++i) {
+                    std::array<std::byte, 72> change{};
+                    const auto offset = i * change.size();
+                    if (state.x[1] > UINT64_MAX - offset || !address_space.read(state.x[1] + offset, change)) {
+                        set_error(state, kDarwinErrnoEfault);
+                        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                    }
+                    std::optional<std::pair<std::uint64_t, std::uint64_t>> ignored_sync_wait;
+                    const auto error = change_workq_event(
+                        context, address_space, host, target_loop, change, ignored_sync_wait);
+                    if (error && error != kDarwinErrnoEnoent) {
+                        set_error(state, error);
+                        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                    }
+                }
+                queue.active_workloop = 0;
+                queue.active_kevent_upcall = false;
+                queue.worker_port = 0;
+                queue.worker_task_voucher = false;
+                set_success(state, 0);
+                return {SyscallDispatchError::none, SyscallAction::exit_thread, syscall_number, 0};
+            }
+        } else if (op == 0x400) { // WQOPS_SETUP_DISPATCH, workq_dispatch_config v1 and v2
+            std::array<std::byte, 24> bytes{};
+            const auto size = std::min<std::size_t>(bytes.size(), argument);
+            if (!address_space.read(state.x[1], std::span{bytes}.first(size))) set_error(state, kDarwinErrnoEfault);
+            else if (pthread_record_u32(bytes, 0) == 0 || pthread_record_u32(bytes, 4) != 0) set_error(state, kDarwinErrnoEnotsup);
+            else {
+                queue.serial_number_offset = guest_record_u64(bytes, 8);
+                if (pthread_record_u32(bytes, 0) >= 2) queue.label_offset = guest_record_u64(bytes, 16);
+                set_success(state, 0);
+            }
+        } else if (op == 0x10) { // WQOPS_QUEUE_NEWSPISUPP
+            queue.serial_number_offset = argument;
+            set_success(state, 0);
+        } else set_error(state, kDarwinErrnoEnotsup);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysBsdthreadCtl: {
+        if (state.x[0] == 0x800) { // BSDTHREAD_CTL_QOS_MAX_PARALLELISM
+            const auto qos = static_cast<std::uint32_t>(state.x[1]);
+            const auto flags = state.x[2];
+            if (state.x[3] || (flags & ~7ULL)) set_error(state, kDarwinErrnoEinval);
+            else if (flags & 4U) set_error(state, kDarwinErrnoEnotsup);
+            else if ((flags & 2U) ? qos != 0 : (qos == 0 || qos > 6)) set_error(state, kDarwinErrnoEinval);
+            else set_success(state, darwin_machine::cpu_count);
+        } else if (state.x[0] == 0x100 && context.pthread_registered()) { // BSDTHREAD_CTL_SET_SELF
+            const auto priority = static_cast<std::uint32_t>(state.x[1]);
+            const auto qos = (priority >> 8) & 0x3fU;
+            const auto voucher = static_cast<std::uint32_t>(state.x[2]);
+            const bool worker = current_thread && current_thread->thread_self_port == context.workqueue().worker_port;
+            if (state.x[3] == 2 && (worker || !current_thread || *current_thread == context.main_thread_identity())) {
+                if (voucher && voucher != context.task_voucher_name()) set_error(state, kDarwinErrnoEinval);
+                else {
+                    auto& queue = context.workqueue();
+                    (worker ? queue.worker_task_voucher : queue.main_task_voucher) = voucher != 0;
+                    set_success(state, 0);
+                }
+            } else if (state.x[3] != 1 || (current_thread && *current_thread != context.main_thread_identity())) {
+                set_error(state, kDarwinErrnoEnotsup);
+            } else if (qos == 0 || (qos & (qos - 1)) != 0) set_error(state, kDarwinErrnoEinval);
+            else {
+                context.workqueue().main_priority = priority;
+                set_success(state, 0);
+            }
+        } else set_error(state, kDarwinErrnoEinval);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysBsdthreadTerminate:
-        // XNU syscalls.master #361: (stackaddr, freesize, port, sema_or_ulock).
-        // A registered pthread can also request stack deallocation, Mach
-        // right release and semaphore signaling. We cannot perform those
-        // kernel lifetime operations yet, so never acknowledge such a call.
-        // For manually constructed, resource-free guest execution contexts
-        // only, terminate the caller without killing sibling contexts.
-        if (current_thread == nullptr || state.x[0] != 0 ||
-            state.x[1] != 0 || state.x[2] != 0 || state.x[3] != 0) {
-            set_error(state, kDarwinErrnoEnosys);
-            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        // Host-managed contexts may still exit without passing any resources.
+        if (!current_thread || state.x[0] || state.x[1] || state.x[2] || state.x[3]) {
+            const auto error = cooperative && pthreads && current_thread
+                ? pthreads->terminate_pthread(state, *current_thread) : kDarwinErrnoEnosys;
+            if (error) {
+                set_error(state, error);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
         }
         return {SyscallDispatchError::none, SyscallAction::exit_thread, syscall_number, 0};
-    case kDarwinSysBsdthreadCreate:
-        // libpthread/kern/kern_support.c: _bsdthread_create rejects a
-        // process before allocating a thread when proc_get_register(p) == 0.
-        // Our bsdthread_register cannot succeed yet; remain unregistered and
-        // reject creation with XNU's EINVAL, without claiming thread support.
-        // A validated preflight is not a successful registration.
-        set_error(state, context.pthread_registered()
-                             ? kDarwinErrnoEnosys : kDarwinErrnoEinval);
+    case kDarwinSysPipe:
+    case kDarwinSysPoll:
+    case kDarwinSysPollNocancel:
+    case kDarwinSysSelect:
+    case kDarwinSysSelectNocancel:
+    case kDarwinSysPselect:
+    case kDarwinSysPselectNocancel:
+    case kDarwinSysKqueue:
+    case kDarwinSysGuardedKqueueNp:
+    case kDarwinSysKevent:
+    case kDarwinSysKevent64:
+    case kDarwinSysSocket:
+    case kDarwinSysSocketpair:
+    case kDarwinSysBind:
+    case kDarwinSysListen:
+    case kDarwinSysAccept:
+    case kDarwinSysAcceptNocancel:
+    case kDarwinSysConnect:
+    case kDarwinSysConnectNocancel:
+    case kDarwinSysSendto:
+    case kDarwinSysSendtoNocancel:
+    case kDarwinSysRecvfrom:
+    case kDarwinSysRecvfromNocancel:
+    case kDarwinSysSendmsg:
+    case kDarwinSysSendmsgNocancel:
+    case kDarwinSysRecvmsg:
+    case kDarwinSysRecvmsgNocancel:
+    case kDarwinSysShutdown:
+    case kDarwinSysGetsockname:
+    case kDarwinSysGetpeername:
+    case kDarwinSysSetsockopt:
+    case kDarwinSysGetsockopt:
+        return dispatch_darwin_io_or_socket(state, address_space, host, context, current_thread, cooperative, syscall_number);
+    case kDarwinSysKill:
+    case kDarwinSysSigaction:
+    case kDarwinSysSigprocmask:
+    case kDarwinSysSigpending:
+    case kDarwinSysSigaltstack:
+    case kDarwinSysSigsuspend:
+    case kDarwinSysSigsuspendNocancel:
+    case kDarwinSysSigreturn:
+    case kDarwinSysPthreadKill:
+    case kDarwinSysPthreadSigmask:
+    case kDarwinSysSigwait:
+    case kDarwinSysSigwaitNocancel:
+    case kDarwinSysDisableThreadsignal:
+        return dispatch_darwin_signal(state, address_space, host, context, current_thread, cooperative, syscall_number);
+    case kDarwinSysPsynchRwLongrdlock:
+    case kDarwinSysPsynchRwYieldwrlock:
+    case kDarwinSysPsynchRwDowngrade:
+    case kDarwinSysPsynchRwUpgrade:
+    case kDarwinSysPsynchMutexwait:
+    case kDarwinSysPsynchMutexdrop:
+    case kDarwinSysPsynchCvbroad:
+    case kDarwinSysPsynchCvsignal:
+    case kDarwinSysPsynchCvwait:
+    case kDarwinSysPsynchRwRdlock:
+    case kDarwinSysPsynchRwWrlock:
+    case kDarwinSysPsynchRwUnlock:
+    case kDarwinSysPsynchRwUnlock2:
+    case kDarwinSysPsynchCvclrprepost:
+        return dispatch_darwin_psynch(
+            state, address_space, host, context, current_thread, cooperative, syscall_number);
+    case kDarwinSysBsdthreadCreate: {
+        if (!context.pthread_registered()) set_error(state, kDarwinErrnoEinval);
+        else if (!cooperative || !pthreads) set_error(state, kDarwinErrnoEnosys);
+        else if (const auto error = pthreads->create_pthread(state, *current_thread)) set_error(state, error);
+        else set_success(state, state.x[3]);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysThreadSelfid:
         // _thread_selfid reports a 64-bit thread ID, not the Mach port name.
         // The current thread is the process main thread in the legacy path.
         set_success(state, current_thread != nullptr
                                ? current_thread->thread_id : context.thread_id());
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case 520U:   // SYS_terminate_with_payload(pid, ns, code, payload, payload_size, reason_string, flags)
+    case 521U: { // SYS_abort_with_payload(ns, code, payload, payload_size, reason_string, flags)
+        const std::uint64_t ns = (syscall_number == 520U) ? state.x[1] : state.x[0];
+        const std::uint64_t code = (syscall_number == 520U) ? state.x[2] : state.x[1];
+        const std::uint64_t reason_va = (syscall_number == 520U) ? state.x[5] : state.x[4];
+        std::string msg = "abort_with_payload: ns=" + std::to_string(ns) + " code=0x";
+        constexpr char kHex[] = "0123456789abcdef";
+        for (int shift = 60; shift >= 0; shift -= 4) {
+            msg.push_back(kHex[(code >> shift) & 0xfU]);
+        }
+        if (reason_va != 0U) {
+            std::string reason;
+            for (std::size_t i = 0; i < 256U; ++i) {
+                std::byte b{};
+                if (!address_space.read(reason_va + i, std::span<std::byte>(&b, 1)) || b == std::byte{0}) {
+                    break;
+                }
+                reason.push_back(static_cast<char>(b));
+            }
+            if (!reason.empty()) {
+                msg += " reason=\"" + reason + "\"";
+            }
+        }
+        msg.push_back('\n');
+        (void)host.write(2, std::as_bytes(std::span<const char>(msg.data(), msg.size())));
+        return {SyscallDispatchError::none, SyscallAction::exit_process, syscall_number, 134};
+    }
     default:
         set_error(state, kDarwinErrnoEnosys);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};

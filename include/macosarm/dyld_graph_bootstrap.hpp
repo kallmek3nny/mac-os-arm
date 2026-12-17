@@ -53,6 +53,8 @@ struct ImageGraphBootstrapResult {
     DarwinHostServices& host,
     const ImageGraphBootstrapConfig& config = {}) {
     ImageGraphBootstrapResult result;
+    auto dependency_config = config.dependency_graph;
+    dependency_config.shared_cache_fixups.pointer_auth = config.fixups.pointer_auth;
     result.loading = load_dependency_graph(
         root_image,
         root_file_bytes,
@@ -61,7 +63,7 @@ struct ImageGraphBootstrapResult {
         executable_path,
         address_space,
         lookup,
-        config.dependency_graph);
+        dependency_config);
     if (!result.loading) {
         result.error = ImageGraphBootstrapError::dependency_graph_failure;
         return result;
@@ -77,9 +79,12 @@ struct ImageGraphBootstrapResult {
     }
 
     AuthenticatedInitializerPlanConfig plan_config;
+    auto& slots = result.fixups.authenticated_slots;
+    const auto& cache_slots = result.loading.graph.cache_authenticated_slots;
+    slots.insert(slots.end(), cache_slots.begin(), cache_slots.end());
     plan_config.max_initializers = config.max_initializers;
     plan_config.max_authenticated_slots = config.max_authenticated_slots;
-    plan_config.authenticated_slots = result.fixups.authenticated_slots;
+    plan_config.authenticated_slots = slots;
     plan_config.pointer_auth = config.fixups.pointer_auth;
 
     InitializerExecutionConfig execution_config = config.execution;

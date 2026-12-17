@@ -2,6 +2,7 @@
 
 #include "macosarm/address_space.hpp"
 #include "macosarm/execution.hpp"
+#include "macosarm/macho_signature.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -52,9 +53,11 @@ constexpr std::uint64_t kDarwinSysStatfs64 = 345;
 constexpr std::uint64_t kDarwinSysFstatfs64 = 346;
 constexpr std::uint64_t kDarwinSysGetfsstat64 = 347;
 constexpr std::uint64_t kDarwinSysGetattrlist = 220;
+constexpr std::uint64_t kDarwinSysGetattrlistbulk = 461;
 constexpr std::uint64_t kDarwinSysFgetattrlist = 228;
 constexpr std::uint64_t kDarwinSysSysctl = 202;
 constexpr std::uint64_t kDarwinSysSysctlbyname = 274;
+constexpr std::uint64_t kDarwinSysSharedRegionCheck = 294;
 constexpr std::uint64_t kDarwinSysSemwaitSignal = 334;
 constexpr std::uint64_t kDarwinSysSemwaitSignalNocancel = 423;
 constexpr std::size_t kDarwinMaxSysctlComponents = 12;
@@ -133,12 +136,17 @@ constexpr std::size_t kDarwinDirentNameOffset = 21;
     return name_length <= 1023 ? (name_length + 32) & ~std::size_t{7} : 0;
 }
 constexpr std::size_t kDarwinMaxPathLength = 1024; // XNU MAXPATHLEN, including NUL.
+constexpr std::uint64_t kDarwinSysFork = 2;
+constexpr std::uint64_t kDarwinSysExecve = 59;
+constexpr std::uint64_t kDarwinSysVfork = 66;
 constexpr std::uint64_t kDarwinSysGetpid = 20;
+constexpr std::uint64_t kDarwinSysProcInfo = 336;
 constexpr std::uint64_t kDarwinSysGetuid = 24;
 constexpr std::uint64_t kDarwinSysGeteuid = 25;
 constexpr std::uint64_t kDarwinSysGetppid = 39;
 constexpr std::uint64_t kDarwinSysGetegid = 43;
 constexpr std::uint64_t kDarwinSysGetgid = 47;
+constexpr std::uint64_t kDarwinSysGetgroups = 79;
 constexpr std::uint64_t kDarwinSysMunmap = 73;
 constexpr std::uint64_t kDarwinSysMprotect = 74;
 constexpr std::uint64_t kDarwinSysMadvise = 75;
@@ -152,6 +160,15 @@ constexpr std::uint64_t kDarwinSysIssetugid = 327;
 constexpr std::uint64_t kDarwinSysBsdthreadCreate = 360;
 constexpr std::uint64_t kDarwinSysBsdthreadTerminate = 361;
 constexpr std::uint64_t kDarwinSysBsdthreadRegister = 366;
+constexpr std::uint64_t kDarwinSysWorkqOpen = 367;
+constexpr std::uint64_t kDarwinSysWorkqKernreturn = 368;
+constexpr std::uint64_t kDarwinSysKeventQos = 374;
+constexpr std::uint64_t kDarwinSysKeventId = 375;
+constexpr std::uint64_t kDarwinSysBsdthreadCtl = 478;
+constexpr std::uint64_t kDarwinSysUlockWait = 515;
+constexpr std::uint64_t kDarwinSysUlockWake = 516;
+constexpr std::uint64_t kDarwinSysUlockWait2 = 544;
+constexpr std::uint32_t kDarwinUlockNoErrno = 0x01000000;
 constexpr std::uint64_t kDarwinSysThreadSelfid = 372;
 constexpr std::uint64_t kDarwinSysReadNocancel = 396;
 constexpr std::uint64_t kDarwinSysWriteNocancel = 397;
@@ -211,6 +228,7 @@ constexpr std::uint64_t kDarwinIoctlFiogetown = 0x4004667b; // _IOR('f', 123, in
 constexpr std::uint64_t kDarwinIoctlFiosetown = 0x8004667c; // _IOW('f', 124, int)
 constexpr std::uint64_t kDarwinIoctlFioasync = 0x8004667d;  // _IOW('f', 125, int)
 constexpr std::uint64_t kDarwinIoctlFionbio = 0x8004667e;   // _IOW('f', 126, int)
+constexpr std::uint64_t kDarwinIoctlFionread = 0x4004667f;  // _IOR('f', 127, int)
 // XNU syscalls.master #121: user_ssize_t writev(int fd, struct iovec *iovp,
 // u_int iovcnt). #412 writev_nocancel shares its argument and error
 // contract; only the pthread cancellation point differs. iovcnt is a u_int,
@@ -377,6 +395,8 @@ constexpr std::uint32_t kDarwinFcntlGetpath = 50; // F_GETPATH
 constexpr std::uint32_t kDarwinFcntlDupfdCloexec = 67; // F_DUPFD_CLOEXEC
 constexpr std::uint32_t kDarwinFcntlSetnosigpipe = 73; // F_SETNOSIGPIPE
 constexpr std::uint32_t kDarwinFcntlGetnosigpipe = 74; // F_GETNOSIGPIPE
+constexpr std::uint32_t kDarwinFcntlAddfilesigsReturn = 97;
+constexpr std::uint32_t kDarwinFcntlCheckLv = 98;
 constexpr std::uint32_t kDarwinFdCloexec = 1;  // FD_CLOEXEC
 // XNU bsd/sys/fcntl.h status flags F_GETFL can report: an access mode plus
 // FMASK's O_NONBLOCK, O_APPEND, O_ASYNC, O_FSYNC and O_DSYNC.
@@ -388,10 +408,12 @@ constexpr std::uint32_t kDarwinOpenNonblock = 0x0004;   // O_NONBLOCK
 constexpr std::uint32_t kDarwinOpenAppend = 0x0008;     // O_APPEND
 constexpr std::uint32_t kDarwinOpenAsync = 0x0040;      // O_ASYNC
 constexpr std::uint32_t kDarwinOpenFsync = 0x0080;      // O_FSYNC
+constexpr std::uint32_t kDarwinOpenNoFollow = 0x0100;   // O_NOFOLLOW
 constexpr std::uint32_t kDarwinOpenCreate = 0x0200;     // O_CREAT
 constexpr std::uint32_t kDarwinOpenTruncate = 0x0400;   // O_TRUNC
 constexpr std::uint32_t kDarwinOpenExclusive = 0x0800;  // O_EXCL
 constexpr std::uint32_t kDarwinOpenDirectory = 0x00100000; // O_DIRECTORY
+constexpr std::uint32_t kDarwinOpenNoFollowAny = 0x20000000; // O_NOFOLLOW_ANY
 constexpr std::uint32_t kDarwinOpenCloseOnExec = 0x01000000; // O_CLOEXEC
 constexpr std::uint32_t kDarwinOpenDsync = 0x400000;    // O_DSYNC
 // O_EXEC never reaches F_GETFL here; it only steers FFLAGS for F_SETFL.
@@ -416,14 +438,310 @@ constexpr std::uint32_t kDarwinFcntlSettableFlags =
 constexpr std::uint64_t kDarwinSysFsync = 95;
 constexpr std::uint64_t kDarwinSysFdatasync = 187;
 constexpr std::uint64_t kDarwinSysFsyncNocancel = 408;
+
+// XNU bsd/kern/syscalls.master POSIX signal services.
+constexpr std::uint64_t kDarwinSysKill = 37;
+constexpr std::uint64_t kDarwinSysSigaction = 46;
+constexpr std::uint64_t kDarwinSysSigprocmask = 48;
+constexpr std::uint64_t kDarwinSysSigpending = 52;
+constexpr std::uint64_t kDarwinSysSigaltstack = 53;
+constexpr std::uint64_t kDarwinSysSigsuspend = 111;
+constexpr std::uint64_t kDarwinSysSigreturn = 184;
+constexpr std::uint64_t kDarwinSysPthreadKill = 328;
+constexpr std::uint64_t kDarwinSysPthreadSigmask = 329;
+constexpr std::uint64_t kDarwinSysSigwait = 330;
+constexpr std::uint64_t kDarwinSysDisableThreadsignal = 331;
+constexpr std::uint64_t kDarwinSysSigsuspendNocancel = 410;
+constexpr std::uint64_t kDarwinSysSigwaitNocancel = 422;
+
+// XNU bsd/kern/syscalls.master pipe, poll/select, kqueue, and BSD socket syscalls.
+constexpr std::uint64_t kDarwinSysRecvmsg = 27;
+constexpr std::uint64_t kDarwinSysSendmsg = 28;
+constexpr std::uint64_t kDarwinSysRecvfrom = 29;
+constexpr std::uint64_t kDarwinSysAccept = 30;
+constexpr std::uint64_t kDarwinSysGetpeername = 31;
+constexpr std::uint64_t kDarwinSysGetsockname = 32;
+constexpr std::uint64_t kDarwinSysPipe = 42;
+constexpr std::uint64_t kDarwinSysSelect = 93;
+constexpr std::uint64_t kDarwinSysSocket = 97;
+constexpr std::uint64_t kDarwinSysConnect = 98;
+constexpr std::uint64_t kDarwinSysBind = 104;
+constexpr std::uint64_t kDarwinSysSetsockopt = 105;
+constexpr std::uint64_t kDarwinSysListen = 106;
+constexpr std::uint64_t kDarwinSysGetsockopt = 118;
+constexpr std::uint64_t kDarwinSysSendto = 133;
+constexpr std::uint64_t kDarwinSysShutdown = 134;
+constexpr std::uint64_t kDarwinSysSocketpair = 135;
+constexpr std::uint64_t kDarwinSysPoll = 230;
+constexpr std::uint64_t kDarwinSysKqueue = 362;
+constexpr std::uint64_t kDarwinSysKevent = 363;
+constexpr std::uint64_t kDarwinSysKevent64 = 369;
+constexpr std::uint64_t kDarwinSysPselect = 394;
+constexpr std::uint64_t kDarwinSysPselectNocancel = 395;
+constexpr std::uint64_t kDarwinSysRecvmsgNocancel = 401;
+constexpr std::uint64_t kDarwinSysSendmsgNocancel = 402;
+constexpr std::uint64_t kDarwinSysRecvfromNocancel = 403;
+constexpr std::uint64_t kDarwinSysAcceptNocancel = 404;
+constexpr std::uint64_t kDarwinSysSelectNocancel = 407;
+constexpr std::uint64_t kDarwinSysConnectNocancel = 409;
+constexpr std::uint64_t kDarwinSysSendtoNocancel = 413;
+constexpr std::uint64_t kDarwinSysPollNocancel = 417;
+constexpr std::uint64_t kDarwinSysGuardedKqueueNp = 443;
+
+// Additional core BSD syscalls used by libsqlite3, CoreFoundation, Foundation, and stock CLI tools.
+constexpr std::uint64_t kDarwinSysChmod = 15;
+constexpr std::uint64_t kDarwinSysChown = 16;
+constexpr std::uint64_t kDarwinSysChflags = 34;
+constexpr std::uint64_t kDarwinSysFchflags = 35;
+constexpr std::uint64_t kDarwinSysUmask = 60;
+constexpr std::uint64_t kDarwinSysGetpgrp = 81;
+constexpr std::uint64_t kDarwinSysSetpriority = 96;
+constexpr std::uint64_t kDarwinSysGetpriority = 100;
+constexpr std::uint64_t kDarwinSysGetrusage = 117;
+constexpr std::uint64_t kDarwinSysFchown = 123;
+constexpr std::uint64_t kDarwinSysFchmod = 124;
+constexpr std::uint64_t kDarwinSysFlock = 131;
+constexpr std::uint64_t kDarwinSysGetpgid = 151;
+constexpr std::uint64_t kDarwinSysCsops = 169;
+constexpr std::uint64_t kDarwinSysCsopsAudittoken = 170;
+constexpr std::uint64_t kDarwinSysPathconf = 191;
+constexpr std::uint64_t kDarwinSysFpathconf = 192;
+constexpr std::uint64_t kDarwinSysSetattrlist = 221;
+constexpr std::uint64_t kDarwinSysExchangedata = 223;
+constexpr std::uint64_t kDarwinSysFsetattrlist = 229;
+constexpr std::uint64_t kDarwinSysGetxattr = 234;
+constexpr std::uint64_t kDarwinSysFgetxattr = 235;
+constexpr std::uint64_t kDarwinSysSetxattr = 236;
+constexpr std::uint64_t kDarwinSysFsetxattr = 237;
+constexpr std::uint64_t kDarwinSysRemovexattr = 238;
+constexpr std::uint64_t kDarwinSysFremovexattr = 239;
+constexpr std::uint64_t kDarwinSysListxattr = 240;
+constexpr std::uint64_t kDarwinSysFlistxattr = 241;
+constexpr std::uint64_t kDarwinSysGetsid = 310;
+constexpr std::uint64_t kDarwinSysLchown = 364;
+constexpr std::uint64_t kDarwinSysFsgetpath = 427;
+constexpr std::uint64_t kDarwinSysGuardedOpenNp = 441;
+constexpr std::uint64_t kDarwinSysGuardedCloseNp = 442;
+constexpr std::uint64_t kDarwinSysFchmodat = 467;
+constexpr std::uint64_t kDarwinSysFchownat = 468;
+constexpr std::uint64_t kDarwinSysGuardedOpenDprotectedNp = 484;
+constexpr std::uint64_t kDarwinSysGuardedWriteNp = 485;
+constexpr std::uint64_t kDarwinSysGuardedPwriteNp = 486;
+constexpr std::uint64_t kDarwinSysGuardedWritevNp = 487;
+constexpr std::uint64_t kDarwinSysRenameatxNp = 488;
+
+constexpr std::uint32_t kDarwinRenameSeclude = 0x00000001U;
+constexpr std::uint32_t kDarwinRenameSwap = 0x00000002U;
+constexpr std::uint32_t kDarwinRenameExcl = 0x00000004U;
+constexpr std::uint32_t kDarwinRenameNofollowAny = 0x00000010U;
+constexpr std::uint64_t kDarwinSysWait4 = 7;
+constexpr std::uint64_t kDarwinSysPosixSpawn = 244;
+constexpr std::uint64_t kDarwinSysGettid = 286;
+constexpr std::uint64_t kDarwinSysPsynchRwLongrdlock = 297;
+constexpr std::uint64_t kDarwinSysPsynchRwYieldwrlock = 298;
+constexpr std::uint64_t kDarwinSysPsynchRwDowngrade = 299;
+constexpr std::uint64_t kDarwinSysPsynchRwUpgrade = 300;
+constexpr std::uint64_t kDarwinSysPsynchMutexwait = 301;
+constexpr std::uint64_t kDarwinSysPsynchMutexdrop = 302;
+constexpr std::uint64_t kDarwinSysPsynchCvbroad = 303;
+constexpr std::uint64_t kDarwinSysPsynchCvsignal = 304;
+constexpr std::uint64_t kDarwinSysPsynchCvwait = 305;
+constexpr std::uint64_t kDarwinSysPsynchRwRdlock = 306;
+constexpr std::uint64_t kDarwinSysPsynchRwWrlock = 307;
+constexpr std::uint64_t kDarwinSysPsynchRwUnlock = 308;
+constexpr std::uint64_t kDarwinSysPsynchRwUnlock2 = 309;
+constexpr std::uint64_t kDarwinSysPsynchCvclrprepost = 312;
+constexpr std::uint64_t kDarwinSysAuditon = 351;
+constexpr std::uint64_t kDarwinSysGetauid = 353;
+constexpr std::uint64_t kDarwinSysGetauditAddr = 357;
+constexpr std::uint64_t kDarwinSysWait4Nocancel = 400;
+constexpr std::uint64_t kDarwinSysAuditSessionSelf = 428;
+constexpr std::uint64_t kDarwinSysCsrctl = 483;
+
+constexpr std::uint32_t kDarwinGuardClose = 1U << 0;
+constexpr std::uint32_t kDarwinGuardDup = 1U << 1;
+constexpr std::uint32_t kDarwinGuardSocketIpc = 1U << 2;
+constexpr std::uint32_t kDarwinGuardFileport = 1U << 3;
+constexpr std::uint32_t kDarwinGuardWrite = 1U << 4;
+constexpr std::uint32_t kDarwinGuardAll = 0x1fU;
+
+constexpr std::int32_t kDarwinFcntlGetlk = 7;
+constexpr std::int32_t kDarwinFcntlSetlk = 8;
+constexpr std::int32_t kDarwinFcntlSetlkw = 9;
+constexpr std::int32_t kDarwinFcntlSetlkwTimeout = 10;
+constexpr std::int32_t kDarwinFcntlPreallocate = 42;
+constexpr std::int32_t kDarwinFcntlRdadvise = 44;
+constexpr std::int32_t kDarwinFcntlNocache = 48;
+constexpr std::int32_t kDarwinFcntlFullfsync = 51;
+constexpr std::int32_t kDarwinFcntlGetProtectionClass = 63;
+constexpr std::int32_t kDarwinFcntlSetProtectionClass = 64;
+constexpr std::int32_t kDarwinFcntlGetlkpid = 66;
+constexpr std::int32_t kDarwinFcntlSingleWriter = 76;
+constexpr std::int32_t kDarwinFcntlBarrierfsync = 85;
+constexpr std::int32_t kDarwinFcntlOfdSetlk = 90;
+constexpr std::int32_t kDarwinFcntlOfdSetlkw = 91;
+constexpr std::int32_t kDarwinFcntlOfdGetlk = 92;
+constexpr std::int32_t kDarwinFcntlOfdSetlkwTimeout = 93;
+constexpr std::int32_t kDarwinFcntlNocacheExt = 112;
+
+// XNU bsd/sys/poll.h
+constexpr std::int16_t kDarwinPollIn = 0x0001;
+constexpr std::int16_t kDarwinPollPri = 0x0002;
+constexpr std::int16_t kDarwinPollOut = 0x0004;
+constexpr std::int16_t kDarwinPollErr = 0x0008;
+constexpr std::int16_t kDarwinPollHup = 0x0010;
+constexpr std::int16_t kDarwinPollNval = 0x0020;
+constexpr std::int16_t kDarwinPollRdnorm = 0x0040;
+constexpr std::int16_t kDarwinPollRdband = 0x0080;
+constexpr std::int16_t kDarwinPollWrband = 0x0100;
+
+// XNU bsd/sys/event.h
+constexpr std::int16_t kDarwinEvfiltRead = -1;
+constexpr std::int16_t kDarwinEvfiltWrite = -2;
+constexpr std::int16_t kDarwinEvfiltVnode = -4;
+constexpr std::int16_t kDarwinEvfiltSignal = -6;
+constexpr std::int16_t kDarwinEvfiltTimer = -7;
+constexpr std::int16_t kDarwinEvfiltUser = -10;
+constexpr std::uint16_t kDarwinEvAdd = 0x0001;
+constexpr std::uint16_t kDarwinEvDelete = 0x0002;
+constexpr std::uint16_t kDarwinEvEnable = 0x0004;
+constexpr std::uint16_t kDarwinEvDisable = 0x0008;
+constexpr std::uint16_t kDarwinEvOneshot = 0x0010;
+constexpr std::uint16_t kDarwinEvClear = 0x0020;
+constexpr std::uint16_t kDarwinEvReceipt = 0x0040;
+constexpr std::uint16_t kDarwinEvDispatch = 0x0080;
+constexpr std::uint16_t kDarwinEvError = 0x4000;
+constexpr std::uint16_t kDarwinEvEof = 0x8000;
+constexpr std::uint32_t kDarwinNoteTrigger = 0x01000000U;
+constexpr std::uint32_t kDarwinNoteFfAnd = 0x40000000U;
+constexpr std::uint32_t kDarwinNoteFfOr = 0x80000000U;
+constexpr std::uint32_t kDarwinNoteFfCopy = 0xc0000000U;
+constexpr std::uint32_t kDarwinNoteFfCtrlMask = 0xc0000000U;
+constexpr std::uint32_t kDarwinNoteFfFlagsMask = 0x00ffffffU;
+constexpr std::uint32_t kDarwinNoteSeconds = 0x00000001U;
+constexpr std::uint32_t kDarwinNoteUseconds = 0x00000002U;
+constexpr std::uint32_t kDarwinNoteNseconds = 0x00000004U;
+constexpr std::uint32_t kDarwinNoteAbsolute = 0x00000008U;
+constexpr std::uint32_t kDarwinNoteMachtime = 0x00000100U;
+
+// XNU bsd/sys/socket.h, netinet/in.h, netinet/tcp.h, netinet6/in6.h
+constexpr std::int32_t kDarwinAfUnspec = 0;
+constexpr std::int32_t kDarwinAfUnix = 1;
+constexpr std::int32_t kDarwinAfInet = 2;
+constexpr std::int32_t kDarwinAfInet6 = 30;
+constexpr std::int32_t kDarwinSockStream = 1;
+constexpr std::int32_t kDarwinSockDgram = 2;
+constexpr std::int32_t kDarwinSolSocket = 0xffff;
+constexpr std::int32_t kDarwinIpprotoIp = 0;
+constexpr std::int32_t kDarwinIpprotoTcp = 6;
+constexpr std::int32_t kDarwinIpprotoUdp = 17;
+constexpr std::int32_t kDarwinIpprotoIpv6 = 41;
+constexpr std::int32_t kDarwinSoAcceptconn = 0x0002;
+constexpr std::int32_t kDarwinSoReuseaddr = 0x0004;
+constexpr std::int32_t kDarwinSoKeepalive = 0x0008;
+constexpr std::int32_t kDarwinSoBroadcast = 0x0020;
+constexpr std::int32_t kDarwinSoLinger = 0x0080;
+constexpr std::int32_t kDarwinSoLingerSec = 0x1080;
+constexpr std::int32_t kDarwinSoReuseport = 0x0200;
+constexpr std::int32_t kDarwinSoSndbuf = 0x1001;
+constexpr std::int32_t kDarwinSoRcvbuf = 0x1002;
+constexpr std::int32_t kDarwinSoSndtimeo = 0x1005;
+constexpr std::int32_t kDarwinSoRcvtimeo = 0x1006;
+constexpr std::int32_t kDarwinSoError = 0x1007;
+constexpr std::int32_t kDarwinSoType = 0x1008;
+constexpr std::int32_t kDarwinSoNread = 0x1020;
+constexpr std::int32_t kDarwinSoNosigpipe = 0x1022;
+constexpr std::int32_t kDarwinTcpNodelay = 1;
+constexpr std::int32_t kDarwinIpv6V6only = 27;
+constexpr std::int32_t kDarwinShutRd = 0;
+constexpr std::int32_t kDarwinShutWr = 1;
+constexpr std::int32_t kDarwinShutRdwr = 2;
+constexpr std::uint32_t kDarwinMsgOob = 0x0001;
+constexpr std::uint32_t kDarwinMsgPeek = 0x0002;
+constexpr std::uint32_t kDarwinMsgTrunc = 0x0010;
+constexpr std::uint32_t kDarwinMsgCtrunc = 0x0020;
+constexpr std::uint32_t kDarwinMsgWaitall = 0x0040;
+constexpr std::uint32_t kDarwinMsgDontwait = 0x0080;
+constexpr std::uint32_t kDarwinMsgNosignal = 0x80000;
+constexpr std::int32_t kDarwinScmRights = 1;
+
+// XNU bsd/sys/signal.h signal numbers, masks, flags, and ucontext constants.
+constexpr std::uint32_t kDarwinNsig = 32;
+constexpr std::uint32_t kDarwinSighup = 1;
+constexpr std::uint32_t kDarwinSigint = 2;
+constexpr std::uint32_t kDarwinSigquit = 3;
+constexpr std::uint32_t kDarwinSigill = 4;
+constexpr std::uint32_t kDarwinSigtrap = 5;
+constexpr std::uint32_t kDarwinSigabrt = 6;
+constexpr std::uint32_t kDarwinSigemt = 7;
+constexpr std::uint32_t kDarwinSigfpe = 8;
+constexpr std::uint32_t kDarwinSigkill = 9;
+constexpr std::uint32_t kDarwinSigbus = 10;
+constexpr std::uint32_t kDarwinSigsegv = 11;
+constexpr std::uint32_t kDarwinSigsys = 12;
+constexpr std::uint32_t kDarwinSigpipe = 13;
+constexpr std::uint32_t kDarwinSigalrm = 14;
+constexpr std::uint32_t kDarwinSigterm = 15;
+constexpr std::uint32_t kDarwinSigurg = 16;
+constexpr std::uint32_t kDarwinSigstop = 17;
+constexpr std::uint32_t kDarwinSigtstp = 18;
+constexpr std::uint32_t kDarwinSigcont = 19;
+constexpr std::uint32_t kDarwinSigchld = 20;
+constexpr std::uint32_t kDarwinSigttin = 21;
+constexpr std::uint32_t kDarwinSigttou = 22;
+constexpr std::uint32_t kDarwinSigio = 23;
+constexpr std::uint32_t kDarwinSigxcpu = 24;
+constexpr std::uint32_t kDarwinSigxfsz = 25;
+constexpr std::uint32_t kDarwinSigvtalrm = 26;
+constexpr std::uint32_t kDarwinSigprof = 27;
+constexpr std::uint32_t kDarwinSigwinch = 28;
+constexpr std::uint32_t kDarwinSiginfo = 29;
+constexpr std::uint32_t kDarwinSigusr1 = 30;
+constexpr std::uint32_t kDarwinSigusr2 = 31;
+
+constexpr std::uint64_t kDarwinSigDfl = 0;
+constexpr std::uint64_t kDarwinSigIgn = 1;
+
+constexpr std::uint32_t kDarwinSigBlock = 1;
+constexpr std::uint32_t kDarwinSigUnblock = 2;
+constexpr std::uint32_t kDarwinSigSetmask = 3;
+
+constexpr std::uint32_t kDarwinSaOnstack = 0x0001;
+constexpr std::uint32_t kDarwinSaRestart = 0x0002;
+constexpr std::uint32_t kDarwinSaResethand = 0x0004;
+constexpr std::uint32_t kDarwinSaNocldstop = 0x0008;
+constexpr std::uint32_t kDarwinSaNodefer = 0x0010;
+constexpr std::uint32_t kDarwinSaNocldwait = 0x0020;
+constexpr std::uint32_t kDarwinSaSiginfo = 0x0040;
+constexpr std::uint32_t kDarwinSaValidateSigreturn = 0x0400;
+constexpr std::uint32_t kDarwinSaUserspaceMask =
+    kDarwinSaOnstack | kDarwinSaRestart | kDarwinSaResethand | kDarwinSaNocldstop |
+    kDarwinSaNodefer | kDarwinSaNocldwait | kDarwinSaSiginfo;
+
+constexpr std::uint32_t kDarwinSsOnstack = 0x0001;
+constexpr std::uint32_t kDarwinSsDisable = 0x0004;
+constexpr std::uint64_t kDarwinOldMinSigStkSz = 8192;
+constexpr std::uint64_t kDarwinMinSigStkSz = 32768;
+
+constexpr std::uint32_t kDarwinUcTrad = 1;
+constexpr std::uint32_t kDarwinUcFlavor = 30;
+constexpr std::uint32_t kDarwinUcSetAltStack = 0x40000000U;
+constexpr std::uint32_t kDarwinUcResetAltStack = 0x80000000U;
+constexpr std::uint32_t kDarwinUcFlavorSize64 = 816;
+constexpr std::uint32_t kDarwinSiUser = 0x10001U;
+
 constexpr std::uint32_t kDarwinErrnoEperm = 1;
 constexpr std::uint32_t kDarwinErrnoEnoent = 2;
+constexpr std::uint32_t kDarwinErrnoEsrch = 3;
 constexpr std::uint32_t kDarwinErrnoEintr = 4;
 constexpr std::uint32_t kDarwinErrnoEio = 5;
 constexpr std::uint32_t kDarwinErrnoEnxio = 6;
+constexpr std::uint32_t kDarwinErrnoEnoexec = 8;
 constexpr std::uint32_t kDarwinErrnoEbadf = 9;
+constexpr std::uint32_t kDarwinErrnoEchild = 10;
 constexpr std::uint32_t kDarwinErrnoEnomem = 12;
 constexpr std::uint32_t kDarwinErrnoEacces = 13;
+constexpr std::uint32_t kDarwinErrnoEbusy = 16;
 constexpr std::uint32_t kDarwinErrnoEnotdir = 20;
 constexpr std::uint32_t kDarwinErrnoEisdir = 21;
 constexpr std::uint32_t kDarwinErrnoEinval = 22;
@@ -431,10 +749,37 @@ constexpr std::uint32_t kDarwinErrnoEmfile = 24;
 constexpr std::uint32_t kDarwinErrnoEfbig = 27;
 constexpr std::uint32_t kDarwinErrnoEspipe = 29;
 constexpr std::uint32_t kDarwinErrnoErofs = 30;
+constexpr std::uint32_t kDarwinErrnoEpipe = 32;
+constexpr std::uint32_t kDarwinErrnoEagain = 35;
+constexpr std::uint32_t kDarwinErrnoEinprogress = 36;
+constexpr std::uint32_t kDarwinErrnoEnotsock = 38;
+constexpr std::uint32_t kDarwinErrnoEdestaddrreq = 39;
+constexpr std::uint32_t kDarwinErrnoEmsgsize = 40;
+constexpr std::uint32_t kDarwinErrnoEprototype = 41;
+constexpr std::uint32_t kDarwinErrnoEnoprotoopt = 42;
+constexpr std::uint32_t kDarwinErrnoEprotonosupport = 43;
+constexpr std::uint32_t kDarwinErrnoEsocktnosupport = 44;
+constexpr std::uint32_t kDarwinErrnoEafnosupport = 47;
+constexpr std::uint32_t kDarwinErrnoEaddrinuse = 48;
+constexpr std::uint32_t kDarwinErrnoEaddrnotavail = 49;
+constexpr std::uint32_t kDarwinErrnoEnetdown = 50;
+constexpr std::uint32_t kDarwinErrnoEnetunreach = 51;
+constexpr std::uint32_t kDarwinErrnoEconnaborted = 53;
+constexpr std::uint32_t kDarwinErrnoEconnreset = 54;
+constexpr std::uint32_t kDarwinErrnoEnobufs = 55;
+constexpr std::uint32_t kDarwinErrnoEisconn = 56;
+constexpr std::uint32_t kDarwinErrnoEnotconn = 57;
+constexpr std::uint32_t kDarwinErrnoEshutdown = 58;
+constexpr std::uint32_t kDarwinErrnoEconnrefused = 61;
+constexpr std::uint32_t kDarwinErrnoEnoattr = 93;
+constexpr std::uint32_t kDarwinErrnoEopnotsupp = 102;
 constexpr std::uint32_t kDarwinErrnoEnametoolong = 63;
 constexpr std::uint32_t kDarwinErrnoEtimedout = 60;
 constexpr std::uint32_t kDarwinErrnoEoverflow = 84;
+constexpr std::uint32_t kDarwinErrnoEdom = 33;
 constexpr std::uint32_t kDarwinErrnoErange = 34;
+constexpr std::uint32_t kDarwinErrnoEalready = 37;
+constexpr std::uint32_t kDarwinErrnoEownerdead = 105;
 constexpr std::uint32_t kDarwinErrnoEnotty = 25;
 constexpr std::uint32_t kDarwinErrnoEfault = 14;
 constexpr std::uint32_t kDarwinErrnoEnosys = 78;
@@ -483,6 +828,15 @@ constexpr std::size_t kDarwinMincoreMaxPages = 64 * 1024;
 
 class MachContext;
 struct MachThreadIdentity;
+
+// A native-dyld scheduler can start libpthread's registered ARM64 veneer and
+// retire the calling worker. Standalone syscall dispatch has no CPU table.
+class GuestPthreadServices {
+public:
+    virtual ~GuestPthreadServices() = default;
+    [[nodiscard]] virtual std::uint32_t create_pthread(const CpuState& args, MachThreadIdentity caller) = 0;
+    [[nodiscard]] virtual std::uint32_t terminate_pthread(const CpuState& args, MachThreadIdentity caller) = 0;
+};
 
 struct HostWriteResult {
     std::uint64_t bytes_written{};
@@ -1090,6 +1444,12 @@ public:
         return {{}, 0, false, kDarwinErrnoEnosys};
     }
 
+    // Bulk attribute records vary in size. Peek at a bounded directory batch,
+    // then use set_offset with the last cookie actually copied to the guest.
+    [[nodiscard]] virtual HostDirectoryReadResult peek_directory_entries(std::int32_t, std::size_t) {
+        return {{}, 0, false, kDarwinErrnoEnosys};
+    }
+
     // Fill at most bytes.size() bytes from guest descriptor fd. A successful
     // zero-byte result is end-of-file. Hosts that do not override this expose
     // no readable descriptors and report EBADF, never fabricated input.
@@ -1203,6 +1563,12 @@ public:
     // is synthetic can restrict eligible descriptors through this hook.
     [[nodiscard]] virtual HostStatResult file_mapping_status(std::int32_t fd) {
         return file_status(fd);
+    }
+
+    // Optional state on a read-only sysroot open file description, shared by
+    // duplicates. Reusing the descriptor number must not inherit the snapshot.
+    [[nodiscard]] virtual std::optional<macho::VerifiedDylib>* dylib_snapshot(std::int32_t) {
+        return nullptr;
     }
 
     // The returned backing owns its file lifetime after the guest closes fd.
@@ -1476,6 +1842,369 @@ public:
         return {kDarwinErrnoEbadf};
     }
 
+    struct HostPipeResult {
+        std::int32_t read_fd{-1};
+        std::int32_t write_fd{-1};
+        std::uint32_t error{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+    };
+
+    struct HostPollQuery {
+        std::int32_t fd{-1};
+        std::int16_t events{};
+        std::int16_t revents{};
+        std::int64_t read_bytes{};
+        std::int64_t write_bytes{};
+        bool eof{};
+        bool is_host_socket{};
+    };
+
+    struct HostKqueueResult {
+        std::int32_t fd{-1};
+        std::uint32_t error{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+    };
+
+    struct DarwinKevent {
+        std::uint64_t ident{};
+        std::int16_t filter{};
+        std::uint16_t flags{};
+        std::uint32_t fflags{};
+        std::int64_t data{};
+        std::uint64_t udata{};
+        std::array<std::uint64_t, 2> ext{};
+    };
+
+    struct HostKeventResult {
+        std::size_t event_count{};
+        std::uint32_t error{};
+        std::optional<std::uint64_t> next_timer_deadline{};
+        bool has_host_socket_filters{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+    };
+
+    struct HostSocketResult {
+        std::int32_t fd{-1};
+        std::uint32_t error{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+    };
+
+    struct HostSocketPairResult {
+        std::int32_t fd0{-1};
+        std::int32_t fd1{-1};
+        std::uint32_t error{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+    };
+
+    struct HostSocketTransferResult {
+        std::uint64_t bytes{};
+        std::int32_t accepted_fd{-1};
+        std::uint32_t msg_flags{};
+        std::vector<std::byte> address{};
+        std::vector<std::int32_t> received_fds{};
+        std::vector<std::byte> option_value{};
+        std::uint32_t error{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+    };
+
+    [[nodiscard]] virtual HostPipeResult create_pipe() {
+        return {-1, -1, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual std::uint32_t query_descriptor_readiness(std::span<HostPollQuery> queries) {
+        static_cast<void>(queries);
+        return kDarwinErrnoEnosys;
+    }
+
+    [[nodiscard]] virtual std::uint32_t descriptor_bytes_available(std::int32_t fd, std::uint32_t& bytes) {
+        static_cast<void>(fd);
+        bytes = 0;
+        return kDarwinErrnoEnotty;
+    }
+
+    [[nodiscard]] virtual HostKqueueResult create_kqueue(
+        bool guarded, std::uint64_t guard, std::uint32_t guard_flags) {
+        static_cast<void>(guarded);
+        static_cast<void>(guard);
+        static_cast<void>(guard_flags);
+        return {-1, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostKeventResult poll_kqueue(
+        std::int32_t kq_fd,
+        std::span<const DarwinKevent> changes,
+        std::span<DarwinKevent> events,
+        std::uint64_t now_nanoseconds,
+        std::uint32_t pending_signals) {
+        static_cast<void>(kq_fd);
+        static_cast<void>(changes);
+        static_cast<void>(events);
+        static_cast<void>(now_nanoseconds);
+        static_cast<void>(pending_signals);
+        return {0, kDarwinErrnoEnosys, std::nullopt, false};
+    }
+
+    [[nodiscard]] virtual HostSocketResult create_socket(
+        std::int32_t domain, std::int32_t type, std::int32_t protocol) {
+        static_cast<void>(domain);
+        static_cast<void>(type);
+        static_cast<void>(protocol);
+        return {-1, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostSocketPairResult create_socketpair(
+        std::int32_t domain, std::int32_t type, std::int32_t protocol) {
+        static_cast<void>(domain);
+        static_cast<void>(type);
+        static_cast<void>(protocol);
+        return {-1, -1, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostCloseResult bind_socket(
+        std::int32_t fd, std::span<const std::byte> darwin_addr) {
+        static_cast<void>(fd);
+        static_cast<void>(darwin_addr);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostCloseResult listen_socket(std::int32_t fd, std::int32_t backlog) {
+        static_cast<void>(fd);
+        static_cast<void>(backlog);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostSocketTransferResult accept_socket(std::int32_t fd, bool nonblocking) {
+        static_cast<void>(fd);
+        static_cast<void>(nonblocking);
+        return {0, -1, 0, {}, {}, {}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostCloseResult connect_socket(
+        std::int32_t fd, std::span<const std::byte> darwin_addr, bool nonblocking) {
+        static_cast<void>(fd);
+        static_cast<void>(darwin_addr);
+        static_cast<void>(nonblocking);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostSocketTransferResult send_socket(
+        std::int32_t fd, std::span<const std::byte> data, std::uint32_t flags,
+        std::span<const std::byte> dest_addr, std::span<const std::int32_t> pass_fds) {
+        static_cast<void>(fd);
+        static_cast<void>(data);
+        static_cast<void>(flags);
+        static_cast<void>(dest_addr);
+        static_cast<void>(pass_fds);
+        return {0, -1, 0, {}, {}, {}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostSocketTransferResult recv_socket(
+        std::int32_t fd, std::span<std::byte> buffer, std::uint32_t flags,
+        bool want_addr, bool want_fds) {
+        static_cast<void>(fd);
+        static_cast<void>(buffer);
+        static_cast<void>(flags);
+        static_cast<void>(want_addr);
+        static_cast<void>(want_fds);
+        return {0, -1, 0, {}, {}, {}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostCloseResult shutdown_socket(std::int32_t fd, std::int32_t how) {
+        static_cast<void>(fd);
+        static_cast<void>(how);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostSocketTransferResult socket_address(std::int32_t fd, bool peer) {
+        static_cast<void>(fd);
+        static_cast<void>(peer);
+        return {0, -1, 0, {}, {}, {}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostCloseResult set_socket_option(
+        std::int32_t fd, std::int32_t level, std::int32_t option,
+        std::span<const std::byte> value) {
+        static_cast<void>(fd);
+        static_cast<void>(level);
+        static_cast<void>(option);
+        static_cast<void>(value);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostSocketTransferResult get_socket_option(
+        std::int32_t fd, std::int32_t level, std::int32_t option, std::size_t max_len) {
+        static_cast<void>(fd);
+        static_cast<void>(level);
+        static_cast<void>(option);
+        static_cast<void>(max_len);
+        return {0, -1, 0, {}, {}, {}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostCloseResult set_descriptor_guard(
+        std::int32_t fd, std::uint64_t guard, std::uint32_t guard_flags) {
+        static_cast<void>(fd);
+        static_cast<void>(guard);
+        static_cast<void>(guard_flags);
+        return {0};
+    }
+
+    [[nodiscard]] virtual HostCloseResult check_descriptor_guard(
+        std::int32_t fd, std::uint64_t guard, std::uint32_t required_flag) {
+        static_cast<void>(fd);
+        static_cast<void>(guard);
+        static_cast<void>(required_flag);
+        return {0};
+    }
+
+    [[nodiscard]] virtual HostCloseResult guarded_close(std::int32_t fd, std::uint64_t guard) {
+        static_cast<void>(guard);
+        return close(fd);
+    }
+
+    [[nodiscard]] virtual HostCloseResult change_path_mode(
+        std::int32_t dirfd, std::string_view path, std::uint32_t mode, std::uint32_t flags) {
+        static_cast<void>(dirfd);
+        static_cast<void>(path);
+        static_cast<void>(mode);
+        static_cast<void>(flags);
+        return {kDarwinErrnoEnosys};
+    }
+
+    struct HostSpawnFileAction {
+        std::uint32_t type{}; // 0=OPEN, 1=CLOSE, 2=DUP2, 3=INHERIT, 5=CHDIR, 6=FCHDIR
+        std::int32_t fd{-1};
+        std::int32_t new_fd{-1};
+        std::uint32_t open_flags{};
+        std::uint32_t open_mode{};
+        std::string path{};
+    };
+
+    struct HostSpawnRequest {
+        std::string path;
+        std::vector<std::string> arguments;
+        std::vector<std::string> environment;
+        std::vector<HostSpawnFileAction> file_actions;
+        std::uint16_t flags{};
+    };
+
+    struct HostSpawnResult {
+        std::uint32_t child_pid{};
+        std::uint32_t error{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+    };
+
+    struct HostChildWaitResult {
+        std::uint32_t child_pid{};
+        std::int32_t wait_status{};
+        std::uint32_t error{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+    };
+
+    struct HostForkResult {
+        std::uint32_t child_pid{};
+        std::uint32_t error{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+    };
+
+    struct HostExecResult {
+        std::uint32_t error{};
+        bool executed{};
+        std::int32_t exit_status{};
+        std::uint32_t terminating_signal{};
+    };
+
+    [[nodiscard]] virtual HostSpawnResult spawn_process(const HostSpawnRequest& request) {
+        static_cast<void>(request);
+        return {0, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostForkResult fork_process(
+        const CpuState& parent_state,
+        const GuestAddressSpace& parent_address_space,
+        const MachContext& parent_mach) {
+        static_cast<void>(parent_state);
+        static_cast<void>(parent_address_space);
+        static_cast<void>(parent_mach);
+        return {0, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostExecResult exec_image(const HostSpawnRequest& request) {
+        static_cast<void>(request);
+        return {kDarwinErrnoEnosys, false, 0, 0};
+    }
+
+    [[nodiscard]] virtual HostChildWaitResult wait_child(std::int32_t pid, std::uint32_t options) {
+        static_cast<void>(pid);
+        static_cast<void>(options);
+        return {0, 0, kDarwinErrnoEchild};
+    }
+
+    // Non-consuming query for EVFILT_PROC NOTE_EXIT on an already-exited child.
+    [[nodiscard]] virtual HostChildWaitResult peek_child_exit(std::uint32_t pid) {
+        static_cast<void>(pid);
+        return {0, 0, kDarwinErrnoEsrch};
+    }
+
+    [[nodiscard]] virtual HostCloseResult change_fd_mode(std::int32_t fd, std::uint32_t mode) {
+        static_cast<void>(fd);
+        static_cast<void>(mode);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostCloseResult change_path_owner(
+        std::int32_t dirfd, std::string_view path, std::uint32_t uid, std::uint32_t gid, std::uint32_t flags) {
+        static_cast<void>(dirfd);
+        static_cast<void>(path);
+        static_cast<void>(uid);
+        static_cast<void>(gid);
+        static_cast<void>(flags);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostCloseResult change_fd_owner(
+        std::int32_t fd, std::uint32_t uid, std::uint32_t gid) {
+        static_cast<void>(fd);
+        static_cast<void>(uid);
+        static_cast<void>(gid);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostCloseResult change_path_flags(
+        std::string_view path, std::uint32_t flags, bool follow) {
+        static_cast<void>(path);
+        static_cast<void>(flags);
+        static_cast<void>(follow);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostCloseResult change_fd_flags(std::int32_t fd, std::uint32_t flags) {
+        static_cast<void>(fd);
+        static_cast<void>(flags);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult rename_path_at_ex(
+        std::int32_t fromfd, std::string_view from, std::int32_t tofd, std::string_view to, std::uint32_t flags) {
+        constexpr std::uint32_t kAllowed =
+            kDarwinRenameSeclude | kDarwinRenameSwap | kDarwinRenameExcl | kDarwinRenameNofollowAny;
+        if ((flags & ~kAllowed) != 0U ||
+            ((flags & kDarwinRenameSwap) != 0U && (flags & kDarwinRenameExcl) != 0U)) {
+            return {kDarwinErrnoEinval};
+        }
+        if ((flags & (kDarwinRenameSwap | kDarwinRenameExcl)) == 0U) {
+            return rename_path_at(fromfd, from, tofd, to);
+        }
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostDescriptorPathResult path_by_object_id(
+        std::int32_t fsid0, std::int32_t fsid1, std::uint64_t object_id) {
+        static_cast<void>(fsid0);
+        static_cast<void>(fsid1);
+        static_cast<void>(object_id);
+        return {{}, kDarwinErrnoEnosys};
+    }
+
 private:
     std::optional<std::uint64_t> continuous_offset_floor_{};
 };
@@ -1530,7 +2259,8 @@ struct SyscallDispatchResult {
     DarwinHostServices& host,
     MachContext& context,
     const MachThreadIdentity* current_thread,
-    bool cooperative = false);
+    bool cooperative = false,
+    GuestPthreadServices* pthreads = nullptr);
 
 [[nodiscard]] std::string_view syscall_dispatch_error_name(SyscallDispatchError error) noexcept;
 

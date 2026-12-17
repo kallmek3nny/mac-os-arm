@@ -1,7 +1,13 @@
 #include "macosarm/process.hpp"
 #include "macosarm/darwin_commpage.hpp"
+#include "darwin_io_syscalls.hpp"
+#include "darwin_signal.hpp"
+#include "mach_port.hpp"
 #include "mach_semaphore.hpp"
 #include "mach_wait.hpp"
+
+#include <algorithm>
+#include <array>
 
 namespace macosarm {
 namespace {
@@ -28,7 +34,8 @@ ProcessResult run_process(
     std::uint64_t instruction_budget,
     const MachThreadIdentity* current_thread,
     ProcessTraceSink* trace_sink,
-    bool cooperative) {
+    bool cooperative,
+    GuestPthreadServices* pthreads) {
 
     if (instruction_budget == 0) {
         return {
@@ -56,15 +63,136 @@ ProcessResult run_process(
         if (error != MachTrapDispatchError::none) return {ProcessStopReason::mach_trap_error, 0, 0, VmError::none, SyscallDispatchError::none, error};
         suspended = mach_context.wait_continuation(*current_thread);
         if (suspended && !suspended->result) return {ProcessStopReason::blocked, 0, 0, VmError::none, SyscallDispatchError::none, MachTrapDispatchError::none};
-        if (const auto completed = mach_context.take_wait_completion(*current_thread)) {
+        if (auto completed = mach_context.take_wait_completion(*current_thread, &address_space)) {
+            if (completed->kind == MachWaitKind::message_send && *completed->result == kMachMsgSuccess &&
+                (completed->arguments[1] & kMachRcvMsg) != 0) {
+                CpuState receive{};
+                receive.pc = completed->resume_pc;
+                std::copy(completed->arguments.begin(), completed->arguments.end(), receive.x.begin());
+                const auto result = dispatch_mach_receive(receive, address_space, mach_context, completed->call_number,
+                    &host, current_thread, completed->vector_receive);
+                if (!result) return {ProcessStopReason::mach_trap_error, 0, 0, VmError::none, SyscallDispatchError::none, result.error};
+                if (result.blocked) return {ProcessStopReason::blocked, 0, 0, VmError::none, SyscallDispatchError::none, MachTrapDispatchError::none};
+                completed->result = static_cast<std::uint32_t>(receive.x[0]);
+            }
             copy_mach_wait_result(address_space, *completed);
             const bool bsd = completed->call_number >= 0;
-            state.x[0] = bsd ? semaphore_bsd_error(*completed->result) : *completed->result;
-            if (bsd) {
-                if (state.x[0]) state.pstate |= kA64PstateCarry;
+            if (completed->kind == MachWaitKind::user_lock) {
+                const auto error = *completed->result;
+                const bool negative = (completed->arguments[0] & kDarwinUlockNoErrno) != 0;
+                state.x[0] = error ? (negative ? 0ULL - error : error) : completed->lock_waiters;
+                if (error && !negative) state.pstate |= kA64PstateCarry;
                 else state.pstate &= ~kA64PstateCarry;
+            } else if (completed->kind == MachWaitKind::signal_suspend) {
+                const auto error = *completed->result;
+                state.x[0] = error;
+                if (error) state.pstate |= kA64PstateCarry;
+                else state.pstate &= ~kA64PstateCarry;
+            } else if (completed->kind == MachWaitKind::signal_wait) {
+                auto error = *completed->result;
+                if (error == 0U && completed->arguments[1] != 0U) {
+                    std::array<std::byte, 4> sig_bytes{};
+                    for (std::size_t i = 0; i < 4; ++i) {
+                        sig_bytes[i] = static_cast<std::byte>((completed->signal_number >> (i * 8U)) & 0xffU);
+                    }
+                    if (!address_space.write(completed->arguments[1], sig_bytes)) error = kDarwinErrnoEfault;
+                }
+                state.x[0] = error;
+                if (error) state.pstate |= kA64PstateCarry;
+                else state.pstate &= ~kA64PstateCarry;
+            } else if (completed->kind == MachWaitKind::psynch) {
+                const auto error = *completed->result;
+                state.x[0] = error ? error : completed->psynch_retval;
+                if (error) state.pstate |= kA64PstateCarry;
+                else state.pstate &= ~kA64PstateCarry;
+            } else if (completed->kind == MachWaitKind::workloop_sync) {
+                const auto error = *completed->result;
+                state.x[0] = error ? error : completed->arguments[2];
+                if (error) state.pstate |= kA64PstateCarry;
+                else state.pstate &= ~kA64PstateCarry;
+            } else if (completed->kind == MachWaitKind::io_wait) {
+                if (completed->io_wait.active && completed->io_wait.has_pselect_mask) {
+                    mach_context.thread_signals(completed->thread.thread_id).mask = completed->io_wait.saved_sigmask;
+                }
+                const auto err = *completed->result;
+                if (err == kDarwinErrnoEintr) {
+                    state.x[0] = kDarwinErrnoEintr;
+                    state.pstate |= kA64PstateCarry;
+                } else {
+                    for (std::size_t i = 0; i < completed->arguments.size(); ++i) {
+                        state.x[i] = completed->arguments[i];
+                    }
+                    state.x[16] = static_cast<std::uint64_t>(completed->call_number);
+                    SyscallDispatchResult resumed{};
+                    const auto num = static_cast<std::uint64_t>(completed->call_number);
+                    if (num == kDarwinSysRead || num == kDarwinSysReadNocancel ||
+                        num == kDarwinSysWrite || num == kDarwinSysWriteNocancel) {
+                        const ExecutionResult synth{StopReason::supervisor_call, 1, kDarwinSvcImmediate, VmError::none};
+                        resumed = dispatch_darwin_syscall(
+                            state, address_space, synth, host, mach_context, current_thread, cooperative, pthreads);
+                    } else {
+                        resumed = dispatch_darwin_io_or_socket(
+                            state, address_space, host, mach_context, current_thread, cooperative, num, true);
+                    }
+                    if (!resumed) {
+                        return {ProcessStopReason::syscall_error, 0, 0, VmError::none, resumed.error, MachTrapDispatchError::none};
+                    }
+                    if (resumed.action == SyscallAction::block_thread) {
+                        return {ProcessStopReason::blocked, 0, 0, VmError::none, SyscallDispatchError::none, MachTrapDispatchError::none};
+                    }
+                }
+            } else if (completed->kind == MachWaitKind::exception_reply) {
+                if (*completed->result == kMachKernSuccess) {
+                    if (completed->exception_state_valid) {
+                        const auto& ns = completed->exception_new_state;
+                        const auto read64 = [&](std::size_t word) {
+                            return static_cast<std::uint64_t>(ns[word]) |
+                                (static_cast<std::uint64_t>(ns[word + 1U]) << 32U);
+                        };
+                        for (std::size_t i = 0; i < 29U; ++i) state.x[i] = read64(i * 2U);
+                        state.x[29] = read64(58U);
+                        state.x[30] = read64(60U);
+                        state.sp = read64(62U);
+                        state.pc = read64(64U);
+                        state.pstate = ns[66U] & 0xf0000000U;
+                    }
+                } else {
+                    state.pc = completed->exception_fallback_pc;
+                    const auto delivered = deliver_synchronous_fault(
+                        state, address_space, host, mach_context, current_thread,
+                        completed->exception_fallback_signum, completed->exception_fallback_code,
+                        completed->exception_fallback_addr, completed->exception_fallback_esr,
+                        completed->exception_fallback_exc);
+                    if (delivered.kind != SignalDeliveryKind::delivered) {
+                        if (completed->exception_is_memory_fault) {
+                            return {
+                                ProcessStopReason::memory_fault,
+                                total_executed,
+                                0,
+                                completed->exception_vm_error,
+                                SyscallDispatchError::none,
+                                MachTrapDispatchError::none,
+                                ExecutionMemoryFault{completed->exception_fallback_pc, completed->exception_fallback_addr},
+                            };
+                        }
+                        return {
+                            ProcessStopReason::exception,
+                            total_executed,
+                            0,
+                            VmError::none,
+                            SyscallDispatchError::none,
+                            MachTrapDispatchError::none,
+                        };
+                    }
+                }
+            } else {
+                state.x[0] = bsd ? semaphore_bsd_error(*completed->result) : *completed->result;
+                if (bsd) {
+                    if (state.x[0]) state.pstate |= kA64PstateCarry;
+                    else state.pstate &= ~kA64PstateCarry;
+                }
             }
-            if (trace_sink != nullptr) {
+            if (trace_sink != nullptr && completed->kind != MachWaitKind::exception_reply) {
                 ProcessTrapTrace trace{};
                 trace.pc = completed->resume_pc - 4;
                 trace.number = completed->call_number;
@@ -80,7 +208,25 @@ ProcessResult run_process(
         if (mach_context.wait_continuation(thread)) return backend_contract_error(0);
     }
 
+    const auto check_pending_signals = [&]() -> std::optional<ProcessResult> {
+        const auto delivered = deliver_pending_signal(state, address_space, host, mach_context, current_thread);
+        if (delivered.kind == SignalDeliveryKind::terminated) {
+            return ProcessResult{
+                ProcessStopReason::exited,
+                total_executed,
+                128 + static_cast<std::int32_t>(delivered.signal_number),
+                VmError::none,
+                SyscallDispatchError::none,
+                MachTrapDispatchError::none,
+                std::nullopt,
+                delivered.signal_number,
+            };
+        }
+        return std::nullopt;
+    };
+
     while (remaining != 0) {
+        if (auto terminated = check_pending_signals()) return *terminated;
         const ExecutionResult execution = backend.run_with_counter(state, address_space, remaining, host);
         if (execution.instructions_executed > remaining) {
             return backend_contract_error(total_executed);
@@ -150,7 +296,7 @@ ProcessResult run_process(
             } else {
                 const SyscallDispatchResult dispatch =
                     dispatch_darwin_syscall(state, address_space, execution, host,
-                                            mach_context, current_thread, cooperative);
+                                            mach_context, current_thread, cooperative, pthreads);
                 trace.syscall_error = dispatch.error;
                 trace.action = dispatch.action;
                 if (dispatch && dispatch.action == SyscallAction::block_thread) {
@@ -187,6 +333,7 @@ ProcessResult run_process(
                         MachTrapDispatchError::none,
                     };
                 }
+                if (auto terminated = check_pending_signals()) return *terminated;
             }
 
             if (remaining == 0) {
@@ -202,7 +349,54 @@ ProcessResult run_process(
             break;
         }
 
-        case StopReason::exception:
+        case StopReason::exception: {
+            std::uint32_t sig = kDarwinSigill;
+            std::uint32_t code = 1U; // ILL_ILLOPC
+            std::uint32_t esr = 0U;
+            std::uint32_t exc = 2U;  // EXC_BAD_INSTRUCTION
+            std::uint64_t fault_pc = state.pc;
+            if (state.pc >= 4U) {
+                std::array<std::byte, 4> prev{};
+                if (address_space.fetch_code(state.pc - 4U, prev)) {
+                    const std::uint32_t insn =
+                        static_cast<std::uint32_t>(std::to_integer<unsigned char>(prev[0])) |
+                        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(prev[1])) << 8U) |
+                        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(prev[2])) << 16U) |
+                        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(prev[3])) << 24U);
+                    if ((insn & 0xffe0001fU) == 0xd4200000U) { // BRK #imm16
+                        sig = kDarwinSigtrap;
+                        code = 1U; // TRAP_BRKPT
+                        esr = 0xf2000000U | ((insn >> 5U) & 0xffffU);
+                        exc = 6U;  // EXC_BREAKPOINT
+                        fault_pc = state.pc - 4U;
+                    }
+                }
+            }
+            const std::uint64_t saved_pc = state.pc;
+            state.pc = fault_pc;
+            if (cooperative && current_thread != nullptr) {
+                const std::uint64_t exc_code0 = 1ULL; // EXC_ARM_BREAKPOINT or EXC_ARM_UNDEFINED
+                const std::uint64_t exc_code1 = exc == 6U ? static_cast<std::uint64_t>(esr) : fault_pc;
+                if (mach_context.begin_exception_delivery(
+                        state, *current_thread, exc, exc_code0, exc_code1,
+                        false, VmError::none, sig, code, esr, fault_pc, fault_pc)) {
+                    return {
+                        ProcessStopReason::blocked,
+                        total_executed,
+                        0,
+                        VmError::none,
+                        SyscallDispatchError::none,
+                        MachTrapDispatchError::none,
+                    };
+                }
+            }
+            const auto delivered = deliver_synchronous_fault(
+                state, address_space, host, mach_context, current_thread,
+                sig, code, fault_pc, esr, exc);
+            if (delivered.kind == SignalDeliveryKind::delivered) {
+                break;
+            }
+            state.pc = saved_pc;
             return {
                 ProcessStopReason::exception,
                 total_executed,
@@ -211,8 +405,46 @@ ProcessResult run_process(
                 SyscallDispatchError::none,
                 MachTrapDispatchError::none,
             };
+        }
 
-        case StopReason::memory_fault:
+        case StopReason::memory_fault: {
+            if (execution.fault.has_value()) {
+                const bool is_unaligned = execution.vm_error == VmError::unaligned;
+                const std::uint32_t sig = is_unaligned ? kDarwinSigbus : kDarwinSigsegv;
+                const std::uint32_t code = is_unaligned
+                    ? 1U /* BUS_ADRALN */
+                    : (execution.vm_error == VmError::protection ? 2U /* SEGV_ACCERR */ : 1U /* SEGV_MAPERR */);
+                const std::uint32_t esr = execution.fault->pc == execution.fault->address
+                    ? 0x82000000U /* EC_IABT_LOWER */
+                    : 0x92000000U /* EC_DABT_LOWER */;
+                const std::uint64_t saved_pc = state.pc;
+                state.pc = execution.fault->pc;
+                if (cooperative && current_thread != nullptr) {
+                    const std::uint64_t mach_code0 = is_unaligned
+                        ? 0x101ULL /* EXC_ARM_DA_ALIGN */
+                        : (execution.vm_error == VmError::protection ? 2ULL /* KERN_PROTECTION_FAILURE */
+                                                                     : 1ULL /* KERN_INVALID_ADDRESS */);
+                    if (mach_context.begin_exception_delivery(
+                            state, *current_thread, 1U /* EXC_BAD_ACCESS */, mach_code0, execution.fault->address,
+                            true, execution.vm_error, sig, code, esr, execution.fault->address, execution.fault->pc)) {
+                        return {
+                            ProcessStopReason::blocked,
+                            total_executed,
+                            0,
+                            VmError::none,
+                            SyscallDispatchError::none,
+                            MachTrapDispatchError::none,
+                        };
+                    }
+                }
+                const auto delivered = deliver_synchronous_fault(
+                    state, address_space, host, mach_context, current_thread,
+                    sig, code, execution.fault->address, esr, 1U /* EXC_BAD_ACCESS */);
+                if (delivered.kind == SignalDeliveryKind::delivered) {
+                    break;
+                }
+                state.pc = saved_pc;
+            }
             return {
                 ProcessStopReason::memory_fault,
                 total_executed,
@@ -220,7 +452,9 @@ ProcessResult run_process(
                 execution.vm_error,
                 SyscallDispatchError::none,
                 MachTrapDispatchError::none,
+                execution.fault,
             };
+        }
 
         case StopReason::backend_error:
             return backend_contract_error(total_executed);

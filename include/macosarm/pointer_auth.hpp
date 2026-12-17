@@ -14,6 +14,11 @@ enum class PointerAuthKey : std::uint8_t {
     data_b = 3,
 };
 
+// A plain ARM64 executable runs with user pointer authentication disabled
+// across all four keys (matching XNU IMGPF_NOJOP / NO_PTRAUTH) so unsigned
+// ARM64 frames unwind cleanly through ARM64e shared-cache libunwind.
+enum class PointerAuthAbi { arm64e, arm64 };
+
 struct PointerAuthKeyMaterial {
     std::uint64_t low{};
     std::uint64_t high{};
@@ -25,6 +30,7 @@ struct PointerAuthKeyMaterial {
 
 struct PointerAuthKeySet {
     std::array<PointerAuthKeyMaterial, 4> values{};
+    PointerAuthKeyMaterial generic{};
 
     [[nodiscard]] friend constexpr bool operator==(
         const PointerAuthKeySet&,
@@ -50,21 +56,26 @@ struct PointerAuthResult {
 // Functional software model of ARM pointer-authentication semantics for the
 // translated guest. The signature algorithm itself is emulator-defined because
 // ARM/Apple do not make the hardware PAC hash part of the arm64e ABI. We keep
-// the ABI-visible pieces exact: four keys, a 64-bit discriminator, arm64e's
+// the ABI-visible pieces exact: four pointer keys, a generic key, a 64-bit discriminator, arm64e's
 // 16-bit blend operation, explicit authentication, and stripping.
 //
-// Phase 22 intentionally models low-48-bit user pointers with a 16-bit software
-// PAC in bits 63:48. This is a guest policy, not a claim of bit-for-bit Apple
-// hardware PAC compatibility or equivalent hardware security.
+// The guest models 48-bit addresses. Instruction PAC occupies bits 63:48.
+// Data pointers keep their top-byte tag. Bit 55 selects the VA range and
+// supplies the extension bits when stripping a data PAC from bits 54:48.
 class PointerAuthenticator {
 public:
     static constexpr unsigned kAddressBits = 48;
     static constexpr std::uint64_t kAddressMask =
         (std::uint64_t{1} << kAddressBits) - 1;
     static constexpr std::uint64_t kPacMask = ~kAddressMask;
+    static constexpr std::uint64_t kDataPacMask = 0x007f000000000000ULL;
+    static constexpr std::uint64_t kDataTagMask = 0xff00000000000000ULL;
 
-    explicit constexpr PointerAuthenticator(PointerAuthKeySet keys) noexcept
-        : keys_(keys) {}
+    explicit constexpr PointerAuthenticator(
+        PointerAuthKeySet keys, PointerAuthAbi abi = PointerAuthAbi::arm64e) noexcept
+        : keys_(keys), abi_(abi) {}
+
+    [[nodiscard]] std::uint64_t generic_code(std::uint64_t value, std::uint64_t modifier) const noexcept;
 
     [[nodiscard]] PointerAuthResult sign(
         std::uint64_t pointer,
@@ -79,6 +90,12 @@ public:
     [[nodiscard]] static constexpr std::uint64_t strip(
         std::uint64_t signed_pointer) noexcept {
         return signed_pointer & kAddressMask;
+    }
+
+    [[nodiscard]] static constexpr std::uint64_t strip_data(
+        std::uint64_t signed_pointer) noexcept {
+        return (signed_pointer & (1ULL << 55)) ? signed_pointer | kDataPacMask
+                                               : signed_pointer & ~kDataPacMask;
     }
 
     // arm64e ptrauth_blend_discriminator replaces the high 16 bits of the
@@ -100,6 +117,7 @@ private:
         const PointerAuthKeyMaterial& key) noexcept;
 
     PointerAuthKeySet keys_;
+    PointerAuthAbi abi_;
 };
 
 [[nodiscard]] std::string_view pointer_auth_error_name(

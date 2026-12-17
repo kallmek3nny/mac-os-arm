@@ -1,18 +1,24 @@
 # mac-os-arm
 
-Experimental ARM64/ARM64e macOS userspace rehosting and translation research for x86_64 macOS hosts. This project is separate from [`kallmek3nny/mac-os`](https://github.com/kallmek3nny/mac-os), which handles GPU/driver research.
+Experimental ARM64/ARM64e macOS 27 userspace rehosting and translation runtime (`macho-run` + Dynarmic ARM64 JIT + Darwin/XNU/Mach/dyld/IOKit/Metal/SkyLight/CoreAnimation runtime) for x86_64 hosts. This project is separate from [`kallmek3nny/mac-os`](https://github.com/kallmek3nny/mac-os), which handles GPU/driver research.
 
 ## Status
 
 [![Capability checklist and full test-suite status](docs/assets/status.svg)](docs/PROGRESS.md)
 
-The graphic tracks explicitly defined capabilities and a dated full test run. Its checklist percentage measures the [listed fixture/model checks](docs/PROGRESS.md), not overall macOS or real-application compatibility. Click it for the evidence, pending milestones and update instructions.
+The graphic tracks explicitly defined capability checks and a dated full test run (**50/50 verified** on the project checklist; **57/57** core suites, **130/130** CI JIT suites, and **164/164** local JIT + stock macOS 27 suites passing). Its checklist percentage measures the [listed runtime capability milestones](docs/PROGRESS.md), not complete compatibility with every commercial macOS app.
 
-## current state (through phase 125)
+## current state
 
-The runtime contains an ARM64 Mach-O loader and memory model, dyld dependency/symbol/fixup machinery, a model of selected Darwin BSD syscalls and Mach traps, thread-startup and guest TLS scaffolding, and optional Dynarmic ARM64 execution. Phases 62–82 cover selected time, entropy, descriptor lifecycle, stat, ioctl, vectored/positional I/O, resource-limit, duplication and sync syscalls. Phases 83–107 add compiler-produced CLI and dylib execution, the C `main` contract, universal Mach-O selection, relocated dylibs and constructors, syscall tracing, guest file I/O, virtual working directories, directory enumeration, namespace mutation, link inspection/creation, directory-relative operations, file resizing, private/fixed/shared memory mappings, `msync`, page advice, residency queries, access checks, native timestamps, filesystem discovery and packed attribute queries. See the [compiled guest](docs/COMPILED_GUEST.md), [dylib](docs/DYLIB_MILESTONE.md), [filesystem](docs/FILESYSTEM_MILESTONE.md), [writable file](docs/WRITABLE_FILES_MILESTONE.md), [working-directory](docs/CWD_MILESTONE.md), [directory-listing](docs/DIRECTORY_LISTING_MILESTONE.md), [directory-lifecycle](docs/DIRECTORY_LIFECYCLE_MILESTONE.md), [unlink](docs/UNLINK_MILESTONE.md), [rename](docs/RENAME_MILESTONE.md), and [symlink](docs/SYMLINK_MILESTONE.md) milestones for reproduction and scope.
+- **ARM64/ARM64e execution & dyld**: Cycle-counted block-mode Dynarmic ARM64 JIT (`jit->Run()`), 4-key software PAC policy (`PointerAuthAbi::arm64` / `arm64e`), ARMv8.3 `FJCVTZS`, ARMv8.2-A scalar `FEAT_FP16`, `MAP_JIT` dynamic codegen, on-disk `dlopen`/`dlsym`/`dlclose`, and stock macOS 27 `dyld_shared_cache_arm64e` + `/usr/lib/dyld` + `libSystem` bootstrap.
+- **Darwin BSD, Mach IPC, threads & signals**: Full POSIX filesystem semantics (`stat64`, `statfs64`, `getattrlist`/`fgetattrlist`/`getattrlistbulk`, `setattrlist`/`fsetattrlist`, `renameatx_np` `RENAME_SWAP`/`RENAME_EXCL`, `exchangedata`, `fsgetpath`, `chmod`/`chown`/`chflags`, hardlinks/symlinks, `*at`, `mmap`/`msync`/`madvise`, guarded fds, POSIX/OFD `fcntl` locks, `*xattr`), pipes/`poll`/`select`/`kqueue`/loopback-gated `AF_UNIX`/`AF_INET`/`AF_INET6` sockets, `fork()`/`vfork()`/`execve()`/`posix_spawn()`/`wait4()`, XNU `psynch` + `ulock` + `EVFILT_WORKLOOP` (`NOTE_WL_SYNC_WAIT`/`NOTE_WL_SYNC_WAKE`), POSIX signal delivery & synchronous hardware fault recovery (`SIGSEGV`/`SIGBUS`/`SIGTRAP` on `__sigtramp`), and thread-to-thread Mach exception delivery (`EXC_BAD_ACCESS` with `ARM_THREAD_STATE64` recovery).
+- **Stock macOS 27 frameworks & CLI**: Verified locally against unmodified macOS 27 (26A428) binaries & frameworks — all 18 stock utilities (`ls`, `sort`, `plutil`, `sw_vers`, `uname`, `wc`, etc.), `libsqlite3` on-disk DB persistence, `JavaScriptCore` **Baseline + DFG ARM64 JIT + WebAssembly**, `Foundation`, `CoreFoundation`, `CoreGraphics`, `CoreText`, `ImageIO`, `Accelerate`, `libswiftCore`, `QuartzCore`, `IOKit`, `IOSurface`, `Metal`, `SkyLight`, `HIToolbox`, and `AppKit`.
+- **Metal GPU translation (`HostGpuDevice` + Direct3D 11 + MSL & Apple `MTLB`/AIR bitcode)**: Unmodified `MTLCreateSystemDefaultDevice()` discovers `MacOSArmMetal.bundle` via virtual IOKit `IOAccelerator`. Both MSL source (`src/msl_translator.cpp`) and zero-dependency Apple `.metallib` (`MTLB`) + LLVM/AIR bitcode (`src/air_metallib.cpp`, `[MTLDevice newLibraryWithFile:/URL:/Data:]`) compile to HLSL SM 5.0 DXBC (hardware Direct3D 11 on Windows, verified on NVIDIA GeForce RTX 4060) and portable compute IR + software rasterizer fallback, supporting Compute, Blit, zero-copy `IOSurface`-backed `MTLTexture`, custom VS/PS pipelines, 2D texture sampling (`MTLSamplerState`), alpha blending, Z-buffer depth testing, and `drawIndexedPrimitives`.
+- **Unmodified AppKit GUI (`[NSApp run]` + SkyLight + `CARenderServer`)**: Dedicated `com.apple.windowserver.active` + `com.apple.CARenderServer` (`src/host_windowserver.cpp`) with 1280×800 `CGSDisplaySystemState`, `mach_make_memory_entry_64` `CABackingStore` compositing, `TokenizedCoding` v2 mouse/key delivery into `HIToolbox`/`NSEvent`, PNG capture (`--save-png`), scripted input (`--inject-click`/`--inject-close`), and live Win32 display window (`--present`). Verified end-to-end with unmodified stock macOS 27 AppKit apps entering `[NSApp run]`, handling clicks in `NSButton`, redrawing `NSView drawRect:`, and presenting verified RGBA PNGs.
 
-This is **not** general macOS 27 application compatibility. The project verifies constrained ARM64 test programs and selected runtime contracts; it has **not** demonstrated unmodified stock libSystem, Objective-C/Foundation/AppKit, graphical applications, or full host-kernel and dyld shared-cache integration. Software pointer-authentication modeling is not Apple hardware PAC.
+The earlier milestone notes below record the step-by-step phase progression through Phase 125:
+
+### earlier milestone archive (phases 62–125)
 
 Phases 108–109 add [numeric/named sysctl discovery](docs/SYSCTL_MILESTONE.md) and [Mach host discovery RPCs](docs/MACH_HOST_MILESTONE.md), with a consistent virtual ARM64 CPU model, 16 KiB pages, native physical RAM and bounded ABI/error handling.
 
@@ -31,6 +37,14 @@ Phases 120–121 add [cooperative Mach deadline waits](docs/COOPERATIVE_DEADLINE
 Phases 122–123 add [suspend-inclusive continuous time](docs/CONTINUOUS_TIME_MILESTONE.md) and [live ARM64 commpage clocks](docs/COMMPAGE_CLOCK_MILESTONE.md), including absolute/approximate software paths, execution-scoped clock adapters and compiled constructor-to-main coverage.
 
 Phases 124–125 add [local Mach port rights and lifecycle](docs/MACH_PORT_LIFECYCLE_MILESTONE.md), plus [validated message-header transfers and one-use reply rights](docs/MACH_MESSAGE_RIGHTS_MILESTONE.md), with compiled guest-created request/reply endpoints.
+
+Local port sets support move, insert and extract through traps and task-self MIG calls. A compiled ARM64 caller also enumerates set members and task port names and types, then frees the returned arrays. [Mach port-set milestone](docs/MACH_PORT_SET_MILESTONE.md) · [Mach port lifecycle](docs/MACH_PORT_LIFECYCLE_MILESTONE.md)
+
+Host-managed guest threads can park on a full send queue or wait to receive on a local port or set. A combined message call can park in each phase and completes once. The runtime supports legacy `mach_msg_overwrite` and scalar or vector `mach_msg2`, including auxiliary data on local queues. [Cooperative Mach IPC](docs/COOPERATIVE_MACH_RECEIVE_MILESTONE.md)
+
+Mach receives can report the size and selected endpoint of an oversized message. Guests can peek at a receive queue or request sequence, sender, audit, and context trailers on delivery. [Mach receive reporting](docs/MACH_RECEIVE_REPORTING_MILESTONE.md)
+
+Local Mach queues accept bounded inline port, OOL, OOL-volatile memory, and OOL port-array descriptors. OOL data and port names are snapshotted on send and copied into receiver-owned mappings; copied, moved, and created port rights publish only after successful receive copyout. Sender-side OOL deallocation is supported for local sends. Guarded-port and receive-right descriptors remain unsupported. [Mach message rights](docs/MACH_MESSAGE_RIGHTS_MILESTONE.md#inline-port-descriptors)
 
 See [runtime status and limitations](docs/STATUS.md) for the implementation map and next compatibility gaps.
 

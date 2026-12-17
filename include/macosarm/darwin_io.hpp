@@ -1,0 +1,130 @@
+#pragma once
+
+#include "macosarm/darwin_syscall.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace macosarm {
+
+enum class GuestIoKind {
+    pipe_read,
+    pipe_write,
+    unix_socket,
+    inet_socket,
+    kqueue,
+};
+
+struct GuestIoObject {
+    virtual ~GuestIoObject() = default;
+    [[nodiscard]] virtual GuestIoKind kind() const noexcept = 0;
+    [[nodiscard]] virtual bool nonblocking() const noexcept = 0;
+    virtual void set_nonblocking(bool value) noexcept = 0;
+    [[nodiscard]] virtual bool no_sigpipe() const noexcept = 0;
+    virtual void set_no_sigpipe(bool value) noexcept = 0;
+    [[nodiscard]] virtual std::uint32_t status_flags() const noexcept = 0;
+    [[nodiscard]] virtual std::uint16_t darwin_mode() const noexcept = 0;
+};
+
+struct GuestIoDescriptorBridge {
+    std::function<std::shared_ptr<void>(std::int32_t)> export_fd;
+    std::function<std::int32_t(std::shared_ptr<void>)> import_fd;
+    std::function<std::uint32_t(std::span<DarwinHostServices::HostPollQuery>)> query_readiness;
+};
+
+class GuestIoEngine {
+public:
+    static constexpr std::size_t kPipeCapacity = 65536;
+    static constexpr std::size_t kSocketBufferCapacity = 65536;
+    static constexpr std::size_t kMaxDgramQueue = 64;
+    static constexpr std::size_t kMaxKqueueFilters = 1024;
+    static constexpr std::size_t kMaxPassedFds = 32;
+
+    explicit GuestIoEngine(bool allow_external_network = false) noexcept;
+    ~GuestIoEngine();
+
+    GuestIoEngine(const GuestIoEngine&) = delete;
+    GuestIoEngine& operator=(const GuestIoEngine&) = delete;
+
+    void set_allow_external_network(bool allow) noexcept { allow_external_network_ = allow; }
+    [[nodiscard]] bool allow_external_network() const noexcept { return allow_external_network_; }
+
+    struct PipePair {
+        std::shared_ptr<GuestIoObject> read_end;
+        std::shared_ptr<GuestIoObject> write_end;
+        std::uint32_t error{};
+    };
+    [[nodiscard]] PipePair create_pipe();
+
+    struct SocketObjectResult {
+        std::shared_ptr<GuestIoObject> object;
+        std::uint32_t error{};
+    };
+    struct SocketPairObjectsResult {
+        std::shared_ptr<GuestIoObject> first;
+        std::shared_ptr<GuestIoObject> second;
+        std::uint32_t error{};
+    };
+
+    [[nodiscard]] SocketObjectResult create_socket(std::int32_t domain, std::int32_t type, std::int32_t protocol);
+    [[nodiscard]] SocketPairObjectsResult create_socketpair(std::int32_t domain, std::int32_t type, std::int32_t protocol);
+    [[nodiscard]] SocketObjectResult create_kqueue(bool guarded, std::uint64_t guard, std::uint32_t guard_flags);
+
+    [[nodiscard]] HostReadResult read(GuestIoObject& object, std::span<std::byte> out);
+    [[nodiscard]] HostWriteResult write(GuestIoObject& object, std::span<const std::byte> data);
+    [[nodiscard]] std::uint32_t bytes_available(GuestIoObject& object, std::uint32_t& bytes);
+    void query_object_readiness(GuestIoObject& object, DarwinHostServices::HostPollQuery& query);
+
+    [[nodiscard]] std::uint32_t bind(GuestIoObject& object, std::span<const std::byte> darwin_addr);
+    [[nodiscard]] std::uint32_t listen(GuestIoObject& object, std::int32_t backlog);
+    struct AcceptObjectResult {
+        std::shared_ptr<GuestIoObject> client;
+        std::vector<std::byte> peer_address;
+        std::uint32_t error{};
+    };
+    [[nodiscard]] AcceptObjectResult accept(GuestIoObject& object, bool nonblocking);
+    [[nodiscard]] std::uint32_t connect(GuestIoObject& object, std::span<const std::byte> darwin_addr, bool nonblocking);
+    [[nodiscard]] DarwinHostServices::HostSocketTransferResult send(
+        GuestIoObject& object,
+        std::span<const std::byte> data,
+        std::uint32_t flags,
+        std::span<const std::byte> dest_addr,
+        std::span<const std::int32_t> pass_fds,
+        const GuestIoDescriptorBridge& bridge);
+    [[nodiscard]] DarwinHostServices::HostSocketTransferResult recv(
+        GuestIoObject& object,
+        std::span<std::byte> buffer,
+        std::uint32_t flags,
+        bool want_addr,
+        bool want_fds,
+        const GuestIoDescriptorBridge& bridge);
+    [[nodiscard]] std::uint32_t shutdown(GuestIoObject& object, std::int32_t how);
+    [[nodiscard]] DarwinHostServices::HostSocketTransferResult address(GuestIoObject& object, bool peer);
+    [[nodiscard]] std::uint32_t set_option(GuestIoObject& object, std::int32_t level, std::int32_t option,
+                                           std::span<const std::byte> value);
+    [[nodiscard]] DarwinHostServices::HostSocketTransferResult get_option(
+        GuestIoObject& object, std::int32_t level, std::int32_t option, std::size_t max_len);
+
+    [[nodiscard]] DarwinHostServices::HostKeventResult poll_kqueue(
+        GuestIoObject& kq_object,
+        std::span<const DarwinHostServices::DarwinKevent> changes,
+        std::span<DarwinHostServices::DarwinKevent> events,
+        std::uint64_t now_nanoseconds,
+        std::uint32_t pending_signals,
+        const GuestIoDescriptorBridge& bridge);
+
+    void unregister_unix_path(const std::string& path, const GuestIoObject* owner) noexcept;
+
+private:
+    bool allow_external_network_{};
+    std::unordered_map<std::string, std::weak_ptr<GuestIoObject>> unix_bound_;
+};
+
+} // namespace macosarm

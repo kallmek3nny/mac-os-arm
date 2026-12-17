@@ -26,12 +26,13 @@ struct ChainedFixupPayloadResult {
     }
 };
 
-[[nodiscard]] inline ChainedFixupPayloadResult copy_image_chained_fixup_payload(
-    const macho::Image& image,
+namespace fixup_payload_detail {
+
+[[nodiscard]] inline ChainedFixupPayloadResult copy_range(
+    const macho::FileRange& range,
     std::span<const std::byte> file_bytes,
-    std::size_t max_payload_bytes = kDefaultMaxChainedFixupPayloadBytes) {
+    std::size_t max_payload_bytes) {
     ChainedFixupPayloadResult result;
-    const macho::FileRange& range = image.chained_fixups;
     if (!range.present || range.size == 0) {
         return result;
     }
@@ -51,6 +52,15 @@ struct ChainedFixupPayloadResult {
         file_bytes.begin() + static_cast<std::ptrdiff_t>(offset),
         file_bytes.begin() + static_cast<std::ptrdiff_t>(offset + size));
     return result;
+}
+
+} // namespace fixup_payload_detail
+
+[[nodiscard]] inline ChainedFixupPayloadResult copy_image_chained_fixup_payload(
+    const macho::Image& image,
+    std::span<const std::byte> file_bytes,
+    std::size_t max_payload_bytes = kDefaultMaxChainedFixupPayloadBytes) {
+    return fixup_payload_detail::copy_range(image.chained_fixups, file_bytes, max_payload_bytes);
 }
 
 [[nodiscard]] inline std::string_view chained_fixup_payload_error_name(

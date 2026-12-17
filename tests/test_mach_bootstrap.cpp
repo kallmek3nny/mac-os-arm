@@ -1,0 +1,761 @@
+#include "macosarm/address_space.hpp"
+#include "macosarm/darwin_syscall.hpp"
+#include "macosarm/host_display.hpp"
+#include "macosarm/host_windowserver.hpp"
+#include "macosarm/mach_bootstrap.hpp"
+#include "macosarm/mach_trap.hpp"
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace macosarm;
+
+int g_failures = 0;
+
+void expect(bool condition, const char* label) {
+    if (!condition) {
+        std::cerr << "FAIL: " << label << '\n';
+        ++g_failures;
+    }
+}
+
+void put_u32(std::span<std::byte> bytes, std::size_t offset, std::uint32_t value) noexcept {
+    bytes[offset] = static_cast<std::byte>(value & 0xffU);
+    bytes[offset + 1] = static_cast<std::byte>((value >> 8U) & 0xffU);
+    bytes[offset + 2] = static_cast<std::byte>((value >> 16U) & 0xffU);
+    bytes[offset + 3] = static_cast<std::byte>((value >> 24U) & 0xffU);
+}
+
+void put_u64(std::span<std::byte> bytes, std::size_t offset, std::uint64_t value) noexcept {
+    put_u32(bytes, offset, static_cast<std::uint32_t>(value));
+    put_u32(bytes, offset + 4, static_cast<std::uint32_t>(value >> 32U));
+}
+
+[[nodiscard]] std::uint32_t get_u32(std::span<const std::byte> bytes, std::size_t offset) noexcept {
+    return static_cast<std::uint32_t>(std::to_integer<unsigned char>(bytes[offset])) |
+        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(bytes[offset + 1])) << 8U) |
+        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(bytes[offset + 2])) << 16U) |
+        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(bytes[offset + 3])) << 24U);
+}
+
+[[nodiscard]] std::uint64_t get_u64(std::span<const std::byte> bytes, std::size_t offset) noexcept {
+    return static_cast<std::uint64_t>(get_u32(bytes, offset)) |
+        (static_cast<std::uint64_t>(get_u32(bytes, offset + 4)) << 32U);
+}
+
+constexpr std::uint64_t kBufBase = 0x10000000ULL;
+constexpr std::uint64_t kOolBase = 0x10010000ULL;
+
+struct Fixture {
+    GuestAddressSpace vm;
+    MachContext ctx;
+
+    Fixture() {
+        const auto rw = Protection::read | Protection::write;
+        expect(static_cast<bool>(vm.map(kBufBase, GuestAddressSpace::kPageSize * 2U, rw)), "map message buffer");
+        expect(static_cast<bool>(vm.map(kOolBase, GuestAddressSpace::kPageSize * 2U, rw)), "map OOL buffer");
+    }
+
+    std::uint32_t mach_trap(std::int64_t number, std::initializer_list<std::uint64_t> args) {
+        CpuState state{};
+        state.x[16] = static_cast<std::uint64_t>(number);
+        std::size_t i = 0;
+        for (std::uint64_t v : args) state.x[i++] = v;
+        const auto res = dispatch_mach_trap(
+            state, vm, {StopReason::supervisor_call, 1, kDarwinSvcImmediate, VmError::none}, ctx);
+        expect(static_cast<bool>(res), "mach trap dispatched without host error");
+        return static_cast<std::uint32_t>(state.x[0]);
+    }
+};
+
+void test_xpc_codec() {
+    XpcDictionary dict{};
+    XpcValue s{XpcValue::Kind::string};
+    s.string_value = "com.apple.macosarm.display";
+    dict.entries.push_back({"name", s});
+    XpcValue i64{XpcValue::Kind::int64};
+    i64.int64_value = -42;
+    dict.entries.push_back({"neg", i64});
+    XpcValue u64{XpcValue::Kind::uint64};
+    u64.uint64_value = 0x123456789abcdef0ULL;
+    dict.entries.push_back({"big", u64});
+    XpcValue b{XpcValue::Kind::boolean};
+    b.bool_value = true;
+    dict.entries.push_back({"flag", b});
+    XpcValue d{XpcValue::Kind::data};
+    d.data_value = {std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}, std::byte{5}};
+    dict.entries.push_back({"blob", d});
+
+    std::vector<std::uint32_t> ports;
+    const auto wire = serialize_xpc_dictionary(dict, ports);
+    expect(ports.empty(), "plain XPC dictionary emits no port descriptors");
+    const auto parsed = parse_xpc_dictionary(wire);
+    expect(parsed.has_value(), "XPC v5 dictionary round-trips cleanly");
+    if (parsed) {
+        expect(parsed->get_string("name") == std::optional<std::string_view>{"com.apple.macosarm.display"},
+               "XPC string value matches");
+        expect(parsed->get_int64("neg") == std::optional<std::int64_t>{-42}, "XPC int64 value matches");
+        expect(parsed->get_uint64("big") == std::optional<std::uint64_t>{0x123456789abcdef0ULL},
+               "XPC uint64 value matches");
+        const auto blob = parsed->get_data("blob");
+        expect(blob.has_value() && blob->size() == 5U && (*blob)[4] == std::byte{5}, "XPC data blob matches");
+    }
+}
+
+void test_host_bootstrap_and_display() {
+    Fixture f;
+    expect(f.ctx.bootstrap_port() == 0U, "standalone MachContext defaults to null bootstrap port");
+
+    std::optional<HostFramebuffer> captured;
+    HostDisplaySession session(false);
+    session.inject_event({HostInputEvent::kMouseDown, 210, 149, 0U, 0U, 0U});
+    session.inject_event({HostInputEvent::kClose, 0, 0, 0U, 0U, 0U});
+    const auto display_port = install_host_display_service(
+        f.ctx,
+        [&](HostFramebuffer fb) {
+            captured = std::move(fb);
+            session.present(*captured);
+        },
+        [&](std::uint32_t timeout_ms) {
+            return session.poll_event(timeout_ms);
+        });
+    expect(f.ctx.bootstrap_port() == MachContext::kDefaultBootstrapPort, "host bootstrap port installed");
+    expect(display_port != 0U && f.ctx.is_host_service_port(display_port), "host display service port registered");
+    expect(f.ctx.port_type(f.ctx.bootstrap_port()).value == (1U << (kMachPortRightSend + 16U)),
+           "bootstrap port reports MACH_PORT_TYPE_SEND");
+    expect(f.ctx.mod_port_refs(display_port, kMachPortRightSend, 1) == 0U &&
+               f.ctx.deallocate_port(display_port) == 0U,
+           "host service ports support mod_refs(+1) and deallocate");
+
+    // 1. task_get_special_port(TASK_BOOTSTRAP_PORT = 4) returns kDefaultBootstrapPort.
+    const auto reply = f.ctx.allocate_port(kMachPortRightReceive).value;
+    std::array<std::byte, 36> sp_req{};
+    put_u32(sp_req, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(sp_req, 4, static_cast<std::uint32_t>(sp_req.size()));
+    put_u32(sp_req, 8, f.ctx.task_self_port());
+    put_u32(sp_req, 12, reply);
+    put_u32(sp_req, 20, 3409U); // task_get_special_port
+    sp_req[28] = std::byte{1};  // little-endian NDR
+    put_u32(sp_req, 32, 4U);    // TASK_BOOTSTRAP_PORT
+    expect(static_cast<bool>(f.vm.write(kBufBase, sp_req)), "write task_get_special_port request");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 36, 40, reply, 0, 0}) == 0U,
+           "task_get_special_port succeeds");
+    std::array<std::byte, 40> sp_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, sp_rep)) && get_u32(sp_rep, 28) == MachContext::kDefaultBootstrapPort,
+           "task_get_special_port returns host bootstrap port");
+
+    // 2. Modern libxpc bootstrap_look_up3 (XPC v5, routine 207) over mach_msg2.
+    XpcDictionary lookup_req{};
+    XpcValue name_val{XpcValue::Kind::string};
+    name_val.string_value = std::string(kHostDisplayServiceName);
+    lookup_req.entries.push_back({"name", name_val});
+    std::vector<std::uint32_t> unused_ports;
+    const auto xpc_body = serialize_xpc_dictionary(lookup_req, unused_ports);
+    std::vector<std::byte> xpc_msg(kMachMsgHeaderSize + xpc_body.size(), std::byte{0});
+    put_u32(xpc_msg, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(xpc_msg, 4, static_cast<std::uint32_t>(xpc_msg.size()));
+    put_u32(xpc_msg, 8, f.ctx.bootstrap_port());
+    put_u32(xpc_msg, 12, reply);
+    put_u32(xpc_msg, 20, 0x400000cfU); // bootstrap_look_up3
+    std::copy(xpc_body.begin(), xpc_body.end(), xpc_msg.begin() + kMachMsgHeaderSize);
+    expect(static_cast<bool>(f.vm.write(kBufBase, xpc_msg)), "write XPC bootstrap lookup");
+    const std::uint32_t opts = kMachSendMsg | kMachRcvMsg | kMachRcvTrailerAudit;
+    expect(f.mach_trap(kMachTrapMessageOverwrite,
+                       {kBufBase, opts, xpc_msg.size(), 512U, reply, 0, 0}) == 0U,
+           "XPC bootstrap_look_up3 succeeds");
+    std::array<std::byte, 512> xpc_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, xpc_rep)), "read XPC bootstrap reply");
+    const auto rep_size = get_u32(xpc_rep, 4);
+    expect(get_u32(xpc_rep, 20) == 0x20000000U && get_u32(xpc_rep, 24) == 1U && get_u32(xpc_rep, 28) == display_port,
+           "XPC bootstrap reply returns display service port descriptor");
+    const auto trailer_off = (rep_size + 3U) & ~3U;
+    // launchd audit token: val[1] == euid (0), val[5] == pid (1).
+    expect(get_u32(xpc_rep, trailer_off + 20U + 4U) == 0U && get_u32(xpc_rep, trailer_off + 20U + 20U) == 1U,
+           "XPC bootstrap reply carries launchd pid=1 euid=0 audit trailer");
+    const auto rep_dict = parse_xpc_dictionary(std::span<const std::byte>{xpc_rep}.subspan(40U, rep_size - 40U));
+    expect(rep_dict.has_value() && rep_dict->get_int64("error") == std::optional<std::int64_t>{0} &&
+               rep_dict->get_uint64("req_pid") == std::optional<std::uint64_t>{f.ctx.process_id()} &&
+               rep_dict->get_uint64("rec_execcnt") == std::optional<std::uint64_t>{1U},
+           "XPC bootstrap reply contains matching req_pid and rec_execcnt");
+
+    // 3. Unknown service returns BOOTSTRAP_UNKNOWN_SERVICE (1102).
+    XpcDictionary miss_req{};
+    XpcValue miss_name{XpcValue::Kind::string};
+    miss_name.string_value = "com.apple.does.not.exist";
+    miss_req.entries.push_back({"name", miss_name});
+    const auto miss_body = serialize_xpc_dictionary(miss_req, unused_ports);
+    std::vector<std::byte> miss_msg(kMachMsgHeaderSize + miss_body.size(), std::byte{0});
+    put_u32(miss_msg, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(miss_msg, 4, static_cast<std::uint32_t>(miss_msg.size()));
+    put_u32(miss_msg, 8, f.ctx.bootstrap_port());
+    put_u32(miss_msg, 12, reply);
+    put_u32(miss_msg, 20, 0x400000cfU);
+    std::copy(miss_body.begin(), miss_body.end(), miss_msg.begin() + kMachMsgHeaderSize);
+    expect(static_cast<bool>(f.vm.write(kBufBase, miss_msg)), "write missing service lookup");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, miss_msg.size(), 256U, reply, 0, 0}) == 0U,
+           "missing service lookup completes");
+    std::array<std::byte, 256> miss_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, miss_rep)), "read missing service reply");
+    const auto miss_dict = parse_xpc_dictionary(std::span<const std::byte>{miss_rep}.subspan(24U, get_u32(miss_rep, 4) - 24U));
+    expect(miss_dict.has_value() && miss_dict->get_int64("error") == std::optional<std::int64_t>{1102},
+           "missing service returns BOOTSTRAP_UNKNOWN_SERVICE (1102)");
+
+    // 4. Present a 4x4 RGBA framebuffer over Mach OOL IPC and encode to PNG.
+    std::array<std::byte, 4U * 4U * 4U> pixels{};
+    for (std::size_t p = 0; p < 16U; ++p) {
+        pixels[p * 4U + 0U] = std::byte{0x20};
+        pixels[p * 4U + 1U] = std::byte{0x80};
+        pixels[p * 4U + 2U] = std::byte{0xe0};
+        pixels[p * 4U + 3U] = std::byte{0xff};
+    }
+    expect(static_cast<bool>(f.vm.write(kOolBase, pixels)), "write guest RGBA framebuffer");
+    std::array<std::byte, 76> disp_msg{};
+    put_u32(disp_msg, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(disp_msg, 4, static_cast<std::uint32_t>(disp_msg.size()));
+    put_u32(disp_msg, 8, display_port);
+    put_u32(disp_msg, 12, reply);
+    put_u32(disp_msg, 20, kHostDisplayPresentMessageId);
+    put_u32(disp_msg, 24, 1U); // 1 OOL descriptor
+    put_u64(disp_msg, 28, kOolBase);
+    disp_msg[36] = std::byte{0}; // deallocate = 0
+    disp_msg[37] = std::byte{1}; // MACH_MSG_VIRTUAL_COPY
+    disp_msg[38] = std::byte{0};
+    disp_msg[39] = std::byte{1}; // MACH_MSG_OOL_DESCRIPTOR
+    put_u32(disp_msg, 40, static_cast<std::uint32_t>(pixels.size()));
+    put_u32(disp_msg, 44, 4U);  // width
+    put_u32(disp_msg, 48, 4U);  // height
+    put_u32(disp_msg, 52, 16U); // stride
+    put_u32(disp_msg, 56, 4U);  // title_len
+    disp_msg[60] = std::byte{'T'};
+    disp_msg[61] = std::byte{'e'};
+    disp_msg[62] = std::byte{'s'};
+    disp_msg[63] = std::byte{'t'};
+    expect(static_cast<bool>(f.vm.write(kBufBase, disp_msg)), "write display present message");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, disp_msg.size(), 64U, reply, 0, 0}) == 0U,
+           "display present Mach OOL RPC succeeds");
+    expect(captured.has_value() && captured->width == 4U && captured->height == 4U &&
+               captured->title == "Test" && captured->rgba.size() == 64U && captured->rgba[0] == 0x20U,
+           "host display callback captured exact RGBA framebuffer");
+
+    if (captured) {
+        const auto png_path = std::filesystem::temp_directory_path() / "macosarm_test_display.png";
+        std::string png_err;
+        expect(write_rgba_png(png_path, captured->width, captured->height, captured->stride, captured->rgba, &png_err),
+               "write_rgba_png writes PNG cleanly");
+        std::ifstream in(png_path, std::ios::binary);
+        std::array<char, 8> sig{};
+        in.read(sig.data(), 8);
+        expect(in.gcount() == 8 && static_cast<unsigned char>(sig[0]) == 0x89U &&
+                   sig[1] == 'P' && sig[2] == 'N' && sig[3] == 'G',
+               "PNG file starts with valid PNG signature");
+        std::error_code ec;
+        std::filesystem::remove(png_path, ec);
+    }
+
+    // 5. Poll injected host mouse & close events over Mach IPC ("MACE").
+    std::array<std::byte, 28> poll_req{};
+    put_u32(poll_req, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(poll_req, 4, static_cast<std::uint32_t>(poll_req.size()));
+    put_u32(poll_req, 8, display_port);
+    put_u32(poll_req, 12, reply);
+    put_u32(poll_req, 20, kHostDisplayPollEventMessageId);
+    put_u32(poll_req, 24, 0U); // timeout_ms
+    expect(static_cast<bool>(f.vm.write(kBufBase, poll_req)), "write poll_event request 1");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, poll_req.size(), 64U, reply, 0, 0}) == 0U,
+           "poll_event RPC 1 succeeds");
+    std::array<std::byte, 56> poll_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, poll_rep)) &&
+               get_u32(poll_rep, 20) == kHostDisplayPollEventMessageId + 100U &&
+               get_u32(poll_rep, 32) == HostInputEvent::kMouseDown &&
+               get_u32(poll_rep, 36) == 210U && get_u32(poll_rep, 40) == 149U,
+           "poll_event returns injected mouse_down(210,149)");
+    expect(static_cast<bool>(f.vm.write(kBufBase, poll_req)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, poll_req.size(), 64U, reply, 0, 0}) == 0U &&
+               static_cast<bool>(f.vm.read(kBufBase, poll_rep)) &&
+               get_u32(poll_rep, 32) == HostInputEvent::kClose,
+           "poll_event returns injected close event");
+}
+
+void test_exception_port_and_guard_context() {
+    Fixture f;
+    // 1. mach_port_construct accepts MPO_EXCEPTION_PORT | MPO_INSERT_SEND_RIGHT (0x8010).
+    std::array<std::byte, kMachPortOptionsSize> opts{};
+    put_u32(opts, 0, kMachPortOptionsExceptionPort | kMachPortOptionsInsertSend);
+    expect(static_cast<bool>(f.vm.write(kBufBase, opts)), "write MPO_EXCEPTION_PORT options");
+    expect(f.mach_trap(kMachTrapPortConstruct, {f.ctx.task_self_port(), kBufBase, 0, kBufBase + 64U}) == 0U,
+           "mach_port_construct accepts MPO_EXCEPTION_PORT");
+    std::array<std::byte, 4> exc_bytes{};
+    expect(static_cast<bool>(f.vm.read(kBufBase + 64U, exc_bytes)), "read constructed exception port");
+    const auto exc_port = get_u32(exc_bytes, 0);
+    expect(exc_port != 0U && f.ctx.is_receive_port(exc_port), "exception port is a live receive port");
+
+    // 2. Non-strict mach_port_guard exposes guard via get_port_context AND MACH_RCV_TRAILER_CTX.
+    constexpr std::uint64_t kGuardVal = 0x7480c1d0e0ULL;
+    expect(f.mach_trap(kMachTrapPortGuard, {f.ctx.task_self_port(), exc_port, kGuardVal, 0U}) == 0U,
+           "non-strict mach_port_guard succeeds");
+    std::uint64_t ctx_out = 0;
+    expect(f.ctx.get_port_context(exc_port, ctx_out) == 0U && ctx_out == kGuardVal,
+           "non-strict guarded port exposes guard via mach_port_get_context");
+    std::vector<std::byte> ping(24U, std::byte{0});
+    put_u32(ping, 0, kMachMsgTypeCopySend);
+    put_u32(ping, 4, 24U);
+    put_u32(ping, 8, exc_port);
+    put_u32(ping, 20, 0x1234U);
+    expect(f.ctx.send_local_message(ping, true) == 0U, "send local message to non-strict guarded port");
+    expect(f.ctx.receive_message(exc_port, f.vm, kBufBase, 128U, kMachRcvTrailerContext) == 0U,
+           "receive with MACH_RCV_TRAILER_CTX succeeds");
+    std::array<std::byte, 84> rcv{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, rcv)) && get_u64(rcv, 24U + 52U) == kGuardVal,
+           "MACH_RCV_TRAILER_CTX copies guard/ip_context into trailer msgh_context");
+
+    // 3. MIG 3465 (task_register_hardened_exception_handler) & MIG 3631 (thread_adopt_exception_handler).
+    const auto reply = f.ctx.allocate_port(kMachPortRightReceive).value;
+    std::array<std::byte, 64> reg_req{};
+    put_u32(reg_req, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(reg_req, 4, 64U);
+    put_u32(reg_req, 8, f.ctx.task_self_port());
+    put_u32(reg_req, 12, reply);
+    put_u32(reg_req, 20, 3465U);
+    put_u32(reg_req, 24, 1U);
+    put_u32(reg_req, 28, exc_port);
+    reg_req[38] = std::byte{kMachMsgTypeMakeSend};
+    reg_req[44] = std::byte{1}; // NDR
+    expect(static_cast<bool>(f.vm.write(kBufBase, reg_req)), "write MIG 3465 request");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 64U, 44U, reply, 0, 0}) == 0U,
+           "MIG 3465 task_register_hardened_exception_handler succeeds");
+    std::array<std::byte, 36> mig_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, mig_rep)) && get_u32(mig_rep, 20) == 3565U && get_u32(mig_rep, 32) == 0U,
+           "MIG 3465 returns KERN_SUCCESS");
+
+    std::array<std::byte, 60> adopt_req{};
+    put_u32(adopt_req, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(adopt_req, 4, 60U);
+    put_u32(adopt_req, 8, f.ctx.thread_self_port());
+    put_u32(adopt_req, 12, reply);
+    put_u32(adopt_req, 20, 3631U);
+    put_u32(adopt_req, 24, 1U);
+    put_u32(adopt_req, 28, exc_port);
+    adopt_req[38] = std::byte{kMachMsgTypeMakeSend};
+    adopt_req[44] = std::byte{1}; // NDR
+    expect(static_cast<bool>(f.vm.write(kBufBase, adopt_req)), "write MIG 3631 request");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 60U, 44U, reply, 0, 0}) == 0U,
+           "MIG 3631 thread_adopt_exception_handler succeeds");
+    expect(static_cast<bool>(f.vm.read(kBufBase, mig_rep)) && get_u32(mig_rep, 20) == 3731U && get_u32(mig_rep, 32) == 0U,
+           "MIG 3631 returns KERN_SUCCESS");
+
+    // task_set_exception_ports (3413), task_get_exception_ports (3414), task_swap_exception_ports (3415).
+    std::array<std::byte, 60> set_exc{};
+    put_u32(set_exc, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(set_exc, 4, 60U);
+    put_u32(set_exc, 8, f.ctx.task_self_port());
+    put_u32(set_exc, 12, reply);
+    put_u32(set_exc, 20, 3413U);
+    put_u32(set_exc, 24, 1U);
+    put_u32(set_exc, 28, exc_port);
+    set_exc[38] = std::byte{kMachMsgTypeMakeSend};
+    set_exc[44] = std::byte{1};
+    put_u32(set_exc, 48, 2U);           // EXC_MASK_BAD_ACCESS
+    put_u32(set_exc, 52, 0x80000003U);  // EXCEPTION_STATE_IDENTITY | MACH_EXCEPTION_CODES
+    put_u32(set_exc, 56, 6U);           // ARM_THREAD_STATE64
+    expect(static_cast<bool>(f.vm.write(kBufBase, set_exc)), "write MIG 3413 request");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 60U, 44U, reply, 0, 0}) == 0U,
+           "MIG 3413 task_set_exception_ports succeeds");
+    expect(static_cast<bool>(f.vm.read(kBufBase, mig_rep)) && get_u32(mig_rep, 20) == 3513U && get_u32(mig_rep, 32) == 0U,
+           "MIG 3413 returns KERN_SUCCESS");
+
+    std::array<std::byte, 36> get_exc{};
+    put_u32(get_exc, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(get_exc, 4, 36U);
+    put_u32(get_exc, 8, f.ctx.task_self_port());
+    put_u32(get_exc, 12, reply);
+    put_u32(get_exc, 20, 3414U);
+    get_exc[28] = std::byte{1};
+    put_u32(get_exc, 32, 2U);
+    expect(static_cast<bool>(f.vm.write(kBufBase, get_exc)), "write MIG 3414 request");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 36U, 0x340U, reply, 0, 0}) == 0U,
+           "MIG 3414 task_get_exception_ports succeeds");
+    std::vector<std::byte> get_rep(0x200U);
+    expect(static_cast<bool>(f.vm.read(kBufBase, get_rep)) &&
+           get_u32(get_rep, 20) == 3514U && get_u32(get_rep, 24) == 32U &&
+           get_u32(get_rep, 28) == exc_port && get_u32(get_rep, 0x1a4U) == 1U &&
+           get_u32(get_rep, 0x1a8U) == 2U && get_u32(get_rep, 0x1acU) == 0x80000003U &&
+           get_u32(get_rep, 0x1b0U) == 6U,
+           "MIG 3414 returned installed task exception port snapshot");
+
+    // Host WindowServer (com.apple.windowserver.active) + SLSPackagesSessionShmem mach_vm_map.
+    const auto ws_port = install_host_windowserver(f.ctx);
+    expect(ws_port != 0U && f.ctx.lookup_host_service("com.apple.windowserver.active") == ws_port,
+           "install_host_windowserver registers com.apple.windowserver.active");
+
+    std::array<std::byte, 24> ws_req{};
+    put_u32(ws_req, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(ws_req, 4, 24U);
+    put_u32(ws_req, 8, ws_port);
+    put_u32(ws_req, 12, reply);
+    put_u32(ws_req, 20, 0x7148U); // GetCoreGraphicsServerVersion
+    expect(static_cast<bool>(f.vm.write(kBufBase, ws_req)), "write SkyLight 0x7148 request");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 64U, reply, 0, 0}) == 0U,
+           "SkyLight 0x7148 succeeds");
+    std::array<std::byte, 64> ws_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, ws_rep)) &&
+           get_u32(ws_rep, 20) == 0x71acU && get_u32(ws_rep, 48) == 0x258U && get_u32(ws_rep, 52) == 0U,
+           "SkyLight 0x7148 returns protocol version 600.0");
+
+    put_u32(ws_req, 20, 0x7d00U); // NewConnectionPort
+    expect(static_cast<bool>(f.vm.write(kBufBase, ws_req)), "write SkyLight 0x7d00 request");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 64U, reply, 0, 0}) == 0U,
+           "SkyLight 0x7d00 succeeds");
+    expect(static_cast<bool>(f.vm.read(kBufBase, ws_rep)) &&
+           get_u32(ws_rep, 20) == 0x7d64U && get_u32(ws_rep, 24) == 2U && get_u32(ws_rep, 60) == 1U,
+           "SkyLight 0x7d00 returns conn port, shmem port, and cid=1");
+    const std::uint32_t shmem_port = get_u32(ws_rep, 40);
+    expect(shmem_port != 0U && f.ctx.host_memory_entry(shmem_port) != nullptr,
+           "SkyLight shmem port is registered as host memory entry");
+
+    // Map shmem_port via MIG 4811 (mach_vm_map) with VM_PROT_READ.
+    std::array<std::byte, 100> vm_req{};
+    put_u32(vm_req, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(vm_req, 4, 100U);
+    put_u32(vm_req, 8, f.ctx.task_self_port());
+    put_u32(vm_req, 12, reply);
+    put_u32(vm_req, 20, 4811U);
+    put_u32(vm_req, 24, 1U);
+    put_u32(vm_req, 28, shmem_port);
+    vm_req[38] = std::byte{kMachMsgTypeCopySend};
+    vm_req[44] = std::byte{1}; // NDR
+    put_u32(vm_req, 56, 0x4000U); // size = 16 KiB
+    put_u32(vm_req, 72, 1U);      // VM_FLAGS_ANYWHERE
+    put_u32(vm_req, 88, 1U);      // cur_prot = VM_PROT_READ
+    put_u32(vm_req, 92, 1U);      // max_prot = VM_PROT_READ
+    expect(static_cast<bool>(f.vm.write(kBufBase, vm_req)), "write MIG 4811 host memory entry request");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 100U, 64U, reply, 0, 0}) == 0U,
+           "MIG 4811 mach_vm_map on host memory entry succeeds");
+    std::array<std::byte, 44> vm_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, vm_rep)) && get_u32(vm_rep, 32) == 0U &&
+           (get_u32(vm_rep, 36) != 0U || get_u32(vm_rep, 40) != 0U),
+           "MIG 4811 mapped host memory entry at non-zero guest address");
+}
+
+void test_skylight_carenderserver_and_workloop_sync() {
+    Fixture f;
+    const auto reply = f.mach_trap(kMachTrapReplyPort, {});
+    const auto ev_port = f.mach_trap(kMachTrapReplyPort, {});
+    expect(reply != 0U && ev_port != 0U, "allocate SkyLight reply and event receive ports");
+
+    // 1. Mach traps -44/-45/-46 (task_name_for_pid / task_for_pid / pid_for_task).
+    const std::uint64_t out_slot = kBufBase + 0x1000U;
+    expect(f.mach_trap(-44, {f.ctx.task_self_port(), f.ctx.process_id(), out_slot}) == 0U,
+           "task_name_for_pid(-44) succeeds for self pid");
+    std::array<std::byte, 4> u32_tmp{};
+    expect(static_cast<bool>(f.vm.read(out_slot, u32_tmp)) && get_u32(u32_tmp, 0) == f.ctx.task_self_port(),
+           "task_name_for_pid writes task_self_port");
+    expect(f.mach_trap(-45, {f.ctx.task_self_port(), f.ctx.process_id(), out_slot}) == 0U,
+           "task_for_pid(-45) succeeds for self pid");
+    expect(f.mach_trap(-46, {f.ctx.task_self_port(), out_slot}) == 0U &&
+           static_cast<bool>(f.vm.read(out_slot, u32_tmp)) && get_u32(u32_tmp, 0) == f.ctx.process_id(),
+           "pid_for_task(-46) returns current pid");
+
+    // 2. mach_port_set_attributes MIG 3218 accepts MACH_PORT_IMPORTANCE_RECEIVER (6) & DENAP (8).
+    for (std::uint32_t flavor : {6U, 8U}) {
+        std::array<std::byte, 44> attr_req{};
+        put_u32(attr_req, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+        put_u32(attr_req, 4, 44U);
+        put_u32(attr_req, 8, f.ctx.task_self_port());
+        put_u32(attr_req, 12, reply);
+        put_u32(attr_req, 20, 3218U);
+        attr_req[28] = std::byte{1};
+        put_u32(attr_req, 32, ev_port);
+        put_u32(attr_req, 36, flavor);
+        put_u32(attr_req, 40, 0U);
+        expect(static_cast<bool>(f.vm.write(kBufBase, attr_req)), "write MIG 3218 request");
+        expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 44U, 44U, reply, 0, 0}) == 0U,
+               "MIG 3218 mach_port_set_attributes succeeds");
+        std::array<std::byte, 44> attr_rep{};
+        expect(static_cast<bool>(f.vm.read(kBufBase, attr_rep)) && get_u32(attr_rep, 20) == 3318U &&
+               get_u32(attr_rep, 32) == 0U,
+               "MIG 3218 accepts importance/denap receiver attribute");
+    }
+
+    // 3. Install SkyLight WindowServer + CARenderServer with live present + input callbacks.
+    std::vector<HostFramebuffer> presented;
+    bool injected_click = false;
+    const auto ws_port = install_host_windowserver(
+        f.ctx,
+        [&](HostFramebuffer fb) { presented.push_back(std::move(fb)); },
+        [&](std::uint32_t) -> HostInputEvent {
+            if (!injected_click) {
+                injected_click = true;
+                return HostInputEvent{HostInputEvent::kMouseDown, 210, 170, 0U, 0U, 0U};
+            }
+            return HostInputEvent{};
+        });
+    const auto ca_port = f.ctx.lookup_host_service("com.apple.CARenderServer");
+    expect(ws_port != 0U && ca_port.has_value() && *ca_port != 0U,
+           "SkyLight and CARenderServer registered");
+
+    // 4. SkyLight 0x84d3 (CGSDisplaySystemState OOL 1280x800) & 0x7d00 (NewConnectionPort).
+    std::array<std::byte, 40> disp_req{};
+    put_u32(disp_req, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(disp_req, 4, 40U);
+    put_u32(disp_req, 8, ws_port);
+    put_u32(disp_req, 12, reply);
+    put_u32(disp_req, 20, 0x84d3U);
+    expect(static_cast<bool>(f.vm.write(kBufBase, disp_req)), "write SkyLight 0x84d3");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 40U, 64U, reply, 0, 0}) == 0U,
+           "SkyLight 0x84d3 succeeds");
+    std::array<std::byte, 64> rep64{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, rep64)) && get_u32(rep64, 20) == 0x8537U &&
+           get_u32(rep64, 52) >= 200U,
+           "SkyLight 0x84d3 returns OOL CGSDisplaySystemState payload");
+
+    // 0x7d00 carrying client event receive port in desc[0].
+    std::array<std::byte, 56> nc_req{};
+    put_u32(nc_req, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(nc_req, 4, 56U);
+    put_u32(nc_req, 8, ws_port);
+    put_u32(nc_req, 12, reply);
+    put_u32(nc_req, 20, 0x7d00U);
+    put_u32(nc_req, 24, 2U);
+    put_u32(nc_req, 28, ev_port);
+    nc_req[38] = std::byte{kMachMsgTypeMakeSend};
+    put_u32(nc_req, 40, f.ctx.task_self_port());
+    nc_req[50] = std::byte{kMachMsgTypeCopySend};
+    expect(static_cast<bool>(f.vm.write(kBufBase, nc_req)), "write SkyLight 0x7d00");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 56U, 64U, reply, 0, 0}) == 0U,
+           "SkyLight 0x7d00 succeeds");
+    expect(static_cast<bool>(f.vm.read(kBufBase, rep64)) && get_u32(rep64, 20) == 0x7d64U,
+           "SkyLight 0x7d00 reply valid");
+    const std::uint32_t conn_port = get_u32(rep64, 28);
+    expect(conn_port != 0U, "SkyLight 0x7d00 returned connection port");
+
+    // 5. SkyLight 0x7637 (CGSNewWindowWithOpaqueShape) & 0x7667 (CGSWindowIsOrderedIn) & unknown MIG_BAD_ID.
+    std::array<std::byte, 24> simple_req{};
+    put_u32(simple_req, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(simple_req, 4, 24U);
+    put_u32(simple_req, 8, conn_port);
+    put_u32(simple_req, 12, reply);
+    put_u32(simple_req, 20, 0x7637U);
+    expect(static_cast<bool>(f.vm.write(kBufBase, simple_req)), "write SkyLight 0x7637");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 80U, reply, 0, 0}) == 0U,
+           "SkyLight 0x7637 succeeds");
+    std::array<std::byte, 80> rep80{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, rep80)) && get_u32(rep80, 20) == 0x769bU &&
+           get_u32(rep80, 48) == 100U,
+           "SkyLight 0x7637 creates window wid=100");
+
+    put_u32(simple_req, 20, 0x7667U);
+    expect(static_cast<bool>(f.vm.write(kBufBase, simple_req)), "write SkyLight 0x7667");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 64U, reply, 0, 0}) == 0U,
+           "SkyLight 0x7667 succeeds");
+    expect(static_cast<bool>(f.vm.read(kBufBase, rep64)) && get_u32(rep64, 32) == 0U && get_u32(rep64, 36) == 1U,
+           "SkyLight 0x7667 reports window ordered in");
+
+    put_u32(simple_req, 20, 0x7fffU);
+    expect(static_cast<bool>(f.vm.write(kBufBase, simple_req)), "write unknown SkyLight MIG ID");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 64U, reply, 0, 0}) == 0U,
+           "unknown SkyLight MIG ID returns reply");
+    expect(static_cast<bool>(f.vm.read(kBufBase, rep64)) && get_u32(rep64, 32) == 0xfffffed1U,
+           "unknown SkyLight MIG ID returns MIG_BAD_ID (-303)");
+
+    // 6. CARenderServer _CASRegisterClient (0x9d0a) + mach_make_memory_entry_64 (4817)
+    //    + CA::Render::Layer/Image shmem commit (0x9c43) -> composited framebuffer + event ping.
+    put_u32(simple_req, 8, *ca_port);
+    put_u32(simple_req, 20, 0x9d0aU);
+    expect(static_cast<bool>(f.vm.write(kBufBase, simple_req)), "write CARenderServer 0x9d0a");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 96U, reply, 0, 0}) == 0U,
+           "CARenderServer 0x9d0a succeeds");
+    std::array<std::byte, 96> ca_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, ca_rep)) && get_u32(ca_rep, 20) == 0x9d6eU &&
+           get_u32(ca_rep, 28) != 0U,
+           "CARenderServer 0x9d0a returns client port");
+    const std::uint32_t ca_client = get_u32(ca_rep, 28);
+
+    // Map guest backing store: 256-byte CABackingStore header + 372x64 BGRX (rb=1536, total 98560 bytes).
+    constexpr std::uint64_t kBackingAddr = 0x500000ULL;
+    constexpr std::uint64_t kBackingSize = 256U + 1536U * 64U;
+    constexpr std::uint64_t kBackingMapped = (kBackingSize + GuestAddressSpace::kPageSize - 1U) &
+        ~(GuestAddressSpace::kPageSize - 1U);
+    expect(static_cast<bool>(f.vm.map(kBackingAddr, kBackingMapped, Protection::read | Protection::write)),
+           "map guest CABackingStore pixels");
+    std::vector<std::byte> px_buf(kBackingSize, std::byte{0});
+    for (std::uint32_t y = 0U; y < 64U; ++y) {
+        for (std::uint32_t x = 0U; x < 372U; ++x) {
+            const std::size_t p = 256U + static_cast<std::size_t>(y) * 1536U + static_cast<std::size_t>(x) * 4U;
+            px_buf[p + 0U] = std::byte{99};  // B
+            px_buf[p + 1U] = std::byte{181}; // G
+            px_buf[p + 2U] = std::byte{36};  // R
+            px_buf[p + 3U] = std::byte{255}; // X
+        }
+    }
+    expect(static_cast<bool>(f.vm.write(kBackingAddr, px_buf)), "write emerald BGRX pixels");
+
+    // MIG 4817 mach_make_memory_entry_64 wrapping kBackingAddr.
+    std::array<std::byte, 68> me_req{};
+    put_u32(me_req, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(me_req, 4, 68U);
+    put_u32(me_req, 8, f.ctx.task_self_port());
+    put_u32(me_req, 12, reply);
+    put_u32(me_req, 20, 4817U);
+    put_u32(me_req, 24, 1U);
+    me_req[44] = std::byte{1};
+    put_u32(me_req, 48, static_cast<std::uint32_t>(kBackingSize));
+    put_u32(me_req, 56, static_cast<std::uint32_t>(kBackingAddr));
+    put_u32(me_req, 64, 3U); // VM_PROT_READ | VM_PROT_WRITE
+    expect(static_cast<bool>(f.vm.write(kBufBase, me_req)), "write MIG 4817 request");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 68U, 64U, reply, 0, 0}) == 0U,
+           "MIG 4817 mach_make_memory_entry_64 succeeds");
+    expect(static_cast<bool>(f.vm.read(kBufBase, rep64)) && get_u32(rep64, 20) == 4917U && get_u32(rep64, 28) != 0U,
+           "MIG 4817 returns guest memory entry port");
+    const std::uint32_t mem_entry_port = get_u32(rep64, 28);
+
+    // Build CA::Render stream containing ProbeStatusBannerView layer (0x1e) + Image (0x17) + Shmem (0x35).
+    std::vector<std::byte> ca_stream;
+    const auto push_u32 = [&](std::uint32_t v) {
+        for (int b = 0; b < 4; ++b) ca_stream.push_back(static_cast<std::byte>((v >> (b * 8)) & 0xffU));
+    };
+    const auto push_u64 = [&](std::uint64_t v) {
+        for (int b = 0; b < 8; ++b) ca_stream.push_back(static_cast<std::byte>((v >> (b * 8)) & 0xffU));
+    };
+    const auto push_f64 = [&](double d) { push_u64(std::bit_cast<std::uint64_t>(d)); };
+    // Layer record (0x1e): pos=(24,168) bounds=(0,0,372,64) label="ProbeStatusBannerView"
+    ca_stream.push_back(std::byte{0x1e});
+    push_u32(0U);
+    ca_stream.resize(ca_stream.size() + 40U, std::byte{0});
+    push_f64(24.0);
+    push_f64(168.0);
+    push_f64(0.0);
+    push_f64(0.0);
+    push_f64(372.0);
+    push_f64(64.0);
+    ca_stream.push_back(std::byte{0x37});
+    const std::string lbl = "ProbeStatusBannerView";
+    push_u32(static_cast<std::uint32_t>(lbl.size()));
+    for (char c : lbl) ca_stream.push_back(static_cast<std::byte>(c));
+    // Image record (0x17): fmt=1 (BGRX32), mip=1, 372x64, rb=1536, shmem port-backed (0x35)
+    ca_stream.push_back(std::byte{0x17});
+    push_u32(0U);
+    ca_stream.push_back(std::byte{1}); // fmt=1
+    ca_stream.push_back(std::byte{1}); // mip=1
+    push_u32(372U);
+    push_u32(64U);
+    push_u64(1536U);
+    ca_stream.push_back(std::byte{1});
+    ca_stream.push_back(std::byte{0x35});
+    push_u32(0x800039U); // port-backed shmem
+    push_u64(kBackingSize);
+    ca_stream.resize(ca_stream.size() + 8U, std::byte{0}); // trailing padding matching QuartzCore stream
+
+    constexpr std::uint64_t kStreamAddr = kBufBase + 0x2000U;
+    expect(static_cast<bool>(f.vm.write(kStreamAddr, ca_stream)), "write CA::Render stream");
+    // Send 0x9c43 with OOL stream + port descriptor for mem_entry_port.
+    std::array<std::byte, 64> ca_commit{};
+    put_u32(ca_commit, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend);
+    put_u32(ca_commit, 4, 60U);
+    put_u32(ca_commit, 8, ca_client);
+    put_u32(ca_commit, 20, 0x9c43U);
+    put_u32(ca_commit, 24, 2U); // 1 port desc (12B) + 1 OOL desc (16B)
+    put_u32(ca_commit, 28, mem_entry_port);
+    ca_commit[38] = std::byte{kMachMsgTypeCopySend};
+    ca_commit[39] = std::byte{0}; // MACH_MSG_PORT_DESCRIPTOR
+    put_u32(ca_commit, 40, static_cast<std::uint32_t>(kStreamAddr));
+    put_u32(ca_commit, 44, static_cast<std::uint32_t>(kStreamAddr >> 32U));
+    ca_commit[50] = std::byte{0};
+    ca_commit[51] = std::byte{1}; // MACH_MSG_OOL_DESCRIPTOR
+    put_u32(ca_commit, 52, static_cast<std::uint32_t>(ca_stream.size()));
+    expect(static_cast<bool>(f.vm.write(kBufBase, ca_commit)), "write CA commit 0x9c43");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg, 60U, 0U, 0U, 0, 0}) == 0U,
+           "CARenderServer 0x9c43 commit succeeds");
+    expect(presented.size() == 1U && presented[0].width == 420U && presented[0].height == 288U,
+           "CARenderServer presented 420x288 composited framebuffer");
+    if (!presented.empty()) {
+        const std::size_t px_idx = (80U * 420U + 100U) * 4U;
+        expect(presented[0].rgba[px_idx + 0U] == 36U &&
+               presented[0].rgba[px_idx + 1U] == 181U &&
+               presented[0].rgba[px_idx + 2U] == 99U &&
+               presented[0].rgba[px_idx + 3U] == 255U,
+               "CARenderServer decoded emerald green CABackingStore pixels at Cocoa-flipped (100,80)");
+    }
+
+    // 7. Verify event ping was enqueued on ev_port and 0x75a5 delivers TokenizedCoding v2 LeftMouseDown.
+    expect(f.ctx.queued_message_count(ev_port) == 1U, "host input event pinged SkyLight client_event_port");
+    put_u32(simple_req, 8, conn_port);
+    put_u32(simple_req, 20, 0x75a5U);
+    expect(static_cast<bool>(f.vm.write(kBufBase, simple_req)), "write SkyLight 0x75a5");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 64U, reply, 0, 0}) == 0U,
+           "SkyLight 0x75a5 _CGSSnarfAndDispatchDatagrams succeeds");
+    expect(static_cast<bool>(f.vm.read(kBufBase, rep64)) && get_u32(rep64, 20) == 0x7609U &&
+           get_u32(rep64, 52) >= 240U,
+           "SkyLight 0x75a5 returns packed TokenizedCoding v2 event datagram");
+
+    // 8. Verify EVFILT_WORKLOOP NOTE_WL_SYNC_WAIT / NOTE_WL_SYNC_WAKE (pre-wake + live block/wake).
+    f.ctx.workqueue().open = true;
+    struct DummyHost final : DarwinHostServices {
+        HostWriteResult write(std::int32_t, std::span<const std::byte>) override { return {}; }
+    } host;
+    constexpr std::uint64_t kWlId = 0x123400ULL;
+    const auto make_wl_change = [&](std::uint64_t ident, std::uint16_t flags, std::uint32_t fflags) {
+        std::array<std::byte, 72> rec{};
+        for (int b = 0; b < 8; ++b) rec[static_cast<std::size_t>(b)] = static_cast<std::byte>((ident >> (b * 8)) & 0xffU);
+        rec[8] = std::byte{0xef};
+        rec[9] = std::byte{0xff}; // EVFILT_WORKLOOP (-17)
+        rec[10] = static_cast<std::byte>(flags & 0xffU);
+        rec[11] = static_cast<std::byte>((flags >> 8U) & 0xffU);
+        put_u32(rec, 24U, fflags);
+        return rec;
+    };
+    const auto call_kevent_id = [&](const std::array<std::byte, 72>& rec) {
+        expect(static_cast<bool>(f.vm.write(kBufBase, rec)), "write kevent_id changelist");
+        CpuState st{};
+        st.x[0] = kWlId;
+        st.x[1] = kBufBase;
+        st.x[2] = 1U;
+        st.x[3] = kBufBase + 0x100U;
+        st.x[4] = 1U;
+        st.x[7] = 0x403U; // WORKLOOP | IMMEDIATE | ERROR_EVENTS
+        st.x[16] = kDarwinSysKeventId;
+        const auto main_tid = f.ctx.main_thread_identity();
+        return dispatch_darwin_syscall(
+            st, f.vm, {StopReason::supervisor_call, 1, kDarwinSvcImmediate}, host, f.ctx, &main_tid, true);
+    };
+    // Case A: waker-first (NOTE_WL_SYNC_WAKE before NOTE_WL_SYNC_WAIT) does not block.
+    const auto wake_pre = call_kevent_id(make_wl_change(0x7001U, 0x0009U, 0x0008U));
+    expect(wake_pre && wake_pre.action == SyscallAction::resume, "NOTE_WL_SYNC_WAKE pre-wake succeeds");
+    const auto wait_after = call_kevent_id(make_wl_change(0x7001U, 0x0009U, 0x0004U));
+    expect(wait_after && wait_after.action == SyscallAction::resume,
+           "NOTE_WL_SYNC_WAIT consumes pre-wake without blocking");
+    // Case B: waiter-first blocks thread, then NOTE_WL_SYNC_WAKE unblocks it cleanly.
+    const auto wait_first = call_kevent_id(make_wl_change(0x7002U, 0x0009U, 0x0004U));
+    expect(wait_first && wait_first.action == SyscallAction::block_thread,
+           "NOTE_WL_SYNC_WAIT blocks cooperatively when no wake is pending");
+    const auto* pending_wait = f.ctx.wait_continuation(f.ctx.main_thread_identity());
+    expect(pending_wait != nullptr && pending_wait->kind == MachWaitKind::workloop_sync && !pending_wait->result,
+           "workloop_sync wait registered as pending");
+    const auto wake_live = call_kevent_id(make_wl_change(0x7002U, 0x0009U, 0x0008U));
+    expect(wake_live && wake_live.action == SyscallAction::resume, "NOTE_WL_SYNC_WAKE live wake succeeds");
+    const auto completed = f.ctx.take_wait_completion(f.ctx.main_thread_identity(), &f.vm);
+    expect(completed.has_value() && completed->result == std::optional<std::uint32_t>{0U},
+           "NOTE_WL_SYNC_WAKE completed blocked workloop_sync waiter with success");
+}
+
+} // namespace
+
+int main() {
+    test_xpc_codec();
+    test_host_bootstrap_and_display();
+    test_exception_port_and_guard_context();
+    test_skylight_carenderserver_and_workloop_sync();
+    if (g_failures != 0) return 1;
+    std::cout << "mach bootstrap and host display tests passed\n";
+    return 0;
+}

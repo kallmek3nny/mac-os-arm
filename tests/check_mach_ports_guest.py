@@ -14,7 +14,7 @@ def main():
                             input=b"", capture_output=True, timeout=20, check=False)
     if result.returncode or result.stderr or result.stdout != b"mach ports ok\n":
         raise AssertionError(f"Mach port guest failed: rc={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}")
-    print("compiled Mach port lifecycle, reference queries and send-once request/reply passed")
+    print("compiled Mach port lifecycle, name and port-set enumeration, and send-once request/reply passed")
 
 
 if __name__ == "__main__":

@@ -40,27 +40,8 @@ constexpr std::int32_t kBindSpecialDylibWeakLookup = -3;
     return left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left;
 }
 
-[[nodiscard]] bool add_signed(
-    std::uint64_t value,
-    std::int64_t addend,
-    std::uint64_t& output) noexcept {
-    if (addend >= 0) {
-        const auto positive = static_cast<std::uint64_t>(addend);
-        if (add_overflows(value, positive)) {
-            return false;
-        }
-        output = value + positive;
-        return true;
-    }
-
-    const std::uint64_t magnitude =
-        static_cast<std::uint64_t>(-(addend + 1)) + std::uint64_t{1};
-    if (magnitude > value) {
-        return false;
-    }
-    output = value - magnitude;
-    return true;
-}
+using fixup_detail::add_signed;
+using fixup_detail::ImportResolution;
 
 [[nodiscard]] std::int64_t sign_extend_19(std::uint64_t value) noexcept {
     value &= kArm64eAddend19Mask;
@@ -110,14 +91,6 @@ constexpr std::int32_t kBindSpecialDylibWeakLookup = -3;
 struct Patch {
     std::uint64_t address{};
     std::uint64_t original{};
-};
-
-struct ImportResolution {
-    bool success{};
-    bool weak_null{};
-    std::uint64_t address{};
-    ChainedFixupsApplyError error{ChainedFixupsApplyError::none};
-    SymbolResolutionError symbol_error{SymbolResolutionError::none};
 };
 
 struct DecodedPointer {
@@ -633,109 +606,9 @@ private:
         return result_;
     }
 
-    [[nodiscard]] ImportResolution resolve_from_image(
-        std::size_t target_image_index,
-        const ChainedImportEntry& import,
-        bool weak_lookup) const {
-        const bool weak = import.weak_import || weak_lookup;
-        const SymbolResolutionResult resolved = resolve_symbol(
-            graph_,
-            target_image_index,
-            import.symbol_name,
-            weak,
-            config_.symbol_resolution);
-        if (resolved.status == SymbolResolutionStatus::found) {
-            return {true, false, resolved.symbol.address};
-        }
-        if (resolved.status == SymbolResolutionStatus::not_found) {
-            if (weak) {
-                return {true, true, 0};
-            }
-            ImportResolution result;
-            result.error = ChainedFixupsApplyError::symbol_not_found;
-            return result;
-        }
-
-        ImportResolution result;
-        result.error = ChainedFixupsApplyError::symbol_resolution_failure;
-        result.symbol_error = resolved.error;
-        return result;
-    }
-
-    [[nodiscard]] ImportResolution resolve_flat(
-        const ChainedImportEntry& import,
-        bool weak_lookup) const {
-        const bool weak = import.weak_import || weak_lookup;
-        for (std::size_t index = 0; index < graph_.images.size(); ++index) {
-            const SymbolResolutionResult resolved = resolve_symbol(
-                graph_,
-                index,
-                import.symbol_name,
-                weak,
-                config_.symbol_resolution);
-            if (resolved.status == SymbolResolutionStatus::found) {
-                return {true, false, resolved.symbol.address};
-            }
-            if (resolved.status == SymbolResolutionStatus::error) {
-                ImportResolution result;
-                result.error = ChainedFixupsApplyError::symbol_resolution_failure;
-                result.symbol_error = resolved.error;
-                return result;
-            }
-        }
-        if (weak) {
-            return {true, true, 0};
-        }
-        ImportResolution result;
-        result.error = ChainedFixupsApplyError::symbol_not_found;
-        return result;
-    }
-
     [[nodiscard]] ImportResolution resolve_import(const ChainedImportEntry& import) const {
-        if (import.library_ordinal > 0) {
-            const std::size_t dependency_index =
-                static_cast<std::size_t>(import.library_ordinal - 1);
-            if (dependency_index >= image_->dependencies.size()) {
-                ImportResolution result;
-                result.error = ChainedFixupsApplyError::library_ordinal_out_of_range;
-                return result;
-            }
-
-            const GraphDependency& dependency = image_->dependencies[dependency_index];
-            if (dependency.state != GraphDependencyState::loaded ||
-                dependency.image_index == GraphDependency::kNoImage ||
-                dependency.image_index >= graph_.images.size()) {
-                if (import.weak_import &&
-                    dependency.state == GraphDependencyState::missing_weak) {
-                    return {true, true, 0};
-                }
-                ImportResolution result;
-                result.error = ChainedFixupsApplyError::dependency_unavailable;
-                return result;
-            }
-            return resolve_from_image(dependency.image_index, import, false);
-        }
-
-        switch (import.library_ordinal) {
-        case kBindSpecialDylibSelf:
-            return resolve_from_image(image_index_, import, false);
-        case kBindSpecialDylibMainExecutable:
-            if (graph_.images.empty()) {
-                ImportResolution result;
-                result.error = ChainedFixupsApplyError::dependency_unavailable;
-                return result;
-            }
-            return resolve_from_image(0, import, false);
-        case kBindSpecialDylibFlatLookup:
-            return resolve_flat(import, false);
-        case kBindSpecialDylibWeakLookup:
-            return resolve_flat(import, true);
-        default: {
-            ImportResolution result;
-            result.error = ChainedFixupsApplyError::unsupported_special_ordinal;
-            return result;
-        }
-        }
+        return fixup_detail::resolve_import(graph_, image_index_, import.library_ordinal,
+            import.symbol_name, import.weak_import, config_.symbol_resolution);
     }
 
     const LoadedImageGraph& graph_;
@@ -749,6 +622,86 @@ private:
 };
 
 } // namespace
+
+bool fixup_detail::add_signed(
+    std::uint64_t value, std::int64_t addend, std::uint64_t& output) noexcept {
+    if (addend >= 0) {
+        const auto positive = static_cast<std::uint64_t>(addend);
+        if (add_overflows(value, positive)) {
+            return false;
+        }
+        output = value + positive;
+        return true;
+    }
+    const auto magnitude = static_cast<std::uint64_t>(-(addend + 1)) + 1;
+    if (magnitude > value) {
+        return false;
+    }
+    output = value - magnitude;
+    return true;
+}
+
+fixup_detail::ImportResolution fixup_detail::resolve_import(
+    const LoadedImageGraph& graph,
+    std::size_t image_index,
+    std::int32_t ordinal,
+    std::string_view symbol,
+    bool weak_import,
+    const SymbolResolutionConfig& config) {
+    const bool weak = weak_import || ordinal == kBindSpecialDylibWeakLookup;
+    const auto missing = weak ? ImportResolution{true, true, 0}
+        : ImportResolution{false, false, 0, ChainedFixupsApplyError::symbol_not_found};
+    const auto from_image = [&](std::size_t target) -> ImportResolution {
+        const auto resolved = resolve_symbol(graph, target, symbol, weak, config);
+        switch (resolved.status) {
+        case SymbolResolutionStatus::found:
+            return {true, false, resolved.symbol.address};
+        case SymbolResolutionStatus::error:
+            return {false, false, 0, ChainedFixupsApplyError::symbol_resolution_failure, resolved.error};
+        case SymbolResolutionStatus::not_found:
+            return missing;
+        }
+        return missing;
+    };
+
+    if (image_index >= graph.images.size()) {
+        return {false, false, 0, ChainedFixupsApplyError::bad_image_index};
+    }
+    if (ordinal > 0) {
+        const auto& dependencies = graph.images[image_index].dependencies;
+        const auto index = static_cast<std::size_t>(ordinal - 1);
+        if (index >= dependencies.size()) {
+            return {false, false, 0, ChainedFixupsApplyError::library_ordinal_out_of_range};
+        }
+        const auto& dependency = dependencies[index];
+        if (dependency.state == GraphDependencyState::missing_weak && weak_import) {
+            return missing;
+        }
+        if (dependency.state != GraphDependencyState::loaded || dependency.image_index >= graph.images.size()) {
+            return {false, false, 0, ChainedFixupsApplyError::dependency_unavailable};
+        }
+        return from_image(dependency.image_index);
+    }
+
+    switch (ordinal) {
+    case kBindSpecialDylibSelf:
+        return from_image(image_index);
+    case kBindSpecialDylibMainExecutable:
+        return from_image(0);
+    case kBindSpecialDylibFlatLookup:
+    case kBindSpecialDylibWeakLookup:
+        for (std::size_t index = 0; index < graph.images.size(); ++index) {
+            auto result = from_image(index);
+            if ((result.success && !result.weak_null) ||
+                result.error == ChainedFixupsApplyError::symbol_resolution_failure) {
+                return result;
+            }
+        }
+        return missing;
+    default:
+        return {false, false, 0, ChainedFixupsApplyError::unsupported_special_ordinal};
+    }
+}
 
 ChainedFixupsApplyResult apply_chained_fixups(
     const LoadedImageGraph& graph,

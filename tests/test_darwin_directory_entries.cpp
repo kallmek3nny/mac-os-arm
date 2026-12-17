@@ -36,6 +36,27 @@ struct Host final : macosarm::DarwinHostServices {
         capacity = limit;
         return result;
     }
+    std::int64_t cursor{};
+    macosarm::HostDirectoryReadResult peek_directory_entries(std::int32_t, std::size_t) override {
+        auto batch = result;
+        batch.base_offset = cursor;
+        std::erase_if(batch.entries, [&](const auto& entry) { return entry.seek_offset <= static_cast<std::uint64_t>(cursor); });
+        return batch;
+    }
+    macosarm::HostSetOffsetResult set_offset(std::int32_t, std::int64_t offset) override {
+        cursor = offset;
+        return {};
+    }
+    macosarm::HostStatResult path_status_at(std::int32_t fd, std::string_view name, std::uint32_t flags) override {
+        using namespace macosarm;
+        expect(fd == 5 && flags == kDarwinAtSymlinkNofollow, "bulk metadata lookup is directory relative and never follows the leaf");
+        HostFileStatus status{};
+        status.mode = name == "sub" ? kDarwinModeDirectory : kDarwinModeRegular;
+        status.inode = name == "sub" ? 9 : 0x123456789ULL;
+        status.link_count = 3;
+        status.size = 0x100000073LL;
+        return {status, name == "gone" ? kDarwinErrnoEnoent : 0U};
+    }
 };
 }
 
@@ -119,5 +140,40 @@ int main() {
     host.result = {{}, 19, true, 0};
     expect(call(5, base, 1024, position) && state.x[0] == 0 && vm.read(base + 1020, footer) && word(footer, 0, 4) == 1 &&
                vm.read(position, offset) && word(offset, 0, 8) == 19, "EOF returns zero with a cookie and EOF hint");
+    host.result = {{{1, 1, 4, "."}, {1, 2, 4, ".."}, {0x123456789ULL, 3, 8, "alpha"},
+                    {9, 4, 4, "sub"}, {10, 5, 8, "gone"}}, 0, true, 0};
+    constexpr auto common = kDarwinAttrCmnReturned | kDarwinAttrCmnName | kDarwinAttrCmnError |
+                            kDarwinAttrCmnObjtype | kDarwinAttrCmnFileid;
+    constexpr auto file = kDarwinAttrFileLinkcount | kDarwinAttrFileDatalength;
+    const auto bulk = [&](std::uint64_t fd, std::uint64_t target, std::uint64_t size, std::uint32_t fields) {
+        std::array<std::byte, 24> request{};
+        request[0] = std::byte{5};
+        for (unsigned i = 0; i < 4; ++i) {
+            request[4 + i] = std::byte(fields >> (8 * i));
+            request[16 + i] = std::byte(file >> (8 * i));
+        }
+        expect(static_cast<bool>(vm.write(base + 4096, request)), "bulk attribute request loads");
+        state = {};
+        state.x[16] = 461; state.x[0] = fd; state.x[1] = base + 4096;
+        state.x[2] = target; state.x[3] = size; state.x[4] = kDarwinFsoptPackInvalid;
+        return dispatch_darwin_syscall(state, vm, svc, host);
+    };
+    reset();
+    expect(bulk(6, 0, 512, common) && state.x[0] == kDarwinErrnoEnotdir &&
+               bulk(5, base, 512, common & ~kDarwinAttrCmnName) && state.x[0] == kDarwinErrnoEinval &&
+               bulk(5, base, 67, common) && state.x[0] == kDarwinErrnoErange && (state.pstate & kA64PstateCarry) &&
+               bulk(5, position, 512, common) && state.x[0] == kDarwinErrnoEfault && !host.cursor &&
+               vm.read(base, output) && output[0] == std::byte{0xa5}, "bulk errors preserve cursor and output");
+    expect(bulk(5, base, 72, common) && state.x[0] == 1 && !(state.pstate & kA64PstateCarry) && host.cursor == 3 &&
+               vm.read(base, output) && word(output, 0, 4) == 72 && word(output, 4, 4) == common &&
+               word(output, 16, 4) == file && word(output, 28, 4) == 32 && word(output, 32, 4) == 6 &&
+               word(output, 36, 4) == 1 && word(output, 40, 8) == 0x123456789ULL && word(output, 48, 4) == 3 &&
+               word(output, 52, 8) == 0x100000073ULL && output[60] == std::byte{'a'} && word(output, 65, 7) == 0 &&
+               output[72] == std::byte{0xa5}, "bulk file attributes preserve 64-bit values, relative name and padding");
+    expect(bulk(5, base, 512, common) && state.x[0] == 2 && host.cursor == 5 && vm.read(base, output) &&
+               word(output, 0, 4) == 56 && !word(output, 16, 4) && word(output, 36, 4) == 2 &&
+               output[48] == std::byte{'s'} && word(output, 56 + 24, 4) == kDarwinErrnoEnoent &&
+               word(output, 56 + 4, 4) == (kDarwinAttrCmnReturned | kDarwinAttrCmnName | kDarwinAttrCmnError) &&
+               bulk(5, base, 512, common) && state.x[0] == 0, "bulk listing resumes at the directory, reports a disappeared leaf and reaches EOF");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

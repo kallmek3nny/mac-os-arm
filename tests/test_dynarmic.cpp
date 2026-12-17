@@ -40,6 +40,8 @@
 #include "test_dynarmic_initializers.inc"
 #include "test_dynarmic_authenticated_initializers.inc"
 #include "test_dynarmic_pthread_main_thread.inc"
+#include "test_dynarmic_bsdthread_create_preflight.inc"
+#include "test_dynarmic_exclusive.inc"
 #include "test_dynarmic_munmap.inc"
 #include "test_dynarmic_anonymous_mmap.inc"
 #include "test_dynarmic_mprotect.inc"
@@ -51,6 +53,8 @@
 #include "test_dynarmic_main_thread_errno_tsd.inc"
 #include "test_dynarmic_cross_mapping_memory.inc"
 #include "test_dynarmic_code_generation.inc"
+#include "test_dynarmic_fjcvtzs.inc"
+#include "test_dynarmic_fp16.inc"
 
 int main() {
     const int legacy_result = legacy_dynarmic_main();
@@ -58,6 +62,8 @@ int main() {
     const int initializer_result = dynarmic_initializer_main();
     const int authenticated_initializer_result = dynarmic_authenticated_initializer_main();
     const int pthread_main_thread_result = dynarmic_pthread_main_thread_init_main();
+    const int bsdthread_create_result = dynarmic_bsdthread_create_preflight_main();
+    const int exclusive_result = dynarmic_exclusive_main();
     const int munmap_result = dynarmic_munmap_main();
     const int anonymous_mmap_result = dynarmic_anonymous_mmap_main();
     const int mprotect_result = dynarmic_mprotect_main();
@@ -69,11 +75,15 @@ int main() {
     const int main_errno_result = dynarmic_main_thread_errno_tsd_main();
     const int cross_mapping_result = dynarmic_cross_mapping_memory_main();
     const int code_generation_result = dynarmic_code_generation_main();
+    const int fjcvtzs_result = dynarmic_fjcvtzs_main();
+    const int fp16_result = dynarmic_fp16_main();
     return legacy_result == EXIT_SUCCESS &&
                    pauth_result == EXIT_SUCCESS &&
                    initializer_result == EXIT_SUCCESS &&
                    authenticated_initializer_result == EXIT_SUCCESS &&
                    pthread_main_thread_result == EXIT_SUCCESS &&
+                   bsdthread_create_result == EXIT_SUCCESS &&
+                   exclusive_result == EXIT_SUCCESS &&
                    munmap_result == EXIT_SUCCESS &&
                    anonymous_mmap_result == EXIT_SUCCESS &&
                    mprotect_result == EXIT_SUCCESS &&
@@ -84,7 +94,9 @@ int main() {
                    owned_errno_result == EXIT_SUCCESS &&
                    main_errno_result == EXIT_SUCCESS &&
                    cross_mapping_result == EXIT_SUCCESS &&
-                   code_generation_result == EXIT_SUCCESS
+                   code_generation_result == EXIT_SUCCESS &&
+                   fjcvtzs_result == EXIT_SUCCESS &&
+                   fp16_result == EXIT_SUCCESS
                ? EXIT_SUCCESS
                : EXIT_FAILURE;
 }

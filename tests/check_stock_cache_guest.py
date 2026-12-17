@@ -1,0 +1,1062 @@
+"""Build an ARM64 probe and run it against a locally supplied macOS cache."""
+
+import argparse
+import io
+import json
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+
+
+KERNEL_PROBE = """\
+extern int getpid(void);
+extern long darwin_write(int, const void *, unsigned long);
+static int (*volatile process_id)(void) = getpid;
+
+int main(void) {
+    const char message[] = "stock cache closure\\n";
+    if (process_id() <= 0) return 1;
+    return darwin_write(1, message, sizeof(message) - 1) == sizeof(message) - 1 ? 43 : 2;
+}
+"""
+
+LIBSYSTEM_PROBE = """\
+extern int puts(const char *);
+static int (*volatile print_line)(const char *) = puts;
+
+int main(void) {
+    return print_line("stock libSystem") < 0 ? 1 : 43;
+}
+"""
+
+
+OBJC_PROBE = """\
+extern int puts(const char *);
+extern void *objc_getClass(const char *);
+extern void *sel_registerName(const char *);
+extern void *objc_msgSend(void *, void *);
+extern void objc_release(void *);
+
+int main(void) {
+    void *root = objc_getClass("NSObject");
+    if (!root) return 1;
+    void *object = objc_msgSend(root, sel_registerName("new"));
+    if (!object || object == root) return 2;
+    void *class_selector = sel_registerName("class");
+    if (objc_msgSend(object, class_selector) != root) return 3;
+    if (objc_msgSend(0, class_selector) != 0) return 4;
+    objc_release(object);
+    return puts("stock Objective-C") < 0 ? 5 : 43;
+}
+"""
+
+
+def write_stub(root, install_name, symbols):
+    stub = root / (Path(install_name).stem + ".tbd")
+    stub.write_text(
+        "--- !tapi-tbd\n"
+        "tbd-version: 4\n"
+        "targets: [ arm64-macos ]\n"
+        f"install-name: '{install_name}'\n"
+        "exports:\n"
+        "  - targets: [ arm64-macos ]\n"
+        f"    symbols: [ {', '.join(symbols)} ]\n"
+        "...\n",
+        encoding="ascii",
+    )
+    return str(stub)
+
+
+def run_utility(runner, cache, sysroot, command, budget=20000000, stdin_bytes=None):
+    result = subprocess.run(
+        [str(runner.resolve()), "--shared-cache", str(cache.resolve()), "--native-dyld",
+         "--sysroot", str(sysroot.resolve()), "--budget", str(budget), *command],
+        input=stdin_bytes, capture_output=True, timeout=120, check=False,
+    )
+    if result.returncode or result.stderr:
+        raise AssertionError(f"{command} exited with {result.returncode}, stdout {result.stdout[:1024]!r}\n"
+                             f"{result.stderr[-4096:].decode(errors='replace')}")
+    return result.stdout
+
+
+def check_utilities(runner, cache, sysroot):
+    required = [
+        (["/usr/bin/true"], b"", None, 20000000),
+        (["/usr/bin/id", "-u"], b"501\n", None, 20000000),
+        (["/usr/bin/id", "-G"], b"20\n", None, 20000000),
+        (["/usr/bin/uname", "-m"], b"arm64\n", None, 20000000),
+        (["/usr/bin/uname", "-a"],
+         b"Darwin macosarm 26.0.0 Darwin Kernel Version 26.0.0: macosarm/ARM64 arm64\n", None, 20000000),
+    ]
+    optional = [
+        (["/bin/echo", "hello", "macos27"], b"hello macos27\n", None, 20000000),
+        (["/bin/pwd"], b"/\n", None, 20000000),
+        (["/bin/cat"], b"line1\nline2\n", b"line1\nline2\n", 25000000),
+        (["/usr/bin/arch"], b"arm64", None, 20000000),
+        (["/usr/bin/basename", "/System/Library/Frameworks/AppKit.framework"], b"AppKit.framework\n", None, 20000000),
+        (["/usr/bin/dirname", "/System/Library/Frameworks/AppKit.framework"], b"/System/Library/Frameworks\n", None, 20000000),
+        (["/usr/bin/printf", "%s=%d\\n", "ans", "43"], b"ans=43\n", None, 25000000),
+        (["/usr/bin/cut", "-d:", "-f2"], b"b\n", b"a:b:c\n", 25000000),
+        (["/usr/bin/head", "-n", "1"], b"first\n", b"first\nsecond\n", 25000000),
+        (["/usr/bin/tr", "a-z", "A-Z"], b"ARM64\n", b"arm64\n", 25000000),
+        (["/usr/bin/wc", "-l"], b"       2\n", b"one\ntwo\n", 25000000),
+        (["/usr/bin/sort"], b"apple\nbanana\npear\n", b"pear\napple\nbanana\n", 40000000),
+    ]
+    for command, expected, stdin_bytes, budget in required:
+        output = run_utility(runner, cache, sysroot, command, budget=budget, stdin_bytes=stdin_bytes)
+        if output != expected:
+            raise AssertionError(f"{command} returned {output!r}, expected {expected!r}")
+        print(f"Passed {' '.join(command)}")
+    for command, expected, stdin_bytes, budget in optional:
+        if not (sysroot / command[0].lstrip("/")).is_file():
+            continue
+        output = run_utility(runner, cache, sysroot, command, budget=budget, stdin_bytes=stdin_bytes)
+        if output != expected:
+            raise AssertionError(f"{command} returned {output!r}, expected {expected!r}")
+        print(f"Passed {' '.join(command)}")
+
+
+def check_files(runner, cache, sysroot):
+    # Give stock ls a known directory even if the source sysroot has thousands of files.
+    version = 'System/Library/CoreServices/SystemVersion.plist'
+    with tempfile.TemporaryDirectory(prefix='macosarm-utilities-') as directory:
+        root = Path(directory)
+        for name in ('usr/lib/dyld', 'bin/ls', 'usr/bin/plutil', 'usr/bin/sw_vers', version):
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(sysroot / name, root / name)
+        (root / 'items/dir').mkdir(parents=True)
+        (root / 'items/alpha').write_bytes(b'test')
+        (root / 'items/zulu').write_bytes(b'')
+        listing = run_utility(runner, cache, root, ['/bin/ls', '-1F', '/items'], 45000000)
+        if listing != b'alpha\ndir/\nzulu\n':
+            raise AssertionError(f'Unexpected ls output {listing!r}')
+        original = plistlib.loads((root / version).read_bytes())
+        converted = run_utility(runner, cache, root, ['/usr/bin/plutil', '-convert', 'json', '-o', '-', '/' + version], 75000000)
+        if json.loads(converted) != original:
+            raise AssertionError('plutil did not preserve the system version dictionary')
+        report = run_utility(runner, cache, root, ['/usr/bin/sw_vers'], 75000000).decode()
+        values = dict(re.findall(r'^(\w+):\s*(.+)$', report, re.MULTILINE))
+        for field, key in [('ProductName', 'ProductName'), ('ProductVersion', 'ProductVersion'),
+                           ('BuildVersion', 'ProductBuildVersion')]:
+            if values.get(field) != original[key]:
+                raise AssertionError(f'sw_vers disagrees with {key} in {version}: {report!r}')
+        print(f"Stock ls, plutil and sw_vers passed for macOS {original['ProductVersion']} ({original['ProductBuildVersion']})")
+
+
+def check_bitmap(data):
+    if len(data) != 32 * 32 * 4:
+        raise AssertionError(f"expected 4096 RGBA bytes, received {len(data)}")
+    blended = 0
+    for index in range(32 * 32):
+        y, x = divmod(index, 32)
+        r, g, b, a = data[index * 4:index * 4 + 4]
+        # Leave a one-pixel tolerance for antialiasing around the circle.
+        radius_squared = (x + 0.5 - 16) ** 2 + (y + 0.5 - 16) ** 2
+        if x in (0, 31) or y in (0, 31):
+            valid = (r, g, b, a) == (0, 0, 0, 0)
+        elif radius_squared < 11 ** 2:
+            valid = (r, g, b, a) == (0, 0, 255, 255)
+        elif radius_squared > 13 ** 2:
+            valid = (r, g, b, a) == (255, 0, 0, 255)
+        else:
+            valid = a == 255 and g == 0 and abs(r + b - 255) <= 1
+            blended += r > 0 and b > 0
+        if not valid:
+            raise AssertionError(f"unexpected RGBA at ({x}, {y}): {(r, g, b, a)}")
+    if not blended:
+        raise AssertionError("no antialiased pixels on the oval boundary")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("runner", "cache"):
+        parser.add_argument(f"--{option}", type=Path, required=True)
+    for option in ("inspector", "clang", "linker"):
+        parser.add_argument(f"--{option}", type=Path)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--libsystem", action="store_true", help="Require full stock libSystem startup and puts")
+    modes.add_argument("--pthread", action="store_true", help="Create and join guest libpthread workers")
+    modes.add_argument("--psynch", action="store_true", help="Exercise stock pthread_mutex, pthread_cond, pthread_rwlock and pthread_cancel")
+    modes.add_argument("--dispatch-source", action="store_true", help="Exercise stock GCD DISPATCH_SOURCE_TYPE_READ and TIMER")
+    modes.add_argument("--sqlite", action="store_true", help="Exercise stock libsqlite3.dylib on-disk database creation and queries")
+    modes.add_argument("--spawn", type=Path, metavar="SYSROOT", help="Exercise stock posix_spawn and Foundation NSTask child processes")
+    modes.add_argument("--jsc", action="store_true", help="Evaluate JavaScript through stock JavaScriptCore.framework")
+    modes.add_argument("--jsc-jit", action="store_true", help="Compile and run JS (Baseline+DFG) and WebAssembly through stock JavaScriptCore ARM64 JIT")
+    modes.add_argument("--map-jit", action="store_true", help="Emit, execute and rewrite ARM64 machine code in MAP_JIT memory")
+    modes.add_argument("--dlopen", action="store_true", help="Load, call and unload an on-disk compiled ARM64 dylib via stock dyld dlopen")
+    modes.add_argument("--cpp-eh", action="store_true", help="Throw and catch C++ exceptions across arm64 and arm64e libunwind")
+    modes.add_argument("--coretext", action="store_true", help="Shape and rasterize text through stock CoreText + CoreGraphics")
+    modes.add_argument("--frameworks", type=Path, metavar="SYSROOT", help="Exercise CommonCrypto, zlib, LZFSE, libxml2, Accelerate, Swift, CFRunLoop, ImageIO, QuartzCore and AppKit")
+    modes.add_argument("--nswindow", type=Path, metavar="SYSROOT", help="Create stock AppKit NSWindow + controls and present framebuffer over Mach bootstrap IPC")
+    modes.add_argument("--unmodified-appkit", type=Path, metavar="SYSROOT", help="Launch unmodified stock AppKit [NSApp run] via SkyLight WindowServer + CARenderServer with live click & PNG")
+    modes.add_argument("--signals", action="store_true", help="Exercise stock sigaction, __sigtramp, sigreturn and pthread_kill")
+    modes.add_argument("--fault-recovery", action="store_true", help="Exercise synchronous SIGSEGV/SIGTRAP hardware fault recovery via stock __sigtramp")
+    modes.add_argument("--mach-exc", action="store_true", help="Exercise stock Mach EXC_BAD_ACCESS exception port delivery and ARM_THREAD_STATE64 recovery")
+    modes.add_argument("--iokit-skylight", action="store_true", help="Exercise stock SkyLight SLSNewConnection, IOKit IOSurface, CoreGraphics and Metal discovery")
+    modes.add_argument("--metal", action="store_true", help="Run unmodified Metal.framework MTLCreateSystemDefaultDevice compute+render+IOSurface GPU pipeline")
+    modes.add_argument("--fork-exec", type=Path, metavar="SYSROOT", help="Exercise stock fork() COW isolation, pipes, waitpid and execve(/usr/bin/sort)")
+    modes.add_argument("--io-sockets", action="store_true", help="Exercise stock pipe, poll, select, kqueue and AF_UNIX/AF_INET/AF_INET6 sockets")
+    modes.add_argument("--fs-b7", action="store_true", help="Exercise stock renameatx_np SWAP/EXCL, exchangedata, chown, chflags, setattrlist/fsetattrlist and fsgetpath")
+    modes.add_argument("--objc", action="store_true", help="Allocate and message an NSObject through libobjc")
+    modes.add_argument("--foundation", action="store_true", help="Read and decode a JSON file through stock Foundation")
+    modes.add_argument("--graphics", choices=("coregraphics", "appkit", "dispatch", "png"), help="Render an offscreen bitmap")
+    modes.add_argument("--view", type=Path, metavar="SYSROOT", help="Display an NSView with stock appearance resources")
+    parser.add_argument("--save-png", type=Path, help="Save the verified guest PNG to a new file")
+    modes.add_argument("--utilities", type=Path, metavar="SYSROOT", help="Run stock true, id and uname")
+    modes.add_argument("--files", type=Path, metavar="SYSROOT", help="Check stock ls, plutil and sw_vers")
+    parser.add_argument("--dylinker", type=Path, help="Use a stock /usr/lib/dyld for guest startup")
+    args = parser.parse_args()
+    if args.save_png and args.graphics != "png":
+        parser.error("--save-png requires --graphics png")
+    if args.view:
+        if args.dylinker:
+            parser.error("--view uses the dylinker from its sysroot")
+        args.graphics = "view"
+        args.dylinker = args.view / "usr/lib/dyld"
+    if args.spawn:
+        if args.dylinker:
+            parser.error("--spawn uses the dylinker from its sysroot")
+        args.dylinker = args.spawn / "usr/lib/dyld"
+    if args.fork_exec:
+        if args.dylinker:
+            parser.error("--fork-exec uses the dylinker from its sysroot")
+        args.dylinker = args.fork_exec / "usr/lib/dyld"
+    if args.frameworks:
+        if args.dylinker:
+            parser.error("--frameworks uses the dylinker from its sysroot")
+        args.dylinker = args.frameworks / "usr/lib/dyld"
+    if args.nswindow:
+        if args.dylinker:
+            parser.error("--nswindow uses the dylinker from its sysroot")
+        args.dylinker = args.nswindow / "usr/lib/dyld"
+    if args.unmodified_appkit:
+        if args.dylinker:
+            parser.error("--unmodified-appkit uses the dylinker from its sysroot")
+        args.dylinker = args.unmodified_appkit / "usr/lib/dyld"
+    if args.graphics == "png" or args.nswindow or args.unmodified_appkit or args.metal:
+        try:
+            from PIL import Image
+        except ImportError:
+            print("The optional PNG verification requires Pillow")
+            raise SystemExit(77)
+    icu_res_dir = None
+    if args.jsc_jit:
+        for candidate in (Path(r"C:\Windows\Globalization\ICU"), Path("/usr/share/icu/icudt78l")):
+            if candidate.is_dir() and any(candidate.glob("*.res")):
+                icu_res_dir = candidate
+                break
+        if icu_res_dir is None:
+            print("The optional JSC JIT verification requires host ICU timezone .res files")
+            raise SystemExit(77)
+    coretext_font = None
+    if args.coretext or args.nswindow or args.unmodified_appkit:
+        for candidate in (
+            Path(r"C:\Windows\Fonts\arial.ttf"),
+            Path(r"C:\Windows\Fonts\segoeui.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            Path("/usr/share/fonts/TTF/DejaVuSans.ttf"),
+        ):
+            if candidate.is_file():
+                coretext_font = candidate
+                break
+        if args.coretext and coretext_font is None:
+            print("The optional CoreText verification requires a host TTF font")
+            raise SystemExit(77)
+    requires_dyld = (
+        args.pthread or args.psynch or args.dispatch_source or args.sqlite or args.spawn or
+        args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
+        args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or
+        args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
+        args.io_sockets or args.fs_b7 or args.objc or args.foundation or args.graphics
+    )
+    kernel_probe = not (args.libsystem or requires_dyld)
+    if args.dylinker and kernel_probe:
+        parser.error("--dylinker requires a stock runtime mode")
+    if args.utilities:
+        return check_utilities(args.runner, args.cache, args.utilities)
+    if args.files:
+        return check_files(args.runner, args.cache, args.files)
+    if not (args.inspector and args.clang and args.linker):
+        parser.error("compiled probes require --inspector, --clang and --linker")
+    if requires_dyld and not args.dylinker:
+        parser.error("selected stock runtime mode requires --dylinker")
+
+    version = "27.0" if (requires_dyld and not args.objc) else "13.0"
+    if kernel_probe:
+        install_name = inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
+        symbol = "_getpid"
+        source = KERNEL_PROBE
+        expected_stdout = b"stock cache closure\n"
+    elif args.pthread:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_pthread.dylib"
+        symbol = "_pthread_create"
+        expected_stdout = b"stock pthread\n"
+    elif args.psynch:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_pthread.dylib"
+        symbol = "_pthread_cond_timedwait"
+        expected_stdout = b"stock psynch\n"
+    elif args.dispatch_source:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libdispatch.dylib"
+        symbol = "_dispatch_source_create"
+        expected_stdout = b"stock dispatch source\n"
+    elif args.sqlite:
+        install_name = inspect_name = "/usr/lib/libsqlite3.dylib"
+        symbol = "_sqlite3_open"
+        expected_stdout = b"stock sqlite3\n"
+    elif args.spawn:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
+        symbol = "_posix_spawn"
+        expected_stdout = b"stock spawn nstask\n"
+    elif args.jsc:
+        install_name = inspect_name = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore"
+        symbol = "_JSGlobalContextCreate"
+        expected_stdout = b"stock JavaScriptCore\n"
+    elif args.jsc_jit:
+        install_name = inspect_name = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore"
+        symbol = "_JSGlobalContextCreate"
+        expected_stdout = b"stock JavaScriptCore ARM64 JIT + Wasm\n"
+    elif args.map_jit:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_pthread.dylib"
+        symbol = "_pthread_jit_write_protect_np"
+        expected_stdout = b"stock MAP_JIT codegen\n"
+    elif args.dlopen:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libdyld.dylib"
+        symbol = "_dlopen"
+        expected_stdout = b"stock dyld dlopen\n"
+    elif args.nswindow:
+        install_name = inspect_name = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+        symbol = "_OBJC_CLASS_$_NSWindow"
+        expected_stdout = b"stock NSWindow Mach display\n"
+    elif args.unmodified_appkit:
+        install_name = inspect_name = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+        symbol = "_OBJC_CLASS_$_NSApplication"
+        expected_stdout = b"unmodified appkit ok\n"
+    elif args.cpp_eh:
+        install_name = inspect_name = "/usr/lib/libc++abi.dylib"
+        symbol = "___cxa_throw"
+        expected_stdout = b"stock C++ exceptions\n"
+    elif args.coretext:
+        install_name = inspect_name = "/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText"
+        symbol = "_CTLineDraw"
+        expected_stdout = b"stock CoreText\n"
+    elif args.frameworks:
+        install_name = inspect_name = "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore"
+        symbol = "_OBJC_CLASS_$_CALayer"
+        expected_stdout = b"stock frameworks\n"
+    elif args.signals:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_c.dylib"
+        symbol = "_sigaction"
+        expected_stdout = b"stock signals\n"
+    elif args.fault_recovery:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_c.dylib"
+        symbol = "_sigaction"
+        expected_stdout = b"stock hardware fault recovery\n"
+    elif args.mach_exc:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
+        symbol = "_task_set_exception_ports"
+        expected_stdout = b"stock mach exception delivery\n"
+    elif args.iokit_skylight:
+        install_name = inspect_name = "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface"
+        symbol = "_IOSurfaceCreate"
+        expected_stdout = b"stock IOKit IOSurface SkyLight\n"
+    elif args.metal:
+        install_name = inspect_name = "/System/Library/Frameworks/Metal.framework/Versions/A/Metal"
+        symbol = "_MTLCreateSystemDefaultDevice"
+        expected_stdout = b"stock Metal GPU compute+render\n"
+    elif args.fork_exec:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_c.dylib"
+        symbol = "_fork"
+        expected_stdout = b"stock fork execve\n"
+    elif args.io_sockets:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
+        symbol = "_kqueue"
+        expected_stdout = b"stock io sockets\n"
+    elif args.fs_b7:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
+        symbol = "_renameatx_np"
+        expected_stdout = b"stock b7 filesystem\n"
+    elif args.graphics:
+        core_graphics = "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+        appkit = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+        use_appkit = args.graphics in ("appkit", "png", "view")
+        inspect_name = appkit if use_appkit else core_graphics
+        symbol = "_OBJC_CLASS_$_NSBezierPath" if use_appkit else "_CGBitmapContextCreate"
+        if args.graphics == "png":
+            symbol = "_OBJC_CLASS_$_NSBitmapImageRep"
+        if args.graphics == "view":
+            symbol = "_OBJC_CLASS_$_NSView"
+    elif args.foundation:
+        install_name = inspect_name = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
+        symbol = "_OBJC_CLASS_$_NSJSONSerialization"
+        expected_stdout = "stock Foundation ✓\nstock-probe.arm64\n".encode("utf-8")
+    else:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_c.dylib"
+        symbol = "_puts"
+        source = OBJC_PROBE if args.objc else LIBSYSTEM_PROBE
+        expected_stdout = b"stock Objective-C\n" if args.objc else b"stock libSystem\n"
+
+    inspected = subprocess.run(
+        [str(args.inspector.resolve()), "--shared-cache", str(args.cache.resolve()),
+         inspect_name, symbol],
+        capture_output=True, text=True, check=True, timeout=90,
+    )
+    match = re.fullmatch(rf"export={re.escape(symbol)} vm=0x([0-9a-f]+)\s*", inspected.stdout)
+    if not match:
+        raise AssertionError(f"cache export lookup did not return an address: {inspected.stdout}")
+    export_address = int(match[1], 16)
+
+    with tempfile.TemporaryDirectory(prefix="macosarm-stock-probe-") as directory:
+        root = Path(directory)
+        compiler = [str(args.clang.resolve()), f"--target=arm64-apple-macos{version}"]
+        if args.pthread:
+            test_source = Path(__file__).resolve().parent / "guest" / "pthread_probe.c"
+            stubs = [write_stub(root, install_name, [symbol, "_pthread_join", "_pthread_self",
+                                "_pthread_mach_thread_np", "___error", "_write"])]
+        elif args.psynch:
+            test_source = Path(__file__).resolve().parent / "guest" / "psynch_probe.c"
+            stubs = [write_stub(root, install_name, [
+                "_pthread_create", "_pthread_join", "_pthread_cancel", "_pthread_testcancel", "_sched_yield",
+                "_pthread_mutex_init", "_pthread_mutex_lock", "_pthread_mutex_unlock", "_pthread_mutex_destroy",
+                "_pthread_cond_init", "_pthread_cond_wait", "_pthread_cond_timedwait",
+                "_pthread_cond_broadcast", "_pthread_cond_destroy",
+                "_pthread_rwlock_init", "_pthread_rwlock_rdlock", "_pthread_rwlock_wrlock",
+                "_pthread_rwlock_unlock", "_pthread_rwlock_destroy",
+                "_pthread_once", "_pthread_key_create", "_pthread_setspecific", "_pthread_getspecific",
+                "_gettimeofday", "_puts"])]
+        elif args.dispatch_source:
+            test_source = Path(__file__).resolve().parent / "guest" / "dispatch_source_probe.c"
+            stubs = [write_stub(root, install_name, [
+                "__dispatch_source_type_read", "__dispatch_source_type_timer",
+                "_dispatch_get_global_queue", "_dispatch_source_create",
+                "_dispatch_source_set_event_handler_f", "_dispatch_source_set_timer",
+                "_dispatch_source_cancel", "_dispatch_resume", "_dispatch_release",
+                "_dispatch_time", "_dispatch_semaphore_create", "_dispatch_semaphore_wait",
+                "_dispatch_semaphore_signal", "_dispatch_set_context",
+                "_pipe", "_read", "_write", "_close", "_puts"])]
+        elif args.sqlite:
+            test_source = Path(__file__).resolve().parent / "guest" / "sqlite_probe.c"
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_strcmp", "_puts"]),
+                write_stub(root, "/usr/lib/libsqlite3.dylib", [
+                    "_sqlite3_open", "_sqlite3_close", "_sqlite3_exec",
+                    "_sqlite3_prepare_v2", "_sqlite3_step", "_sqlite3_column_int",
+                    "_sqlite3_column_text", "_sqlite3_finalize"]),
+            ]
+        elif args.spawn:
+            test_source = Path(__file__).resolve().parent / "guest" / "spawn_probe.m"
+            for tool in ("usr/bin/sort", "usr/bin/uname"):
+                dst = root / tool
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(args.spawn / tool, dst)
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_posix_spawn_file_actions_init", "_posix_spawn_file_actions_destroy",
+                    "_posix_spawn_file_actions_adddup2", "_posix_spawn_file_actions_addclose",
+                    "_posix_spawn", "_waitpid", "_pipe", "_read", "_write", "_close", "_memcmp", "_puts"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_msgSend", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "___CFConstantStringClassReference"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSArray", "_OBJC_CLASS_$_NSPipe", "_OBJC_CLASS_$_NSTask"]),
+            ]
+        elif args.jsc:
+            test_source = Path(__file__).resolve().parent / "guest" / "jsc_probe.c"
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts"]),
+                write_stub(root, "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore", [
+                    "_JSGlobalContextCreate", "_JSGlobalContextRelease",
+                    "_JSStringCreateWithUTF8CString", "_JSStringRelease",
+                    "_JSEvaluateScript", "_JSValueToNumber"]),
+            ]
+        elif args.jsc_jit:
+            test_source = Path(__file__).resolve().parent / "guest" / "jsc_jit_probe.c"
+            icu_dst = root / "usr" / "share" / "icu" / "icudt78l"
+            icu_dst.mkdir(parents=True, exist_ok=True)
+            for res_file in icu_res_dir.glob("*.res"):
+                shutil.copyfile(res_file, icu_dst / res_file.name)
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts"]),
+                write_stub(root, "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore", [
+                    "_JSGlobalContextCreate", "_JSGlobalContextRelease",
+                    "_JSStringCreateWithUTF8CString", "_JSStringRelease",
+                    "_JSEvaluateScript", "_JSValueToNumber"]),
+            ]
+        elif args.map_jit:
+            test_source = Path(__file__).resolve().parent / "guest" / "map_jit_probe.c"
+            stubs = [write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                "_mmap", "_munmap", "_pthread_jit_write_protect_np", "_sys_icache_invalidate", "_puts"])]
+        elif args.dlopen:
+            test_source = Path(__file__).resolve().parent / "guest" / "dlopen_probe.c"
+            sys_stub = write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                "_dlopen", "_dlsym", "_dlclose", "_puts", "_snprintf"])
+            plugin_c = root / "plugin.c"
+            plugin_c.write_text(
+                "extern int snprintf(char *, unsigned long, const char *, ...);\n"
+                "static int g_init = 0;\n"
+                "__attribute__((constructor)) static void init_plugin(void) { g_init = 10; }\n"
+                "int compute_answer(int a, int b) { char buf[16]; snprintf(buf, sizeof(buf), \"%d\", a + b); return a * b + g_init + 1; }\n",
+                encoding="utf-8",
+            )
+            plugin_o = root / "plugin.o"
+            subprocess.run([*compiler, "-fPIC", "-fno-stack-protector", "-c", str(plugin_c), "-o", str(plugin_o)], check=True, timeout=30)
+            linker = args.linker.resolve()
+            flavor = [] if linker.name.startswith("ld64.lld") else ["-flavor", "darwin"]
+            subprocess.run(
+                [str(linker), *flavor, "-dylib", "-arch", "arm64", "-platform_version", "macos", version, version,
+                 "-install_name", "/libplugin.dylib", "-fixup_chains", "-o", str(root / "libplugin.dylib"),
+                 str(plugin_o), sys_stub],
+                check=True, timeout=30,
+            )
+            stubs = [sys_stub]
+        elif args.nswindow:
+            test_source = Path(__file__).resolve().parent / "guest" / "nswindow_probe.c"
+            appkit_res = root / "System" / "Library" / "Frameworks" / "AppKit.framework" / "Versions" / "C" / "Resources"
+            appkit_res.mkdir(parents=True, exist_ok=True)
+            (appkit_res / "Info.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                '<plist version="1.0"><dict>\n'
+                '<key>CFBundleIdentifier</key><string>com.apple.AppKit</string>\n'
+                '<key>CFBundleName</key><string>AppKit</string>\n'
+                '<key>CFBundleExecutable</key><string>AppKit</string>\n'
+                '<key>CFBundlePackageType</key><string>FMWK</string>\n'
+                '</dict></plist>\n',
+                encoding="utf-8",
+            )
+            if coretext_font is not None:
+                fonts_dir = root / "System" / "Library" / "Fonts"
+                fonts_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
+                bold_candidate = coretext_font.with_name("arialbd.ttf")
+                shutil.copyfile(bold_candidate if bold_candidate.is_file() else coretext_font, fonts_dir / "Arial-Bold.ttf")
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_mach_task_self_", "_task_get_special_port", "_bootstrap_look_up", "_mig_get_reply_port", "_mach_msg",
+                    "_puts", "_fflush", "_calloc", "_free", "__exit", "_snprintf",
+                    "_fopen", "_fseek", "_ftell", "_fread", "_fclose", "_malloc", "_memcpy", "_strlen"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_getClass", "_objc_allocateClassPair", "_objc_registerClassPair", "_class_addMethod",
+                    "_sel_registerName", "_objc_msgSend",
+                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText", [
+                    "_CTFontCreateWithGraphicsFont"]),
+                write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
+                    "_CGColorSpaceCreateDeviceRGB", "_CGColorSpaceRelease", "_CGBitmapContextCreate",
+                    "_CGContextRelease", "_CGContextSetRGBFillColor", "_CGContextFillRect",
+                    "_CGDataProviderCreateWithData", "_CGFontCreateWithDataProvider"]),
+                write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", ["_NSApp"]),
+            ]
+        elif args.unmodified_appkit:
+            test_source = Path(__file__).resolve().parent / "guest" / "unmodified_appkit_probe.m"
+            compiler.extend(["-fno-objc-exceptions"])
+            appkit_res = root / "System" / "Library" / "Frameworks" / "AppKit.framework" / "Versions" / "C" / "Resources"
+            appkit_res.mkdir(parents=True, exist_ok=True)
+            (appkit_res / "Info.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                '<plist version="1.0"><dict>\n'
+                '<key>CFBundleIdentifier</key><string>com.apple.AppKit</string>\n'
+                '<key>CFBundleName</key><string>AppKit</string>\n'
+                '<key>CFBundleExecutable</key><string>AppKit</string>\n'
+                '<key>CFBundlePackageType</key><string>FMWK</string>\n'
+                '</dict></plist>\n',
+                encoding="utf-8",
+            )
+            if coretext_font is not None:
+                fonts_dir = root / "System" / "Library" / "Fonts"
+                fonts_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_fflush"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_getClass", "_objc_allocateClassPair", "_objc_registerClassPair", "_class_addMethod",
+                    "_sel_registerName", "_objc_msgSend",
+                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
+                    "_CGDataProviderCreateWithFilename", "_CGDataProviderRelease",
+                    "_CGFontCreateWithDataProvider", "_CGFontRelease",
+                    "_CGContextSetRGBFillColor", "_CGContextFillRect"]),
+                write_stub(root, "/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText", [
+                    "_CTFontCreateWithGraphicsFont"]),
+                write_stub(root, "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore", [
+                    "_OBJC_CLASS_$_CATransaction"]),
+                write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", [
+                    "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow"]),
+            ]
+        elif args.fault_recovery:
+            test_source = Path(__file__).resolve().parent / "guest" / "fault_recovery_probe.c"
+            stubs = [write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                "_sigaction", "_sigaltstack", "_mmap", "_mprotect", "_munmap", "_puts", "__exit"])]
+        elif args.mach_exc:
+            test_source = Path(__file__).resolve().parent / "guest" / "mach_exc_probe.c"
+            stubs = [write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                "_mach_task_self_", "_mach_port_allocate", "_mach_port_insert_right",
+                "_task_set_exception_ports", "_task_get_exception_ports", "_task_swap_exception_ports",
+                "_mach_msg", "_pthread_create", "_pthread_join", "_sigaction",
+                "_mmap", "_mprotect", "_munmap", "_puts"])]
+        elif args.iokit_skylight:
+            test_source = Path(__file__).resolve().parent / "guest" / "iokit_skylight_probe.c"
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "_CFDictionaryCreateMutable", "_CFDictionarySetValue", "_CFNumberCreate",
+                    "_CFArrayGetCount", "_CFRelease",
+                    "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),
+                write_stub(root, "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface", [
+                    "_IOSurfaceCreate", "_IOSurfaceLookup", "_IOSurfaceCreateMachPort", "_IOSurfaceLookupFromMachPort",
+                    "_IOSurfaceGetID", "_IOSurfaceGetWidth", "_IOSurfaceGetHeight",
+                    "_IOSurfaceGetBytesPerRow", "_IOSurfaceGetBaseAddress", "_IOSurfaceLock", "_IOSurfaceUnlock",
+                    "_kIOSurfaceWidth", "_kIOSurfaceHeight", "_kIOSurfaceBytesPerElement", "_kIOSurfacePixelFormat"]),
+                write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
+                    "_CGColorSpaceCreateDeviceRGB", "_CGBitmapContextCreate",
+                    "_CGContextSetRGBFillColor", "_CGContextFillRect"]),
+                write_stub(root, "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", [
+                    "_SLSNewConnection"]),
+                write_stub(root, "/System/Library/Frameworks/Metal.framework/Versions/A/Metal", [
+                    "_MTLCopyAllDevices"]),
+            ]
+        elif args.metal:
+            test_source = Path(__file__).resolve().parent / "guest" / "metal_probe.m"
+            compiler.extend(["-fno-objc-exceptions"])
+            # Compile the MacOSArmMetal.bundle ARM64 Metal driver plugin into /System/Library/Extensions!
+            bundle_dir = root / "System" / "Library" / "Extensions" / "MacOSArmMetal.bundle" / "Contents"
+            (bundle_dir / "MacOS").mkdir(parents=True, exist_ok=True)
+            (bundle_dir / "Info.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                '<plist version="1.0"><dict>\n'
+                '<key>CFBundleIdentifier</key><string>com.macosarm.MacOSArmMetal</string>\n'
+                '<key>CFBundleName</key><string>MacOSArmMetal</string>\n'
+                '<key>CFBundleExecutable</key><string>MacOSArmMetal</string>\n'
+                '<key>CFBundlePackageType</key><string>BNDL</string>\n'
+                '<key>NSPrincipalClass</key><string>MacOSArmMTLDevice</string>\n'
+                '</dict></plist>\n',
+                encoding="utf-8",
+            )
+            plugin_src = Path(__file__).resolve().parent / "guest" / "macosarm_metal_plugin.m"
+            plugin_obj = root / "macosarm_metal_plugin.o"
+            plugin_stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_mach_task_self_", "_malloc", "_realloc", "_free", "_memcpy", "_strlen", "_strstr",
+                    "_open", "_read", "_close", "_dispatch_data_create_map", "_dispatch_release"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_alloc", "_objc_release", "_objc_msgSend", "_objc_msgSendSuper2", "__objc_empty_cache",
+                    "_OBJC_CLASS_$_NSObject", "_OBJC_METACLASS_$_NSObject"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSString"]),
+                write_stub(root, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit", [
+                    "_IOServiceOpen", "_IOServiceClose", "_IOConnectCallMethod"]),
+                write_stub(root, "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface", [
+                    "_IOSurfaceGetID"]),
+                write_stub(root, "/System/Library/Frameworks/Metal.framework/Versions/A/Metal", [
+                    "_OBJC_CLASS_$__MTLDevice", "_OBJC_METACLASS_$__MTLDevice"]),
+            ]
+            # Compile a real LLVM bitcode compute kernel (air_blend) and package into Apple MTLB /shaders.metallib!
+            air_src = root / "air_blend.c"
+            air_bc = root / "air_blend.bc"
+            air_src.write_text(
+                "#include <stdint.h>\n"
+                "void air_blend(const float *a, const float *b, float *out, const float *k, uint32_t tid) {\n"
+                "    float x = a[tid]; float y = b[tid]; float s = k[0];\n"
+                "    out[tid] = __builtin_sqrtf(x * x + y * y) * s + 1.0f;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run([str(args.clang.resolve()), "-target", "arm64-apple-macos15", "-O2",
+                            "-emit-llvm", "-c", str(air_src), "-o", str(air_bc)], check=True, timeout=30)
+            bc_bytes = air_bc.read_bytes()
+            def mtlb_tag(tag: bytes, payload: bytes) -> bytes:
+                return tag + struct.pack("<H", len(payload)) + payload
+            grp = (
+                mtlb_tag(b"NAME", b"air_blend\x00")
+                + mtlb_tag(b"TYPE", b"\x02")
+                + mtlb_tag(b"MDSZ", struct.pack("<Q", len(bc_bytes)))
+                + mtlb_tag(b"OFFT", struct.pack("<QQQ", 0, 0, 0))
+                + b"ENDT"
+            )
+            flist = struct.pack("<I", 1) + struct.pack("<I", len(grp) + 4) + grp
+            flist_off = 88
+            bc_off = flist_off + len(flist)
+            total_sz = bc_off + len(bc_bytes)
+            hdr = bytearray(88)
+            hdr[0:4] = b"MTLB"
+            struct.pack_into("<HHHBBHH", hdr, 4, 0x8000, 2, 7, 0, 1, 15, 0)
+            struct.pack_into("<QQQ", hdr, 16, total_sz, flist_off, len(flist))
+            struct.pack_into("<QQ", hdr, 72, bc_off, len(bc_bytes))
+            (root / "shaders.metallib").write_bytes(bytes(hdr) + flist + bc_bytes)
+            subprocess.run([*compiler, "-O2", "-fPIC", "-ffreestanding", "-fno-stack-protector", "-c",
+                            str(plugin_src), "-o", str(plugin_obj)], check=True, timeout=30)
+            linker = args.linker.resolve()
+            flavor = [] if linker.name.startswith("ld64.lld") else ["-flavor", "darwin"]
+            subprocess.run([
+                str(linker), *flavor, "-dylib", "-arch", "arm64", "-platform_version", "macos", version, version,
+                "-install_name", "/System/Library/Extensions/MacOSArmMetal.bundle/Contents/MacOS/MacOSArmMetal",
+                "-fixup_chains", "-o", str(bundle_dir / "MacOS" / "MacOSArmMetal"),
+                str(plugin_obj), *plugin_stubs,
+            ], check=True, timeout=30)
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_strncmp"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_alloc_init", "_objc_msgSend", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "_CFDictionaryCreateMutable", "_CFDictionarySetValue", "_CFNumberCreate", "_CFRelease",
+                    "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSString"]),
+                write_stub(root, "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface", [
+                    "_IOSurfaceCreate", "_IOSurfaceGetBaseAddress", "_IOSurfaceLock", "_IOSurfaceUnlock",
+                    "_kIOSurfaceWidth", "_kIOSurfaceHeight", "_kIOSurfaceBytesPerElement", "_kIOSurfacePixelFormat"]),
+                write_stub(root, "/System/Library/Frameworks/Metal.framework/Versions/A/Metal", [
+                    "_MTLCreateSystemDefaultDevice",
+                    "_OBJC_CLASS_$_MTLTextureDescriptor", "_OBJC_CLASS_$_MTLRenderPassDescriptor",
+                    "_OBJC_CLASS_$_MTLRenderPipelineDescriptor", "_OBJC_CLASS_$_MTLSamplerDescriptor"]),
+            ]
+        elif args.fs_b7:
+            test_source = Path(__file__).resolve().parent / "guest" / "fs_b7_probe.c"
+            stubs = [write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                "_open", "_read", "_write", "_close", "_chmod", "_chown", "_chflags",
+                "_renameatx_np", "_exchangedata", "_setattrlist", "_fsetattrlist",
+                "_fsgetpath", "_stat", "_memcmp", "_strcmp", "_puts"])]
+        elif args.fork_exec:
+            test_source = Path(__file__).resolve().parent / "guest" / "fork_exec_probe.c"
+            dst = root / "usr" / "bin" / "sort"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(args.fork_exec / "usr" / "bin" / "sort", dst)
+            stubs = [write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                "_fork", "_execve", "_pipe", "_dup2", "_close", "_read", "_write",
+                "_waitpid", "_getpid", "_getppid", "_memcmp", "_puts", "__exit"])]
+        elif args.cpp_eh:
+            test_source = Path(__file__).resolve().parent / "guest" / "cpp_eh_probe.cpp"
+            compiler.append("-fexceptions")
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "__Unwind_Resume"]),
+                write_stub(root, "/usr/lib/libc++abi.dylib", [
+                    "___cxa_allocate_exception", "___cxa_throw", "___cxa_begin_catch",
+                    "___cxa_end_catch", "___gxx_personality_v0", "__ZSt9terminatev",
+                    "__ZTVN10__cxxabiv117__class_type_infoE"]),
+            ]
+        elif args.coretext:
+            test_source = Path(__file__).resolve().parent / "guest" / "coretext_probe.c"
+            shutil.copyfile(coretext_font, root / "font.ttf")
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "_CFStringCreateWithCString", "_CFDictionaryCreate", "_CFAttributedStringCreate",
+                    "_CFRelease", "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),
+                write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
+                    "_CGDataProviderCreateWithFilename", "_CGDataProviderRelease",
+                    "_CGFontCreateWithDataProvider", "_CGFontRelease",
+                    "_CGColorSpaceCreateDeviceRGB", "_CGColorSpaceRelease",
+                    "_CGColorCreate", "_CGColorRelease", "_CGBitmapContextCreate",
+                    "_CGContextSetRGBFillColor", "_CGContextFillRect", "_CGContextSetTextPosition",
+                    "_CGContextSetShouldSmoothFonts", "_CGContextSetAllowsFontSmoothing", "_CGContextRelease"]),
+                write_stub(root, "/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText", [
+                    "_CTFontCreateWithGraphicsFont", "_CTLineCreateWithAttributedString", "_CTLineDraw",
+                    "_CTLineGetTypographicBounds", "_kCTFontAttributeName", "_kCTForegroundColorAttributeName"]),
+            ]
+        elif args.frameworks:
+            test_source = Path(__file__).resolve().parent / "guest" / "frameworks_probe.m"
+            compiler.extend(["-fblocks", "-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_free", "_strstr", "_memcmp", "_CC_SHA256",
+                    "__NSConcreteStackBlock", "__Block_object_assign", "__Block_object_dispose"]),
+                write_stub(root, "/usr/lib/libz.1.dylib", ["_compress2", "_uncompress"]),
+                write_stub(root, "/usr/lib/libcompression.dylib", [
+                    "_compression_encode_buffer", "_compression_decode_buffer"]),
+                write_stub(root, "/usr/lib/libxml2.2.dylib", [
+                    "_xmlReadMemory", "_xmlDocGetRootElement", "_xmlFreeDoc"]),
+                write_stub(root, "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libvDSP.dylib", [
+                    "_vDSP_vadd", "_vDSP_dotpr"]),
+                write_stub(root, "/usr/lib/swift/libswiftCore.dylib", ["_swift_demangle"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_msgSend", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "___CFConstantStringClassReference", "_CFRunLoopGetCurrent", "_CFRunLoopTimerCreate",
+                    "_CFRunLoopAddTimer", "_CFRunLoopRunInMode", "_CFRunLoopStop", "_CFRelease",
+                    "_CFAbsoluteTimeGetCurrent", "_kCFRunLoopDefaultMode",
+                    "_CFDataCreateMutable", "_CFDataGetLength", "_CFStringCreateWithCString"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSRegularExpression", "_OBJC_CLASS_$_NSCondition", "_OBJC_CLASS_$_NSThread"]),
+                write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
+                    "_CGColorSpaceCreateDeviceRGB", "_CGColorSpaceRelease",
+                    "_CGBitmapContextCreate", "_CGBitmapContextCreateImage",
+                    "_CGContextRelease", "_CGImageRelease", "_CGImageGetWidth", "_CGImageGetHeight",
+                    "_CGColorCreate", "_CGColorRelease"]),
+                write_stub(root, "/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO", [
+                    "_CGImageDestinationCreateWithData", "_CGImageDestinationAddImage",
+                    "_CGImageDestinationFinalize", "_CGImageSourceCreateWithData",
+                    "_CGImageSourceCreateImageAtIndex"]),
+                write_stub(root, "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore", [
+                    "_OBJC_CLASS_$_CALayer"]),
+                write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", [
+                    "_OBJC_CLASS_$_NSApplication"]),
+            ]
+        elif args.signals:
+            test_source = Path(__file__).resolve().parent / "guest" / "signal_probe.c"
+            stubs = [write_stub(root, install_name, [symbol, "_sigprocmask", "_sigpending",
+                                "_sigaltstack", "_sigwait", "_sigsuspend", "___error",
+                                "_raise", "_kill", "_getpid",
+                                "_pthread_create", "_pthread_join", "_pthread_kill",
+                                "_pthread_sigmask", "_write"])]
+        elif args.io_sockets:
+            test_source = Path(__file__).resolve().parent / "guest" / "io_socket_probe.c"
+            stubs = [write_stub(root, install_name, [symbol, "_pipe", "_read", "_write", "_close",
+                                "_poll", "_select", "_kevent", "_socket", "_socketpair", "_bind",
+                                "_listen", "_accept", "_connect", "_send", "_recv", "_sendto",
+                                "_recvfrom", "_sendmsg", "_recvmsg", "_shutdown", "_getsockname",
+                                "_getpeername", "_setsockopt", "_getsockopt",
+                                "_pthread_create", "_pthread_join"])]
+        elif args.graphics:
+            test_source = Path(__file__).resolve().parent / "guest" / "offscreen.m"
+            system_symbols = ["_write"]
+            if args.graphics == "png":
+                compiler.append("-DEXPORT_PNG")
+                system_symbols.extend(["_memset", "_memcpy"])
+            if args.graphics == "dispatch":
+                compiler.append("-DUSE_DISPATCH")
+                system_symbols.extend(["_pthread_self", "_dispatch_get_global_queue", "_dispatch_async_f",
+                                       "_dispatch_semaphore_create", "_dispatch_semaphore_wait",
+                                       "_dispatch_semaphore_signal", "_dispatch_release"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", system_symbols),
+                write_stub(root, core_graphics, ["_CGColorSpaceCreateDeviceRGB", "_CGColorSpaceRelease",
+                          "_CGBitmapContextCreate", "_CGContextSetRGBFillColor", "_CGContextFillRect",
+                          "_CGContextFillEllipseInRect", "_CGContextFlush", "_CGContextRelease"]),
+            ]
+            if use_appkit:
+                compiler.append("-DUSE_APPKIT")
+                objc_symbols = ["_objc_msgSend", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]
+                appkit_symbols = ["_OBJC_CLASS_$_NSBezierPath", "_OBJC_CLASS_$_NSGraphicsContext", "_OBJC_CLASS_$_NSColor"]
+                if args.graphics == "png":
+                    objc_symbols.extend(["_objc_alloc", "_objc_release"])
+                    appkit_symbols.extend(["_OBJC_CLASS_$_NSBitmapImageRep", "_NSDeviceRGBColorSpace"])
+                if args.graphics == "view":
+                    compiler.append("-DUSE_VIEW")
+                    objc_symbols.extend(["_objc_alloc", "_objc_release", "_objc_msgSendSuper2", "__objc_empty_cache"])
+                    appkit_symbols.extend(["_OBJC_CLASS_$_NSView", "_OBJC_METACLASS_$_NSView"])
+                stubs.extend([
+                    write_stub(root, "/usr/lib/libobjc.A.dylib", objc_symbols),
+                    write_stub(root, appkit, appkit_symbols),
+                ])
+        elif args.foundation:
+            test_source = Path(__file__).resolve().parent / "guest" / "foundation.m"
+            (root / "fixture.json").write_bytes(b'["stock", "Foundation", "\\u2713"]')
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib",
+                           ["_objc_msgSend", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, install_name, [symbol, "_OBJC_CLASS_$_NSData", "_OBJC_CLASS_$_NSProcessInfo"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+                           ["___CFConstantStringClassReference"]),
+            ]
+        else:
+            test_source = root / "probe.c"
+            test_source.write_text(source, encoding="ascii")
+            stubs = [write_stub(root, install_name, [symbol])]
+        if args.objc:
+            stubs.append(write_stub(root, "/usr/lib/libobjc.A.dylib",
+                                    ["_objc_getClass", "_sel_registerName", "_objc_msgSend", "_objc_release"]))
+        guest_object = root / "probe.o"
+        subprocess.run([*compiler, "-O2", "-ffreestanding", "-fno-stack-protector", "-c",
+                        str(test_source), "-o", str(guest_object)], check=True, timeout=30)
+        objects = [str(guest_object)]
+        if kernel_probe:
+            syscalls = Path(__file__).resolve().parent / "guest" / "darwin_syscalls.S"
+            syscall_object = root / "syscalls.o"
+            subprocess.run([*compiler, "-c", str(syscalls), "-o", str(syscall_object)], check=True, timeout=30)
+            objects.append(str(syscall_object))
+        image = root / "stock-probe.arm64"
+        linker = args.linker.resolve()
+        flavor = [] if linker.name.startswith("ld64.lld") else ["-flavor", "darwin"]
+        subprocess.run(
+            [str(linker), *flavor, "-arch", "arm64", "-platform_version", "macos", version, version,
+             "-fixup_chains", "-e", "_main", "-o", str(image), *objects, *stubs],
+            check=True, timeout=30,
+        )
+        runner = [str(args.runner.resolve()), "--shared-cache", str(args.cache.resolve()), "--trace-syscalls"]
+        guest_image = str(image)
+        if args.dylinker:
+            dylinker = root / "usr" / "lib" / "dyld"
+            dylinker.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(args.dylinker, dylinker)
+            if args.view:
+                trampoline = "usr/lib/libobjc-trampolines.dylib"
+                shutil.copyfile(args.view / trampoline, root / trampoline)
+                bundle = Path("System/Library/CoreServices/SystemAppearance.bundle/Contents")
+                (root / bundle / "Resources").mkdir(parents=True)
+                shutil.copyfile(args.view / bundle / "Info.plist", root / bundle / "Info.plist")
+                for name in ("SystemAppearance", "Aqua", "FauxVibrantLight", "VibrantLight"):
+                    asset = bundle / "Resources" / (name + ".car")
+                    if (args.view / asset).is_file():
+                        shutil.copyfile(args.view / asset, root / asset)
+            elif args.frameworks or args.nswindow or args.unmodified_appkit:
+                src_root = args.frameworks if args.frameworks else (args.nswindow if args.nswindow else args.unmodified_appkit)
+                trampoline = "usr/lib/libobjc-trampolines.dylib"
+                if (src_root / trampoline).is_file():
+                    shutil.copyfile(src_root / trampoline, root / trampoline)
+                bundle = Path("System/Library/CoreServices/SystemAppearance.bundle/Contents")
+                if (src_root / bundle / "Info.plist").is_file():
+                    (root / bundle / "Resources").mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src_root / bundle / "Info.plist", root / bundle / "Info.plist")
+                    for name in ("SystemAppearance", "Aqua", "FauxVibrantLight", "VibrantLight"):
+                        asset = bundle / "Resources" / (name + ".car")
+                        if (src_root / asset).is_file():
+                            shutil.copyfile(src_root / asset, root / asset)
+            budget = 50000000 if args.graphics else 20000000
+            if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc:
+                budget = 100000000
+            elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal:
+                budget = 200000000
+            elif args.jsc:
+                budget = 400000000
+            elif args.jsc_jit or args.nswindow:
+                budget = 800000000
+            elif args.unmodified_appkit:
+                budget = 900000000
+            elif args.view:
+                budget = 160000000
+            runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
+            if args.sqlite or args.fs_b7:
+                runner.append("--writable-files")
+            if args.iokit_skylight:
+                runner.append("--host-windowserver")
+            metal_png = None
+            if args.metal:
+                metal_png = root / "metal_presented.png"
+                runner.extend(["--host-gpu", "--save-png", str(metal_png)])
+            if args.jsc:
+                runner.extend(["--env", "JSC_useJIT=0"])
+            if args.jsc_jit:
+                runner.extend([
+                    "--env", "JSC_useJIT=1",
+                    "--env", "JSC_useConcurrentJIT=0",
+                    "--env", "JSC_crashIfCantAllocateJITMemory=1",
+                    "--env", "JSC_thresholdForJITAfterWarmUp=10",
+                    "--env", "JSC_thresholdForOptimizeAfterWarmUp=50",
+                    "--env", "JSC_reportCompileTimes=1",
+                ])
+            nswindow_png = None
+            if args.nswindow:
+                nswindow_png = root / "nswindow_presented.png"
+                runner.extend([
+                    "--save-png", str(nswindow_png),
+                    "--inject-click", "210,149",
+                    "--inject-click", "60,101",
+                    "--inject-close",
+                ])
+            unmod_png = None
+            if args.unmodified_appkit:
+                unmod_png = root / "unmodified_appkit.png"
+                runner.extend([
+                    "--wait-budget-ms", "15000",
+                    "--host-bootstrap", "--host-windowserver", "--host-gpu",
+                    "--save-png", str(unmod_png),
+                    "--inject-click", "210,170",
+                ])
+            guest_image = "/" + image.name
+        result = subprocess.run(
+            [*runner, guest_image], capture_output=True, timeout=180, check=False,
+        )
+        if args.jsc_jit and result.returncode == 43:
+            stderr_text = result.stderr.decode(errors="replace")
+            if "using Baseline" not in stderr_text or "using DFG" not in stderr_text:
+                raise AssertionError(f"JSC JIT did not report Baseline + DFG ARM64 compilation:\n{stderr_text[-2048:]}")
+        if args.nswindow and result.returncode == 43:
+            if not nswindow_png.is_file() or nswindow_png.stat().st_size == 0:
+                raise AssertionError("NSWindow guest did not present PNG via Mach display service")
+            with Image.open(nswindow_png, formats=["PNG"]) as img:
+                if img.size != (420, 248) or img.mode != "RGBA":
+                    raise AssertionError(f"unexpected NSWindow PNG geometry/mode: {img.size}, {img.mode}")
+                img.verify()
+            with Image.open(nswindow_png, formats=["PNG"]) as img:
+                raw = img.tobytes()
+                distinct = len({raw[i:i+4] for i in range(0, len(raw), 16)})
+                if distinct < 12:
+                    raise AssertionError(f"NSWindow PNG looks blank (only {distinct} sampled RGBA colors)")
+        if args.unmodified_appkit and result.returncode == 43:
+            if not unmod_png.is_file() or unmod_png.stat().st_size == 0:
+                raise AssertionError("Unmodified AppKit guest did not present PNG via SkyLight/CARenderServer")
+            with Image.open(unmod_png, formats=["PNG"]) as img:
+                if img.size != (420, 288) or img.mode != "RGBA":
+                    raise AssertionError(f"unexpected unmodified AppKit PNG geometry/mode: {img.size}, {img.mode}")
+                img.verify()
+            with Image.open(unmod_png, formats=["PNG"]) as img:
+                banner_px = img.getpixel((100, 80))
+                stripe_px = img.getpixel((100, 116))
+                if not (banner_px[1] > 160 and banner_px[0] < 60 and stripe_px[1] > 100):
+                    raise AssertionError(
+                        f"unmodified AppKit PNG did not reflect post-click emerald drawRect banner: "
+                        f"banner={banner_px}, stripe={stripe_px}"
+                    )
+        if args.metal and result.returncode == 43:
+            if not metal_png.is_file() or metal_png.stat().st_size == 0:
+                raise AssertionError("Metal GPU guest did not present rendered PNG")
+            with Image.open(metal_png, formats=["PNG"]) as img:
+                if img.size != (128, 128) or img.mode != "RGBA":
+                    raise AssertionError(f"unexpected Metal PNG geometry/mode: {img.size}, {img.mode}")
+                img.verify()
+            with Image.open(metal_png, formats=["PNG"]) as img:
+                raw = img.tobytes()
+                distinct = len({raw[i:i+4] for i in range(0, len(raw), 16)})
+                if distinct < 20:
+                    raise AssertionError(f"Metal PNG looks blank (only {distinct} sampled RGBA colors)")
+        if args.sqlite and result.returncode == 43:
+            import sqlite3
+            db_path = root / "probe.db"
+            if not db_path.is_file() or db_path.stat().st_size == 0:
+                raise AssertionError("stock sqlite3 did not persist /probe.db on disk")
+            con = sqlite3.connect(str(db_path))
+            rows = con.execute("SELECT id, name, val FROM kv ORDER BY id").fetchall()
+            con.close()
+            if rows != [(1, "alpha", 20), (2, "beta", 23)]:
+                raise AssertionError(f"host sqlite3 read unexpected rows: {rows!r}")
+    if args.graphics:
+        if result.returncode != 43:
+            raise AssertionError(f"{args.graphics} exited with {result.returncode}\n"
+                                 f"{result.stderr[-4096:].decode(errors='replace')}")
+        if args.graphics == "png":
+            with Image.open(io.BytesIO(result.stdout), formats=["PNG"]) as image:
+                if image.size != (32, 32) or image.mode != "RGBA":
+                    raise AssertionError(f"unexpected guest PNG geometry or format: {image.size}, {image.mode}")
+                image.verify()
+            with Image.open(io.BytesIO(result.stdout), formats=["PNG"]) as image:
+                check_bitmap(image.tobytes())
+            if args.save_png:
+                with args.save_png.open("xb") as output:
+                    output.write(result.stdout)
+        else:
+            check_bitmap(result.stdout)
+        print(f"Passed stock {args.graphics} drawing (1024 pixels, exit 43)")
+        return
+    if result.returncode != 43 or result.stdout != expected_stdout:
+        raise AssertionError(f"stock guest failed with status {result.returncode} and stdout {result.stdout!r}\n"
+                             f"{result.stderr[-4096:].decode(errors='replace')}")
+    if kernel_probe:
+        syscall_pc = re.search(rb"pc=0x([0-9a-f]+) syscall=20 ", result.stderr)
+        if not syscall_pc or not 0 <= int(syscall_pc[1], 16) - export_address < 64:
+            raise AssertionError(f"getpid syscall did not originate from the stock export: {result.stderr!r}")
+    label = "stock Foundation" if args.foundation else expected_stdout.decode().strip()
+    print(f"Passed stock cache probe for {label} (exit 43)")
+
+
+if __name__ == "__main__":
+    main()

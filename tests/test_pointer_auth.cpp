@@ -36,6 +36,17 @@ int main() {
     constexpr std::uint64_t pointer = 0x0000000100001234ULL;
     constexpr std::uint64_t discriminator = 0x0000000700000555ULL;
 
+    auto keys = test_keys();
+    keys.generic = {0x76543210fedcba98ULL, 0x0123456789abcdefULL};
+    const PointerAuthenticator generic(keys);
+    constexpr auto value = 0xf123456789abcdefULL;
+    const auto code = generic.generic_code(value, discriminator);
+    expect(code != 0 && (code & 0xffffffffU) == 0 &&
+               code != generic.generic_code(value ^ (1ULL << 63), discriminator) &&
+               code != generic.generic_code(value, discriminator ^ 1) &&
+               code != auth.generic_code(value, discriminator),
+           "PACGA uses the generic key and both full-width inputs and returns only the high word");
+
     const auto signed_ia = auth.sign(pointer, PointerAuthKey::instruction_a, discriminator);
     expect(static_cast<bool>(signed_ia), "IA signing succeeds");
     expect(
@@ -81,6 +92,52 @@ int main() {
     expect(
         signed_da.pointer != signed_ia.pointer,
         "independent key material produces independent PAC");
+
+    constexpr auto tagged = pointer | 0x8100000000000000ULL;
+    const PointerAuthenticator plain(keys, macosarm::PointerAuthAbi::arm64);
+    const auto shared_code = plain.sign(pointer, PointerAuthKey::instruction_a, discriminator);
+    const auto shared_data = plain.sign(tagged, PointerAuthKey::data_a, discriminator);
+    expect(shared_code && shared_code.pointer == pointer && shared_data && shared_data.pointer == tagged &&
+               plain.authenticate(pointer, PointerAuthKey::instruction_a, 0) &&
+               plain.authenticate(tagged, PointerAuthKey::data_a, 0),
+           "ARM64 clients and ARM64e libraries exchange raw A-key pointers with intact tags");
+    expect(!plain.authenticate(signed_ia.pointer, PointerAuthKey::instruction_a, discriminator) &&
+               !auth.authenticate(pointer, PointerAuthKey::instruction_a, discriminator),
+           "incompatible pointer representations do not cross process ABIs");
+    for (const auto key : {PointerAuthKey::instruction_b, PointerAuthKey::data_b}) {
+        const auto plain_pointer = plain.sign(pointer, key, discriminator);
+        const auto arm64e_pointer = auth.sign(pointer, key, discriminator);
+        expect(plain_pointer && plain_pointer.pointer == pointer &&
+                   plain.authenticate(pointer, key, discriminator) &&
+                   arm64e_pointer && arm64e_pointer.pointer != pointer &&
+                   !plain.authenticate(arm64e_pointer.pointer, key, discriminator) &&
+                   auth.authenticate(arm64e_pointer.pointer, key, discriminator) &&
+                   !auth.authenticate(arm64e_pointer.pointer, key, discriminator + 1),
+               "ARM64 processes leave B-key pointers unsigned while ARM64e enforces them");
+    }
+    for (const auto key : {PointerAuthKey::data_a, PointerAuthKey::data_b}) {
+        constexpr auto marker = UINT64_MAX - 1;
+        const auto signed_marker = auth.sign(marker, key, discriminator);
+        const auto restored_marker = auth.authenticate(signed_marker.pointer, key, discriminator);
+        expect(signed_marker && restored_marker && restored_marker.pointer == marker &&
+                   PointerAuthenticator::strip_data(signed_marker.pointer) == marker &&
+                   !auth.sign(marker ^ (1ULL << 49), key, discriminator),
+               "data PAC restores upper-range markers and rejects inconsistent sign extension");
+        const auto signed_data = auth.sign(tagged, key, discriminator);
+        expect(signed_data && PointerAuthenticator::strip_data(signed_data.pointer) == tagged,
+               "data PAC keeps the top byte and address intact");
+        const auto restored = auth.authenticate(signed_data.pointer, key, discriminator);
+        expect(restored && restored.pointer == tagged, "authentication restores the tagged value");
+        expect(auth.authenticate(signed_data.pointer ^ (1ULL << 63), key, discriminator).error ==
+                   PointerAuthError::invalid_signature, "changing a tag bit invalidates the data signature");
+        expect(auth.sign(tagged | (1ULL << 48), key, discriminator).error ==
+                   PointerAuthError::pointer_out_of_range, "data signing rejects occupied PAC bits");
+        expect((signed_data.pointer & (1ULL << 55)) == 0 &&
+                   auth.authenticate(signed_data.pointer | (1ULL << 55), key, discriminator).error ==
+                       PointerAuthError::invalid_signature, "bit 55 remains the lower address range selector");
+    }
+    expect(auth.sign(tagged, PointerAuthKey::instruction_a, discriminator).error ==
+               PointerAuthError::pointer_out_of_range, "instruction pointers cannot carry a data tag");
 
     constexpr std::uint64_t storage_address = 0x0000000101234568ULL;
     constexpr std::uint16_t diversity = 0xbeefU;

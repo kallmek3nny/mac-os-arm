@@ -35,7 +35,7 @@ static int write_all(const char* bytes, unsigned long size) {
     return 1;
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv, char** envp) {
     if (argc < 2 || argv[argc] != (void*)0) {
         return 64;
     }
@@ -44,6 +44,13 @@ int main(int argc, char** argv) {
         if (buffer[i] != 0) {
             return 65;
         }
+    }
+    if (equal(argv[1], "env")) {
+        if (argc != 2 || !envp) return 64;
+        for (char** item = envp; *item; ++item) {
+            if (!write_all(*item, length(*item)) || !write_all("\n", 1)) return 74;
+        }
+        return 0;
     }
     if (equal(argv[1], "args")) {
         for (int i = 2; i < argc; ++i) {

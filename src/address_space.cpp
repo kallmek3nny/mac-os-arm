@@ -20,10 +20,44 @@ namespace {
     result.base = base;
     result.size = size;
     if (result.backing) result.backing_offset += base - mapping.base;
+    if (mapping.private_file) {
+        result.private_file = std::shared_ptr<const std::byte>(mapping.private_file,
+                                                             mapping.private_file.get() + (base - mapping.base));
+    }
     return result;
 }
 
 } // namespace
+
+void GuestAddressSpace::set_shared_cache_base(std::uint64_t address) noexcept {
+    shared_cache_address_ = address;
+    shared_cache_allocation_ = allocation_id_at(address);
+}
+
+std::optional<std::uint64_t> GuestAddressSpace::shared_cache_base() const noexcept {
+    if (!shared_cache_allocation_ || allocation_id_at(shared_cache_address_) != shared_cache_allocation_) {
+        return std::nullopt;
+    }
+    return shared_cache_address_;
+}
+
+std::optional<std::uint64_t> GuestAddressSpace::find_free_range(
+    std::uint64_t minimum, std::uint64_t size, std::uint64_t alignment) const noexcept {
+    if (size == 0 || size % kPageSize != 0 || minimum % kPageSize != 0 ||
+        alignment < kPageSize || (alignment & (alignment - 1)) != 0) return std::nullopt;
+    const auto mask = alignment - 1;
+    const auto align = [mask](std::uint64_t address) -> std::optional<std::uint64_t> {
+        if (range_overflows(address, mask)) return std::nullopt;
+        return (address + mask) & ~mask;
+    };
+    auto candidate = align(minimum);
+    for (const auto& [base, mapping] : mappings_) {
+        if (!candidate) return std::nullopt;
+        if (base > *candidate && size <= base - *candidate) return candidate;
+        if (base + mapping.size > *candidate) candidate = align(base + mapping.size);
+    }
+    return candidate && !range_overflows(*candidate, size) ? candidate : std::nullopt;
+}
 
 VmResult GuestAddressSpace::map(std::uint64_t base, std::uint64_t size, Protection protection) {
     return map(base, size, protection, protection);
@@ -89,6 +123,14 @@ VmResult GuestAddressSpace::map_backed(
     mapping.backing = std::move(backing);
     mapping.backing_offset = backing_offset;
     return {};
+}
+
+VmResult GuestAddressSpace::map_private_file(std::uint64_t base, std::uint64_t size,
+    Protection protection, Protection maximum_protection, std::shared_ptr<const std::byte> contents) {
+    if (!contents || size > std::numeric_limits<std::size_t>::max()) return {VmError::backing_unavailable};
+    const auto result = map(base, size, protection, maximum_protection, true, MappingSource::file_snapshot);
+    if (result) mappings_.at(base).private_file = std::move(contents);
+    return result;
 }
 
 VmResult GuestAddressSpace::install_range(
@@ -198,51 +240,75 @@ VmResult GuestAddressSpace::unmap_range(std::uint64_t base, std::uint64_t size) 
         return {VmError::address_overflow};
     }
 
-    const std::uint64_t end = base + size;
-    // Validation is complete. Drop translated code before any executable
-    // byte disappears; holes and purely data ranges keep the cache warm.
-    // unmap_allocation() funnels through here and inherits this behavior.
-    if (range_has_execute(base, size)) {
-        advance_code_generation();
-    }
-    auto it = mappings_.lower_bound(base);
-    if (it != mappings_.begin()) {
-        --it; // The preceding mapping can straddle the removal start.
-    }
+    const std::pair range{base, size};
+    return unmap_ranges(std::span<const std::pair<std::uint64_t, std::uint64_t>>{&range, 1});
+}
 
-    while (it != mappings_.end() && it->second.base < end) {
-        const Mapping current = it->second;
-        const std::uint64_t current_end = current.base + current.size;
-        if (current_end <= base) {
-            ++it;
-            continue;
+VmResult GuestAddressSpace::unmap_ranges(
+    std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    try {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> normalized;
+        normalized.reserve(ranges.size());
+        for (const auto& [base, size] : ranges) {
+            if (size == 0) continue;
+            if ((base % kPageSize) != 0 || (size % kPageSize) != 0) return {VmError::unaligned};
+            if (range_overflows(base, size)) return {VmError::address_overflow};
+            normalized.emplace_back(base, base + size);
+        }
+        std::sort(normalized.begin(), normalized.end());
+        std::size_t count = 0;
+        for (const auto& range : normalized) {
+            if (count != 0 && range.first <= normalized[count - 1].second) {
+                normalized[count - 1].second = std::max(normalized[count - 1].second, range.second);
+            } else {
+                normalized[count++] = range;
+            }
+        }
+        normalized.resize(count);
+
+        bool invalidates_code = false;
+        for (const auto& [base, end] : normalized) {
+            invalidates_code |= range_has_execute(base, end - base);
         }
 
-        // map::erase invalidates only the erased iterator. Untouched left and
-        // right fragments retain their existing protection and resident data.
-        it = mappings_.erase(it);
-        if (current.base < base) {
-            mappings_.emplace(
-                current.base,
-                slice_mapping(current, current.base, base - current.base));
+        auto updated = mappings_;
+        for (const auto& [base, end] : normalized) {
+            auto it = updated.lower_bound(base);
+            if (it != updated.begin()) --it;
+            while (it != updated.end() && it->second.base < end) {
+                const Mapping current = it->second;
+                const std::uint64_t current_end = current.base + current.size;
+                if (current_end <= base) {
+                    ++it;
+                    continue;
+                }
+                it = updated.erase(it);
+                if (current.base < base) {
+                    updated.emplace(current.base, slice_mapping(current, current.base, base - current.base));
+                }
+                if (current_end > end) {
+                    updated.emplace(end, slice_mapping(current, end, current_end - end));
+                    break;
+                }
+            }
         }
-        if (current_end > end) {
-            mappings_.emplace(
-                end,
-                slice_mapping(current, end, current_end - end));
-            break;
-        }
-    }
+        mappings_.swap(updated);
 
-    for (auto page = pages_.begin(); page != pages_.end();) {
-        if (page->first >= base && page->first < end) {
-            page = pages_.erase(page);
-        } else {
-            ++page;
+        for (auto page = pages_.begin(); page != pages_.end();) {
+            const auto next = std::upper_bound(normalized.begin(), normalized.end(), page->first,
+                [](std::uint64_t address, const auto& range) { return address < range.first; });
+            if (next != normalized.begin() && page->first < std::prev(next)->second) {
+                page = pages_.erase(page);
+            } else {
+                ++page;
+            }
         }
+        if (invalidates_code) advance_code_generation();
+        // vm_map_remove(..., VM_MAP_REMOVE_NO_FLAGS) tolerates holes.
+        return {};
+    } catch (const std::bad_alloc&) {
+        return {VmError::resource_exhausted};
     }
-    // vm_map_remove(..., VM_MAP_REMOVE_NO_FLAGS) tolerates holes.
-    return {};
 }
 
 std::optional<std::uint64_t> GuestAddressSpace::allocation_id_at(
@@ -301,7 +367,8 @@ VmResult GuestAddressSpace::protect(std::uint64_t base, std::uint64_t size, Prot
         protection != Protection::none) {
         return {VmError::protection};
     }
-    if (mapping->backing && !has_protection(mapping->maximum_protection, protection)) return {VmError::protection};
+    if ((mapping->backing || mapping->private_file) &&
+        !has_protection(mapping->maximum_protection, protection)) return {VmError::protection};
     // Validation is complete. Gaining or losing execute rights changes what
     // an instruction fetch observes, so translated code must be refetched.
     if (has_protection(mapping->protection, Protection::execute) ||
@@ -313,7 +380,7 @@ VmResult GuestAddressSpace::protect(std::uint64_t base, std::uint64_t size, Prot
 }
 
 VmResult GuestAddressSpace::protect_range(
-    std::uint64_t base, std::uint64_t size, Protection protection) {
+    std::uint64_t base, std::uint64_t size, Protection protection, bool make_private) {
 
     if (size == 0) {
         return {VmError::zero_size};
@@ -342,7 +409,14 @@ VmResult GuestAddressSpace::protect_range(
         if (it == mappings_.end() || it->second.base > cursor) {
             return {VmError::unmapped};
         }
-        if (!has_protection(it->second.maximum_protection, protection)) {
+        auto maximum = it->second.maximum_protection;
+        if (make_private) {
+            // Immutable file views already copy on write. Live shared
+            // backings would require a separate snapshot operation.
+            if (maximum == Protection::none || it->second.backing) return {VmError::protection};
+            maximum = maximum | Protection::write;
+        }
+        if (!has_protection(maximum, protection)) {
             return {VmError::protection};
         }
         cursor = std::min(end, it->second.base + it->second.size);
@@ -370,6 +444,7 @@ VmResult GuestAddressSpace::protect_range(
         }
         auto changed = slice_mapping(mapping, change_start, change_end - change_start);
         changed.protection = protection;
+        if (make_private) changed.maximum_protection = changed.maximum_protection | Protection::write;
         updated.emplace(change_start, std::move(changed));
         if (change_end < mapping_end) {
             updated.emplace(change_end, slice_mapping(mapping, change_end, mapping_end - change_end));
@@ -386,15 +461,15 @@ VmResult GuestAddressSpace::protect_range(
 
 
 VmResult GuestAddressSpace::restrict_maximum_protection_range(
-    std::uint64_t base, std::uint64_t size, Protection maximum_protection) {
+    std::uint64_t base, std::uint64_t size, Protection maximum_protection, bool clamp_current) {
     if (size == 0) return {VmError::zero_size};
     if ((base % kPageSize) != 0 || (size % kPageSize) != 0) {
         return {VmError::unaligned};
     }
     if (range_overflows(base, size)) return {VmError::address_overflow};
 
-    // Reject holes, rights escalation, and restrictions that would revoke
-    // currently active rights before making any mapping changes.
+    // Reject holes, rights escalation, and (unless clamp_current is set, as in
+    // Mach vm_protect set_maximum=TRUE) restrictions that revoke active rights.
     const std::uint64_t end = base + size;
     std::uint64_t cursor = base;
     auto it = mappings_.upper_bound(base);
@@ -406,13 +481,14 @@ VmResult GuestAddressSpace::restrict_maximum_protection_range(
             return {VmError::unmapped};
         }
         if (!has_protection(it->second.maximum_protection, maximum_protection) ||
-            !has_protection(maximum_protection, it->second.protection)) {
+            (!clamp_current && !has_protection(maximum_protection, it->second.protection))) {
             return {VmError::protection};
         }
         cursor = std::min(end, it->second.base + it->second.size);
         ++it;
     }
 
+    bool code_changed = false;
     auto updated = mappings_;
     for (const auto& [key, mapping] : mappings_) {
         const std::uint64_t mapping_end = mapping.base + mapping.size;
@@ -425,12 +501,23 @@ VmResult GuestAddressSpace::restrict_maximum_protection_range(
         }
         auto changed = slice_mapping(mapping, first, last - first);
         changed.maximum_protection = maximum_protection;
+        if (clamp_current) {
+            const auto clamped = static_cast<Protection>(
+                static_cast<std::uint8_t>(changed.protection) &
+                static_cast<std::uint8_t>(maximum_protection));
+            if (has_protection(changed.protection, Protection::execute) !=
+                has_protection(clamped, Protection::execute)) {
+                code_changed = true;
+            }
+            changed.protection = clamped;
+        }
         updated.emplace(first, std::move(changed));
         if (last < mapping_end) {
             updated.emplace(last, slice_mapping(mapping, last, mapping_end - last));
         }
     }
     mappings_.swap(updated);
+    if (code_changed) ++code_generation_;
     return {};
 }
 
@@ -601,7 +688,7 @@ PageStatus GuestAddressSpace::page_status(std::uint64_t address) const noexcept 
     if (address >= mapped->second.base + mapped->second.size) return {};
     if (mapped->second.backing) return {false, false, false, false, true};
     const auto page = pages_.find(page_base(address));
-    if (page == pages_.end()) return {};
+    if (page == pages_.end()) return {false, false, false, false, bool(mapped->second.private_file)};
     return {true, page->second->referenced, page->second->modified,
             mapped->second.source == MappingSource::file_snapshot, false};
 }
@@ -614,6 +701,22 @@ std::vector<Mapping> GuestAddressSpace::mappings() const {
         result.push_back(mapping);
     }
     return result;
+}
+
+GuestAddressSpace GuestAddressSpace::clone() const {
+    GuestAddressSpace copy;
+    copy.mappings_ = mappings_;
+    copy.next_allocation_id_ = next_allocation_id_;
+    copy.shared_cache_address_ = shared_cache_address_;
+    copy.shared_cache_allocation_ = shared_cache_allocation_;
+    copy.code_generation_ = code_generation_;
+    copy.pages_.reserve(pages_.size());
+    for (const auto& [page_addr, page] : pages_) {
+        if (page) {
+            copy.pages_.emplace(page_addr, std::make_unique<Page>(*page));
+        }
+    }
+    return copy;
 }
 
 VmResult GuestAddressSpace::validate_range(
@@ -710,10 +813,14 @@ VmResult GuestAddressSpace::copy_out(std::uint64_t address, std::span<std::byte>
             if (!result) return result;
         } else {
             const auto page = pages_.find(current_page);
-            if (page == pages_.end()) std::fill_n(out.data() + copied, chunk, std::byte{0});
-            else {
+            if (page != pages_.end()) {
                 std::copy_n(page->second->bytes.data() + page_offset, chunk, out.data() + copied);
                 page->second->referenced = true;
+            } else if (mapped->second.private_file) {
+                const auto offset = current - mapped->second.base;
+                std::copy_n(mapped->second.private_file.get() + offset, chunk, out.data() + copied);
+            } else {
+                std::fill_n(out.data() + copied, chunk, std::byte{0});
             }
         }
         copied += chunk;
@@ -737,7 +844,7 @@ VmResult GuestAddressSpace::copy_into(std::uint64_t address, std::span<const std
                 mapped->second.backing_offset + current - mapped->second.base, bytes.subspan(copied, chunk));
             if (!result) return result;
         } else {
-            Page& page = page_for_write(current_page);
+            Page& page = page_for_write(current_page, mapped->second);
             std::copy_n(bytes.data() + copied, chunk, page.bytes.data() + page_offset);
             if (guest_write) page.referenced = page.modified = true;
         }
@@ -746,12 +853,15 @@ VmResult GuestAddressSpace::copy_into(std::uint64_t address, std::span<const std
     return {};
 }
 
-GuestAddressSpace::Page& GuestAddressSpace::page_for_write(std::uint64_t base) {
+GuestAddressSpace::Page& GuestAddressSpace::page_for_write(std::uint64_t base, const Mapping& mapping) {
     const auto found = pages_.find(base);
     if (found != pages_.end()) return *found->second;
     // Allocate before publishing: an allocation failure must not leave a null
     // resident-page entry that a later write or residency query could observe.
     auto page = std::make_unique<Page>();
+    if (mapping.private_file) {
+        std::copy_n(mapping.private_file.get() + (base - mapping.base), kPageSize, page->bytes.data());
+    }
     return *pages_.emplace(base, std::move(page)).first->second;
 }
 

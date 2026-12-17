@@ -1,5 +1,6 @@
 #include "macosarm/darwin_commpage.hpp"
 #include "macosarm/execution.hpp"
+#include "darwin_machine.hpp"
 
 #include <algorithm>
 #include <new>
@@ -11,6 +12,8 @@ class DarwinCommpageBacking final : public MemoryBacking {
 public:
     DarwinCommpageBacking() {
         bytes_[0x025] = bytes_[0x037] = std::byte{kDarwinCommpagePageShift};
+        bytes_[0x022] = bytes_[0x034] = bytes_[0x035] = bytes_[0x036] = std::byte{darwin_machine::cpu_count};
+        bytes_[0x02f] = std::byte{1}; // One CPU cluster.
         bytes_[0x090] = std::byte{1}; // USER_TIMEBASE_SPEC: ISB + CNTVCT_EL0
         bytes_[0x0c8] = std::byte{1}; // APPROX_TIME_SUPPORTED
     }

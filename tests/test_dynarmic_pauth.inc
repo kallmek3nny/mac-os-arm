@@ -324,6 +324,138 @@ int main() {
                "AUTIB1716 restores raw X17 pointer");
     }
 
+    {
+        GuestAddressSpace vm;
+        expect(static_cast<bool>(vm.map(code_base, GuestAddressSpace::kPageSize,
+                                        Protection::read | Protection::execute)), "authenticated branch page maps");
+        std::array<std::byte, GuestAddressSpace::kPageSize> page{};
+        put_instruction(page, 0, 0xdac123f0U); // paciza x16
+        put_instruction(page, 4, 0xd63f0a1fU); // blraaz x16
+        put_instruction(page, 16, pacibsp);
+        put_instruction(page, 20, 0xd65f0fffU); // retab
+        put_instruction(page, 24, 0xdac10a30U); // pacda x16, x17
+        put_instruction(page, 28, 0xdac11a30U); // autda x16, x17
+        put_instruction(page, 32, 0xdac10e11U); // pacdb x17, x16
+        put_instruction(page, 36, 0xdac11e11U); // autdb x17, x16
+        put_instruction(page, 40, 0xdac147f1U); // xpacd x17
+        put_instruction(page, 44, 0xdac143f1U); // xpaci x17
+        expect(static_cast<bool>(vm.load_bytes(code_base, page)), "load authenticated branch fixture");
+
+        macosarm::CpuState state{};
+        state.pc = code_base;
+        state.sp = stack_pointer;
+        state.x[16] = code_base + 16;
+        DynarmicBackend backend(test_keys());
+        const auto result = backend.run(state, vm, 4);
+        expect(result.reason == StopReason::instruction_budget && result.instructions_executed == 4 &&
+                   state.pc == code_base + 8 && state.x[30] != code_base + 8 &&
+                   PointerAuthenticator::strip(state.x[30]) == code_base + 8,
+               "zero-modifier authenticated call sets LR and RETAB authenticates it");
+
+        state.pc = code_base + 4;
+        state.x[16] ^= 0x10;
+        state.x[30] = return_address;
+        const auto rejected = backend.run(state, vm, 1);
+        expect(rejected.reason == StopReason::exception && state.pc == code_base + 4 && state.x[30] == return_address,
+               "failed authentication leaves branch PC and LR intact");
+
+        state.pc = code_base + 24;
+        state.x[16] = return_address;
+        state.x[17] = 0x1234;
+        expect(backend.run(state, vm, 1).reason == StopReason::instruction_budget && state.x[16] != return_address,
+               "register PACDA signs with the data key");
+        expect(backend.run(state, vm, 1).reason == StopReason::instruction_budget && state.x[16] == return_address,
+               "register AUTDA restores the authenticated data address");
+
+        constexpr auto tagged = 0x8000000100001235ULL;
+        state.x[17] = tagged;
+        state.x[16] = 0xc93a000100004000ULL;
+        expect(backend.run(state, vm, 1).reason == StopReason::instruction_budget && state.x[17] != tagged,
+               "PACDB signs a tagged value with low flag bits");
+        const auto signed_data = state.x[17];
+        expect(backend.run(state, vm, 1).reason == StopReason::instruction_budget && state.x[17] == tagged,
+               "AUTDB recovers the data tag and low flags");
+        state.x[17] = signed_data;
+        expect(backend.run(state, vm, 1).reason == StopReason::instruction_budget && state.x[17] == tagged,
+               "XPACD preserves the top byte");
+        expect(backend.run(state, vm, 1).reason == StopReason::instruction_budget && state.x[17] == return_address + 1,
+               "XPACI strips all sixteen instruction PAC bits");
+    }
+
+    {
+        GuestAddressSpace vm;
+        std::array<std::byte, GuestAddressSpace::kPageSize> page{};
+        put_instruction(page, 0, 0x9aca3108U); // pacga x8, x8, x10
+        put_instruction(page, 4, 0x9adf33e1U); // pacga x1, xzr, sp
+        put_instruction(page, 8, 0x9aca311fU); // pacga xzr, x8, x10
+        expect(vm.map(code_base, page.size(), Protection::read | Protection::execute) &&
+                   vm.load_bytes(code_base, page), "PACGA program loads");
+        macosarm::CpuState state{};
+        state.pc = code_base;
+        state.sp = stack_pointer;
+        state.x[8] = 0xfedcba9876543210ULL;
+        state.x[10] = 0x123456789abcdef0ULL;
+        auto keys = test_keys();
+        keys.generic = {1234, 5678};
+        const PointerAuthenticator auth(keys);
+        const auto code = auth.generic_code(state.x[8], state.x[10]);
+        DynarmicBackend backend(keys);
+        const auto result = backend.run(state, vm, 3);
+        expect(result.reason == StopReason::instruction_budget && result.instructions_executed == 3 &&
+                   state.pc == code_base + 12 && state.x[8] == code && state.x[10] == 0x123456789abcdef0ULL &&
+                   state.x[1] == auth.generic_code(0, stack_pointer) && state.sp == stack_pointer,
+               "PACGA reads aliased inputs before writing and distinguishes XZR from SP");
+    }
+
+    {
+        GuestAddressSpace vm;
+        std::array<std::byte, GuestAddressSpace::kPageSize> page{};
+        put_instruction(page, 0, 0xf8204d09U);  // ldraa x9, [x8, #32]!
+        put_instruction(page, 4, 0xf8fff509U);  // ldrab x9, [x8, #-8]
+        put_instruction(page, 8, 0xf8ffffe1U);  // ldrab x1, [sp, #-8]!
+        put_instruction(page, 12, 0xf820051fU); // ldraa xzr, [x8]
+        put_instruction(page, 16, 0xf8204d08U); // constrained writeback overlap
+        put_instruction(page, 32, 0x12345678U);
+        put_instruction(page, 36, 0xfedcba98U);
+        expect(vm.map(code_base, page.size(), Protection::read | Protection::execute) && vm.load_bytes(code_base, page),
+               "authenticated load program and data map");
+        const PointerAuthenticator auth(test_keys());
+        DynarmicBackend backend(test_keys());
+        macosarm::CpuState state{};
+        state.pc = code_base;
+        constexpr auto tagged = 0xab00000000000000ULL | code_base;
+        constexpr auto value = 0xfedcba9812345678ULL;
+        state.x[8] = auth.sign(tagged, macosarm::PointerAuthKey::data_a, 0).pointer;
+        const auto first = backend.run(state, vm, 1);
+        expect(first.reason == StopReason::instruction_budget && first.instructions_executed == 1 &&
+                   state.x[9] == value && state.x[8] == tagged + 32 && state.pc == code_base + 4,
+               "LDRAA authenticates before indexing and preserves the writeback tag");
+        const auto signed_base = auth.sign(code_base + 40, macosarm::PointerAuthKey::data_b, 0).pointer;
+        state.x[8] = signed_base;
+        state.x[9] = 0;
+        expect(backend.run(state, vm, 1).reason == StopReason::instruction_budget && state.x[8] == signed_base &&
+                   state.x[9] == value, "LDRAB sign-extends its immediate and leaves an unindexed base signed");
+        state.sp = auth.sign(code_base + 48, macosarm::PointerAuthKey::data_b, 0).pointer;
+        expect(backend.run(state, vm, 1).reason == StopReason::instruction_budget && state.sp == code_base + 40 &&
+                   state.x[1] == 0, "authenticated pre-index can update SP");
+        state.x[8] = auth.sign(stack_pointer, macosarm::PointerAuthKey::data_a, 0).pointer;
+        const auto fault = backend.run(state, vm, 1);
+        expect(fault.reason == StopReason::memory_fault && fault.fault && fault.fault->pc == code_base + 12 &&
+                   fault.fault->address == stack_pointer && state.pc == code_base + 12, "XZR still performs a faulting load");
+        state.pc = code_base;
+        const auto original = state.x;
+        expect(backend.run(state, vm, 1).reason == StopReason::memory_fault && state.x == original && state.pc == code_base,
+               "an unmapped authenticated load suppresses writeback");
+        state.x[8] = auth.sign(code_base, macosarm::PointerAuthKey::data_a, 0).pointer ^ (1ULL << 48);
+        const auto bad = state.x;
+        expect(backend.run(state, vm, 1).reason == StopReason::exception && state.x == bad && state.pc == code_base,
+               "failed LDRAA authentication leaves registers and PC unchanged");
+        state.pc = code_base + 16;
+        state.x[8] = auth.sign(code_base, macosarm::PointerAuthKey::data_a, 0).pointer;
+        expect(backend.run(state, vm, 1).reason == StopReason::exception && state.pc == code_base + 16,
+               "an overlapping pre-indexed destination is rejected");
+    }
+
     if (failures != 0) {
         std::cerr << failures << " Dynarmic PAUTH test(s) failed\n";
         return EXIT_FAILURE;

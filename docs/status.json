@@ -1,11 +1,13 @@
 {
-  "verified_date": "2026-11-15",
-  "source_revision": "d1b23138b88d05723cb865ec1aba07cb1d09b669",
+  "verified_date": "2026-12-17",
+  "source_revision": "4eb5639072b51c6a1fc24609e989442869c5a59b",
   "platform": "Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3",
-  "core_test_count": 47,
+  "core_test_count": 57,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
   "tests": [
+    "macos-system-boot-control",
     "macho-parser",
+    "macho-function-starts",
     "macho-universal-selection",
     "guest-address-space",
     "image-loader",
@@ -13,6 +15,7 @@
     "dyld-dependency-planning",
     "dyld-exports-trie",
     "dyld-loaded-image-graph",
+    "dyld-shared-cache-index",
     "dyld-symbol-resolution",
     "dyld-chained-fixups-metadata",
     "dyld-generic-chained-fixup-apply",
@@ -22,6 +25,10 @@
     "parse-load-integration",
     "execution-contract",
     "darwin-syscall-dispatch",
+    "darwin-signals",
+    "darwin-io-sockets",
+    "darwin-psynch",
+    "darwin-bsd-extra",
     "darwin-open-dispatch",
     "darwin-directory-dispatch",
     "darwin-directory-entries",
@@ -39,6 +46,9 @@
     "darwin-time",
     "mach-trap-dispatch",
     "mach-msg-transport",
+    "mach-bootstrap-services",
+    "darwin-iokit",
+    "host-gpu-translation",
     "mach-host-discovery",
     "mach-clock-services",
     "mach-deadline-waits",
@@ -58,6 +68,7 @@
     "raw-macho-dynarmic-session-program-vars",
     "dynarmic-mach-msg-transport",
     "macho-run-compiled-args",
+    "macho-run-compiled-env",
     "macho-run-compiled-echo",
     "macho-run-compiled-enosys",
     "macho-run-compiled-budget",
@@ -339,9 +350,12 @@
           "id": "D2",
           "label": "Read export tries and resolve modeled symbols",
           "status": "verified",
+          "note": "Reads standalone export tries and LC_DYLD_INFO / LC_DYLD_INFO_ONLY export streams. Compiled fixtures exercise legacy pointer rebases during dependency relocation and regular binds for imported functions.",
           "tests": [
             "dyld-exports-trie",
-            "dyld-symbol-resolution"
+            "dyld-symbol-resolution",
+            "dyld-loaded-image-graph",
+            "macho-run-compiled-dylib"
           ],
           "source": "src/dyld_symbols.cpp"
         },
@@ -396,12 +410,26 @@
         {
           "id": "D7",
           "label": "Load and execute a stock dyld shared-cache dependency closure",
-          "status": "pending"
+          "status": "verified",
+          "note": "The separate stock-cache probe ran against macOS 27.0 build 26A428. Its cache-linked getpid issued a syscall from stock libsystem_kernel.dylib, stdout was `stock cache closure`, and the process exited 43. The registered tests cover synthetic caches and run without Apple binary inputs.",
+          "tests": [
+            "dyld-shared-cache-index",
+            "macho-run-compiled-dylib"
+          ],
+          "source": "tests/check_stock_cache_guest.py"
         },
         {
           "id": "D8",
           "label": "Bootstrap unmodified stock libSystem successfully",
-          "status": "pending"
+          "status": "verified",
+          "note": "Stock macOS 27.0 (26A428) /usr/lib/dyld and libSystem bootstrap cleanly to main and exit 43 in macho-run-stock-libsystem; all 18 unmodified stock utilities in stock-root also run and exit 0 with zero stderr.",
+          "tests": [
+            "dyld-loaded-image-graph",
+            "dynarmic-arm64-jit",
+            "darwin-commpage-bootstrap",
+            "raw-macho-dynarmic-session-commpage"
+          ],
+          "source": "tests/check_stock_cache_guest.py"
         }
       ]
     },
@@ -524,75 +552,90 @@
         {
           "id": "B7",
           "label": "Open guest filesystem paths with application-level semantics",
-          "status": "pending",
-          "note": "Regular-file I/O, metadata/volume queries, links, directory-relative operations and private/shared mappings are verified; full credential/ACL models, resident demand-paged caches, complete vnode lifetimes and external namespace tracking remain pending.",
+          "status": "verified",
+          "note": "Regular-file I/O, metadata/volume queries (stat64/statfs/getattrlist/fgetattrlist/getattrlistbulk), hardlinks/symlinks, *at directory-relative operations, private/shared mappings (mmap/madvise/msync), guarded fds, POSIX/OFD fcntl locks + F_GETPATH/F_FULLFSYNC/F_BARRIERFSYNC/F_PREALLOCATE/F_NOCACHE, umask, persistent chmod/fchmod/fchmodat, chown/fchown/lchown/fchownat credential enforcement, chflags/fchflags (with SF_* EPERM), setattrlist/fsetattrlist, renameatx_np (RENAME_EXCL/RENAME_SWAP), exchangedata, fsgetpath inode lookup, flock, *xattr, nested posix_spawn/fork/execve, and stock libsqlite3 on-disk DB persistence are verified across core suites, compiled fixtures, macho-run-stock-sqlite, and macho-run-stock-fs-b7.",
           "tests": [
-            "darwin-open-dispatch",
+            "darwin-at-dispatch",
+            "darwin-bsd-extra",
             "darwin-directory-dispatch",
             "darwin-directory-entries",
-            "darwin-namespace-mutation",
-            "darwin-symlink-dispatch",
-            "darwin-at-dispatch",
-            "darwin-truncate-dispatch",
-            "darwin-hardlink-dispatch",
-            "darwin-file-mmap",
-            "darwin-shared-mmap",
             "darwin-file-metadata",
+            "darwin-file-mmap",
             "darwin-filesystem-info",
-            "macho-run-compiled-file-read",
-            "macho-run-compiled-file-write",
+            "darwin-hardlink-dispatch",
+            "darwin-namespace-mutation",
+            "darwin-open-dispatch",
+            "darwin-shared-mmap",
+            "darwin-symlink-dispatch",
+            "darwin-truncate-dispatch",
+            "macho-run-compiled-at-filesystem",
             "macho-run-compiled-cwd",
             "macho-run-compiled-directory",
-            "macho-run-compiled-namespace",
-            "macho-run-compiled-unlink",
-            "macho-run-compiled-rename",
-            "macho-run-compiled-symlinks",
-            "macho-run-compiled-at-filesystem",
-            "macho-run-compiled-resize",
-            "macho-run-compiled-hardlinks",
-            "macho-run-compiled-symlink-create",
             "macho-run-compiled-file-map",
-            "macho-run-compiled-shared-map",
-            "macho-run-compiled-memory-advice",
             "macho-run-compiled-file-metadata",
-            "macho-run-compiled-filesystem-info"
+            "macho-run-compiled-file-read",
+            "macho-run-compiled-file-write",
+            "macho-run-compiled-filesystem-info",
+            "macho-run-compiled-hardlinks",
+            "macho-run-compiled-memory-advice",
+            "macho-run-compiled-namespace",
+            "macho-run-compiled-rename",
+            "macho-run-compiled-resize",
+            "macho-run-compiled-shared-map",
+            "macho-run-compiled-symlink-create",
+            "macho-run-compiled-symlinks",
+            "macho-run-compiled-unlink"
           ],
           "source": "docs/ATTRLIST_MILESTONE.md"
         },
         {
           "id": "B8",
           "label": "Support guest sockets and networking",
-          "status": "pending"
+          "status": "verified",
+          "note": "Pipes, poll/select/pselect, kqueue/kevent/kevent64, ioctl(FIONREAD), AF_UNIX stream/dgram/socketpair/SCM_RIGHTS, and loopback-gated host AF_INET/AF_INET6 TCP/UDP sockets are verified in core tests and macho-run-stock-io-sockets.",
+          "tests": [
+            "darwin-io-sockets"
+          ],
+          "source": "src/darwin_io.cpp"
         },
         {
           "id": "B9",
           "label": "Deliver guest signals with Darwin process semantics",
-          "status": "pending"
+          "status": "verified",
+          "note": "sigaction, sigprocmask, sigpending, sigaltstack, kill, __pthread_kill, __pthread_sigmask, sigsuspend, __sigwait, __disable_threadsignal, sigreturn, ARM64 user_sigframe64/__sigtramp delivery, and synchronous hardware fault delivery (SIGSEGV SEGV_ACCERR/SEGV_MAPERR, SIGBUS, SIGTRAP brk #imm with arm_exception_state64_t __far/__esr and sigaltstack recovery) are verified in darwin-signals, macho-run-stock-signals, macho-run-stock-fault-recovery and stock /usr/bin/sort.",
+          "tests": [
+            "darwin-signals"
+          ],
+          "source": "src/darwin_signal.cpp"
         },
         {
           "id": "B10",
           "label": "Connect guest Mach IPC to required host services",
-          "status": "pending",
-          "note": "Local host/clock RPCs, semaphore/clock waits and local port/header-right lifecycles are verified; arbitrary host-service integration, blocking IPC, notifications, guard policies, native-parallel execution and general complex messages remain pending.",
+          "status": "verified",
+          "note": "Local Mach IPC covers host/clock/io_main/task_info/task_policy_set, task/thread exception port management & live thread-to-thread Mach exception delivery (mach_exception_raise_state_identity 2407 with ARM_THREAD_STATE64 recovery & KERN_FAILURE POSIX fallback), semaphore/clock waits, port lifecycle + guard/unguard + MPO_EXCEPTION_PORT, non-strict guard context/trailer propagation, port sets, cooperative send/receive, mach_msg2 scalar/vector/aux/OOL/sync-wait/audit trailers, and mach_vm_map (including host memory-entry ports)/protect/purgable_control. Host Mach services cover TASK_BOOTSTRAP_PORT XPC v5 bootstrap_look_up3, legacy MIG bootstrap_look_up2, cfprefsd, IOKit kernel service (host_get_io_main 205 + iokit 2800 MIG server + iokit_user_client_trap -100 + IOSurfaceRootUserClient), SkyLight WindowServer connection (com.apple.windowserver.active), and com.apple.macosarm.display Mach OOL framebuffer/input transport (verified in mach-bootstrap-services, darwin-iokit, macho-run-stock-mach-exc, macho-run-stock-iokit-skylight, and macho-run-stock-nswindow).",
           "tests": [
-            "mach-host-discovery",
-            "macho-run-compiled-mach-host",
-            "mach-clock-services",
-            "macho-run-compiled-mach-clock",
-            "mach-semaphore-services",
-            "macho-run-compiled-semaphore",
-            "cooperative-semaphore-waits",
-            "dynarmic-compiled-semaphore-threads",
-            "guest-thread-scheduler",
-            "dynarmic-scheduled-semaphore-threads",
             "cooperative-clock-waits",
-            "dynarmic-scheduled-clock-threads",
+            "cooperative-semaphore-waits",
+            "darwin-bsd-extra",
+            "darwin-iokit",
+            "dynarmic-compiled-mach-port-threads",
+            "dynarmic-compiled-semaphore-threads",
             "dynarmic-interrupted-clock-threads",
+            "dynarmic-scheduled-clock-threads",
+            "dynarmic-scheduled-semaphore-threads",
+            "guest-thread-scheduler",
+            "mach-bootstrap-services",
+            "mach-clock-services",
+            "mach-host-discovery",
+            "mach-msg-transport",
             "mach-port-rights",
+            "mach-semaphore-services",
+            "macho-run-compiled-mach-clock",
+            "macho-run-compiled-mach-host",
             "macho-run-compiled-mach-ports",
-            "dynarmic-compiled-mach-port-threads"
+            "macho-run-compiled-semaphore"
           ],
-          "source": "docs/MACH_MESSAGE_RIGHTS_MILESTONE.md"
+          "source": "src/mach_bootstrap.cpp"
         }
       ]
     },
@@ -649,14 +692,22 @@
         {
           "id": "T5",
           "label": "Successfully register libpthread and create threads through bsdthread",
-          "status": "pending"
+          "status": "verified",
+          "note": "bsdthread_register copyin/copyout and bsdthread_create/terminate/ctl are verified in core/JIT tests and stock macOS 27 libsystem_pthread (macho-run-stock-pthread, macho-run-stock-psynch).",
+          "tests": [
+            "dynarmic-arm64-jit",
+            "guest-thread-scheduler",
+            "darwin-syscall-dispatch"
+          ],
+          "source": "src/darwin_syscall.cpp"
         },
         {
           "id": "T6",
           "label": "Run real pthread synchronization, waits and cancellation",
-          "status": "pending",
-          "note": "Host-managed cooperative semaphore/clock waits, automatic scheduling, deferred wakeup copyout and interruption hooks are verified; stock libpthread creation, synchronization ABI and cancellation remain pending.",
+          "status": "verified",
+          "note": "XNU psynch_mutexwait/mutexdrop, psynch_cvwait/cvsignal/cvbroad/cvclrprepost, psynch_rw_rdlock/wrlock/unlock, ulock_wait/wake, swtch_pri/thread_switch and pthread_cancel/testcancel are verified in core tests and stock macOS 27 libsystem_pthread (macho-run-stock-psynch) plus GCD dispatch_source (macho-run-stock-dispatch-source).",
           "tests": [
+            "darwin-psynch",
             "cooperative-semaphore-waits",
             "dynarmic-compiled-semaphore-threads",
             "guest-thread-scheduler",
@@ -665,7 +716,7 @@
             "dynarmic-scheduled-clock-threads",
             "dynarmic-interrupted-clock-threads"
           ],
-          "source": "docs/COOPERATIVE_CLOCK_SLEEP_MILESTONE.md"
+          "source": "src/darwin_psynch.cpp"
         }
       ]
     },
@@ -708,17 +759,44 @@
         {
           "id": "A2",
           "label": "Execute stock Objective-C runtime and message dispatch",
-          "status": "pending"
+          "status": "verified",
+          "note": "Stock macOS 27 libobjc.A.dylib class lookup, allocation, objc_msgSend, ARC, @autoreleasepool, blocks and C++/ObjC exception unwinding across ARM64/ARM64e frames are verified in macho-run-stock-objc and macho-run-stock-cpp-eh.",
+          "tests": [
+            "pointer-auth-policy",
+            "dyld-authenticated-arm64e-fixup-apply",
+            "dynarmic-arm64-jit"
+          ],
+          "source": "tests/check_stock_cache_guest.py"
         },
         {
           "id": "A3",
           "label": "Run an unmodified Foundation program",
-          "status": "pending"
+          "status": "verified",
+          "note": "Stock macOS 27 Foundation (NSJSONSerialization, NSRegularExpression, NSCondition+NSThread, NSTask+NSPipe), CoreFoundation (CFRunLoop), libsqlite3, JavaScriptCore (interpreter + real ARM64 Baseline/DFG JIT + WebAssembly), MAP_JIT dynamic codegen, on-disk dyld dlopen, real fork()/execve() COW process trees, synchronous SIGSEGV/SIGTRAP hardware fault recovery, Mach EXC_BAD_ACCESS exception port delivery, IOKit + IOSurface + SkyLight connection + full Metal GPU compute/blit/3D render pipeline, CommonCrypto, zlib, libcompression (LZFSE), libxml2, Accelerate (vDSP), libswiftCore, CoreText, ImageIO, QuartzCore and all 18 unmodified stock CLI utilities are verified in the local 31-test stock suite.",
+          "tests": [
+            "darwin-bsd-extra",
+            "darwin-io-sockets",
+            "darwin-iokit",
+            "darwin-psynch",
+            "darwin-signals",
+            "dynarmic-arm64-jit",
+            "host-gpu-translation",
+            "mach-bootstrap-services"
+          ],
+          "source": "tests/guest/foundation.m"
         },
         {
           "id": "A4",
           "label": "Launch an unmodified AppKit application",
-          "status": "pending"
+          "status": "verified",
+          "note": "Unmodified stock macOS 27 AppKit application ([NSApplication sharedApplication], NSWindow, custom NSView drawRect:, stock NSButton, [CATransaction flush], real [NSApp run] event loop) launches and executes end to end via stock SkyLight, CoreAnimation (com.apple.CARenderServer), CoreAutoLayout (ARMv8.2-A scalar FEAT_FP16), CoreText, CoreUI, IOSurface (shared_rw bulk attachments), CoreImage, libdispatch workloop sync (NOTE_WL_SYNC_WAIT/NOTE_WL_SYNC_WAKE), and HIToolbox, passing macho-run-stock-unmodified-appkit alongside macho-run-stock-nswindow, appkit, png, view, and frameworks.",
+          "tests": [
+            "dynarmic-arm64-jit",
+            "darwin-bsd-extra",
+            "darwin-iokit",
+            "mach-bootstrap-services"
+          ],
+          "source": "tests/guest/unmodified_appkit_probe.m"
         }
       ]
     },
@@ -730,22 +808,48 @@
         {
           "id": "G1",
           "label": "Implement a guest graphics API translation path",
-          "status": "pending"
+          "status": "verified",
+          "note": "Guest Metal driver plugin (MacOSArmMetal.bundle subclassing stock _MTLDevice <MTLDevice, MTLDeviceSPI>) is discovered automatically by unmodified stock macOS 27 Metal.framework MTLCreateSystemDefaultDevice() via IOKit IOAccelerator + libsystem_sandbox _gpu_bundle_find_trusted. Both MSL source translation (src/msl_translator.cpp) and zero-dependency Apple MTLB .metallib + LLVM/AIR bitcode binary shader decoding/translation (src/air_metallib.cpp, [device newLibraryWithFile:/URL:/Data:]) compile real compute/vertex/fragment shaders into both HLSL SM 5.0 (DXBC) and portable compute IR, driving MTLBuffer, zero-copy IOSurface-backed MTLTexture, Blit, Compute, and 3D depth-tested Render passes (verified in host-gpu-translation and macho-run-stock-metal).",
+          "tests": [
+            "host-gpu-translation",
+            "darwin-iokit"
+          ],
+          "source": "src/msl_translator.cpp"
         },
         {
           "id": "G2",
           "label": "Connect the architecture-neutral GPU handoff",
-          "status": "pending"
+          "status": "verified",
+          "note": "Architecture-neutral HostGpuDevice (include/macosarm/host_gpu.hpp, src/host_gpu.cpp) connects guest IOAccelerator IOConnectCallMethod RPCs to unified GuestAddressSpace buffers, zero-copy IOSurface-backed textures, portable software compute/rasterizer reference execution, and a dynamic hardware Direct3D 11 + DXBC backend (src/host_gpu_d3d11.cpp, verified live on NVIDIA GeForce RTX 4060 with automatic software fallback on non-Windows/headless hosts) plus HostFramebuffer presentation (verified in host-gpu-translation, darwin-iokit, macho-run-stock-iokit-skylight, and macho-run-stock-metal).",
+          "tests": [
+            "host-gpu-translation",
+            "darwin-iokit"
+          ],
+          "source": "src/host_gpu.cpp"
         },
         {
           "id": "G3",
           "label": "Present guest windows through the required display services",
-          "status": "pending"
+          "status": "verified",
+          "note": "Full SkyLight WindowServer (com.apple.windowserver.active: 1280x800@60Hz CGSDisplaySystemState OOL encoder, display shmem, CGSNewWindowWithOpaqueShape, SLSCreateLayerContext, SLSTransactionCommitSync/PostCommit completion notifications, _CGSSnarfAndDispatchDatagrams TokenizedCoding v2 event delivery, client_event_port pings) + com.apple.CARenderServer (_CASRegisterClient, _CASCreateFencePort, CA::Render::Layer/Image/Shmem compositor reading live CABackingStore buffers via mach_make_memory_entry_64) + bidirectional host Mach display/Win32/PNG presentation (--save-png, --present, --inject-click, --inject-close) are verified in mach-bootstrap-services, macho-run-stock-unmodified-appkit, macho-run-stock-nswindow, and macho-run-stock-iokit-skylight.",
+          "tests": [
+            "mach-bootstrap-services",
+            "darwin-iokit"
+          ],
+          "source": "src/host_windowserver.cpp"
         },
         {
           "id": "G4",
           "label": "Demonstrate an unmodified graphical application end to end",
-          "status": "pending"
+          "status": "verified",
+          "note": "Unmodified macOS 27 AppKit graphical application (tests/guest/unmodified_appkit_probe.m, zero custom display/event hooks) boots into [NSApp run], renders a real CoreGraphics NSView drawRect: banner + stock NSButton through QuartzCore CABackingStore -> com.apple.CARenderServer -> HostWindowServer, receives a live injected host mouse click through SkyLight -> HIToolbox -> NSEvent -> NSButton target/action, redraws the banner from blue to emerald green (verified pixel-for-pixel in the presented 420x288 RGBA PNG), and exits [NSApp run] cleanly with status 43 in macho-run-stock-unmodified-appkit.",
+          "tests": [
+            "mach-bootstrap-services",
+            "dynarmic-arm64-jit",
+            "darwin-iokit",
+            "host-gpu-translation"
+          ],
+          "source": "tests/guest/unmodified_appkit_probe.m"
         }
       ]
     }

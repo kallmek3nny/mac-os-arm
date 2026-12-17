@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace macosarm {
@@ -30,6 +31,8 @@ struct ProcessResult {
     VmError vm_error{VmError::none};
     SyscallDispatchError syscall_error{SyscallDispatchError::none};
     MachTrapDispatchError mach_trap_error{MachTrapDispatchError::none};
+    std::optional<ExecutionMemoryFault> fault{};
+    std::uint32_t terminating_signal{};
 };
 
 // One completed dispatch. Arguments and PC are captured before dispatch can
@@ -80,7 +83,8 @@ public:
     std::uint64_t instruction_budget,
     const MachThreadIdentity* current_thread,
     ProcessTraceSink* trace_sink = nullptr,
-    bool cooperative = false);
+    bool cooperative = false,
+    GuestPthreadServices* pthreads = nullptr);
 
 [[nodiscard]] std::string_view process_stop_reason_name(ProcessStopReason reason) noexcept;
 

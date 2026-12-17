@@ -18,6 +18,10 @@ struct Host final : macosarm::DarwinHostServices {
     std::vector<std::byte> file;
     std::vector<std::pair<std::int64_t, std::size_t>> reads;
     std::optional<std::int64_t> reported_size;
+    std::optional<macosarm::macho::VerifiedDylib> image;
+    std::optional<macosarm::macho::VerifiedDylib>* dylib_snapshot(std::int32_t fd) override {
+        return fd == 7 ? &image : nullptr;
+    }
     std::uint32_t access = macosarm::kDarwinOpenReadOnly;
     std::uint16_t type = macosarm::kDarwinModeRegular;
     std::size_t read_limit = std::numeric_limits<std::size_t>::max();
@@ -66,6 +70,51 @@ int main() {
     using namespace macosarm;
     constexpr auto page = GuestAddressSpace::kPageSize;
     constexpr auto rw = Protection::read | Protection::write;
+    {
+        GuestAddressSpace vm;
+        Host host;
+        CpuState state;
+        constexpr auto base = 0x5000000000ULL;
+        constexpr auto fixed = kDarwinMapPrivate | kDarwinMapFixed | kDarwinMapUnix03;
+        host.file.resize(4 * page, std::byte{0x33});
+        expect(vm.map(base, 2 * page, rw) && map_file(vm, host, state, page, page, 5, fixed, 7, base) &&
+                   state.x[0] == kDarwinErrnoEacces && (state.pstate & kA64PstateCarry),
+               "an ordinary file cannot replace a reservation with executable code");
+        const auto fcntl_call = [&](std::uint32_t cmd, std::uint64_t start) {
+            std::array<std::byte, 24> request{};
+            for (unsigned i = 0; i < 8; ++i) request[i] = std::byte(start >> (8 * i));
+            state = {};
+            state.x[0] = 7; state.x[1] = cmd; state.x[2] = base; state.x[16] = kDarwinSysFcntl;
+            return vm.write(base, request) && dispatch_darwin_syscall(state, vm,
+                {StopReason::supervisor_call, 1, kDarwinSvcImmediate}, host);
+        };
+        expect(fcntl_call(kDarwinFcntlAddfilesigsReturn, page) && state.x[0] == kDarwinErrnoEacces && !host.image,
+               "invalid Mach-O data cannot register a dylib snapshot");
+        auto contents = std::make_shared<std::byte[]>(2 * page);
+        contents[0] = std::byte{0xaa}; contents[page] = std::byte{0xbb};
+        host.image = macho::VerifiedDylib{{contents, contents.get()}, page, 2 * page, page, page};
+        expect(fcntl_call(kDarwinFcntlCheckLv, 0) && state.x[0] == kDarwinErrnoEacces &&
+                   fcntl_call(kDarwinFcntlCheckLv, page) && state.x[0] == 0 && !(state.pstate & kA64PstateCarry),
+               "library validation requires the registered universal slice offset");
+        std::array<std::byte, 1> byte{};
+        expect(map_file(vm, host, state, 4 * page, 0, 1) && vm.read(state.x[0], byte) && byte[0] == host.file[0],
+               "dyld can still inspect the entire universal file after registration");
+        host.reads.clear();
+        expect(map_file(vm, host, state, 2 * page, page, 5, fixed, 7, base) && state.x[0] == kDarwinErrnoEacces &&
+                   map_file(vm, host, state, page, 0, 5, fixed, 7, base) && state.x[0] == kDarwinErrnoEacces &&
+                   map_file(vm, host, state, page, page, 7, fixed, 7, base) && (state.pstate & kA64PstateCarry) &&
+                   vm.probe_write(base, 2 * page), "out-of-slice, mixed-segment and writable code maps preserve the reservation");
+        const auto generation = vm.code_generation();
+        expect(map_file(vm, host, state, page, page, 5, fixed, 7, base) && state.x[0] == base &&
+                   vm.code_generation() != generation && vm.protect_range(base, page, rw).error == VmError::protection &&
+                   map_file(vm, host, state, page, 2 * page, 1, fixed, 7, base + page) && state.x[0] == base + page &&
+                   host.reads.empty(), "verified text and data use the original snapshot across fixed placements");
+        host.image.reset();
+        contents.reset();
+        expect(vm.fetch_code(base, byte) && byte[0] == std::byte{0xaa} && vm.read(base + page, byte) &&
+                   byte[0] == std::byte{0xbb} && vm.fetch_code(base + page, byte).error == VmError::protection,
+               "retained snapshot bytes outlive the descriptor and only the text page executes");
+    }
     {
         GuestAddressSpace vm;
         Host host;

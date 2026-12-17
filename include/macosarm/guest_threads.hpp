@@ -11,8 +11,8 @@
 
 namespace macosarm {
 
-// Cooperative guest A64 execution contexts, not Darwin pthreads.
-// The caller owns all mapped stacks and TLS allocations. The guest
+// Cooperative A64 execution contexts. Native-dyld sessions also accept
+// guest libpthread stacks and TLS, whose lifetime follows the guest ABI. The
 // CPU state includes general, SIMD/FP, PSTATE and TPIDRRO_EL0 registers.
 enum class GuestThreadStatus { runnable, blocked, stopped };
 enum class GuestThreadAddError {
@@ -90,14 +90,19 @@ struct GuestThread {
     GuestThreadStatus status{GuestThreadStatus::runnable};
     std::uint64_t instructions_executed{};
     std::optional<GuestOwnedStack> owned_stack{};
+    std::optional<std::uint64_t> workloop{}; // zero for a general libdispatch worker
+    bool kevent_upcall{};
+    bool task_voucher{};
+    // The guest owns this pthread allocation. Only bsdthread_terminate can
+    // release its stack portion, leaving joinable storage to libpthread.
+    std::optional<std::uint64_t> pthread_allocation{};
 };
 
 // A process-scoped CPU context table with bounded serialized execution.
 // Semaphore and clock waits park contexts. Callers can select individual slices or use
 // the bounded round-robin driver, including native idle deadline handling.
-// This foundation deliberately does not change bsdthread_register/create
-// until pthread structures, stacks and kernel thread lifecycle are supported.
-class GuestThreadGroup {
+// Native-dyld sessions can also deliver registered libpthread upcalls.
+class GuestThreadGroup : private GuestPthreadServices {
 public:
     static constexpr std::uint64_t kStackArenaBase = 0x40000000000ULL;
     static constexpr std::uint64_t kStackSlotSize = 0x200000ULL;
@@ -117,7 +122,7 @@ public:
     GuestThreadGroup(GuestThreadGroup&&) = delete;
     GuestThreadGroup& operator=(GuestThreadGroup&&) = delete;
 
-    ~GuestThreadGroup() noexcept {
+    ~GuestThreadGroup() noexcept override {
         for (std::size_t i = 0; i < threads_.size(); ++i) {
             const GuestThread& thread = threads_[i];
             (void)mach_.discard_wait(thread.identity);
@@ -301,9 +306,13 @@ public:
             return {GuestThreadRunError::stopped, {}};
         }
         if (remaining_ == 0) return {GuestThreadRunError::budget_exhausted, {}};
+        if (last_scheduled_thread_ != thread_id) {
+            backend.clear_exclusive_reservation();
+        }
         const ProcessResult process = run_process(
             it->cpu, vm_, backend, host, mach_,
-            std::min(remaining_, quantum), &it->identity, trace_sink, true);
+            std::min(remaining_, quantum), &it->identity, trace_sink, true,
+            service_workqueues_ ? this : nullptr);
         remaining_ -= process.instructions_executed;
         it->instructions_executed += process.instructions_executed;
         if (process.instructions_executed != 0) last_scheduled_thread_ = thread_id;
@@ -326,6 +335,10 @@ public:
         ExecutionBackend& backend, DarwinHostServices& host,
         const GuestScheduleConfig& config = {}, ProcessTraceSink* trace_sink = nullptr);
 
+    // Run one native-dyld session, including guest libpthread upcalls.
+    [[nodiscard]] ProcessResult run_with_workloops(CpuState& state, ExecutionBackend& backend,
+        DarwinHostServices& host, ProcessTraceSink* trace_sink);
+
     [[nodiscard]] MachTrapDispatchError poll_waits(DarwinHostServices& host) {
         const auto error = refresh_wait_deadlines(mach_, &host);
         if (error == MachTrapDispatchError::none) refresh_thread_statuses();
@@ -344,7 +357,14 @@ public:
     }
 
     [[nodiscard]] std::optional<std::uint64_t> next_wait_deadline() const noexcept {
-        std::optional<std::uint64_t> next;
+        auto next = mach_.next_timer_deadline();
+        for (const auto& ev : mach_.workqueue().events) {
+            if (!ev.disabled && ev.filter == GuestWorkqueue::timer_filter &&
+                (!ev.timer_absolute || !ev.timer_fired_once) &&
+                ev.timer_next_ns != 0 && ev.timer_next_ns != UINT64_MAX) {
+                if (!next || ev.timer_next_ns < *next) next = ev.timer_next_ns;
+            }
+        }
         for (const auto& thread : threads_) {
             const auto* wait = mach_.wait_continuation(thread.identity);
             if (wait && !wait->result && wait->deadline != 0 && (!next || wait->deadline < *next)) next = wait->deadline;
@@ -363,6 +383,13 @@ public:
     [[nodiscard]] bool stopped() const noexcept { return stopped_; }
 
 private:
+    [[nodiscard]] std::uint32_t create_pthread(const CpuState& args, MachThreadIdentity caller) override;
+    [[nodiscard]] std::uint32_t terminate_pthread(const CpuState& args, MachThreadIdentity caller) override;
+    bool service_workqueues_{};
+    [[nodiscard]] bool start_workqueue_turn(DarwinHostServices& host);
+    [[nodiscard]] bool prepare_workloop_event(CpuState& upcall, std::uint64_t loop, bool is_workloop,
+                                              DarwinHostServices& host);
+
     void stop_process(const ProcessResult& process) noexcept {
         stopped_ = true;
         terminal_result_ = process;

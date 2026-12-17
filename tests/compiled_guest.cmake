@@ -4,6 +4,76 @@ find_program(MACOSARM_GUEST_CLANG NAMES clang clang-22 clang-21 clang-20 clang-1
 find_program(MACOSARM_GUEST_LINKER NAMES ld64.lld lld REQUIRED)
 find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
 
+# A local cache and matching sysroot enable the optional stock probes. Keep
+# Apple binaries out of the build tree and serialize the large cache loads.
+set(MACOSARM_STOCK_CACHE "" CACHE FILEPATH "Path to a local ARM64 dyld shared cache")
+set(MACOSARM_STOCK_SYSROOT "" CACHE PATH "Matching macOS root with usr/lib/dyld and usr/bin tools")
+if(MACOSARM_STOCK_SYSROOT AND NOT MACOSARM_STOCK_CACHE)
+    message(FATAL_ERROR "MACOSARM_STOCK_SYSROOT requires MACOSARM_STOCK_CACHE")
+endif()
+if(MACOSARM_STOCK_CACHE)
+    function(macosarm_stock_probe name)
+        add_test(NAME "macho-run-stock-${name}"
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_stock_cache_guest.py"
+                --runner "$<TARGET_FILE:macho-run>" --inspector "$<TARGET_FILE:macho-inspect>"
+                --clang "${MACOSARM_GUEST_CLANG}" --linker "${MACOSARM_GUEST_LINKER}"
+                --cache "${MACOSARM_STOCK_CACHE}" ${ARGN})
+        set_tests_properties("macho-run-stock-${name}" PROPERTIES
+            LABELS stock RESOURCE_LOCK stock_cache TIMEOUT 420)
+    endfunction()
+    macosarm_stock_probe(kernel)
+    if(MACOSARM_STOCK_SYSROOT)
+        macosarm_stock_probe(libsystem --libsystem --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(pthread --pthread --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(psynch --psynch --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(dispatch-source --dispatch-source --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(sqlite --sqlite --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        if(EXISTS "${MACOSARM_STOCK_SYSROOT}/usr/bin/sort" AND EXISTS "${MACOSARM_STOCK_SYSROOT}/usr/bin/uname")
+            macosarm_stock_probe(spawn --spawn "${MACOSARM_STOCK_SYSROOT}")
+            macosarm_stock_probe(fork-exec --fork-exec "${MACOSARM_STOCK_SYSROOT}")
+        endif()
+        macosarm_stock_probe(jsc --jsc --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(jsc-jit --jsc-jit --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        set_tests_properties(macho-run-stock-jsc-jit PROPERTIES SKIP_RETURN_CODE 77)
+        macosarm_stock_probe(map-jit --map-jit --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(dlopen --dlopen --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(cpp-eh --cpp-eh --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(coretext --coretext --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        set_tests_properties(macho-run-stock-coretext PROPERTIES SKIP_RETURN_CODE 77)
+        macosarm_stock_probe(frameworks --frameworks "${MACOSARM_STOCK_SYSROOT}")
+        macosarm_stock_probe(signals --signals --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(fault-recovery --fault-recovery --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(mach-exc --mach-exc --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(iokit-skylight --iokit-skylight --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(metal --metal --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        set_tests_properties(macho-run-stock-metal PROPERTIES SKIP_RETURN_CODE 77)
+        macosarm_stock_probe(io-sockets --io-sockets --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(fs-b7 --fs-b7 --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(objc --objc --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        macosarm_stock_probe(foundation --foundation --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        foreach(framework IN ITEMS coregraphics appkit dispatch png)
+            macosarm_stock_probe(${framework} --graphics ${framework} --dylinker "${MACOSARM_STOCK_SYSROOT}/usr/lib/dyld")
+        endforeach()
+        set_tests_properties(macho-run-stock-png PROPERTIES SKIP_RETURN_CODE 77)
+        set(appearance "${MACOSARM_STOCK_SYSROOT}/System/Library/CoreServices/SystemAppearance.bundle/Contents")
+        if(EXISTS "${MACOSARM_STOCK_SYSROOT}/usr/lib/libobjc-trampolines.dylib" AND
+           EXISTS "${appearance}/Info.plist" AND EXISTS "${appearance}/Resources/SystemAppearance.car" AND
+           EXISTS "${appearance}/Resources/Aqua.car")
+            macosarm_stock_probe(view --view "${MACOSARM_STOCK_SYSROOT}")
+            macosarm_stock_probe(nswindow --nswindow "${MACOSARM_STOCK_SYSROOT}")
+            set_tests_properties(macho-run-stock-nswindow PROPERTIES SKIP_RETURN_CODE 77)
+            macosarm_stock_probe(unmodified-appkit --unmodified-appkit "${MACOSARM_STOCK_SYSROOT}")
+            set_tests_properties(macho-run-stock-unmodified-appkit PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
+        macosarm_stock_probe(utilities --utilities "${MACOSARM_STOCK_SYSROOT}")
+        if(EXISTS "${MACOSARM_STOCK_SYSROOT}/bin/ls" AND EXISTS "${MACOSARM_STOCK_SYSROOT}/usr/bin/plutil" AND
+           EXISTS "${MACOSARM_STOCK_SYSROOT}/usr/bin/sw_vers" AND
+           EXISTS "${MACOSARM_STOCK_SYSROOT}/System/Library/CoreServices/SystemVersion.plist")
+            macosarm_stock_probe(files --files "${MACOSARM_STOCK_SYSROOT}")
+        endif()
+    endif()
+endif()
+
 set(guest_directory "${CMAKE_CURRENT_BINARY_DIR}/compiled-guest")
 set(guest_image "${guest_directory}/cli.arm64")
 add_custom_command(
@@ -28,7 +98,7 @@ add_custom_command(
     VERBATIM)
 add_custom_target(macosarm_compiled_guests ALL DEPENDS "${guest_image}")
 
-foreach(guest_case IN ITEMS args echo enosys budget universal)
+foreach(guest_case IN ITEMS args env echo enosys budget universal)
     add_test(
         NAME "macho-run-compiled-${guest_case}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_compiled_guest.py"
@@ -64,12 +134,33 @@ add_custom_command(
         "${guest_directory}/darwin_syscalls.o" "${guest_directory}/libguest.dylib"
     DEPENDS "${guest_directory}/dependent.o" "${guest_directory}/darwin_syscalls.o" "${guest_directory}/libguest.dylib"
     VERBATIM)
-add_custom_target(macosarm_compiled_dependencies ALL DEPENDS "${guest_directory}/dependent.arm64")
+add_custom_command(
+    OUTPUT "${guest_directory}/libguest-legacy-exports.dylib"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64 -dylib
+        -platform_version macos 13.0 13.0 -no_fixup_chains -init_offsets -install_name /usr/lib/libguest.dylib
+        -o "${guest_directory}/libguest-legacy-exports.dylib" "${guest_directory}/library.o" "${guest_directory}/library_syscall.o"
+    DEPENDS "${guest_directory}/library.o" "${guest_directory}/library_syscall.o"
+    VERBATIM)
+add_custom_command(
+    OUTPUT "${guest_directory}/dependent-legacy.arm64"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos13 -DGUEST_EAGER_IMPORTS
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/dependent.c" -o "${guest_directory}/dependent-legacy.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64
+        -platform_version macos 13.0 13.0 -no_fixup_chains -e _main
+        -o "${guest_directory}/dependent-legacy.arm64" "${guest_directory}/dependent-legacy.o"
+        "${guest_directory}/darwin_syscalls.o" "${guest_directory}/libguest-legacy-exports.dylib"
+    DEPENDS tests/guest/dependent.c "${guest_directory}/darwin_syscalls.o" "${guest_directory}/libguest-legacy-exports.dylib"
+    VERBATIM)
+add_custom_target(macosarm_compiled_dependencies ALL DEPENDS
+    "${guest_directory}/dependent.arm64" "${guest_directory}/dependent-legacy.arm64")
 add_test(
     NAME macho-run-compiled-dylib
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_dependent_guest.py"
         --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/dependent.arm64"
-        --library "${guest_directory}/libguest.dylib")
+        --library "${guest_directory}/libguest.dylib"
+        --legacy-library "${guest_directory}/libguest-legacy-exports.dylib"
+        --legacy-image "${guest_directory}/dependent-legacy.arm64")
 
 add_custom_command(
     OUTPUT "${guest_directory}/file-read.arm64"

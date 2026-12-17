@@ -1,0 +1,1052 @@
+#include "macosarm/host_gpu.hpp"
+
+#include "macosarm/air_metallib.hpp"
+#include "macosarm/host_gpu_d3d11.hpp"
+#include "macosarm/mach_trap.hpp"
+#include "macosarm/msl_translator.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+namespace macosarm {
+namespace {
+
+constexpr std::uint32_t kGpuOk = 0U;
+constexpr std::uint32_t kGpuErrBadArg = 0xe00002c2U;
+constexpr std::uint32_t kGpuErrNoMem = 0xe00002bdU;
+constexpr std::uint32_t kGpuErrNotFound = 0xe00002f0U;
+
+constexpr std::uint64_t kMaxGpuAllocBytes = 256ULL * 1024ULL * 1024ULL;
+constexpr std::uint32_t kMaxTextureDim = 8192U;
+constexpr std::uint32_t kMaxComputeThreads = 1024U * 1024U;
+constexpr std::uint32_t kMaxComputeSteps = 4096U;
+
+[[nodiscard]] std::uint32_t read_u32(std::span<const std::byte> b, std::size_t off) noexcept {
+    if (off + 4U > b.size()) return 0U;
+    return static_cast<std::uint32_t>(std::to_integer<unsigned char>(b[off])) |
+        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(b[off + 1U])) << 8U) |
+        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(b[off + 2U])) << 16U) |
+        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(b[off + 3U])) << 24U);
+}
+
+[[nodiscard]] std::uint64_t read_u64(std::span<const std::byte> b, std::size_t off) noexcept {
+    return static_cast<std::uint64_t>(read_u32(b, off)) |
+        (static_cast<std::uint64_t>(read_u32(b, off + 4U)) << 32U);
+}
+
+[[nodiscard]] float read_f32(std::span<const std::byte> b, std::size_t off) noexcept {
+    return std::bit_cast<float>(read_u32(b, off));
+}
+
+void write_u32(std::span<std::byte> b, std::size_t off, std::uint32_t v) noexcept {
+    if (off + 4U > b.size()) return;
+    b[off] = static_cast<std::byte>(v & 0xffU);
+    b[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xffU);
+    b[off + 2U] = static_cast<std::byte>((v >> 16U) & 0xffU);
+    b[off + 3U] = static_cast<std::byte>((v >> 24U) & 0xffU);
+}
+
+[[nodiscard]] std::uint64_t round_up_page(std::uint64_t size) noexcept {
+    const std::uint64_t mask = GuestAddressSpace::kPageSize - 1U;
+    return (size + mask) & ~mask;
+}
+
+[[nodiscard]] std::uint32_t bytes_per_pixel(GpuPixelFormat fmt) noexcept {
+    switch (fmt) {
+    case GpuPixelFormat::rgba8_unorm:
+    case GpuPixelFormat::bgra8_unorm:
+    case GpuPixelFormat::r32_float:
+    case GpuPixelFormat::depth32_float:
+        return 4U;
+    }
+    return 4U;
+}
+
+[[nodiscard]] std::uint8_t float_to_u8(float v) noexcept {
+    const float clamped = std::clamp(v, 0.0f, 1.0f);
+    return static_cast<std::uint8_t>(std::lround(clamped * 255.0f));
+}
+
+void pack_pixel(GpuPixelFormat fmt, float r, float g, float b, float a, std::array<std::byte, 4>& out) noexcept {
+    const auto r8 = static_cast<std::byte>(float_to_u8(r));
+    const auto g8 = static_cast<std::byte>(float_to_u8(g));
+    const auto b8 = static_cast<std::byte>(float_to_u8(b));
+    const auto a8 = static_cast<std::byte>(float_to_u8(a));
+    if (fmt == GpuPixelFormat::bgra8_unorm) {
+        out = {b8, g8, r8, a8};
+    } else if (fmt == GpuPixelFormat::r32_float || fmt == GpuPixelFormat::depth32_float) {
+        const auto bits = std::bit_cast<std::uint32_t>(r);
+        write_u32(out, 0U, bits);
+    } else {
+        out = {r8, g8, b8, a8};
+    }
+}
+
+void unpack_pixel(GpuPixelFormat fmt, const std::array<std::byte, 4>& in, float& r, float& g, float& b, float& a) noexcept {
+    if (fmt == GpuPixelFormat::bgra8_unorm) {
+        b = static_cast<float>(std::to_integer<unsigned char>(in[0])) / 255.0f;
+        g = static_cast<float>(std::to_integer<unsigned char>(in[1])) / 255.0f;
+        r = static_cast<float>(std::to_integer<unsigned char>(in[2])) / 255.0f;
+        a = static_cast<float>(std::to_integer<unsigned char>(in[3])) / 255.0f;
+    } else {
+        r = static_cast<float>(std::to_integer<unsigned char>(in[0])) / 255.0f;
+        g = static_cast<float>(std::to_integer<unsigned char>(in[1])) / 255.0f;
+        b = static_cast<float>(std::to_integer<unsigned char>(in[2])) / 255.0f;
+        a = static_cast<float>(std::to_integer<unsigned char>(in[3])) / 255.0f;
+    }
+}
+
+struct ClipVertex {
+    float x{}, y{}, z{}, w{1.0f};
+    float r{1.0f}, g{1.0f}, b{1.0f}, a{1.0f};
+    float u{}, v{};
+};
+
+[[nodiscard]] ClipVertex transform_vertex(const ClipVertex& v, const std::array<float, 16>& mvp) noexcept {
+    ClipVertex out = v;
+    // Column-major 4x4 matrix (Metal / simd_float4x4 convention).
+    out.x = mvp[0] * v.x + mvp[4] * v.y + mvp[8] * v.z + mvp[12] * v.w;
+    out.y = mvp[1] * v.x + mvp[5] * v.y + mvp[9] * v.z + mvp[13] * v.w;
+    out.z = mvp[2] * v.x + mvp[6] * v.y + mvp[10] * v.z + mvp[14] * v.w;
+    out.w = mvp[3] * v.x + mvp[7] * v.y + mvp[11] * v.z + mvp[15] * v.w;
+    return out;
+}
+
+[[nodiscard]] float edge_fn(float ax, float ay, float bx, float by, float cx, float cy) noexcept {
+    return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
+}
+
+} // namespace
+
+HostGpuDevice::HostGpuDevice(HostFramebufferCallback on_present, bool enable_hardware)
+    : on_present_(std::move(on_present)) {
+    if (enable_hardware) {
+        hw_backend_ = create_d3d11_gpu_backend();
+    }
+}
+
+HostGpuDevice::~HostGpuDevice() = default;
+
+std::string HostGpuDevice::device_name() const {
+    return hw_backend_ ? hw_backend_->device_name() : "mac-os-arm Virtual GPU";
+}
+
+std::uint64_t HostGpuDevice::recommended_working_set_size() const noexcept {
+    return hw_backend_ ? hw_backend_->dedicated_video_memory() : kMaxGpuAllocBytes;
+}
+
+bool HostGpuDevice::is_hardware_accelerated() const noexcept {
+    return hw_backend_ != nullptr && hw_backend_->is_hardware_adapter();
+}
+
+std::uint32_t HostGpuDevice::create_buffer(
+    GuestAddressSpace& memory, std::uint64_t length, std::uint64_t& out_guest_address) {
+    out_guest_address = 0U;
+    if (length == 0U || length > kMaxGpuAllocBytes) return kGpuErrBadArg;
+    const std::uint64_t mapped_size = round_up_page(length);
+    const auto base = memory.find_free_range(MachContext::kVmAnywhereBase, mapped_size);
+    if (!base) return kGpuErrNoMem;
+    if (!memory.map(*base, mapped_size,
+                    Protection::read | Protection::write,
+                    Protection::read | Protection::write)) {
+        return kGpuErrNoMem;
+    }
+    const std::uint32_t id = next_buffer_id_++;
+    buffers_[id] = GpuBuffer{id, *base, length, mapped_size, true};
+    out_guest_address = *base;
+    return id;
+}
+
+std::uint32_t HostGpuDevice::destroy_buffer(GuestAddressSpace& memory, std::uint32_t buffer_id) {
+    const auto it = buffers_.find(buffer_id);
+    if (it == buffers_.end()) return kGpuErrNotFound;
+    if (it->second.owns_mapping && it->second.guest_address != 0U) {
+        (void)memory.unmap(it->second.guest_address, it->second.mapped_size);
+    }
+    buffers_.erase(it);
+    return kGpuOk;
+}
+
+std::uint32_t HostGpuDevice::create_texture(
+    GuestAddressSpace& memory,
+    std::uint32_t width, std::uint32_t height, GpuPixelFormat format,
+    std::uint32_t iosurface_id, std::uint64_t existing_guest_va,
+    std::uint32_t existing_bpr, std::uint64_t existing_alloc_size,
+    std::uint64_t& out_guest_address, std::uint32_t& out_bpr) {
+    out_guest_address = 0U;
+    out_bpr = 0U;
+    if (width == 0U || height == 0U || width > kMaxTextureDim || height > kMaxTextureDim) {
+        return 0U;
+    }
+    GpuTexture tex{};
+    tex.id = next_texture_id_++;
+    tex.width = width;
+    tex.height = height;
+    tex.format = format;
+    tex.iosurface_id = iosurface_id;
+
+    if (existing_guest_va != 0U && existing_bpr != 0U && existing_alloc_size != 0U) {
+        tex.guest_address = existing_guest_va;
+        tex.bytes_per_row = existing_bpr;
+        tex.alloc_size = existing_alloc_size;
+        tex.owns_mapping = false;
+    } else {
+        const std::uint64_t raw_bpr = static_cast<std::uint64_t>(width) * bytes_per_pixel(format);
+        const std::uint64_t aligned_bpr = (raw_bpr + 15U) & ~std::uint64_t{15U};
+        const std::uint64_t total = aligned_bpr * height;
+        if (total == 0U || total > kMaxGpuAllocBytes) return 0U;
+        const std::uint64_t mapped_size = round_up_page(total);
+        const auto base = memory.find_free_range(MachContext::kVmAnywhereBase, mapped_size);
+        if (!base) return 0U;
+        if (!memory.map(*base, mapped_size,
+                        Protection::read | Protection::write,
+                        Protection::read | Protection::write)) {
+            return 0U;
+        }
+        tex.guest_address = *base;
+        tex.bytes_per_row = static_cast<std::uint32_t>(aligned_bpr);
+        tex.alloc_size = mapped_size;
+        tex.owns_mapping = true;
+    }
+    out_guest_address = tex.guest_address;
+    out_bpr = tex.bytes_per_row;
+    const std::uint32_t id = tex.id;
+    textures_[id] = tex;
+    return id;
+}
+
+std::uint32_t HostGpuDevice::destroy_texture(GuestAddressSpace& memory, std::uint32_t texture_id) {
+    const auto it = textures_.find(texture_id);
+    if (it == textures_.end()) return kGpuErrNotFound;
+    if (it->second.owns_mapping && it->second.guest_address != 0U) {
+        (void)memory.unmap(it->second.guest_address, it->second.alloc_size);
+    }
+    textures_.erase(it);
+    return kGpuOk;
+}
+
+std::uint32_t HostGpuDevice::create_compute_kernel(std::span<const GpuIrInstruction> instructions) {
+    if (instructions.empty() || instructions.size() > 1024U) return 0U;
+    const std::uint32_t id = next_kernel_id_++;
+    kernels_[id] = GpuComputeKernel{id, {instructions.begin(), instructions.end()}, false, 0U, {}, {}};
+    return id;
+}
+
+std::uint32_t HostGpuDevice::compile_msl_shader(
+    std::string_view msl_source, std::string_view entry_name, std::uint32_t stage) {
+    const auto translated = translate_msl_shader(msl_source, entry_name, static_cast<GpuShaderStage>(stage));
+    if (!translated) return 0U;
+    const std::uint32_t id = next_kernel_id_++;
+    bool hw_ok = false;
+    if (translated->stage == GpuShaderStage::compute && hw_backend_ && !translated->hlsl_source.empty()) {
+        hw_ok = hw_backend_->compile_compute_hlsl(id, translated->hlsl_source, translated->hlsl_entry);
+    }
+    if (translated->stage == GpuShaderStage::compute && !hw_ok && translated->portable_compute_ir.empty()) {
+        return 0U;
+    }
+    kernels_[id] = GpuComputeKernel{
+        id, translated->portable_compute_ir, hw_ok, stage, translated->hlsl_source, translated->hlsl_entry};
+    return id;
+}
+
+std::uint32_t HostGpuDevice::compile_metallib_shader(
+    std::span<const std::byte> metallib_bytes, std::string_view entry_name) {
+    const auto translated = translate_metallib_shader(metallib_bytes, entry_name);
+    if (!translated) return 0U;
+    const std::uint32_t id = next_kernel_id_++;
+    bool hw_ok = false;
+    if (translated->stage == GpuShaderStage::compute && hw_backend_ && !translated->hlsl_source.empty()) {
+        hw_ok = hw_backend_->compile_compute_hlsl(id, translated->hlsl_source, translated->hlsl_entry);
+    }
+    if (translated->stage == GpuShaderStage::compute && !hw_ok && translated->portable_compute_ir.empty()) {
+        return 0U;
+    }
+    kernels_[id] = GpuComputeKernel{
+        id, translated->portable_compute_ir, hw_ok,
+        static_cast<std::uint32_t>(translated->stage), translated->hlsl_source, translated->hlsl_entry};
+    return id;
+}
+
+std::uint32_t HostGpuDevice::create_render_pipeline(
+    std::uint32_t vs_shader_id, std::uint32_t ps_shader_id, std::uint32_t flags) {
+    const auto vit = kernels_.find(vs_shader_id);
+    const auto pit = kernels_.find(ps_shader_id);
+    if (vit == kernels_.end() || pit == kernels_.end()) return 0U;
+    const std::uint32_t id = next_pipeline_id_++;
+    bool hw_ok = false;
+    if (hw_backend_ && !vit->second.hlsl_source.empty() && !pit->second.hlsl_source.empty()) {
+        hw_ok = hw_backend_->compile_render_pipeline(
+            id, vit->second.hlsl_source, vit->second.hlsl_entry,
+            pit->second.hlsl_source, pit->second.hlsl_entry);
+    }
+    render_pipelines_[id] = GpuRenderPipeline{id, vs_shader_id, ps_shader_id, flags, hw_ok};
+    return id;
+}
+
+const GpuBuffer* HostGpuDevice::find_buffer(std::uint32_t id) const noexcept {
+    const auto it = buffers_.find(id);
+    return it != buffers_.end() ? &it->second : nullptr;
+}
+
+const GpuTexture* HostGpuDevice::find_texture(std::uint32_t id) const noexcept {
+    const auto it = textures_.find(id);
+    return it != textures_.end() ? &it->second : nullptr;
+}
+
+std::uint32_t HostGpuDevice::execute_compute(
+    GuestAddressSpace& memory,
+    const GpuComputeKernel& kernel,
+    std::span<const std::uint32_t, 8> buffer_ids,
+    std::span<const float, 16> uniforms,
+    std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z) {
+    if (grid_x == 0U || grid_y == 0U || grid_z == 0U) return kGpuOk;
+    const std::uint64_t total_threads =
+        static_cast<std::uint64_t>(grid_x) * grid_y * grid_z;
+    if (total_threads > kMaxComputeThreads) return kGpuErrBadArg;
+
+    // Cache bound buffers in host memory for fast zero-overhead dispatch, then write back.
+    std::array<const GpuBuffer*, 8> bound{};
+    std::array<std::vector<std::byte>, 8> host_bufs{};
+    std::array<bool, 8> dirty{};
+    for (std::size_t i = 0U; i < 8U; ++i) {
+        if (buffer_ids[i] == 0U) continue;
+        bound[i] = find_buffer(buffer_ids[i]);
+        if (!bound[i]) return kGpuErrNotFound;
+        host_bufs[i].resize(static_cast<std::size_t>(bound[i]->length));
+        if (!memory.read(bound[i]->guest_address, host_bufs[i])) return kGpuErrBadArg;
+    }
+
+    // Prefer real hardware GPU execution (D3D11 compute shader on host GPU) when compiled.
+    if (hw_backend_ && kernel.has_hw_shader) {
+        std::array<std::vector<std::byte>*, 8> ptrs{};
+        for (std::size_t i = 0U; i < 8U; ++i) {
+            if (bound[i]) ptrs[i] = &host_bufs[i];
+        }
+        if (hw_backend_->dispatch_compute(kernel.id, ptrs, uniforms, grid_x, grid_y, grid_z)) {
+            for (std::size_t i = 0U; i < 8U; ++i) {
+                if (bound[i] && !memory.write(bound[i]->guest_address, host_bufs[i])) return kGpuErrBadArg;
+            }
+            return kGpuOk;
+        }
+        if (kernel.instructions.empty()) return kGpuErrBadArg;
+    }
+
+    for (std::uint32_t tz = 0U; tz < grid_z; ++tz) {
+        for (std::uint32_t ty = 0U; ty < grid_y; ++ty) {
+            for (std::uint32_t tx = 0U; tx < grid_x; ++tx) {
+                std::array<std::uint32_t, 32> r{};
+                std::array<float, 32> f{};
+                std::uint32_t steps = 0U;
+                for (std::size_t pc = 0U; pc < kernel.instructions.size() && steps < kMaxComputeSteps; ++pc, ++steps) {
+                    const auto& ins = kernel.instructions[pc];
+                    const std::uint8_t d = ins.dst & 31U;
+                    const std::uint8_t s1 = ins.src1 & 31U;
+                    const std::uint8_t s2 = ins.src2 & 31U;
+                    switch (ins.op) {
+                    case GpuIrOp::nop: break;
+                    case GpuIrOp::ret: pc = kernel.instructions.size(); break;
+                    case GpuIrOp::mov_imm_u32: r[d] = ins.imm; break;
+                    case GpuIrOp::mov_imm_f32: f[d] = std::bit_cast<float>(ins.imm); break;
+                    case GpuIrOp::get_tid_x: r[d] = tx; break;
+                    case GpuIrOp::get_tid_y: r[d] = ty; break;
+                    case GpuIrOp::get_tid_z: r[d] = tz; break;
+                    case GpuIrOp::get_grid_x: r[d] = grid_x; break;
+                    case GpuIrOp::load_f32: {
+                        const std::size_t slot = s1 & 7U;
+                        const std::size_t byte_off = static_cast<std::size_t>(r[s2]) * 4U;
+                        if (bound[slot] && byte_off + 4U <= host_bufs[slot].size()) {
+                            f[d] = read_f32(host_bufs[slot], byte_off);
+                        }
+                        break;
+                    }
+                    case GpuIrOp::store_f32: {
+                        const std::size_t slot = d & 7U;
+                        const std::size_t byte_off = static_cast<std::size_t>(r[s1]) * 4U;
+                        if (bound[slot] && byte_off + 4U <= host_bufs[slot].size()) {
+                            write_u32(host_bufs[slot], byte_off, std::bit_cast<std::uint32_t>(f[s2]));
+                            dirty[slot] = true;
+                        }
+                        break;
+                    }
+                    case GpuIrOp::load_u32: {
+                        const std::size_t slot = s1 & 7U;
+                        const std::size_t byte_off = static_cast<std::size_t>(r[s2]) * 4U;
+                        if (bound[slot] && byte_off + 4U <= host_bufs[slot].size()) {
+                            r[d] = read_u32(host_bufs[slot], byte_off);
+                        }
+                        break;
+                    }
+                    case GpuIrOp::store_u32: {
+                        const std::size_t slot = d & 7U;
+                        const std::size_t byte_off = static_cast<std::size_t>(r[s1]) * 4U;
+                        if (bound[slot] && byte_off + 4U <= host_bufs[slot].size()) {
+                            write_u32(host_bufs[slot], byte_off, r[s2]);
+                            dirty[slot] = true;
+                        }
+                        break;
+                    }
+                    case GpuIrOp::add_f32: f[d] = f[s1] + f[s2]; break;
+                    case GpuIrOp::sub_f32: f[d] = f[s1] - f[s2]; break;
+                    case GpuIrOp::mul_f32: f[d] = f[s1] * f[s2]; break;
+                    case GpuIrOp::div_f32: f[d] = f[s2] != 0.0f ? (f[s1] / f[s2]) : 0.0f; break;
+                    case GpuIrOp::fma_f32: f[d] = f[s1] * f[s2] + f[d]; break;
+                    case GpuIrOp::sqrt_f32: f[d] = f[s1] >= 0.0f ? std::sqrt(f[s1]) : 0.0f; break;
+                    case GpuIrOp::min_f32: f[d] = std::min(f[s1], f[s2]); break;
+                    case GpuIrOp::max_f32: f[d] = std::max(f[s1], f[s2]); break;
+                    case GpuIrOp::add_u32: r[d] = r[s1] + r[s2]; break;
+                    case GpuIrOp::sub_u32: r[d] = r[s1] - r[s2]; break;
+                    case GpuIrOp::mul_u32: r[d] = r[s1] * r[s2]; break;
+                    case GpuIrOp::and_u32: r[d] = r[s1] & r[s2]; break;
+                    case GpuIrOp::or_u32:  r[d] = r[s1] | r[s2]; break;
+                    case GpuIrOp::xor_u32: r[d] = r[s1] ^ r[s2]; break;
+                    case GpuIrOp::u32_to_f32: f[d] = static_cast<float>(r[s1]); break;
+                    case GpuIrOp::f32_to_u32: r[d] = static_cast<std::uint32_t>(std::max(0.0f, f[s1])); break;
+                    case GpuIrOp::load_uniform_f32: f[d] = uniforms[ins.imm & 15U]; break;
+                    case GpuIrOp::abs_f32: f[d] = std::fabs(f[s1]); break;
+                    case GpuIrOp::neg_f32: f[d] = -f[s1]; break;
+                    case GpuIrOp::sin_f32: f[d] = std::sin(f[s1]); break;
+                    case GpuIrOp::cos_f32: f[d] = std::cos(f[s1]); break;
+                    case GpuIrOp::floor_f32: f[d] = std::floor(f[s1]); break;
+                    case GpuIrOp::ceil_f32: f[d] = std::ceil(f[s1]); break;
+                    case GpuIrOp::cmp_f32: {
+                        const float a = f[s1], b = f[s2];
+                        bool res = false;
+                        switch (ins.imm) {
+                        case 0U: res = (a == b); break;
+                        case 1U: res = (a != b); break;
+                        case 2U: res = (a < b); break;
+                        case 3U: res = (a <= b); break;
+                        case 4U: res = (a > b); break;
+                        case 5U: res = (a >= b); break;
+                        default: break;
+                        }
+                        r[d] = res ? 1U : 0U;
+                        break;
+                    }
+                    case GpuIrOp::select_f32: f[d] = (r[ins.imm & 31U] != 0U) ? f[s1] : f[s2]; break;
+                    }
+                }
+            }
+        }
+    }
+
+    for (std::size_t i = 0U; i < 8U; ++i) {
+        if (dirty[i] && bound[i]) {
+            if (!memory.write(bound[i]->guest_address, host_bufs[i])) return kGpuErrBadArg;
+        }
+    }
+    return kGpuOk;
+}
+
+std::uint32_t HostGpuDevice::execute_draw_triangles(
+    GuestAddressSpace& memory,
+    GpuRenderPassState& pass,
+    GpuPrimitiveType topology,
+    std::uint32_t vertex_buffer_id,
+    std::uint32_t vertex_stride,
+    std::uint32_t vertex_offset,
+    std::uint32_t vertex_count,
+    std::uint32_t index_buffer_id,
+    std::uint32_t index_type,
+    std::uint32_t index_offset,
+    std::uint32_t index_count,
+    std::uint32_t uniform_buffer_id,
+    std::uint32_t flags) {
+    if (!pass.active) return kGpuErrBadArg;
+    const auto* color_tex = find_texture(pass.color_texture_id);
+    const auto* vbuf = find_buffer(vertex_buffer_id);
+    if (!color_tex || !vbuf) return kGpuErrNotFound;
+    if (vertex_stride < 32U) vertex_stride = 32U; // pos4 (16B) + color4 (16B)
+
+    // Load optional 4x4 MVP matrix from uniform buffer (defaults to identity).
+    std::array<float, 16> mvp{
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+    if (uniform_buffer_id != 0U) {
+        if (const auto* ubuf = find_buffer(uniform_buffer_id); ubuf && ubuf->length >= 64U) {
+            std::array<std::byte, 64> raw{};
+            if (memory.read(ubuf->guest_address, raw)) {
+                for (std::size_t i = 0U; i < 16U; ++i) mvp[i] = read_f32(raw, i * 4U);
+            }
+        }
+    }
+
+    // Read vertex buffer.
+    std::vector<std::byte> vb_bytes(static_cast<std::size_t>(vbuf->length));
+    if (!memory.read(vbuf->guest_address, vb_bytes)) return kGpuErrBadArg;
+
+    const auto fetch_vertex = [&](std::uint32_t idx) -> ClipVertex {
+        const std::size_t off = static_cast<std::size_t>(vertex_offset) + static_cast<std::size_t>(idx) * vertex_stride;
+        ClipVertex v{};
+        if (off + 32U <= vb_bytes.size()) {
+            v.x = read_f32(vb_bytes, off + 0U);
+            v.y = read_f32(vb_bytes, off + 4U);
+            v.z = read_f32(vb_bytes, off + 8U);
+            v.w = read_f32(vb_bytes, off + 12U);
+            v.r = read_f32(vb_bytes, off + 16U);
+            v.g = read_f32(vb_bytes, off + 20U);
+            v.b = read_f32(vb_bytes, off + 24U);
+            v.a = read_f32(vb_bytes, off + 28U);
+            if (vertex_stride >= 40U && off + 40U <= vb_bytes.size()) {
+                v.u = read_f32(vb_bytes, off + 32U);
+                v.v = read_f32(vb_bytes, off + 36U);
+            }
+        }
+        return transform_vertex(v, mvp);
+    };
+
+    // Resolve triangle index list.
+    std::vector<std::uint32_t> indices;
+    if (index_type != 0U && index_buffer_id != 0U) {
+        const auto* ibuf = find_buffer(index_buffer_id);
+        if (!ibuf) return kGpuErrNotFound;
+        std::vector<std::byte> ib_bytes(static_cast<std::size_t>(ibuf->length));
+        if (!memory.read(ibuf->guest_address, ib_bytes)) return kGpuErrBadArg;
+        indices.reserve(index_count);
+        for (std::uint32_t i = 0U; i < index_count; ++i) {
+            if (index_type == 1U) {
+                const std::size_t off = index_offset + static_cast<std::size_t>(i) * 2U;
+                if (off + 2U > ib_bytes.size()) break;
+                const std::uint32_t idx =
+                    static_cast<std::uint32_t>(std::to_integer<unsigned char>(ib_bytes[off])) |
+                    (static_cast<std::uint32_t>(std::to_integer<unsigned char>(ib_bytes[off + 1U])) << 8U);
+                indices.push_back(idx);
+            } else {
+                const std::size_t off = index_offset + static_cast<std::size_t>(i) * 4U;
+                if (off + 4U > ib_bytes.size()) break;
+                indices.push_back(read_u32(ib_bytes, off));
+            }
+        }
+    } else {
+        indices.reserve(vertex_count);
+        for (std::uint32_t i = 0U; i < vertex_count; ++i) indices.push_back(i);
+    }
+
+    // Read target color texture into host buffer for fast scanline rasterization.
+    const std::size_t tex_bytes_len = static_cast<std::size_t>(color_tex->bytes_per_row) * color_tex->height;
+    std::vector<std::byte> fb(tex_bytes_len);
+    if (!memory.read(color_tex->guest_address, fb)) return kGpuErrBadArg;
+
+    const bool depth_test = (flags & 1U) != 0U;
+    const bool alpha_blend = (flags & 2U) != 0U;
+    const float fw = static_cast<float>(color_tex->width);
+    const float fh = static_cast<float>(color_tex->height);
+
+    // Optional bound fragment texture for perspective-correct 2D sampling!
+    const GpuTexture* frag_tex = pass.frag_texture_id != 0U ? find_texture(pass.frag_texture_id) : nullptr;
+    std::vector<std::byte> frag_tex_bytes;
+    if (frag_tex != nullptr) {
+        frag_tex_bytes.resize(static_cast<std::size_t>(frag_tex->bytes_per_row) * frag_tex->height);
+        if (!memory.read(frag_tex->guest_address, frag_tex_bytes)) {
+            frag_tex = nullptr;
+            frag_tex_bytes.clear();
+        }
+    }
+    const bool samp_linear = (pass.frag_sampler_flags & 1U) != 0U;
+    const bool samp_repeat = (pass.frag_sampler_flags & 2U) != 0U;
+    const auto fetch_texel = [&](int tx, int ty, float& tr, float& tg, float& tb, float& ta) {
+        const int tw = static_cast<int>(frag_tex->width);
+        const int th = static_cast<int>(frag_tex->height);
+        if (samp_repeat) {
+            tx = ((tx % tw) + tw) % tw;
+            ty = ((ty % th) + th) % th;
+        } else {
+            tx = std::clamp(tx, 0, tw - 1);
+            ty = std::clamp(ty, 0, th - 1);
+        }
+        const std::size_t toff = static_cast<std::size_t>(ty) * frag_tex->bytes_per_row +
+            static_cast<std::size_t>(tx) * 4U;
+        std::array<std::byte, 4> raw{
+            frag_tex_bytes[toff], frag_tex_bytes[toff + 1U],
+            frag_tex_bytes[toff + 2U], frag_tex_bytes[toff + 3U]};
+        unpack_pixel(frag_tex->format, raw, tr, tg, tb, ta);
+    };
+    const auto sample_frag_tex = [&](float u, float v, float& tr, float& tg, float& tb, float& ta) {
+        const float fu = u * static_cast<float>(frag_tex->width) - 0.5f;
+        const float fv = v * static_cast<float>(frag_tex->height) - 0.5f;
+        if (!samp_linear) {
+            fetch_texel(static_cast<int>(std::floor(u * static_cast<float>(frag_tex->width))),
+                        static_cast<int>(std::floor(v * static_cast<float>(frag_tex->height))),
+                        tr, tg, tb, ta);
+            return;
+        }
+        const int x0 = static_cast<int>(std::floor(fu));
+        const int y0 = static_cast<int>(std::floor(fv));
+        const float fx = fu - static_cast<float>(x0);
+        const float fy = fv - static_cast<float>(y0);
+        float r00 = 0, g00 = 0, b00 = 0, a00 = 1;
+        float r10 = 0, g10 = 0, b10 = 0, a10 = 1;
+        float r01 = 0, g01 = 0, b01 = 0, a01 = 1;
+        float r11 = 0, g11 = 0, b11 = 0, a11 = 1;
+        fetch_texel(x0, y0, r00, g00, b00, a00);
+        fetch_texel(x0 + 1, y0, r10, g10, b10, a10);
+        fetch_texel(x0, y0 + 1, r01, g01, b01, a01);
+        fetch_texel(x0 + 1, y0 + 1, r11, g11, b11, a11);
+        const float w00 = (1.0f - fx) * (1.0f - fy);
+        const float w10 = fx * (1.0f - fy);
+        const float w01 = (1.0f - fx) * fy;
+        const float w11 = fx * fy;
+        tr = r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11;
+        tg = g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11;
+        tb = b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11;
+        ta = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+    };
+
+    const auto raster_triangle = [&](ClipVertex v0, ClipVertex v1, ClipVertex v2) {
+        if (v0.w <= 1e-6f || v1.w <= 1e-6f || v2.w <= 1e-6f) return;
+        const float inv_w0 = 1.0f / v0.w;
+        const float inv_w1 = 1.0f / v1.w;
+        const float inv_w2 = 1.0f / v2.w;
+        // Metal NDC: x in [-1,1], y in [-1,1] (+Y up -> top row is y=0), z in [0,1].
+        const float sx0 = (v0.x * inv_w0 * 0.5f + 0.5f) * fw;
+        const float sy0 = (0.5f - v0.y * inv_w0 * 0.5f) * fh;
+        const float sz0 = v0.z * inv_w0;
+
+        const float sx1 = (v1.x * inv_w1 * 0.5f + 0.5f) * fw;
+        const float sy1 = (0.5f - v1.y * inv_w1 * 0.5f) * fh;
+        const float sz1 = v1.z * inv_w1;
+
+        const float sx2 = (v2.x * inv_w2 * 0.5f + 0.5f) * fw;
+        const float sy2 = (0.5f - v2.y * inv_w2 * 0.5f) * fh;
+        const float sz2 = v2.z * inv_w2;
+
+        float area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2);
+        if (std::fabs(area) < 1e-6f) return;
+        const float sign = area > 0.0f ? 1.0f : -1.0f;
+        const float inv_area = 1.0f / area;
+
+        const int min_x = std::max(0, static_cast<int>(std::floor(std::min({sx0, sx1, sx2}))));
+        const int max_x = std::min(static_cast<int>(color_tex->width) - 1,
+                                   static_cast<int>(std::ceil(std::max({sx0, sx1, sx2}))));
+        const int min_y = std::max(0, static_cast<int>(std::floor(std::min({sy0, sy1, sy2}))));
+        const int max_y = std::min(static_cast<int>(color_tex->height) - 1,
+                                   static_cast<int>(std::ceil(std::max({sy0, sy1, sy2}))));
+
+        // Direct3D/Metal top-left edge rule so shared triangle edges are never double-blended.
+        const auto is_top_left = [sign](float ax, float ay, float bx, float by) noexcept {
+            const float dx = (bx - ax) * sign;
+            const float dy = (by - ay) * sign;
+            return (dy < 0.0f) || (dy == 0.0f && dx > 0.0f);
+        };
+        const bool tl0 = is_top_left(sx1, sy1, sx2, sy2);
+        const bool tl1 = is_top_left(sx2, sy2, sx0, sy0);
+        const bool tl2 = is_top_left(sx0, sy0, sx1, sy1);
+
+        for (int y = min_y; y <= max_y; ++y) {
+            const float py = static_cast<float>(y) + 0.5f;
+            for (int x = min_x; x <= max_x; ++x) {
+                const float px = static_cast<float>(x) + 0.5f;
+                const float w0 = edge_fn(sx1, sy1, sx2, sy2, px, py);
+                const float w1 = edge_fn(sx2, sy2, sx0, sy0, px, py);
+                const float w2 = edge_fn(sx0, sy0, sx1, sy1, px, py);
+                const float s0 = w0 * sign, s1 = w1 * sign, s2 = w2 * sign;
+                if (s0 < 0.0f || s1 < 0.0f || s2 < 0.0f) continue;
+                if ((s0 == 0.0f && !tl0) || (s1 == 0.0f && !tl1) || (s2 == 0.0f && !tl2)) continue;
+
+                const float l0 = w0 * inv_area;
+                const float l1 = w1 * inv_area;
+                const float l2 = w2 * inv_area;
+                const float z = l0 * sz0 + l1 * sz1 + l2 * sz2;
+                const std::size_t depth_idx = static_cast<std::size_t>(y) * color_tex->width + static_cast<std::size_t>(x);
+                if (depth_test && depth_idx < pass.scratch_depth.size()) {
+                    if (z < 0.0f || z > 1.0f || z > pass.scratch_depth[depth_idx]) continue;
+                    pass.scratch_depth[depth_idx] = z;
+                }
+
+                // Perspective-correct attribute interpolation.
+                const float p0 = l0 * inv_w0;
+                const float p1 = l1 * inv_w1;
+                const float p2 = l2 * inv_w2;
+                const float inv_p = 1.0f / (p0 + p1 + p2);
+                float r = (p0 * v0.r + p1 * v1.r + p2 * v2.r) * inv_p;
+                float g = (p0 * v0.g + p1 * v1.g + p2 * v2.g) * inv_p;
+                float b = (p0 * v0.b + p1 * v1.b + p2 * v2.b) * inv_p;
+                float a = (p0 * v0.a + p1 * v1.a + p2 * v2.a) * inv_p;
+                if (frag_tex != nullptr) {
+                    const float u = (p0 * v0.u + p1 * v1.u + p2 * v2.u) * inv_p;
+                    const float v = (p0 * v0.v + p1 * v1.v + p2 * v2.v) * inv_p;
+                    float tr = 1.0f, tg = 1.0f, tb = 1.0f, ta = 1.0f;
+                    sample_frag_tex(u, v, tr, tg, tb, ta);
+                    r *= tr;
+                    g *= tg;
+                    b *= tb;
+                    a *= ta;
+                }
+                r *= pass.frag_tint[0];
+                g *= pass.frag_tint[1];
+                b *= pass.frag_tint[2];
+                a *= pass.frag_tint[3];
+
+                const std::size_t off = static_cast<std::size_t>(y) * color_tex->bytes_per_row +
+                    static_cast<std::size_t>(x) * 4U;
+                if (alpha_blend) {
+                    std::array<std::byte, 4> dst_px{fb[off], fb[off + 1U], fb[off + 2U], fb[off + 3U]};
+                    float dr = 0.0f, dg = 0.0f, db = 0.0f, da = 1.0f;
+                    unpack_pixel(color_tex->format, dst_px, dr, dg, db, da);
+                    const float inv_a = 1.0f - a;
+                    r = r * a + dr * inv_a;
+                    g = g * a + dg * inv_a;
+                    b = b * a + db * inv_a;
+                    a = a + da * inv_a;
+                }
+                std::array<std::byte, 4> px_out{};
+                pack_pixel(color_tex->format, r, g, b, a, px_out);
+                std::copy(px_out.begin(), px_out.end(), fb.begin() + static_cast<std::ptrdiff_t>(off));
+            }
+        }
+    };
+
+    if (topology == GpuPrimitiveType::triangle) {
+        for (std::size_t i = 0U; i + 2U < indices.size(); i += 3U) {
+            raster_triangle(fetch_vertex(indices[i]), fetch_vertex(indices[i + 1U]), fetch_vertex(indices[i + 2U]));
+        }
+    } else if (topology == GpuPrimitiveType::triangle_strip) {
+        for (std::size_t i = 0U; i + 2U < indices.size(); ++i) {
+            if ((i & 1U) == 0U) {
+                raster_triangle(fetch_vertex(indices[i]), fetch_vertex(indices[i + 1U]), fetch_vertex(indices[i + 2U]));
+            } else {
+                raster_triangle(fetch_vertex(indices[i + 1U]), fetch_vertex(indices[i]), fetch_vertex(indices[i + 2U]));
+            }
+        }
+    } else {
+        return kGpuErrBadArg;
+    }
+
+    if (!memory.write(color_tex->guest_address, fb)) return kGpuErrBadArg;
+    return kGpuOk;
+}
+
+std::uint32_t HostGpuDevice::submit_command_stream(
+    GuestAddressSpace& memory, std::span<const std::byte> stream) {
+    GpuRenderPassState pass{};
+    std::size_t off = 0U;
+    while (off + 8U <= stream.size()) {
+        const auto op = static_cast<GpuCommandOp>(read_u32(stream, off));
+        const std::uint32_t cmd_bytes = read_u32(stream, off + 4U);
+        if (cmd_bytes < 8U || off + cmd_bytes > stream.size()) return kGpuErrBadArg;
+        const auto payload = stream.subspan(off + 8U, cmd_bytes - 8U);
+        off += cmd_bytes;
+
+        switch (op) {
+        case GpuCommandOp::nop:
+            break;
+        case GpuCommandOp::blit_fill_buffer: {
+            if (payload.size() < 24U) return kGpuErrBadArg;
+            const auto buf_id = read_u32(payload, 0U);
+            const auto fill_val = static_cast<std::byte>(read_u32(payload, 4U) & 0xffU);
+            const auto buf_off = read_u64(payload, 8U);
+            const auto size = read_u64(payload, 16U);
+            const auto* buf = find_buffer(buf_id);
+            if (!buf) return kGpuErrNotFound;
+            if (buf_off > buf->length || size > buf->length - buf_off) return kGpuErrBadArg;
+            std::vector<std::byte> zeros(static_cast<std::size_t>(size), fill_val);
+            if (!memory.write(buf->guest_address + buf_off, zeros)) return kGpuErrBadArg;
+            break;
+        }
+        case GpuCommandOp::blit_copy_buffer: {
+            if (payload.size() < 32U) return kGpuErrBadArg;
+            const auto src_id = read_u32(payload, 0U);
+            const auto dst_id = read_u32(payload, 4U);
+            const auto src_off = read_u64(payload, 8U);
+            const auto dst_off = read_u64(payload, 16U);
+            const auto size = read_u64(payload, 24U);
+            const auto* src = find_buffer(src_id);
+            const auto* dst = find_buffer(dst_id);
+            if (!src || !dst) return kGpuErrNotFound;
+            if (src_off > src->length || size > src->length - src_off ||
+                dst_off > dst->length || size > dst->length - dst_off) {
+                return kGpuErrBadArg;
+            }
+            std::vector<std::byte> tmp(static_cast<std::size_t>(size));
+            if (!memory.read(src->guest_address + src_off, tmp) ||
+                !memory.write(dst->guest_address + dst_off, tmp)) {
+                return kGpuErrBadArg;
+            }
+            break;
+        }
+        case GpuCommandOp::blit_copy_buffer_to_texture:
+        case GpuCommandOp::blit_copy_texture_to_buffer: {
+            if (payload.size() < 32U) return kGpuErrBadArg;
+            const auto buf_id = read_u32(payload, 0U);
+            const auto tex_id = read_u32(payload, 4U);
+            const auto buf_off = read_u32(payload, 8U);
+            const auto buf_bpr = read_u32(payload, 12U);
+            const auto tx = read_u32(payload, 16U);
+            const auto ty = read_u32(payload, 20U);
+            const auto w = read_u32(payload, 24U);
+            const auto h = read_u32(payload, 28U);
+            const auto* buf = find_buffer(buf_id);
+            const auto* tex = find_texture(tex_id);
+            if (!buf || !tex) return kGpuErrNotFound;
+            if (tx + w > tex->width || ty + h > tex->height) return kGpuErrBadArg;
+            const std::size_t row_bytes = static_cast<std::size_t>(w) * bytes_per_pixel(tex->format);
+            std::vector<std::byte> row(row_bytes);
+            for (std::uint32_t y = 0U; y < h; ++y) {
+                const std::uint64_t baddr = buf->guest_address + buf_off + static_cast<std::uint64_t>(y) * buf_bpr;
+                const std::uint64_t taddr = tex->guest_address +
+                    static_cast<std::uint64_t>(ty + y) * tex->bytes_per_row +
+                    static_cast<std::uint64_t>(tx) * bytes_per_pixel(tex->format);
+                if (op == GpuCommandOp::blit_copy_buffer_to_texture) {
+                    if (!memory.read(baddr, row) || !memory.write(taddr, row)) return kGpuErrBadArg;
+                } else {
+                    if (!memory.read(taddr, row) || !memory.write(baddr, row)) return kGpuErrBadArg;
+                }
+            }
+            break;
+        }
+        case GpuCommandOp::compute_dispatch: {
+            if (payload.size() < 48U + 64U) return kGpuErrBadArg;
+            const auto kernel_id = read_u32(payload, 0U);
+            const auto grid_x = read_u32(payload, 4U);
+            const auto grid_y = read_u32(payload, 8U);
+            const auto grid_z = read_u32(payload, 12U);
+            std::array<std::uint32_t, 8> buf_ids{};
+            for (std::size_t i = 0U; i < 8U; ++i) buf_ids[i] = read_u32(payload, 16U + i * 4U);
+            std::array<float, 16> uniforms{};
+            for (std::size_t i = 0U; i < 16U; ++i) uniforms[i] = read_f32(payload, 48U + i * 4U);
+            const auto kit = kernels_.find(kernel_id);
+            if (kit == kernels_.end()) return kGpuErrNotFound;
+            const auto status = execute_compute(memory, kit->second, buf_ids, uniforms, grid_x, grid_y, grid_z);
+            if (status != kGpuOk) return status;
+            break;
+        }
+        case GpuCommandOp::render_begin_pass: {
+            if (payload.size() < 32U) return kGpuErrBadArg;
+            const auto color_id = read_u32(payload, 0U);
+            const auto load_action = static_cast<GpuLoadAction>(read_u32(payload, 4U));
+            const float cr = read_f32(payload, 8U);
+            const float cg = read_f32(payload, 12U);
+            const float cb = read_f32(payload, 16U);
+            const float ca = read_f32(payload, 20U);
+            const auto depth_id = read_u32(payload, 24U);
+            const float clear_depth = read_f32(payload, 28U);
+            const auto* tex = find_texture(color_id);
+            if (!tex) return kGpuErrNotFound;
+            pass.active = true;
+            pass.color_texture_id = color_id;
+            pass.depth_texture_id = depth_id;
+            pass.viewport_w = tex->width;
+            pass.viewport_h = tex->height;
+            pass.load_action = load_action;
+            pass.clear_rgba = {cr, cg, cb, ca};
+            pass.clear_depth = clear_depth;
+            pass.frag_pipeline_id = 0U;
+            pass.frag_texture_id = 0U;
+            pass.frag_sampler_flags = 1U;
+            pass.frag_tint = {1.0f, 1.0f, 1.0f, 1.0f};
+            pass.pending_hw_draws.clear();
+            pass.scratch_depth.assign(static_cast<std::size_t>(tex->width) * tex->height, clear_depth);
+            if (!hw_backend_ && load_action == GpuLoadAction::clear) {
+                std::array<std::byte, 4> clear_px{};
+                pack_pixel(tex->format, cr, cg, cb, ca, clear_px);
+                std::vector<std::byte> fb(static_cast<std::size_t>(tex->bytes_per_row) * tex->height, std::byte{0});
+                for (std::uint32_t y = 0U; y < tex->height; ++y) {
+                    for (std::uint32_t x = 0U; x < tex->width; ++x) {
+                        const std::size_t poff = static_cast<std::size_t>(y) * tex->bytes_per_row +
+                            static_cast<std::size_t>(x) * 4U;
+                        std::copy(clear_px.begin(), clear_px.end(), fb.begin() + static_cast<std::ptrdiff_t>(poff));
+                    }
+                }
+                if (!memory.write(tex->guest_address, fb)) return kGpuErrBadArg;
+            }
+            break;
+        }
+        case GpuCommandOp::render_set_fragment_state: {
+            if (payload.size() < 28U) return kGpuErrBadArg;
+            pass.frag_pipeline_id = read_u32(payload, 0U);
+            pass.frag_texture_id = read_u32(payload, 4U);
+            pass.frag_sampler_flags = read_u32(payload, 8U);
+            pass.frag_tint[0] = read_f32(payload, 12U);
+            pass.frag_tint[1] = read_f32(payload, 16U);
+            pass.frag_tint[2] = read_f32(payload, 20U);
+            pass.frag_tint[3] = read_f32(payload, 24U);
+            break;
+        }
+        case GpuCommandOp::render_draw_primitives: {
+            if (payload.size() < 28U) return kGpuErrBadArg;
+            const auto topo = static_cast<GpuPrimitiveType>(read_u32(payload, 0U));
+            const auto vb_id = read_u32(payload, 4U);
+            const auto vstride = read_u32(payload, 8U);
+            const auto voff = read_u32(payload, 12U);
+            const auto vcnt = read_u32(payload, 16U);
+            const auto ub_id = read_u32(payload, 20U);
+            const auto flags = read_u32(payload, 24U);
+            if (hw_backend_) {
+                const auto* vbuf = find_buffer(vb_id);
+                if (!vbuf) return kGpuErrNotFound;
+                GpuDrawCall call{};
+                call.topology = topo;
+                call.vertex_stride = vstride >= 32U ? vstride : 32U;
+                call.vertex_count = vcnt;
+                call.depth_test = (flags & 1U) != 0U;
+                call.alpha_blend = (flags & 2U) != 0U;
+                call.pipeline_id = pass.frag_pipeline_id;
+                call.sampler_linear = (pass.frag_sampler_flags & 1U) != 0U;
+                call.sampler_repeat = (pass.frag_sampler_flags & 2U) != 0U;
+                call.frag_tint = pass.frag_tint;
+                if (pass.frag_texture_id != 0U) {
+                    if (const auto* ftex = find_texture(pass.frag_texture_id)) {
+                        call.frag_tex_width = ftex->width;
+                        call.frag_tex_height = ftex->height;
+                        call.frag_tex_bpr = ftex->bytes_per_row;
+                        call.frag_tex_format = ftex->format;
+                        call.frag_tex_pixels.resize(static_cast<std::size_t>(ftex->bytes_per_row) * ftex->height);
+                        if (!memory.read(ftex->guest_address, call.frag_tex_pixels)) return kGpuErrBadArg;
+                    }
+                }
+                const std::size_t vbytes = static_cast<std::size_t>(vcnt) * call.vertex_stride;
+                if (voff > vbuf->length || vbytes > vbuf->length - voff) return kGpuErrBadArg;
+                call.vertex_bytes.resize(vbytes);
+                if (!memory.read(vbuf->guest_address + voff, call.vertex_bytes)) return kGpuErrBadArg;
+                if (ub_id != 0U) {
+                    if (const auto* ubuf = find_buffer(ub_id); ubuf && ubuf->length >= 64U) {
+                        std::array<std::byte, 64> raw{};
+                        if (memory.read(ubuf->guest_address, raw)) {
+                            for (std::size_t i = 0U; i < 16U; ++i) call.mvp[i] = read_f32(raw, i * 4U);
+                        }
+                    }
+                }
+                pass.pending_hw_draws.push_back(std::move(call));
+            } else {
+                const auto status = execute_draw_triangles(
+                    memory, pass, topo, vb_id, vstride, voff, vcnt, 0U, 0U, 0U, 0U, ub_id, flags);
+                if (status != kGpuOk) return status;
+            }
+            break;
+        }
+        case GpuCommandOp::render_draw_indexed: {
+            if (payload.size() < 40U) return kGpuErrBadArg;
+            const auto topo = static_cast<GpuPrimitiveType>(read_u32(payload, 0U));
+            const auto vb_id = read_u32(payload, 4U);
+            const auto vstride = read_u32(payload, 8U);
+            const auto voff = read_u32(payload, 12U);
+            const auto ib_id = read_u32(payload, 16U);
+            const auto itype = read_u32(payload, 20U);
+            const auto ioff = read_u32(payload, 24U);
+            const auto icnt = read_u32(payload, 28U);
+            const auto ub_id = read_u32(payload, 32U);
+            const auto flags = read_u32(payload, 36U);
+            if (hw_backend_) {
+                const auto* vbuf = find_buffer(vb_id);
+                const auto* ibuf = find_buffer(ib_id);
+                if (!vbuf || !ibuf) return kGpuErrNotFound;
+                GpuDrawCall call{};
+                call.topology = topo;
+                call.vertex_stride = vstride >= 32U ? vstride : 32U;
+                call.index_type = itype;
+                call.index_count = icnt;
+                call.depth_test = (flags & 1U) != 0U;
+                call.alpha_blend = (flags & 2U) != 0U;
+                call.pipeline_id = pass.frag_pipeline_id;
+                call.sampler_linear = (pass.frag_sampler_flags & 1U) != 0U;
+                call.sampler_repeat = (pass.frag_sampler_flags & 2U) != 0U;
+                call.frag_tint = pass.frag_tint;
+                if (pass.frag_texture_id != 0U) {
+                    if (const auto* ftex = find_texture(pass.frag_texture_id)) {
+                        call.frag_tex_width = ftex->width;
+                        call.frag_tex_height = ftex->height;
+                        call.frag_tex_bpr = ftex->bytes_per_row;
+                        call.frag_tex_format = ftex->format;
+                        call.frag_tex_pixels.resize(static_cast<std::size_t>(ftex->bytes_per_row) * ftex->height);
+                        if (!memory.read(ftex->guest_address, call.frag_tex_pixels)) return kGpuErrBadArg;
+                    }
+                }
+                if (voff > vbuf->length) return kGpuErrBadArg;
+                call.vertex_bytes.resize(static_cast<std::size_t>(vbuf->length - voff));
+                if (!memory.read(vbuf->guest_address + voff, call.vertex_bytes)) return kGpuErrBadArg;
+                const std::size_t ibytes = static_cast<std::size_t>(icnt) * (itype == 1U ? 2U : 4U);
+                if (ioff > ibuf->length || ibytes > ibuf->length - ioff) return kGpuErrBadArg;
+                call.index_bytes.resize(ibytes);
+                if (!memory.read(ibuf->guest_address + ioff, call.index_bytes)) return kGpuErrBadArg;
+                if (ub_id != 0U) {
+                    if (const auto* ubuf = find_buffer(ub_id); ubuf && ubuf->length >= 64U) {
+                        std::array<std::byte, 64> raw{};
+                        if (memory.read(ubuf->guest_address, raw)) {
+                            for (std::size_t i = 0U; i < 16U; ++i) call.mvp[i] = read_f32(raw, i * 4U);
+                        }
+                    }
+                }
+                pass.pending_hw_draws.push_back(std::move(call));
+            } else {
+                const auto status = execute_draw_triangles(
+                    memory, pass, topo, vb_id, vstride, voff, 0U, ib_id, itype, ioff, icnt, ub_id, flags);
+                if (status != kGpuOk) return status;
+            }
+            break;
+        }
+        case GpuCommandOp::render_end_pass: {
+            if (pass.active && hw_backend_) {
+                const auto* tex = find_texture(pass.color_texture_id);
+                if (!tex) return kGpuErrNotFound;
+                std::vector<std::byte> pixels(static_cast<std::size_t>(tex->bytes_per_row) * tex->height);
+                if (pass.load_action == GpuLoadAction::load) {
+                    if (!memory.read(tex->guest_address, pixels)) return kGpuErrBadArg;
+                }
+                if (!hw_backend_->execute_render_pass(
+                        tex->width, tex->height, tex->format, pass.load_action,
+                        pass.clear_rgba, pass.clear_depth, pass.pending_hw_draws,
+                        pixels, tex->bytes_per_row)) {
+                    return kGpuErrBadArg;
+                }
+                if (!memory.write(tex->guest_address, pixels)) return kGpuErrBadArg;
+                pass.pending_hw_draws.clear();
+            }
+            pass.active = false;
+            break;
+        }
+        case GpuCommandOp::present_texture: {
+            if (payload.size() < 4U) return kGpuErrBadArg;
+            const auto tex_id = read_u32(payload, 0U);
+            const auto* tex = find_texture(tex_id);
+            if (!tex) return kGpuErrNotFound;
+            if (on_present_) {
+                std::vector<std::byte> raw(static_cast<std::size_t>(tex->bytes_per_row) * tex->height);
+                if (!memory.read(tex->guest_address, raw)) return kGpuErrBadArg;
+                HostFramebuffer fb{};
+                fb.width = tex->width;
+                fb.height = tex->height;
+                fb.stride = tex->width * 4U;
+                fb.title = "mac-os-arm Metal GPU";
+                fb.rgba.resize(static_cast<std::size_t>(fb.stride) * fb.height);
+                for (std::uint32_t y = 0U; y < tex->height; ++y) {
+                    for (std::uint32_t x = 0U; x < tex->width; ++x) {
+                        const std::size_t src_off = static_cast<std::size_t>(y) * tex->bytes_per_row +
+                            static_cast<std::size_t>(x) * 4U;
+                        const std::size_t dst_off = static_cast<std::size_t>(y) * fb.stride +
+                            static_cast<std::size_t>(x) * 4U;
+                        const auto c0 = std::to_integer<std::uint8_t>(raw[src_off + 0U]);
+                        const auto c1 = std::to_integer<std::uint8_t>(raw[src_off + 1U]);
+                        const auto c2 = std::to_integer<std::uint8_t>(raw[src_off + 2U]);
+                        const auto c3 = std::to_integer<std::uint8_t>(raw[src_off + 3U]);
+                        if (tex->format == GpuPixelFormat::bgra8_unorm) {
+                            fb.rgba[dst_off + 0U] = c2;
+                            fb.rgba[dst_off + 1U] = c1;
+                            fb.rgba[dst_off + 2U] = c0;
+                            fb.rgba[dst_off + 3U] = c3;
+                        } else {
+                            fb.rgba[dst_off + 0U] = c0;
+                            fb.rgba[dst_off + 1U] = c1;
+                            fb.rgba[dst_off + 2U] = c2;
+                            fb.rgba[dst_off + 3U] = c3;
+                        }
+                    }
+                }
+                on_present_(std::move(fb));
+            }
+            break;
+        }
+        }
+    }
+    ++submitted_count_;
+    return kGpuOk;
+}
+
+} // namespace macosarm

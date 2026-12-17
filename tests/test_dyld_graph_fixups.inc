@@ -199,6 +199,105 @@ int dyld_graph_fixups_main() {
 
     {
         GraphwideFixture fixture;
+        auto& image = fixture.graph.images[0];
+        image.mapping.slide = 0x1000000;
+        const auto base = GraphwideFixture::root_base;
+        const auto pointer = base - image.mapping.slide + 0x180;
+        const auto stored = graphwide_store_u64(fixture.address_space, base + 0x20, pointer) &&
+            graphwide_store_u64(fixture.address_space, base + 0x30, pointer);
+        expect(stored, "legacy rebase fixture has two pointers at the recorded locations");
+        // SET_TYPE pointer, SET_SEGMENT 0 + offset 32, repeat twice with 8-byte skip, DONE.
+        image.rebase_opcodes = {std::byte{0x11}, std::byte{0x20}, std::byte{0x20},
+            std::byte{0x80}, std::byte{2}, std::byte{8}, std::byte{0}};
+        LoadedImageGraphFixupsConfig limited;
+        limited.max_total_fixups = 1;
+        const auto rejected = macosarm::dyld::apply_loaded_image_graph_fixups(fixture.graph, fixture.address_space, limited);
+        expect(!rejected && rejected.scan_error == GraphFixupScanError::fixup_limit &&
+                   graphwide_read_u64(fixture.address_space, base + 0x20) == pointer,
+               "legacy rebase repeats obey the shared fixup budget before any write");
+        image.rebase_opcodes.back() = std::byte{0x30};
+        const auto malformed = macosarm::dyld::apply_loaded_image_graph_fixups(fixture.graph, fixture.address_space);
+        expect(!malformed && malformed.scan_error == GraphFixupScanError::invalid_rebase_opcodes &&
+                   graphwide_read_u64(fixture.address_space, base + 0x20) == pointer,
+               "truncated legacy rebase operands leave earlier pointers untouched");
+        image.rebase_opcodes.back() = std::byte{0};
+        image.bind_opcodes = {
+            std::byte{0x11}, std::byte{0x40}, std::byte{'_'}, std::byte{'f'}, std::byte{'o'}, std::byte{'o'}, std::byte{0},
+            std::byte{0x51}, std::byte{0x70}, std::byte{0x40}, std::byte{0x90}, std::byte{0}};
+        auto& dependency = fixture.graph.images[1];
+        dependency.chained_fixups_payload = graphwide_payload(ChainedPointerFormat::generic64);
+        const auto bad_chain = graphwide_generic_rebase(GraphwideFixture::dependency_base + 0x180) | (1ULL << 44);
+        expect(graphwide_store_u64(fixture.address_space, GraphwideFixture::dependency_base + 0x20, bad_chain),
+               "later graph image stores a structurally valid chain with reserved bits");
+        const auto rolled_back = macosarm::dyld::apply_loaded_image_graph_fixups(fixture.graph, fixture.address_space);
+        expect(rolled_back.error == LoadedImageGraphFixupsError::generic_apply_failure && rolled_back.rolled_back &&
+                   graphwide_read_u64(fixture.address_space, base + 0x20) == pointer &&
+                   graphwide_read_u64(fixture.address_space, base + 0x30) == pointer &&
+                   graphwide_read_u64(fixture.address_space, base + 0x40) == 0,
+               "later chained-fixup failure restores already-applied legacy rebases and binds");
+        dependency.chained_fixups_payload.clear();
+        const auto applied = macosarm::dyld::apply_loaded_image_graph_fixups(fixture.graph, fixture.address_space);
+        expect(applied && applied.fixups_processed == 3 &&
+                   graphwide_read_u64(fixture.address_space, base + 0x20) == base + 0x180 &&
+                   graphwide_read_u64(fixture.address_space, base + 0x30) == base + 0x180 &&
+                   graphwide_read_u64(fixture.address_space, base + 0x40) == GraphwideFixture::dependency_base + 0x180,
+               "legacy rebases and binds commit in one graph transaction");
+    }
+
+    {
+        GraphwideFixture fixture;
+        auto& root = fixture.graph.images.front();
+        const auto slot = GraphwideFixture::root_base + 0x20;
+        constexpr auto sentinel = 0x1234U;
+        expect(graphwide_store_u64(fixture.address_space, slot, sentinel) &&
+                   graphwide_store_u64(fixture.address_space, slot + 8, sentinel),
+               "legacy bind fixture stores original pointer words");
+        // Dependency ordinal one, _foo, pointer, addend -8, segment zero at offset 32.
+        // Then bind a weak missing _bar using the same nonzero addend.
+        root.bind_opcodes = {
+            std::byte{0x11}, std::byte{0x40}, std::byte{'_'}, std::byte{'f'}, std::byte{'o'}, std::byte{'o'}, std::byte{0},
+            std::byte{0x51}, std::byte{0x60}, std::byte{0x78}, std::byte{0x70}, std::byte{0x20}, std::byte{0x90},
+            std::byte{0x41}, std::byte{'_'}, std::byte{'b'}, std::byte{'a'}, std::byte{'r'}, std::byte{0}, std::byte{0x90}, std::byte{0}};
+        const auto& graph = fixture.graph;
+        auto& vm = fixture.address_space;
+        root.bind_opcodes[13] = std::byte{0x40};
+        auto result = macosarm::dyld::apply_loaded_image_graph_fixups(graph, vm);
+        expect(!result && result.scan_error == GraphFixupScanError::bind_resolution_failure &&
+                   result.generic_error == ChainedFixupsApplyError::symbol_not_found &&
+                   graphwide_read_u64(vm, slot) == sentinel && graphwide_read_u64(vm, slot + 8) == sentinel,
+               "a missing strong import stops all classic fixups before writes");
+        root.bind_opcodes[13] = std::byte{0x41};
+        result = macosarm::dyld::apply_loaded_image_graph_fixups(graph, vm);
+        expect(!result && result.scan_error == GraphFixupScanError::invalid_bind_opcodes &&
+                   graphwide_read_u64(vm, slot) == sentinel,
+               "missing weak imports with an addend fail before mutation");
+        root.bind_opcodes.insert(root.bind_opcodes.end() - 2, {std::byte{0x60}, std::byte{0}});
+        root.bind_opcodes[0] = std::byte{0x3e}; // BIND_SPECIAL_DYLIB_FLAT_LOOKUP
+        result = macosarm::dyld::apply_loaded_image_graph_fixups(graph, vm);
+        expect(!result && result.generic_error == ChainedFixupsApplyError::unsupported_special_ordinal,
+               "legacy flat namespace lookup is rejected explicitly");
+        root.bind_opcodes[0] = std::byte{0x11};
+        root.rebase_opcodes = {std::byte{0x11}, std::byte{0x20}, std::byte{0x24}, std::byte{0x51}, std::byte{0}};
+        result = macosarm::dyld::apply_loaded_image_graph_fixups(graph, vm);
+        expect(!result && result.scan_error == GraphFixupScanError::duplicate_slot &&
+                   graphwide_read_u64(vm, slot) == sentinel && graphwide_read_u64(vm, slot + 8) == sentinel,
+               "overlapping legacy bind and rebase writes are rejected before mutation");
+        root.rebase_opcodes.clear();
+        root.bind_opcodes.back() = std::byte{0xd0};
+        result = macosarm::dyld::apply_loaded_image_graph_fixups(graph, vm);
+        expect(!result && result.scan_error == GraphFixupScanError::invalid_bind_opcodes &&
+                   graphwide_read_u64(vm, slot) == sentinel,
+               "unsupported threaded bind opcodes leave prior slots unchanged");
+        root.bind_opcodes.back() = std::byte{0};
+        result = macosarm::dyld::apply_loaded_image_graph_fixups(graph, vm);
+        expect(result && result.fixups_processed == 2 &&
+                   graphwide_read_u64(vm, slot) == GraphwideFixture::dependency_base + 0x178 &&
+                   graphwide_read_u64(vm, slot + 8) == 0,
+               "legacy binds resolve mapped exports with signed addends and zero missing weak imports");
+    }
+
+    {
+        GraphwideFixture fixture;
         fixture.graph.images[0].chained_fixups_payload =
             graphwide_payload(ChainedPointerFormat::generic64, true);
         fixture.graph.images[1].chained_fixups_payload =

@@ -15,12 +15,15 @@ public:
     // being allowed to degrade into Dynarmic hint/NOP behavior.
     DynarmicBackend();
     explicit DynarmicBackend(PointerAuthKeySet pointer_auth_keys);
+    explicit DynarmicBackend(PointerAuthenticator authenticator);
     ~DynarmicBackend() override;
 
     DynarmicBackend(const DynarmicBackend&) = delete;
     DynarmicBackend& operator=(const DynarmicBackend&) = delete;
     DynarmicBackend(DynarmicBackend&&) noexcept;
     DynarmicBackend& operator=(DynarmicBackend&&) noexcept;
+
+    void clear_exclusive_reservation() noexcept override;
 
     [[nodiscard]] ExecutionResult run(
         CpuState& state,

@@ -1,4 +1,5 @@
 #include "macosarm/dyld_exports.hpp"
+#include "uleb.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -8,33 +9,10 @@
 namespace macosarm::dyld {
 namespace {
 
+constexpr std::size_t kMaxExportTrieVisits = 1U << 18;
+
 [[nodiscard]] unsigned byte_value(std::byte value) noexcept {
     return static_cast<unsigned>(std::to_integer<unsigned char>(value));
-}
-
-[[nodiscard]] bool read_uleb(
-    std::span<const std::byte> bytes,
-    std::size_t& cursor,
-    std::uint64_t& value) noexcept {
-
-    value = 0;
-    unsigned shift = 0;
-    for (unsigned index = 0; index < 10; ++index) {
-        if (cursor >= bytes.size()) {
-            return false;
-        }
-        const unsigned byte = byte_value(bytes[cursor++]);
-        const std::uint64_t payload = static_cast<std::uint64_t>(byte & 0x7fU);
-        if (shift == 63 && payload > 1) {
-            return false;
-        }
-        value |= payload << shift;
-        if ((byte & 0x80U) == 0) {
-            return true;
-        }
-        shift += 7;
-    }
-    return false;
 }
 
 class TrieParser {
@@ -167,6 +145,10 @@ private:
         if (depth > kMaxExportTrieDepth) {
             return fail(ExportTrieError::too_deep, node_offset);
         }
+        if (visits_ == kMaxExportTrieVisits) {
+            return fail(ExportTrieError::visit_limit, node_offset);
+        }
+        ++visits_;
         if (node_offset >= bytes_.size()) {
             return fail(ExportTrieError::child_offset_out_of_bounds, node_offset);
         }
@@ -256,6 +238,7 @@ private:
     std::span<const std::byte> bytes_;
     std::vector<bool> active_;
     std::unordered_set<std::string> names_;
+    std::size_t visits_{};
     ExportTrieResult result_;
 };
 
@@ -265,15 +248,21 @@ ExportTrieResult parse_exports_trie(std::span<const std::byte> trie_bytes) {
     return TrieParser(trie_bytes).run();
 }
 
+const macho::FileRange& image_export_range(const macho::Image& image) noexcept {
+    // Older linkers put the same trie encoding in LC_DYLD_INFO[_ONLY].
+    return image.exports_trie.present && image.exports_trie.size != 0
+        ? image.exports_trie : image.dyld_info.export_trie;
+}
+
 ExportTrieResult parse_image_exports(
     const macho::Image& image,
     std::span<const std::byte> file_bytes) {
-
-    if (!image.exports_trie.present || image.exports_trie.size == 0) {
+    const auto& range = image_export_range(image);
+    if (!range.present || range.size == 0) {
         return {};
     }
-    const std::size_t offset = image.exports_trie.offset;
-    const std::size_t size = image.exports_trie.size;
+    const std::size_t offset = range.offset;
+    const std::size_t size = range.size;
     if (offset > file_bytes.size() || size > file_bytes.size() - offset) {
         ExportTrieResult result;
         result.error = ExportTrieError::range_out_of_bounds;
@@ -308,6 +297,7 @@ std::string_view export_trie_error_name(ExportTrieError error) noexcept {
     case ExportTrieError::child_offset_out_of_bounds: return "child_offset_out_of_bounds";
     case ExportTrieError::cycle: return "cycle";
     case ExportTrieError::too_deep: return "too_deep";
+    case ExportTrieError::visit_limit: return "visit_limit";
     case ExportTrieError::symbol_name_too_long: return "symbol_name_too_long";
     case ExportTrieError::unknown_flags: return "unknown_flags";
     case ExportTrieError::unsupported_kind: return "unsupported_kind";

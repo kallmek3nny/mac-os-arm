@@ -1,0 +1,504 @@
+#include "macosarm/address_space.hpp"
+#include "macosarm/air_metallib.hpp"
+#include "macosarm/darwin_iokit.hpp"
+#include "macosarm/darwin_syscall.hpp"
+#include "macosarm/execution.hpp"
+#include "macosarm/host_gpu.hpp"
+#include "macosarm/mach_trap.hpp"
+#include "macosarm/msl_translator.hpp"
+
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace {
+
+using namespace macosarm;
+
+int g_failures = 0;
+
+void expect(bool condition, const char* message) {
+    if (!condition) {
+        std::cerr << "FAIL: " << message << '\n';
+        ++g_failures;
+    }
+}
+
+void append_u32(std::vector<std::byte>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::byte>(v & 0xffU));
+    out.push_back(static_cast<std::byte>((v >> 8U) & 0xffU));
+    out.push_back(static_cast<std::byte>((v >> 16U) & 0xffU));
+    out.push_back(static_cast<std::byte>((v >> 24U) & 0xffU));
+}
+
+void append_u64(std::vector<std::byte>& out, std::uint64_t v) {
+    append_u32(out, static_cast<std::uint32_t>(v));
+    append_u32(out, static_cast<std::uint32_t>(v >> 32U));
+}
+
+void append_f32(std::vector<std::byte>& out, float v) {
+    append_u32(out, std::bit_cast<std::uint32_t>(v));
+}
+
+void put_u32(std::span<std::byte> b, std::size_t off, std::uint32_t v) {
+    b[off] = static_cast<std::byte>(v & 0xffU);
+    b[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xffU);
+    b[off + 2U] = static_cast<std::byte>((v >> 16U) & 0xffU);
+    b[off + 3U] = static_cast<std::byte>((v >> 24U) & 0xffU);
+}
+
+std::uint32_t get_u32(std::span<const std::byte> b, std::size_t off) {
+    return static_cast<std::uint32_t>(std::to_integer<unsigned char>(b[off])) |
+        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(b[off + 1U])) << 8U) |
+        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(b[off + 2U])) << 16U) |
+        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(b[off + 3U])) << 24U);
+}
+
+void test_host_gpu_blit_compute_and_render(bool enable_hardware) {
+    GuestAddressSpace vm;
+    std::optional<HostFramebuffer> presented;
+    HostGpuDevice gpu([&presented](HostFramebuffer fb) { presented = std::move(fb); }, enable_hardware);
+    if (enable_hardware) {
+        std::cout << "HostGpuDevice active adapter: " << gpu.device_name()
+                  << " (hw=" << (gpu.is_hardware_accelerated() ? "yes" : "no") << ")\n";
+    }
+
+    // 1. Allocate 3 shared GPU buffers for SAXPY (out[i] = a * x[i] + y[i]) and hypot_vec.
+    std::uint64_t va_x = 0, va_y = 0, va_out = 0, va_copy = 0, va_hyp = 0;
+    const auto bx = gpu.create_buffer(vm, 256U, va_x);
+    const auto by = gpu.create_buffer(vm, 256U, va_y);
+    const auto bout = gpu.create_buffer(vm, 256U, va_out);
+    const auto bcopy = gpu.create_buffer(vm, 256U, va_copy);
+    const auto bhyp = gpu.create_buffer(vm, 256U, va_hyp);
+    expect(bx != 0U && by != 0U && bout != 0U && bcopy != 0U && bhyp != 0U, "created GPU buffers");
+
+    std::vector<std::byte> init_x, init_y;
+    for (int i = 0; i < 64; ++i) {
+        append_f32(init_x, 3.0f * static_cast<float>(i + 1));
+        append_f32(init_y, 4.0f * static_cast<float>(i + 1));
+    }
+    expect(static_cast<bool>(vm.write(va_x, init_x)) && static_cast<bool>(vm.write(va_y, init_y)),
+           "wrote input floats to unified guest GPU buffers");
+
+    // Compile TWO real MSL compute shaders -> HLSL/DXBC (on D3D11) + portable compute IR!
+    constexpr const char* kMslLib =
+        "kernel void saxpy(device const float* x [[buffer(0)]], device const float* y [[buffer(1)]],"
+        " device float* out [[buffer(2)]], constant float& a [[buffer(3)]], uint id [[thread_position_in_grid]]) {"
+        " out[id] = a * x[id] + y[id]; }\n"
+        "kernel void hypot_vec(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]],"
+        " device float* c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {"
+        " c[tid] = sqrt(a[tid] * a[tid] + b[tid] * b[tid]); }\n";
+    const auto kid_saxpy = gpu.compile_msl_shader(kMslLib, "saxpy", 0U);
+    const auto kid_hypot = gpu.compile_msl_shader(kMslLib, "hypot_vec", 0U);
+    expect(kid_saxpy != 0U && kid_hypot != 0U, "compiled both MSL compute shaders");
+
+    // Also verify MSL->HLSL translation for vertex and fragment stages.
+    const auto vs_hlsl = translate_msl_shader("vertex float4 vs_main() { return 0; }", "vs_main", GpuShaderStage::vertex);
+    const auto ps_hlsl = translate_msl_shader("fragment float4 ps_main() { return 0; }", "ps_main", GpuShaderStage::fragment);
+    expect(vs_hlsl.has_value() && vs_hlsl->hlsl_target == "vs_5_0" &&
+           ps_hlsl.has_value() && ps_hlsl->hlsl_target == "ps_5_0",
+           "translated MSL vertex and fragment stages to HLSL 5.0");
+
+    // 2. Create 64x64 BGRA8Unorm render target texture + vertex buffer for RGB triangle.
+    std::uint64_t va_tex = 0;
+    std::uint32_t tex_bpr = 0;
+    const auto tid = gpu.create_texture(vm, 64U, 64U, GpuPixelFormat::bgra8_unorm, 0U, 0U, 0U, 0U, va_tex, tex_bpr);
+    expect(tid != 0U && va_tex != 0U && tex_bpr == 256U, "created 64x64 BGRA GPU texture");
+
+    std::uint64_t va_vb = 0;
+    const auto vb = gpu.create_buffer(vm, 96U, va_vb);
+    expect(vb != 0U && va_vb != 0U, "created vertex buffer");
+    std::vector<std::byte> verts;
+    const auto push_v = [&](float x, float y, float z, float r, float g, float b) {
+        append_f32(verts, x); append_f32(verts, y); append_f32(verts, z); append_f32(verts, 1.0f);
+        append_f32(verts, r); append_f32(verts, g); append_f32(verts, b); append_f32(verts, 1.0f);
+    };
+    push_v( 0.0f,  0.8f, 0.2f, 1.0f, 0.0f, 0.0f);
+    push_v(-0.8f, -0.8f, 0.2f, 0.0f, 1.0f, 0.0f);
+    push_v( 0.8f, -0.8f, 0.2f, 0.0f, 0.0f, 1.0f);
+    expect(static_cast<bool>(vm.write(va_vb, verts)), "wrote triangle vertices");
+
+    // Build combined Compute(saxpy) + Compute(hypot_vec) + Blit + Render + Present command stream.
+    std::vector<std::byte> cmds;
+    append_u32(cmds, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+    append_u32(cmds, 8U + 112U);
+    append_u32(cmds, kid_saxpy);
+    append_u32(cmds, 64U); append_u32(cmds, 1U); append_u32(cmds, 1U);
+    append_u32(cmds, bx); append_u32(cmds, by); append_u32(cmds, bout);
+    for (int i = 3; i < 8; ++i) append_u32(cmds, 0U);
+    append_f32(cmds, 2.5f);
+    for (int i = 1; i < 16; ++i) append_f32(cmds, 0.0f);
+
+    append_u32(cmds, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+    append_u32(cmds, 8U + 112U);
+    append_u32(cmds, kid_hypot);
+    append_u32(cmds, 64U); append_u32(cmds, 1U); append_u32(cmds, 1U);
+    append_u32(cmds, bx); append_u32(cmds, by); append_u32(cmds, bhyp);
+    for (int i = 3; i < 8; ++i) append_u32(cmds, 0U);
+    for (int i = 0; i < 16; ++i) append_f32(cmds, 0.0f);
+
+    // (b) Blit copy bout -> bcopy
+    append_u32(cmds, static_cast<std::uint32_t>(GpuCommandOp::blit_copy_buffer));
+    append_u32(cmds, 8U + 32U);
+    append_u32(cmds, bout); append_u32(cmds, bcopy);
+    append_u64(cmds, 0U); append_u64(cmds, 0U); append_u64(cmds, 256U);
+
+    // (c) Begin render pass (clear navy blue)
+    append_u32(cmds, static_cast<std::uint32_t>(GpuCommandOp::render_begin_pass));
+    append_u32(cmds, 8U + 32U);
+    append_u32(cmds, tid);
+    append_u32(cmds, static_cast<std::uint32_t>(GpuLoadAction::clear));
+    append_f32(cmds, 0.0f); append_f32(cmds, 0.0f); append_f32(cmds, 0.2f); append_f32(cmds, 1.0f);
+    append_u32(cmds, 0U);
+    append_f32(cmds, 1.0f);
+
+    // (d) Draw RGB triangle with depth test
+    append_u32(cmds, static_cast<std::uint32_t>(GpuCommandOp::render_draw_primitives));
+    append_u32(cmds, 8U + 28U);
+    append_u32(cmds, static_cast<std::uint32_t>(GpuPrimitiveType::triangle));
+    append_u32(cmds, vb);
+    append_u32(cmds, 32U); // stride
+    append_u32(cmds, 0U);  // offset
+    append_u32(cmds, 3U);  // count
+    append_u32(cmds, 0U);  // identity MVP
+    append_u32(cmds, 1U);  // depth_test
+
+    // (e) End pass + present
+    append_u32(cmds, static_cast<std::uint32_t>(GpuCommandOp::render_end_pass));
+    append_u32(cmds, 8U);
+    append_u32(cmds, static_cast<std::uint32_t>(GpuCommandOp::present_texture));
+    append_u32(cmds, 12U);
+    append_u32(cmds, tid);
+
+    expect(gpu.submit_command_stream(vm, cmds) == 0U, "GPU command stream executed cleanly");
+    expect(gpu.submitted_command_buffers() == 1U, "command buffer counter incremented");
+
+    // Verify SAXPY + hypot_vec results.
+    std::vector<std::byte> out_bytes(256U), hyp_bytes(256U);
+    expect(static_cast<bool>(vm.read(va_copy, out_bytes)) && static_cast<bool>(vm.read(va_hyp, hyp_bytes)),
+           "read compute outputs");
+    bool saxpy_ok = true, hypot_ok = true;
+    for (int i = 0; i < 64; ++i) {
+        const float got = std::bit_cast<float>(get_u32(out_bytes, static_cast<std::size_t>(i) * 4U));
+        const float want = 2.5f * (3.0f * static_cast<float>(i + 1)) + (4.0f * static_cast<float>(i + 1));
+        if (std::fabs(got - want) > 1e-3f) saxpy_ok = false;
+        const float got_h = std::bit_cast<float>(get_u32(hyp_bytes, static_cast<std::size_t>(i) * 4U));
+        const float want_h = 5.0f * static_cast<float>(i + 1);
+        if (std::fabs(got_h - want_h) > 1e-3f) hypot_ok = false;
+    }
+    expect(saxpy_ok, "SAXPY MSL compute shader + blit copy produced exact float values");
+    expect(hypot_ok, "hypot_vec MSL compute shader produced exact Pythagorean norms");
+
+    // Verify rendered triangle center pixel and presented RGBA framebuffer.
+    expect(presented.has_value() && presented->width == 64U && presented->height == 64U,
+           "present_texture delivered HostFramebuffer");
+    if (presented) {
+        expect(presented->rgba[0] == 0U && presented->rgba[1] == 0U &&
+               presented->rgba[2] == 51U && presented->rgba[3] == 255U,
+               "corner pixel matches clear color");
+        const std::size_t center = (32U * 64U + 32U) * 4U;
+        expect(presented->rgba[center + 0U] > 60U &&
+               presented->rgba[center + 1U] > 60U &&
+               presented->rgba[center + 2U] > 60U &&
+               presented->rgba[center + 3U] == 255U,
+               "center pixel shows interpolated RGB triangle");
+    }
+
+    expect(gpu.destroy_texture(vm, tid) == 0U, "destroy GPU texture");
+    expect(gpu.destroy_buffer(vm, vb) == 0U, "destroy vertex buffer");
+}
+
+void test_iokit_accelerator_property_and_csrctl() {
+    GuestAddressSpace vm;
+    MachContext ctx;
+    constexpr std::uint64_t kBuf = 0x20000000ULL;
+    (void)vm.map(kBuf, 0x10000U, Protection::read | Protection::write, Protection::read | Protection::write);
+    const auto io_main = install_host_gpu(ctx);
+    expect(io_main != 0U && (ctx.csr_active_config() & 0x2U) == 0x2U,
+           "install_host_gpu enables CSR_ALLOW_UNRESTRICTED_FS");
+
+    auto run_mach = [&](std::int64_t trap, std::array<std::uint64_t, 8> args) {
+        CpuState st{};
+        st.pc = 0x100004004ULL;
+        for (std::size_t i = 0; i < 8; ++i) st.x[i] = args[i];
+        st.x[16] = static_cast<std::uint64_t>(trap);
+        const ExecutionResult stop{StopReason::supervisor_call, 1, kDarwinSvcImmediate, VmError::none};
+        (void)dispatch_mach_trap(st, vm, stop, ctx, nullptr, nullptr, false);
+        return st.x[0];
+    };
+
+    const auto reply = static_cast<std::uint32_t>(run_mach(kMachTrapReplyPort, {}));
+    // Match IOAccelerator via io_service_get_matching_service_bin (2880)
+    IoPropertyMap match;
+    match["IOProviderClass"] = IoPropertyValue{IoPropertyValue::Kind::string, false, 0, 64, "IOAccelerator", {}, {}};
+    const auto mbin = serialize_iokit_dictionary(match);
+    std::vector<std::byte> mreq(36U + ((mbin.size() + 3U) & ~3U), std::byte{0});
+    put_u32(mreq, 0, 19U | (21U << 8U));
+    put_u32(mreq, 4, static_cast<std::uint32_t>(mreq.size()));
+    put_u32(mreq, 8, io_main);
+    put_u32(mreq, 12, reply);
+    put_u32(mreq, 20, 2880U);
+    mreq[28] = std::byte{1};
+    put_u32(mreq, 32, static_cast<std::uint32_t>(mbin.size()));
+    std::copy(mbin.begin(), mbin.end(), mreq.begin() + 36);
+    expect(static_cast<bool>(vm.write(kBuf, mreq)), "write IOAccelerator match request");
+    expect(run_mach(kMachTrapMessageOverwrite, {kBuf, 3U, mreq.size(), 64U, reply, 0, 0, 0}) == 0U,
+           "IOAccelerator match RPC succeeded");
+    std::array<std::byte, 64> mrep{};
+    expect(static_cast<bool>(vm.read(kBuf, mrep)), "read IOAccelerator match reply");
+    const std::uint32_t accel_port = get_u32(mrep, 28U);
+    expect(accel_port != 0U, "found MacOSArmGPUAccelerator via IOAccelerator");
+
+    // Query MetalPluginName property via io_registry_entry_get_property_bin_buf (2889)
+    const char plane[] = "IOService";
+    const char prop[] = "MetalPluginName";
+    std::vector<std::byte> preq;
+    preq.resize(24U, std::byte{0});
+    put_u32(preq, 0, 19U | (21U << 8U));
+    put_u32(preq, 8, accel_port);
+    put_u32(preq, 12, reply);
+    put_u32(preq, 20, 2889U);
+    // NDR
+    append_u32(preq, 0U); append_u32(preq, 1U);
+    // plane c_string
+    append_u32(preq, 0U); append_u32(preq, sizeof(plane));
+    for (char c : plane) preq.push_back(static_cast<std::byte>(c));
+    while ((preq.size() & 3U) != 0U) preq.push_back(std::byte{0});
+    // propName c_string
+    append_u32(preq, 0U); append_u32(preq, sizeof(prop));
+    for (char c : prop) preq.push_back(static_cast<std::byte>(c));
+    while ((preq.size() & 3U) != 0U) preq.push_back(std::byte{0});
+    // options(4) + buf(8) + bufsize(8)
+    append_u32(preq, 0U);
+    append_u64(preq, kBuf + 0x4000U);
+    append_u64(preq, 0x1000U);
+    put_u32(preq, 4U, static_cast<std::uint32_t>(preq.size()));
+
+    expect(static_cast<bool>(vm.write(kBuf, preq)), "write get_property_bin_buf request");
+    expect(run_mach(kMachTrapMessageOverwrite, {kBuf, 3U, preq.size(), 128U, reply, 0, 0, 0}) == 0U,
+           "get_property_bin_buf succeeded");
+    std::array<std::byte, 64> prep{};
+    expect(static_cast<bool>(vm.read(kBuf, prep)) && get_u32(prep, 20U) == 2989U, "reply ID == 2989");
+    const std::uint32_t got_len = get_u32(prep, 52U);
+    expect(got_len > 8U, "MetalPluginName serialized directly into guest buf");
+    std::vector<std::byte> prop_bin(got_len);
+    expect(static_cast<bool>(vm.read(kBuf + 0x4000U, prop_bin)) && get_u32(prop_bin, 0U) == 0x000000d3U,
+           "OSSerializeBinary MetalPluginName payload valid");
+}
+
+#include "test_air_blend_bc.inc"
+
+void test_metallib_and_air_bitcode(bool enable_hw) {
+    const auto bc_span = std::as_bytes(std::span{kAirBlendBitcode});
+    MetallibFunctionInfo fn{};
+    fn.name = "air_blend";
+    fn.stage = GpuShaderStage::compute;
+    fn.bitcode.assign(bc_span.begin(), bc_span.end());
+
+    // 1. Round-trip Apple MTLB .metallib archive builder + parser.
+    const std::array<MetallibFunctionInfo, 1> funcs{fn};
+    const auto mtlb = build_metallib(funcs);
+    expect(mtlb.size() > 88U + bc_span.size(), "build_metallib produced non-empty MTLB archive");
+    const auto parsed = parse_metallib(mtlb);
+    expect(parsed.has_value() && parsed->functions.size() == 1U &&
+           parsed->functions[0].name == "air_blend" &&
+           parsed->functions[0].stage == GpuShaderStage::compute &&
+           parsed->functions[0].bitcode.size() == bc_span.size(),
+           "parse_metallib round-trips MTLB function metadata and bitcode slice");
+
+    // 2. Translate AIR/LLVM bitcode into both HLSL SM 5.0 and portable GpuIrOp compute bytecode.
+    const auto translated = translate_metallib_shader(mtlb, "air_blend");
+    expect(translated.has_value() && !translated->hlsl_source.empty() &&
+           !translated->portable_compute_ir.empty() &&
+           translated->hlsl_source.find("sqrt(") != std::string::npos &&
+           translated->hlsl_source.find("mad(") != std::string::npos,
+           "translate_metallib_shader lowers LLVM/AIR bitcode to HLSL SM 5.0 + portable IR");
+
+    // 3. Execute precompiled .metallib compute shader on HostGpuDevice (software OR RTX 4060 D3D11).
+    GuestAddressSpace vm;
+    HostGpuDevice gpu({}, enable_hw);
+    const std::uint32_t kid = gpu.compile_metallib_shader(mtlb, "air_blend");
+    expect(kid != 0U, "HostGpuDevice::compile_metallib_shader compiled MTLB/AIR shader");
+
+    std::uint64_t va_a = 0U, va_b = 0U, va_out = 0U, va_k = 0U;
+    const auto ba = gpu.create_buffer(vm, 64U * 4U, va_a);
+    const auto bb = gpu.create_buffer(vm, 64U * 4U, va_b);
+    const auto bout = gpu.create_buffer(vm, 64U * 4U, va_out);
+    const auto bk = gpu.create_buffer(vm, 4U, va_k);
+    expect(ba && bb && bout && bk, "create buffers for AIR compute test");
+
+    std::array<float, 64> ha{}, hb{};
+    for (std::size_t i = 0U; i < 64U; ++i) {
+        // Alternate x > y and x < y to exercise fcmp ogt + fneg + select on BOTH backends!
+        ha[i] = (i % 2U == 0U) ? 4.0f * static_cast<float>(i + 1U) : 3.0f * static_cast<float>(i + 1U);
+        hb[i] = (i % 2U == 0U) ? 3.0f * static_cast<float>(i + 1U) : 4.0f * static_cast<float>(i + 1U);
+    }
+    const float hk = 2.0f;
+    expect(static_cast<bool>(vm.write(va_a, std::as_bytes(std::span{ha}))), "write buf a");
+    expect(static_cast<bool>(vm.write(va_b, std::as_bytes(std::span{hb}))), "write buf b");
+    expect(static_cast<bool>(vm.write(va_k, std::as_bytes(std::span{&hk, 1U}))), "write buf k");
+
+    std::vector<std::byte> cmd;
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+    append_u32(cmd, 8U + 48U + 64U);
+    append_u32(cmd, kid);
+    append_u32(cmd, 64U);
+    append_u32(cmd, 1U);
+    append_u32(cmd, 1U);
+    append_u32(cmd, ba);
+    append_u32(cmd, bb);
+    append_u32(cmd, bout);
+    append_u32(cmd, bk);
+    for (int i = 4; i < 8; ++i) append_u32(cmd, 0U);
+    for (int i = 0; i < 16; ++i) append_u32(cmd, 0U);
+
+    expect(gpu.submit_command_stream(vm, cmd) == 0U, "submit AIR/metallib compute dispatch");
+
+    std::array<float, 64> hout{};
+    expect(static_cast<bool>(vm.read(va_out, std::as_writable_bytes(std::span{hout}))), "read AIR output");
+    bool all_ok = true;
+    for (std::size_t i = 0U; i < 64U; ++i) {
+        const float mag = 5.0f * static_cast<float>(i + 1U) * 2.0f + 1.0f;
+        const float want = (i % 2U == 0U) ? mag : -mag;
+        if (std::fabs(hout[i] - want) > 0.002f) {
+            all_ok = false;
+            break;
+        }
+    }
+    expect(all_ok, enable_hw ? "AIR/metallib compute output exact on hardware D3D11"
+                             : "AIR/metallib compute output exact on portable software IR");
+}
+
+void test_textured_indexed_blended_render(bool enable_hw) {
+    GuestAddressSpace vm;
+    HostGpuDevice gpu({}, enable_hw);
+
+    // 1. Compile custom MSL vertex + textured/tinted fragment shaders and link pipeline.
+    constexpr std::string_view kGfxMsl =
+        "vertex float4 textured_vs(float4 pos, float4 col, float2 uv) { return pos; }\n"
+        "fragment float4 textured_fs(texture2d<float> tex, sampler samp, float4 col, float2 uv, constant float4& tint) {\n"
+        "    return tex.sample(samp, uv) * col * tint;\n"
+        "}\n";
+    const auto vs_id = gpu.compile_msl_shader(kGfxMsl, "textured_vs", 1U);
+    const auto ps_id = gpu.compile_msl_shader(kGfxMsl, "textured_fs", 2U);
+    expect(vs_id != 0U && ps_id != 0U, "compile custom MSL vertex + fragment shaders");
+    const auto pipe_id = gpu.create_render_pipeline(vs_id, ps_id, 3U /* depth + alpha_blend */);
+    expect(pipe_id != 0U, "create custom textured render pipeline");
+
+    // 2. Create 64x64 RGBA8 target texture + 16x16 RGBA8 checkerboard source texture.
+    std::uint64_t target_va = 0U, src_va = 0U;
+    std::uint32_t target_bpr = 0U, src_bpr = 0U;
+    const auto target_tid = gpu.create_texture(
+        vm, 64U, 64U, GpuPixelFormat::rgba8_unorm, 0U, 0U, 0U, 0U, target_va, target_bpr);
+    const auto src_tid = gpu.create_texture(
+        vm, 16U, 16U, GpuPixelFormat::rgba8_unorm, 0U, 0U, 0U, 0U, src_va, src_bpr);
+    expect(target_tid != 0U && src_tid != 0U, "create target and checkerboard textures");
+
+    std::vector<std::byte> checker(static_cast<std::size_t>(src_bpr) * 16U, std::byte{0});
+    for (std::uint32_t y = 0U; y < 16U; ++y) {
+        for (std::uint32_t x = 0U; x < 16U; ++x) {
+            const bool cell = (((x / 8U) ^ (y / 8U)) & 1U) != 0U;
+            const std::size_t p = static_cast<std::size_t>(y) * src_bpr + static_cast<std::size_t>(x) * 4U;
+            checker[p + 0U] = std::byte{cell ? std::uint8_t{240} : std::uint8_t{0}};
+            checker[p + 1U] = std::byte{cell ? std::uint8_t{20}  : std::uint8_t{240}};
+            checker[p + 2U] = std::byte{cell ? std::uint8_t{220} : std::uint8_t{250}};
+            checker[p + 3U] = std::byte{255};
+        }
+    }
+    expect(static_cast<bool>(vm.write(src_va, checker)), "upload 16x16 checkerboard texture");
+
+    // 3. Upload 40-byte-stride full-screen quad vertices + uint16_t index buffer.
+    struct TexVert { float x, y, z, w, r, g, b, a, u, v; };
+    const std::array<TexVert, 4> qv{{
+        {-1.0f,  1.0f, 0.2f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  0.0f, 0.0f},
+        { 1.0f,  1.0f, 0.2f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  1.0f, 0.0f},
+        { 1.0f, -1.0f, 0.2f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  1.0f, 1.0f},
+        {-1.0f, -1.0f, 0.2f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  0.0f, 1.0f},
+    }};
+    const std::array<std::uint16_t, 6> qi{0U, 1U, 2U, 0U, 2U, 3U};
+    std::uint64_t vb_va = 0U, ib_va = 0U;
+    const auto vb = gpu.create_buffer(vm, sizeof(qv), vb_va);
+    const auto ib = gpu.create_buffer(vm, sizeof(qi), ib_va);
+    expect(vb && ib, "create quad vertex and index buffers");
+    expect(static_cast<bool>(vm.write(vb_va, std::as_bytes(std::span{qv}))), "write quad vertices");
+    expect(static_cast<bool>(vm.write(ib_va, std::as_bytes(std::span{qi}))), "write quad indices");
+
+    std::vector<std::byte> cmd;
+    // Clear target to solid black (0,0,0,1), draw checkerboard with alpha=0.5 blend -> values halved!
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_begin_pass));
+    append_u32(cmd, 8U + 32U);
+    append_u32(cmd, target_tid);
+    append_u32(cmd, static_cast<std::uint32_t>(GpuLoadAction::clear));
+    append_f32(cmd, 0.0f); append_f32(cmd, 0.0f); append_f32(cmd, 0.0f); append_f32(cmd, 1.0f);
+    append_u32(cmd, 0U);
+    append_f32(cmd, 1.0f);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_set_fragment_state));
+    append_u32(cmd, 8U + 28U);
+    append_u32(cmd, pipe_id);
+    append_u32(cmd, src_tid);
+    append_u32(cmd, 0U); // nearest + clamp
+    append_f32(cmd, 1.0f); append_f32(cmd, 1.0f); append_f32(cmd, 1.0f); append_f32(cmd, 0.5f);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_draw_indexed));
+    append_u32(cmd, 8U + 40U);
+    append_u32(cmd, static_cast<std::uint32_t>(GpuPrimitiveType::triangle));
+    append_u32(cmd, vb);
+    append_u32(cmd, 40U);
+    append_u32(cmd, 0U);
+    append_u32(cmd, ib);
+    append_u32(cmd, 1U); // uint16
+    append_u32(cmd, 0U);
+    append_u32(cmd, 6U);
+    append_u32(cmd, 0U); // identity MVP
+    append_u32(cmd, 3U); // depth_test + alpha_blend
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_end_pass));
+    append_u32(cmd, 8U);
+
+    expect(gpu.submit_command_stream(vm, cmd) == 0U, "submit textured indexed blended render pass");
+    std::vector<std::byte> out(static_cast<std::size_t>(target_bpr) * 64U);
+    expect(static_cast<bool>(vm.read(target_va, out)), "read rendered textured quad");
+
+    // Top-left quadrant (16,16): cyan (0,240,250) * 0.5 alpha over black => (~0, ~120, ~125)
+    // Top-right quadrant (48,16): magenta (240,20,220) * 0.5 alpha over black => (~120, ~10, ~110)
+    const auto px_at = [&](std::uint32_t x, std::uint32_t y) {
+        const std::size_t p = static_cast<std::size_t>(y) * target_bpr + static_cast<std::size_t>(x) * 4U;
+        return std::array<std::uint8_t, 4>{
+            std::to_integer<std::uint8_t>(out[p + 0U]),
+            std::to_integer<std::uint8_t>(out[p + 1U]),
+            std::to_integer<std::uint8_t>(out[p + 2U]),
+            std::to_integer<std::uint8_t>(out[p + 3U]),
+        };
+    };
+    const auto tl = px_at(16U, 16U);
+    const auto tr = px_at(48U, 16U);
+    expect(tl[0] <= 10U && tl[1] >= 105U && tl[1] <= 135U && tl[2] >= 110U && tl[2] <= 140U,
+           enable_hw ? "hardware D3D11 sampled & alpha-blended cyan checkerboard cell"
+                     : "software reference sampled & alpha-blended cyan checkerboard cell");
+    expect(tr[0] >= 105U && tr[0] <= 135U && tr[1] <= 25U && tr[2] >= 95U && tr[2] <= 125U,
+           enable_hw ? "hardware D3D11 sampled & alpha-blended magenta checkerboard cell"
+                     : "software reference sampled & alpha-blended magenta checkerboard cell");
+}
+
+} // namespace
+
+int main() {
+    test_host_gpu_blit_compute_and_render(false); // Portable software reference + MSL->IR
+    test_host_gpu_blit_compute_and_render(true);  // Hardware D3D11 + MSL->HLSL->DXBC (when available)
+    test_metallib_and_air_bitcode(false);         // Portable software reference + MTLB/AIR->IR
+    test_metallib_and_air_bitcode(true);          // Hardware D3D11 + MTLB/AIR->HLSL->DXBC (when available)
+    test_textured_indexed_blended_render(false);  // Portable software reference textured/indexed/blended
+    test_textured_indexed_blended_render(true);   // Hardware D3D11 custom VS+PS textured/indexed/blended
+    test_iokit_accelerator_property_and_csrctl();
+    if (g_failures != 0) return 1;
+    std::cout << "host gpu translation tests passed\n";
+    return 0;
+}

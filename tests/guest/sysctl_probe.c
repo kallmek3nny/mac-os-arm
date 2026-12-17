@@ -131,7 +131,9 @@ int main(void) {
     size = sizeof(buffer);
     if (named("hw.model", buffer, &size) != 0 || !equal(buffer, "macosarm")) return 114;
     size = sizeof(buffer);
-    if (named("kern.osrelease", buffer, &size) != -2 || size != sizeof(buffer)) return 115;
+    if (named("kern.osrelease", buffer, &size) != 0 || size != 7 || !equal(buffer, "26.0.0")) return 115;
+    size = sizeof(buffer);
+    if (named("kern.unknown", buffer, &size) != -2 || size != sizeof(buffer)) return 115;
     value = marker; size = 8;
     if (raw_sysctlbyname("hw.memsize", 10, &value, &size, (void*)1, 1) != -1 || size != 8 || value != marker ||
         raw_sysctlbyname("hw.memsize", 10, &value, &size, (void*)1, 0) != 0 || value != report.memory ||

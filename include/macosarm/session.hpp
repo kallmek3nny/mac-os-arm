@@ -26,6 +26,7 @@ struct SessionDyldBootstrapConfig {
     std::string_view executable_path{};
     dyld::ImageLookup image_lookup{};
     dyld::ImageGraphBootstrapConfig bootstrap{};
+    bool execute_dylinker{};
 };
 
 struct SessionConfig {
@@ -56,6 +57,7 @@ enum class SessionError {
     bootstrap_failure,
     entry_return_failure,
     container_failure,
+    dylinker_failure,
 };
 
 struct SessionResult {

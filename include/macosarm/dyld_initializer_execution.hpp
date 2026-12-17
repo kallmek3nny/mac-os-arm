@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -69,6 +70,9 @@ struct InitializerExecutionResult {
     SyscallDispatchError syscall_error{SyscallDispatchError::none};
     MachTrapDispatchError mach_trap_error{MachTrapDispatchError::none};
     std::int32_t exit_status{};
+    std::uint64_t failed_pc{};
+    std::optional<std::uint32_t> failed_instruction{};
+    std::optional<ExecutionMemoryFault> fault{};
 
     [[nodiscard]] explicit operator bool() const noexcept {
         return error == InitializerExecutionError::none;
@@ -213,6 +217,11 @@ private:
         result_.syscall_error = syscall_error;
         result_.mach_trap_error = mach_trap_error;
         result_.exit_status = exit_status;
+        result_.failed_pc = result_.fault ? result_.fault->pc : state_.pc;
+        std::uint32_t instruction = 0;
+        if (fetch_instruction(address_space_, result_.failed_pc, instruction)) {
+            result_.failed_instruction = instruction;
+        }
         return false;
     }
 
@@ -361,6 +370,7 @@ private:
                     call_index);
 
             case StopReason::memory_fault:
+                result_.fault = execution.fault;
                 return fail_in_place(
                     InitializerExecutionError::memory_fault,
                     call.image_index,

@@ -249,8 +249,11 @@ def render_report(data):
             if check.get("tests"):
                 evidence = f"[Source / fixture](../{check['source']}); " + ", ".join(
                     f"`{name}`" for name in check["tests"])
-                if check["status"] == "pending":
-                    evidence = check.get("note", "Partial evidence; full acceptance is pending.") + " " + evidence
+                note = check.get("note")
+                if note is None and check["status"] == "pending":
+                    note = "Partial evidence; full acceptance is pending."
+                if note:
+                    evidence = note + " " + evidence
             else:
                 evidence = "Pending; no passing demonstration recorded"
             lines.append(f"| {check['id']} | **{state}**: {check['label']} | {evidence} |")

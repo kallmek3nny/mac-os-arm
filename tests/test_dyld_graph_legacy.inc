@@ -1,4 +1,5 @@
 #include "macosarm/dyld_graph.hpp"
+#include "macosarm/dyld_symbols.hpp"
 #include "macho_container_fixture.hpp"
 
 #include <algorithm>
@@ -202,7 +203,8 @@ std::vector<std::byte> make_dylib(
     std::uint64_t vm_address,
     const std::vector<DependencySpec>& dependencies = {},
     const std::vector<std::string>& runpaths = {},
-    const std::vector<std::byte>& exports = {}) {
+    const std::vector<std::byte>& exports = {},
+    std::uint32_t legacy_exports_command = 0) {
 
     constexpr auto kExportsOffset = static_cast<std::uint32_t>(kDylibLinkeditFileOffset);
     std::vector<std::byte> commands;
@@ -228,10 +230,17 @@ std::vector<std::byte> make_dylib(
         ++command_count;
     }
     if (!exports.empty()) {
-        append_exports_command(
-            commands,
-            kExportsOffset,
-            static_cast<std::uint32_t>(exports.size()));
+        if (legacy_exports_command == 0) {
+            append_exports_command(commands, kExportsOffset, static_cast<std::uint32_t>(exports.size()));
+        } else {
+            constexpr std::size_t command_size = 48;
+            const auto start = commands.size();
+            commands.resize(start + command_size);
+            put_u32(commands, start, legacy_exports_command);
+            put_u32(commands, start + 4, command_size);
+            put_u32(commands, start + 40, kExportsOffset);
+            put_u32(commands, start + 44, static_cast<std::uint32_t>(exports.size()));
+        }
         ++command_count;
     }
 
@@ -332,7 +341,7 @@ int main() {
                 0x200008000ULL,
                 {{"/opt/lib/libA.dylib", DylibLoadKind::reexport}},
                 {},
-                single_export_trie("_b", 0x30)));
+                 single_export_trie("_b", 0x30), macosarm::macho::kLcDyldInfoOnly));
 
         const auto root = root_image(
             {
@@ -383,10 +392,11 @@ int main() {
                    result.graph.images[1].exports[0].name == "_a" &&
                    result.graph.images[1].exports[0].value == 0x20,
                "first dylib exports decoded into graph");
+        const auto legacy_symbol = macosarm::dyld::resolve_symbol(result.graph, 2, "_b");
         expect(result.graph.images[2].exports.size() == 1 &&
                    result.graph.images[2].exports[0].name == "_b" &&
-                   result.graph.images[2].exports[0].value == 0x30,
-               "second dylib exports decoded into graph");
+                   legacy_symbol && legacy_symbol.symbol.address == 0x200008030ULL,
+               "dylib exports from LC_DYLD_INFO_ONLY resolve to the mapped guest address");
         // Each dylib maps its __TEXT page and its __LINKEDIT page.
         expect(vm.mappings().size() == 4, "only dependency mappings added to VM");
         expect(store.calls == 3,
@@ -468,7 +478,7 @@ int main() {
                 0x500000000ULL,
                 {},
                 {},
-                malformed_trie));
+                 malformed_trie, macosarm::macho::kLcDyldInfo));
         const auto root = root_image({dependency("/libs/libBadExports.dylib")});
         GuestAddressSpace vm;
         const auto lookup = store.callback();
@@ -605,6 +615,20 @@ int main() {
         expect(result.graph.images.empty() && mappings.size() == 1 &&
                    mappings[0].base == 0x900000000ULL && vm.resident_page_count() == 0,
                "dependency failure rolls back rounded LINKEDIT pages while preserving caller mappings");
+    }
+
+    {
+        MemoryLookup store;
+        const auto first = std::string("/libs/first.dylib");
+        store.files.emplace(first, make_dylib(first, 0x600000000ULL));
+        auto root = root_image({dependency(first)});
+        root.dyld_info.lazy_bind = {0x3000, 8, true};
+        GuestAddressSpace vm;
+        const auto result = macosarm::dyld::load_dependency_graph(
+            root, no_root_bytes, root_mapping, kExecutable, kExecutable, vm, store.callback());
+        expect(result.error == DependencyGraphError::load_failure && result.failed_image_index == 0 &&
+                   result.load_error == macosarm::LoadError::unsupported_relocations && vm.mappings().empty(),
+               "legacy lazy binds fail at graph load before dependency mappings are created");
     }
 
     for (const bool exhaust : {false, true}) {

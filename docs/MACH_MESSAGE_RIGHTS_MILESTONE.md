@@ -26,11 +26,21 @@ Short buffers, inaccessible destinations, late backing-write failures and send-o
 
 An in-flight reply right whose receive endpoint has died is copied out as MACH_PORT_DEAD. A previously published send-once name becomes a dead name when its endpoint is destroyed. Successful MOVE_SEND_ONCE delivery routes to the original receive queue and removes the alias; a second use fails.
 
+## Inline port descriptors
+
+Complex messages to local receive queues support bounded `MACH_MSG_PORT_DESCRIPTOR` entries in the ARM64 12-byte layout, `MACH_MSG_OOL_DESCRIPTOR` / `MACH_MSG_OOL_VOLATILE_DESCRIPTOR` entries, and `MACH_MSG_OOL_PORTS_DESCRIPTOR` entries in the 16-byte layout. `MOVE_SEND`, `MOVE_SEND_ONCE`, `COPY_SEND`, `MAKE_SEND` and `MAKE_SEND_ONCE` use the same local rights as the message header. OOL payloads and port-name arrays are snapshotted at send entry and copied into fresh guest mappings at receive. Each message is limited to 1 MiB of OOL bytes and 4,096 OOL port names. Sender-side deallocation removes the page-rounded source range only after the message is committed to the local queue. Guarded-port and receive-right descriptors remain unsupported.
+
+The sender's inline bytes, OOL payloads, and OOL port names are snapshotted into the queue and canonical delivered dispositions are written in the queued copy. Move references are consumed only after the message is enqueued. Copied and made rights remain in transit until successful receive copyout; send-once names and OOL mappings are reserved as a group and rolled back if publication fails. A failed receive leaves the message and grants queued for retry. Port-set receive status also counts send/send-once rights carried by descriptors.
+
+Received port-name arrays start at a page boundary. OOL memory snapshots preserve the source page offset in this runtime and report the receive-side deallocate flag for virtual copies. Queue peeks account for the LP64 kernel header and the widening of inline port descriptors. OOL descriptors already have the kernel width.
+
+When a cooperative send parks, the runtime records the allocation identity of each page it will deallocate. If a guest thread unmaps or replaces any of those pages before admission, the send fails atomically with `MACH_SEND_INVALID_MEMORY`. Protection changes preserve allocation identity and allow the send to proceed.
+
 ## Queue and scheduling scope
 
-Zero-timeout sends to a full configured queue report MACH_SEND_TIMED_OUT. Send-once replies bypass that configured limit while remaining subject to the 64-message runtime hard cap. Other full-queue sends return the bounded transport's resource failure.
+Zero-timeout sends to a full configured queue report MACH_SEND_TIMED_OUT. Send-once replies bypass that configured limit and obey the 64-message runtime hard cap. Ordinary sends can park at the configured limit in cooperative guest groups. The single-context CLI returns a resource failure for full-queue sends without a zero timeout. [Cooperative sends](COOPERATIVE_MACH_RECEIVE_MILESTONE.md#cooperative-sends)
 
-Inline payloads remain capped at **1 MiB**. Receive failure retention is a runtime retry contract; full native dequeue/trailer semantics are not implemented. Receives remain nonblocking in this model. The cooperative fixture explicitly polls with zero-timeout receives and uses ARM64 YIELD between attempts. Scheduler-backed IPC parking, general complex/OOL descriptors, receive-right transfer, notification messages and external host services remain separate targets.
+Inline messages are capped at **1 MiB**. Scheduler-backed receive parking, short-buffer reporting, and sequence trailers are implemented. Guarded descriptors, receive-right transfer, notifications and external host services remain pending. [Cooperative receives](COOPERATIVE_MACH_RECEIVE_MILESTONE.md) · [Mach receive reporting](MACH_RECEIVE_REPORTING_MILESTONE.md)
 
 ## Compiled evidence and artifact
 
@@ -40,11 +50,11 @@ ctest --test-dir build-jit -C Release -R 'mach-port-rights|macho-run-compiled-ma
 
 The independently compiled [C guest](../tests/guest/mach_ports.c) uses [Darwin veneers](../tests/guest/mach_ports_syscalls.S) and hand-packed MIG requests. The [CLI checker](../tests/check_mach_ports_guest.py) verifies allocation, type/get-refs queries, normal and send-once transfers, queue-full behavior, dead-name reference saturation and teardown.
 
-The same unchanged Mach-O also runs in the [two-context Dynarmic harness](../tests/test_mach_ports_guest.cpp), with **11-instruction quanta**. The guest creates the request endpoint, reply endpoint and service-reply port itself. One context sends a request, the other replies through the delivered send-once name, and the client destroys the endpoints. Shared results, guest trap counts, exact aggregate/per-thread instruction accounting and stack reaping are checked.
+The same Mach-O also runs in the two-context Dynarmic harness, with **11-instruction quanta** after the initial send and receive transitions. The guest creates its request endpoint, reply endpoint and service-reply port. One context sends a request, the other replies through the delivered send-once name, and the client destroys the endpoints. The harness checks shared results, guest trap counts, exact aggregate and per-thread instruction accounting, and stack reaping. [Dynarmic harness](../tests/test_mach_ports_guest.cpp)
 
 [Core tests](../tests/test_mach_ports.cpp) additionally exercise delayed publication, receive retries, late copyout faults, alias-name capacity exhaustion, in-transit receiver death, multiple moves from the same name and send-once delivery to a zero-limit queue.
 
-Clang/LLD 22.1.3 produced `mach-ports.arm64` for `arm64-apple-macos13`, with chained fixups and no post-link patching. SHA-256:
+Clang/LLD 22.1.3 produced the original **2026-11-15** `mach-ports.arm64` for `arm64-apple-macos13`, with chained fixups and no post-link patching. The current guest also exercises the subsequent [port-set extension](MACH_PORT_SET_MILESTONE.md). Original artifact SHA-256:
 
 ```text
 dac984b3e8b3432055bcef7d279d146f41ff744534f3839c5940fb3b45bc03f2

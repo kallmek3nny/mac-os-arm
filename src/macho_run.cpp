@@ -1,4 +1,10 @@
+#include "macosarm/darwin_io.hpp"
 #include "macosarm/dynarmic_backend.hpp"
+#include "macosarm/guest_threads.hpp"
+#include "macosarm/darwin_iokit.hpp"
+#include "macosarm/host_display.hpp"
+#include "macosarm/mach_bootstrap.hpp"
+#include "macosarm/macho_container.hpp"
 #include "macosarm/session.hpp"
 
 #include <algorithm>
@@ -22,6 +28,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -59,6 +66,8 @@
 #include <sys/sysctl.h>
 #endif
 #endif
+
+#include "shared_cache_file.hpp"
 
 namespace {
 
@@ -925,6 +934,7 @@ macosarm::HostFilesystemResult native_filesystem_status(const std::filesystem::p
 
 struct GuestFile {
     int native_fd{-1};
+    std::optional<macosarm::macho::VerifiedDylib> dylib;
     bool no_sigpipe{};
     std::uint32_t status_flags{};
     bool directory{};
@@ -1212,6 +1222,17 @@ public:
     }
 };
 
+struct SpawnEnvironment {
+    bool native_dyld{};
+    bool arm64e_cache{};
+    std::uint64_t instruction_budget{};
+    const std::vector<macosarm::dyld::SharedCacheFileView>* cache_views{};
+    macosarm::ProcessTraceSink* trace_sink{};
+    std::uint32_t spawn_depth{};
+    const macosarm::PointerAuthenticator* parent_auth{};
+    std::uint32_t parent_pid{1U};
+};
+
 // Standard descriptors reach the host's standard streams as raw bytes.
 // A sysroot supplies regular files, writable only when explicitly configured. Duplicates share an
 // open file description, while each descriptor owns its close-on-exec flag.
@@ -1223,6 +1244,14 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
         std::int32_t stream;
         bool close_on_exec;
         std::shared_ptr<GuestFile> file{};
+        std::shared_ptr<macosarm::GuestIoObject> io{};
+        std::optional<std::uint64_t> guard{};
+        std::uint32_t guard_flags{};
+    };
+
+    struct ChildExitRecord {
+        std::uint32_t pid{};
+        std::int32_t wait_status{};
     };
 
     // The guest descriptor table, keyed by descriptor and holding only the
@@ -1231,6 +1260,9 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     // name one far above the rest. Keeping the table sparse means that costs
     // a single entry, never a slot for every descriptor below it.
     std::map<std::int32_t, GuestDescriptor> descriptors_;
+    std::shared_ptr<macosarm::GuestIoEngine> io_engine_;
+    std::optional<SpawnEnvironment> spawn_env_;
+    std::vector<ChildExitRecord> children_;
     // Includes descriptions retained solely by a live shared mapping.
     std::vector<std::weak_ptr<GuestFile>> all_files_;
     std::map<std::uint64_t, std::weak_ptr<SharedFileState>> shared_files_;
@@ -1249,6 +1281,29 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     std::map<std::string, std::uint64_t> file_identities_;
     std::map<NativeFileKey, std::uint64_t> regular_file_identities_;
     std::uint64_t next_file_identity_{1};
+    struct FileMetaOverride {
+        std::optional<std::uint16_t> perm_mode;
+        std::optional<std::uint32_t> uid;
+        std::optional<std::uint32_t> gid;
+        std::optional<std::uint32_t> flags;
+    };
+    std::map<std::uint64_t, FileMetaOverride> file_meta_overrides_;
+    std::uint64_t next_swap_seq_{1};
+    // Virtual read-only .framework directories synthesized from the loaded dyld shared cache
+    // so Foundation NSSoftLinking / NSFileManager locate cache-resident frameworks on disk.
+    std::unordered_set<std::string> virtual_framework_dirs_;
+
+    [[nodiscard]] std::string normalize_virtual_dir(std::string_view path) const {
+        if (path.empty() || path.front() != '/') return {};
+        while (path.size() > 1U && path.back() == '/') path.remove_suffix(1U);
+        return std::string(path);
+    }
+
+    [[nodiscard]] bool is_virtual_framework_dir(std::string_view path) const {
+        if (virtual_framework_dirs_.empty()) return false;
+        const std::string norm = normalize_virtual_dir(path);
+        return !norm.empty() && virtual_framework_dirs_.contains(norm);
+    }
     // FG_NOSIGPIPE of each host standard stream's open file description,
     // indexed by stream (0, 1 or 2). fcntl(2) F_SETNOSIGPIPE through any
     // descriptor naming a stream changes that stream's entry, so every dup(2)
@@ -1269,6 +1324,42 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     [[nodiscard]] GuestFile* file_of(std::int32_t fd) const noexcept {
         const auto found = descriptors_.find(fd);
         return found == descriptors_.end() ? nullptr : found->second.file.get();
+    }
+
+    [[nodiscard]] macosarm::GuestIoObject* io_of(std::int32_t fd) const noexcept {
+        const auto found = descriptors_.find(fd);
+        return found == descriptors_.end() ? nullptr : found->second.io.get();
+    }
+
+    [[nodiscard]] std::int32_t allocate_descriptor(GuestDescriptor desc) {
+        std::int32_t lowest = 0;
+        for (const auto& entry : descriptors_) {
+            if (entry.first != lowest) break;
+            if (lowest == std::numeric_limits<std::int32_t>::max()) return -1;
+            ++lowest;
+        }
+        descriptors_.emplace(lowest, std::move(desc));
+        return lowest;
+    }
+
+    [[nodiscard]] macosarm::GuestIoDescriptorBridge io_bridge() {
+        return {
+            [this](std::int32_t fd) -> std::shared_ptr<void> {
+                const auto found = descriptors_.find(fd);
+                if (found == descriptors_.end()) return nullptr;
+                auto copy = std::make_shared<GuestDescriptor>(found->second);
+                copy->close_on_exec = false;
+                return copy;
+            },
+            [this](std::shared_ptr<void> boxed) -> std::int32_t {
+                auto desc = std::static_pointer_cast<GuestDescriptor>(std::move(boxed));
+                if (!desc) return -1;
+                return allocate_descriptor(*desc);
+            },
+            [this](std::span<HostPollQuery> queries) -> std::uint32_t {
+                return query_descriptor_readiness(queries);
+            },
+        };
     }
 
     static bool within_root(const std::filesystem::path& root, const std::filesystem::path& path) {
@@ -1331,7 +1422,8 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
 
     enum class LeafMode { follow, create_file, create_exclusive, create_directory, no_follow, rename_file, rename_directory };
 
-    ExistingPath resolve_path(std::string_view path, LeafMode leaf = LeafMode::follow, bool reject_symlinks = false) const {
+    ExistingPath resolve_path(std::string_view path, LeafMode leaf = LeafMode::follow, bool reject_symlinks = false,
+                              bool reject_final_symlink = false) const {
         if (!file_root_) return {{}, {}, macosarm::kDarwinErrnoEnosys};
         if (path.empty()) return {{}, {}, macosarm::kDarwinErrnoEnoent};
         if (path.find('\0') != std::string_view::npos || path.find_first_of("\\:") != std::string_view::npos) {
@@ -1391,7 +1483,10 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
                 }
                 return {{}, {}, macosarm::kDarwinErrnoEnoent};
             }
-            if (reject_symlinks && std::filesystem::is_symlink(status)) return {{}, {}, 62}; // ELOOP
+            if (std::filesystem::is_symlink(status) && (reject_symlinks ||
+                (reject_final_symlink && last && !require_directory && leaf != LeafMode::create_exclusive))) {
+                return {{}, {}, 62}; // ELOOP
+            }
             if (std::filesystem::is_symlink(status) && (!last || require_directory ||
                                                        leaf == LeafMode::follow || leaf == LeafMode::create_file)) {
                 if (++traversed_links > 32) return {{}, {}, 62}; // XNU MAXSYMLINKS / ELOOP.
@@ -1550,6 +1645,14 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
         status.group_id = macosarm::kDarwinSyntheticGroupId;
         status.size = size;
         status.block_size = kGuestBlockSize;
+        if (const auto ov = file_meta_overrides_.find(identity); ov != file_meta_overrides_.end()) {
+            if (ov->second.perm_mode) {
+                status.mode = static_cast<std::uint16_t>((status.mode & 0170000U) | (*ov->second.perm_mode & 07777U));
+            }
+            if (ov->second.uid) status.user_id = *ov->second.uid;
+            if (ov->second.gid) status.group_id = *ov->second.gid;
+            if (ov->second.flags) status.flags = *ov->second.flags;
+        }
         return status;
     }
 
@@ -1558,10 +1661,29 @@ public:
     // the limit the guest reads describes its real stack. A process inherits
     // its standard descriptors without FD_CLOEXEC.
     explicit ConsoleHost(std::uint64_t stack_size, std::optional<std::filesystem::path> file_root = std::nullopt,
-                         bool writable_files = false, std::uint64_t wait_budget_nanoseconds = 5000000000ULL)
+                         bool writable_files = false, std::uint64_t wait_budget_nanoseconds = 5000000000ULL,
+                         bool allow_external_network = false,
+                         std::shared_ptr<macosarm::GuestIoEngine> shared_io = nullptr)
         : descriptors_{{0, {0, false}}, {1, {1, false}}, {2, {2, false}}},
+          io_engine_(shared_io ? std::move(shared_io) : std::make_shared<macosarm::GuestIoEngine>(allow_external_network)),
           stack_size_(stack_size), wait_budget_remaining_(wait_budget_nanoseconds),
           file_root_(std::move(file_root)), writable_files_(writable_files) {}
+
+    void set_spawn_environment(SpawnEnvironment env) noexcept { spawn_env_ = env; }
+
+    void register_shared_cache_framework_dirs(const std::vector<macosarm::dyld::SharedCacheIndex>& indexes) {
+        if (indexes.empty()) return;
+        for (const auto& img : indexes.front().images) {
+            if (img.path.find(".framework/") == std::string::npos) continue;
+            std::size_t pos = img.path.rfind('/');
+            while (pos != std::string::npos && pos > 0U) {
+                std::string dir = img.path.substr(0U, pos);
+                if (dir == "/System" || dir == "/System/Library") break;
+                virtual_framework_dirs_.insert(std::move(dir));
+                pos = img.path.rfind('/', pos - 1U);
+            }
+        }
+    }
 
     macosarm::HostFilesystemResult root_filesystem() const {
         if (!file_root_) return {{}, macosarm::kDarwinErrnoEnosys};
@@ -1618,7 +1740,14 @@ public:
         const bool nofollow = (flags & (macosarm::kDarwinAtSymlinkNofollow | macosarm::kDarwinAtSymlinkNofollowAny)) != 0;
         const auto location = resolve_path(path, nofollow ? LeafMode::no_follow : LeafMode::follow,
                                            (flags & macosarm::kDarwinAtSymlinkNofollowAny) != 0);
-        if (location.error != 0) return {location.error};
+        if (location.error != 0) {
+            if (location.error == macosarm::kDarwinErrnoEnoent && is_virtual_framework_dir(path)) {
+                if ((mode & macosarm::kDarwinAccessExtendedMask) != 0) return {macosarm::kDarwinErrnoEnotsup};
+                if ((mode & macosarm::kDarwinAccessWrite) != 0) return {macosarm::kDarwinErrnoEacces};
+                return {0};
+            }
+            return {location.error};
+        }
         // access1 ignores unused bits unless an extended authorization bit is
         // present. Those ACL-specific actions require a separate host contract.
         if ((mode & macosarm::kDarwinAccessExtendedMask) != 0) return {macosarm::kDarwinErrnoEnotsup};
@@ -1699,7 +1828,9 @@ public:
                       macosarm::kDarwinOpenTruncate)) != 0) {
             return {0, macosarm::kDarwinErrnoErofs};
         }
-        const std::uint32_t allowed = macosarm::kDarwinOpenCloseOnExec | macosarm::kDarwinOpenDirectory | (writable_files_
+        const std::uint32_t allowed = macosarm::kDarwinOpenCloseOnExec | macosarm::kDarwinOpenDirectory |
+            macosarm::kDarwinOpenNonblock | macosarm::kDarwinOpenNoFollow |
+            macosarm::kDarwinOpenNoFollowAny | (writable_files_
             ? macosarm::kDarwinOpenAccessMode | macosarm::kDarwinOpenCreate | macosarm::kDarwinOpenTruncate |
                   macosarm::kDarwinOpenExclusive | macosarm::kDarwinOpenAppend : 0U);
         if ((flags & ~allowed) != 0 ||
@@ -1708,7 +1839,8 @@ public:
         }
         const auto location = resolve_path(path, (flags & macosarm::kDarwinOpenCreate) != 0
             ? ((flags & macosarm::kDarwinOpenExclusive) != 0 ? LeafMode::create_exclusive : LeafMode::create_file)
-            : LeafMode::follow);
+            : LeafMode::follow, (flags & macosarm::kDarwinOpenNoFollowAny) != 0,
+            (flags & macosarm::kDarwinOpenNoFollow) != 0);
         if (location.error != 0) return {0, location.error};
         if (!location.creating && (flags & (macosarm::kDarwinOpenCreate | macosarm::kDarwinOpenExclusive)) ==
             (macosarm::kDarwinOpenCreate | macosarm::kDarwinOpenExclusive)) return {0, 17};
@@ -1734,7 +1866,10 @@ public:
         file->directory = directory;
         file->guest_path = location.guest;
         file->identity = directory ? identity_for(file->guest_path) : 0;
-        file->status_flags = flags & (macosarm::kDarwinOpenAccessMode | macosarm::kDarwinOpenAppend);
+        // Regular files and directories retain O_NONBLOCK in the shared
+        // description. Their data operations do not wait for a peer.
+        file->status_flags = flags & (macosarm::kDarwinOpenAccessMode | macosarm::kDarwinOpenAppend |
+                                      macosarm::kDarwinOpenNonblock);
         if (directory) {
             const auto times = native_times_path(resolved);
             if (times.error != 0) return {0, times.error};
@@ -1775,6 +1910,7 @@ public:
             int native_flags = native_access == macosarm::kDarwinOpenReadOnly ? O_RDONLY
                              : native_access == macosarm::kDarwinOpenWriteOnly ? O_WRONLY : O_RDWR;
             native_flags |= O_CLOEXEC;
+            if ((flags & macosarm::kDarwinOpenNoFollow) != 0) native_flags |= O_NOFOLLOW;
             if ((flags & macosarm::kDarwinOpenCreate) != 0) native_flags |= O_CREAT;
             if ((flags & macosarm::kDarwinOpenExclusive) != 0) native_flags |= O_EXCL;
             if ((flags & macosarm::kDarwinOpenTruncate) != 0) native_flags |= O_TRUNC;
@@ -1862,6 +1998,87 @@ public:
         if (!source) return {source.error};
         const auto target = bind_directory(tofd, to);
         return target ? rename_path(source.path, target.path) : macosarm::HostPathOperationResult{target.error};
+    }
+
+    macosarm::HostPathOperationResult rename_path_at_ex(
+        std::int32_t fromfd, std::string_view from, std::int32_t tofd, std::string_view to, std::uint32_t flags) override {
+        constexpr std::uint32_t kAllowed =
+            macosarm::kDarwinRenameSeclude | macosarm::kDarwinRenameSwap |
+            macosarm::kDarwinRenameExcl | macosarm::kDarwinRenameNofollowAny;
+        if ((flags & ~kAllowed) != 0U ||
+            ((flags & macosarm::kDarwinRenameSwap) != 0U && (flags & macosarm::kDarwinRenameExcl) != 0U)) {
+            return {macosarm::kDarwinErrnoEinval};
+        }
+        if (!file_root_) return {macosarm::kDarwinErrnoEnosys};
+        if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
+        const auto source_bound = bind_directory(fromfd, from);
+        if (!source_bound) return {source_bound.error};
+        const auto target_bound = bind_directory(tofd, to);
+        if (!target_bound) return {target_bound.error};
+        if ((flags & macosarm::kDarwinRenameExcl) != 0U) {
+            const auto existing = resolve_path(target_bound.path, LeafMode::no_follow);
+            if (existing.error == 0U) return {17U}; // EEXIST
+            if (existing.error != macosarm::kDarwinErrnoEnoent) return {existing.error};
+            return rename_path(source_bound.path, target_bound.path);
+        }
+        if ((flags & macosarm::kDarwinRenameSwap) != 0U) {
+            const auto lhs = resolve_path(source_bound.path, LeafMode::no_follow);
+            if (lhs.error != 0U) return {lhs.error};
+            const auto rhs = resolve_path(target_bound.path, LeafMode::no_follow);
+            if (rhs.error != 0U) return {rhs.error};
+            if (lhs.guest == "/" || rhs.guest == "/") return {16U}; // EBUSY
+            if (lhs.guest == rhs.guest) return {0U};
+            std::error_code ec;
+            const bool lhs_dir = std::filesystem::is_directory(host_symlink_status(lhs.host, ec));
+            if (ec) return {guest_file_error(ec)};
+            const bool rhs_dir = std::filesystem::is_directory(host_symlink_status(rhs.host, ec));
+            if (ec) return {guest_file_error(ec)};
+            if ((lhs_dir && names_path(rhs.guest, lhs.guest, true)) ||
+                (rhs_dir && names_path(lhs.guest, rhs.guest, true))) {
+                return {macosarm::kDarwinErrnoEinval};
+            }
+#if defined(_WIN32)
+            if (lhs_dir) {
+                if (const auto f = prepare_file_handles(lhs.guest, true, true); f != 0U) return {f};
+            }
+            if (rhs_dir) {
+                if (const auto f = prepare_file_handles(rhs.guest, true, true); f != 0U) return {f};
+            }
+#endif
+            const auto staging = lhs.host.parent_path() /
+                (".macosarm_swap_" + std::to_string(next_swap_seq_++));
+            if (const auto f1 = rename_host_path(lhs.host, staging); f1 != 0U) return {f1};
+            if (const auto f2 = rename_host_path(rhs.host, lhs.host); f2 != 0U) {
+                (void)rename_host_path(staging, lhs.host);
+                return {f2};
+            }
+            if (const auto f3 = rename_host_path(staging, rhs.host); f3 != 0U) {
+                (void)rename_host_path(lhs.host, rhs.host);
+                (void)rename_host_path(staging, lhs.host);
+                return {f3};
+            }
+            const std::string tmp_guest = "/.__macosarm_swap_tmp_" + std::to_string(next_swap_seq_++);
+            move_path_name(lhs.guest, tmp_guest, lhs_dir);
+            move_path_name(rhs.guest, lhs.guest, rhs_dir);
+            move_path_name(tmp_guest, rhs.guest, lhs_dir);
+            return {0U};
+        }
+        return rename_path(source_bound.path, target_bound.path);
+    }
+
+    macosarm::HostDescriptorPathResult path_by_object_id(
+        std::int32_t fsid0, std::int32_t fsid1, std::uint64_t object_id) override {
+        if (!file_root_) return {{}, macosarm::kDarwinErrnoEnosys};
+        if (fsid0 != 1 || fsid1 != 0 || object_id == 0U) return {{}, macosarm::kDarwinErrnoEnoent};
+        for (const auto& [guest_path, ident] : file_identities_) {
+            if (ident == object_id) {
+                if (guest_path.size() >= macosarm::kDarwinMaxPathLength) {
+                    return {{}, macosarm::kDarwinErrnoEnametoolong};
+                }
+                return {guest_path, 0U};
+            }
+        }
+        return {{}, macosarm::kDarwinErrnoEnoent};
     }
 
     macosarm::HostPathOperationResult link_path_at(
@@ -2165,7 +2382,14 @@ public:
 
     macosarm::HostStatResult path_status(std::string_view path) override {
         const auto resolved = resolve_path(path);
-        if (resolved.error != 0) return {{}, resolved.error};
+        if (resolved.error != 0) {
+            if (resolved.error == macosarm::kDarwinErrnoEnoent && is_virtual_framework_dir(path)) {
+                auto status = status_for(true, 0, identity_for(normalize_virtual_dir(path)));
+                status.mode = macosarm::kDarwinModeDirectory | 0555U;
+                return {status, 0};
+            }
+            return {{}, resolved.error};
+        }
         std::error_code error;
         const bool directory = std::filesystem::is_directory(resolved.host, error);
         if (error) return {{}, guest_file_error(error)};
@@ -2202,7 +2426,14 @@ public:
 
     macosarm::HostStatResult link_status(std::string_view path) override {
         const auto location = resolve_path(path, LeafMode::no_follow);
-        if (location.error != 0) return {{}, location.error};
+        if (location.error != 0) {
+            if (location.error == macosarm::kDarwinErrnoEnoent && is_virtual_framework_dir(path)) {
+                auto status = status_for(true, 0, identity_for(normalize_virtual_dir(path)));
+                status.mode = macosarm::kDarwinModeDirectory | 0555U;
+                return {status, 0};
+            }
+            return {{}, location.error};
+        }
         std::error_code error;
         const auto native_status = host_symlink_status(location.host, error);
         if (error) return {{}, guest_file_error(error)};
@@ -2223,6 +2454,12 @@ public:
     }
 
     macosarm::HostDirectoryReadResult directory_entries(std::int32_t fd, std::size_t max_bytes) override {
+        auto result = peek_directory_entries(fd, max_bytes);
+        if (result && !result.entries.empty()) file_of(fd)->directory_position = result.entries.back().seek_offset;
+        return result;
+    }
+
+    macosarm::HostDirectoryReadResult peek_directory_entries(std::int32_t fd, std::size_t max_bytes) override {
         auto* file = file_of(fd);
         if (file == nullptr) return {{}, 0, false, is_open(fd) ? macosarm::kDarwinErrnoEinval : kGuestErrnoEbadf};
         if (!file->readable()) return {{}, 0, false, kGuestErrnoEbadf};
@@ -2287,7 +2524,6 @@ public:
         if (result.entries.empty() && !result.end_of_directory) {
             return {{}, result.base_offset, false, macosarm::kDarwinErrnoEinval};
         }
-        file->directory_position = next;
         return result;
     }
 
@@ -2298,9 +2534,127 @@ public:
     // close-on-exec flag, as XNU clears a released slot's descriptor flags,
     // so no stale flag outlives it, and frees it for a later dup(2).
     macosarm::HostCloseResult close(std::int32_t fd) override {
-        if (descriptors_.erase(fd) == 0) {
+        const auto found = descriptors_.find(fd);
+        if (found == descriptors_.end()) {
             return {kGuestErrnoEbadf};
         }
+        if (found->second.guard && (found->second.guard_flags & macosarm::kDarwinGuardClose) != 0U) {
+            return {macosarm::kDarwinErrnoEperm};
+        }
+        descriptors_.erase(found);
+        return {0};
+    }
+
+    macosarm::HostCloseResult set_descriptor_guard(
+        std::int32_t fd, std::uint64_t guard, std::uint32_t guard_flags) override {
+        const auto found = descriptors_.find(fd);
+        if (found == descriptors_.end()) return {kGuestErrnoEbadf};
+        found->second.guard = guard;
+        found->second.guard_flags = guard_flags;
+        return {0};
+    }
+
+    macosarm::HostCloseResult check_descriptor_guard(
+        std::int32_t fd, std::uint64_t guard, std::uint32_t required_flag) override {
+        const auto found = descriptors_.find(fd);
+        if (found == descriptors_.end()) return {kGuestErrnoEbadf};
+        if (!found->second.guard || *found->second.guard != guard ||
+            (required_flag != 0U && (found->second.guard_flags & required_flag) == 0U)) {
+            return {macosarm::kDarwinErrnoEperm};
+        }
+        return {0};
+    }
+
+    macosarm::HostCloseResult guarded_close(std::int32_t fd, std::uint64_t guard) override {
+        const auto found = descriptors_.find(fd);
+        if (found == descriptors_.end()) return {kGuestErrnoEbadf};
+        if (!found->second.guard || *found->second.guard != guard) {
+            return {macosarm::kDarwinErrnoEperm};
+        }
+        descriptors_.erase(found);
+        return {0};
+    }
+
+    std::uint64_t identity_for_resolved(const ExistingPath& resolved) {
+        std::error_code ec;
+        const auto st = host_symlink_status(resolved.host, ec);
+        if (!ec && std::filesystem::is_regular_file(st)) {
+            const auto native = regular_status_path(resolved.host);
+            if (native.error == 0U) return regular_identity_for(resolved.guest, native.key);
+        }
+        return identity_for(resolved.guest);
+    }
+
+    macosarm::HostCloseResult change_path_mode(
+        std::int32_t dirfd, std::string_view path, std::uint32_t mode, std::uint32_t flags) override {
+        if ((flags & ~macosarm::kDarwinAtSymlinkNofollow) != 0U) return {macosarm::kDarwinErrnoEinval};
+        const auto bound = bind_directory(dirfd, path);
+        if (!bound) return {bound.error};
+        const auto resolved = resolve_path(bound.path,
+            (flags & macosarm::kDarwinAtSymlinkNofollow) != 0U ? LeafMode::no_follow : LeafMode::follow);
+        if (resolved.error != 0U) return {resolved.error};
+        if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
+        file_meta_overrides_[identity_for_resolved(resolved)].perm_mode = static_cast<std::uint16_t>(mode & 07777U);
+        return {0};
+    }
+
+    macosarm::HostCloseResult change_fd_mode(std::int32_t fd, std::uint32_t mode) override {
+        if (!is_open(fd)) return {kGuestErrnoEbadf};
+        const auto* file = file_of(fd);
+        if (!file) return {macosarm::kDarwinErrnoEinval};
+        if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
+        file_meta_overrides_[file->identity].perm_mode = static_cast<std::uint16_t>(mode & 07777U);
+        return {0};
+    }
+
+    macosarm::HostCloseResult change_path_owner(
+        std::int32_t dirfd, std::string_view path, std::uint32_t uid, std::uint32_t gid, std::uint32_t flags) override {
+        if ((flags & ~macosarm::kDarwinAtSymlinkNofollow) != 0U) return {macosarm::kDarwinErrnoEinval};
+        const auto bound = bind_directory(dirfd, path);
+        if (!bound) return {bound.error};
+        const auto resolved = resolve_path(bound.path,
+            (flags & macosarm::kDarwinAtSymlinkNofollow) != 0U ? LeafMode::no_follow : LeafMode::follow);
+        if (resolved.error != 0U) return {resolved.error};
+        if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
+        if (uid != 0xffffffffU && uid != macosarm::kDarwinSyntheticUserId) return {macosarm::kDarwinErrnoEperm};
+        if (gid != 0xffffffffU && gid != macosarm::kDarwinSyntheticGroupId) return {macosarm::kDarwinErrnoEperm};
+        auto& meta = file_meta_overrides_[identity_for_resolved(resolved)];
+        if (uid != 0xffffffffU) meta.uid = uid;
+        if (gid != 0xffffffffU) meta.gid = gid;
+        return {0};
+    }
+
+    macosarm::HostCloseResult change_fd_owner(
+        std::int32_t fd, std::uint32_t uid, std::uint32_t gid) override {
+        if (!is_open(fd)) return {kGuestErrnoEbadf};
+        const auto* file = file_of(fd);
+        if (!file) return {macosarm::kDarwinErrnoEinval};
+        if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
+        if (uid != 0xffffffffU && uid != macosarm::kDarwinSyntheticUserId) return {macosarm::kDarwinErrnoEperm};
+        if (gid != 0xffffffffU && gid != macosarm::kDarwinSyntheticGroupId) return {macosarm::kDarwinErrnoEperm};
+        auto& meta = file_meta_overrides_[file->identity];
+        if (uid != 0xffffffffU) meta.uid = uid;
+        if (gid != 0xffffffffU) meta.gid = gid;
+        return {0};
+    }
+
+    macosarm::HostCloseResult change_path_flags(
+        std::string_view path, std::uint32_t flags, bool follow) override {
+        const auto resolved = resolve_path(path, follow ? LeafMode::follow : LeafMode::no_follow);
+        if (resolved.error != 0U) return {resolved.error};
+        if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
+        if ((flags & 0xffff0000U) != 0U) return {macosarm::kDarwinErrnoEperm};
+        file_meta_overrides_[identity_for_resolved(resolved)].flags = flags;
+        return {0};
+    }
+
+    macosarm::HostCloseResult change_fd_flags(std::int32_t fd, std::uint32_t flags) override {
+        if (!is_open(fd)) return {kGuestErrnoEbadf};
+        const auto* file = file_of(fd);
+        if (!file) return {macosarm::kDarwinErrnoEinval};
+        if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
+        if ((flags & 0xffff0000U) != 0U) return {macosarm::kDarwinErrnoEperm};
+        file_meta_overrides_[file->identity].flags = flags;
         return {0};
     }
 
@@ -2396,6 +2750,15 @@ public:
     // Standard streams retain the synthetic stat contract: host file type,
     // owner read/write permissions, synthetic ownership and zeroed metadata.
     macosarm::HostStatResult file_status(std::int32_t fd) override {
+        if (auto* io = io_of(fd)) {
+            macosarm::HostFileStatus status{};
+            status.mode = io->darwin_mode();
+            status.link_count = 1;
+            status.user_id = macosarm::kDarwinSyntheticUserId;
+            status.group_id = macosarm::kDarwinSyntheticGroupId;
+            status.block_size = kGuestBlockSize;
+            return {status, 0};
+        }
         if (auto* file = file_of(fd)) {
             if (file->directory) {
                 if (!file->unlinked) {
@@ -2440,6 +2803,12 @@ public:
         return {{}, is_open(fd) ? macosarm::kDarwinErrnoEnotsup : macosarm::kDarwinErrnoEbadf};
     }
 
+    std::optional<macosarm::macho::VerifiedDylib>* dylib_snapshot(std::int32_t fd) override {
+        auto* file = file_of(fd);
+        if (writable_files_ || !file || file->directory || !file->readable() || file->writable()) return nullptr;
+        return &file->dylib;
+    }
+
     macosarm::HostSharedMappingResult shared_file_mapping(std::int32_t fd) override {
         const auto found = descriptors_.find(fd);
         if (found == descriptors_.end()) return {{}, macosarm::kDarwinErrnoEbadf};
@@ -2472,7 +2841,7 @@ public:
     // reach the guest. A redirected or piped stream reports ENOTTY, as
     // isatty(3) expects.
     macosarm::HostTerminalResult terminal_status(std::int32_t fd) override {
-        if (file_of(fd)) return {0, 0, 0, 0, kGuestErrnoEnotty};
+        if (file_of(fd) || io_of(fd)) return {0, 0, 0, 0, kGuestErrnoEnotty};
         const std::int32_t stream = stream_of(fd);
         if (stream < 0) {
             return {0, 0, 0, 0, kGuestErrnoEbadf};
@@ -2496,6 +2865,7 @@ public:
     // allowance and the dispatcher fails a negative result with EINVAL
     // before anything is committed.
     macosarm::HostSeekResult seek_status(std::int32_t fd) override {
+        if (io_of(fd)) return {0, 0, 0, false, kGuestErrnoEspipe};
         if (auto* file = file_of(fd)) {
             if (file->directory) return {file->offset(), 0, macosarm::kDarwinErrnoEinval, false, 0};
             const auto offset = file->offset();
@@ -2559,6 +2929,7 @@ public:
     macosarm::HostRandomAccessResult random_access_status(
         std::int32_t fd,
         bool for_write) override {
+        if (io_of(fd)) return {false, kGuestErrnoEspipe};
         if (auto* file = file_of(fd)) {
             if (!(for_write ? file->writable() : file->readable())) return {false, kGuestErrnoEbadf};
             return {false, file->directory ? macosarm::kDarwinErrnoEisdir : 0U};
@@ -2630,6 +3001,7 @@ public:
     // a POSIX host whose descriptor really appends every write. A host that
     // cannot report its flags reports EIO rather than guessed ones.
     macosarm::HostDescriptorFlagsResult descriptor_flags(std::int32_t fd) override {
+        if (auto* io = io_of(fd)) return {descriptors_.at(fd).close_on_exec, io->status_flags(), 0};
         if (auto* file = file_of(fd)) return {descriptors_.at(fd).close_on_exec, file->status_flags, 0};
         const std::int32_t stream = stream_of(fd);
         if (stream < 0) {
@@ -2676,9 +3048,15 @@ public:
     macosarm::HostSetStatusFlagsResult set_status_flags(
         std::int32_t fd,
         std::uint32_t status_flags) override {
+        if (auto* io = io_of(fd)) {
+            constexpr auto mutable_flags = macosarm::kDarwinOpenNonblock;
+            if ((status_flags & ~mutable_flags) != (io->status_flags() & ~mutable_flags)) return {kGuestErrnoEnotsup};
+            io->set_nonblocking((status_flags & macosarm::kDarwinOpenNonblock) != 0U);
+            return {0};
+        }
         if (auto* file = file_of(fd)) {
-            if ((status_flags & ~macosarm::kDarwinOpenAppend) !=
-                (file->status_flags & ~macosarm::kDarwinOpenAppend)) return {kGuestErrnoEnotsup};
+            constexpr auto mutable_flags = macosarm::kDarwinOpenAppend | macosarm::kDarwinOpenNonblock;
+            if ((status_flags & ~mutable_flags) != (file->status_flags & ~mutable_flags)) return {kGuestErrnoEnotsup};
             file->status_flags = status_flags;
             return {0};
         }
@@ -2702,7 +3080,11 @@ public:
         if (!is_open(fd)) {
             return {kGuestErrnoEbadf};
         }
-        return {nonblocking ? kGuestErrnoEnotsup : 0U};
+        if (auto* io = io_of(fd)) {
+            io->set_nonblocking(nonblocking);
+            return {0};
+        }
+        return {nonblocking && !file_of(fd) ? kGuestErrnoEnotsup : 0U};
     }
 
     // No standard stream ever raises SIGIO, so the FIOASYNC step of fcntl(2)
@@ -2727,6 +3109,10 @@ public:
     macosarm::HostSetNoSigpipeResult set_no_sigpipe(
         std::int32_t fd,
         bool enabled) override {
+        if (auto* io = io_of(fd)) {
+            io->set_no_sigpipe(enabled);
+            return {0};
+        }
         if (auto* file = file_of(fd)) {
             file->no_sigpipe = enabled;
             return {0};
@@ -2740,6 +3126,7 @@ public:
     }
 
     macosarm::HostNoSigpipeResult no_sigpipe(std::int32_t fd) override {
+        if (auto* io = io_of(fd)) return {io->no_sigpipe(), 0};
         if (auto* file = file_of(fd)) return {file->no_sigpipe, 0};
         const std::int32_t stream = stream_of(fd);
         if (stream < 0) {
@@ -2748,20 +3135,10 @@ public:
         return {no_sigpipe_.at(static_cast<std::size_t>(stream)), 0};
     }
 
-    // fsync(2), fsync_nocancel and fdatasync(2), as fsync_common does: a
-    // descriptor the guest does not have open reports EBADF. fp_getfvp
-    // accepts only a vnode, so a standard stream backed by a pipe or socket
-    // reports ENOTSUP. A terminal is a character device, whose VNOP_FSYNC
-    // succeeds without flushing anything, so it reports success without
-    // asking the host, which may refuse to sync a terminal. A regular file,
-    // directory or block device is flushed through the host, data_only
-    // choosing fdatasync(2)'s data-only flush, and a host failure reports
-    // EIO, leaving the descriptor open. A stream the host cannot classify
-    // names no file the host could flush, so it reports EIO too rather than
-    // a fabricated success.
     macosarm::HostSyncResult synchronize_file(
         std::int32_t fd,
         bool data_only) override {
+        if (io_of(fd)) return {kGuestErrnoEnotsup};
         if (auto* file = file_of(fd)) return file->sync(data_only);
         const std::int32_t stream = stream_of(fd);
         if (stream < 0) {
@@ -2788,6 +3165,7 @@ public:
     macosarm::HostReadResult read(
         std::int32_t fd,
         std::span<std::byte> bytes) override {
+        if (auto* io = io_of(fd)) return io_engine_->read(*io, bytes);
         if (auto* file = file_of(fd)) return file->read(bytes);
         if (stream_of(fd) != 0) {
             return {0, kGuestErrnoEbadf};
@@ -2815,6 +3193,7 @@ public:
     macosarm::HostWriteResult write(
         std::int32_t fd,
         std::span<const std::byte> bytes) override {
+        if (auto* io = io_of(fd)) return io_engine_->write(*io, bytes);
         if (auto* file = file_of(fd)) return file->write(bytes);
         // Only a descriptor naming stdout or stderr reaches a host stream.
         // Once the guest closes one, its writes report EBADF like any other
@@ -3043,6 +3422,209 @@ public:
         }
         return {0};
     }
+
+    HostPipeResult create_pipe() override {
+        auto pair = io_engine_->create_pipe();
+        if (pair.error != 0U) return {-1, -1, pair.error};
+        const std::int32_t rfd = allocate_descriptor(GuestDescriptor{-1, false, {}, std::move(pair.read_end)});
+        if (rfd < 0) return {-1, -1, kGuestErrnoEmfile};
+        const std::int32_t wfd = allocate_descriptor(GuestDescriptor{-1, false, {}, std::move(pair.write_end)});
+        if (wfd < 0) {
+            descriptors_.erase(rfd);
+            return {-1, -1, kGuestErrnoEmfile};
+        }
+        return {rfd, wfd, 0};
+    }
+
+    std::uint32_t query_descriptor_readiness(std::span<HostPollQuery> queries) override {
+        for (auto& q : queries) {
+            q.revents = 0;
+            q.read_bytes = 0;
+            q.write_bytes = 0;
+            q.eof = false;
+            q.is_host_socket = false;
+            if (q.fd < 0) continue;
+            const auto found = descriptors_.find(q.fd);
+            if (found == descriptors_.end()) {
+                q.revents = macosarm::kDarwinPollNval;
+                continue;
+            }
+            if (found->second.io) {
+                io_engine_->query_object_readiness(*found->second.io, q);
+            } else if (found->second.file) {
+                if (found->second.file->readable()) {
+                    q.revents |= static_cast<std::int16_t>(q.events & (macosarm::kDarwinPollIn | macosarm::kDarwinPollRdnorm));
+                    const auto sz = found->second.file->size();
+                    const auto off = found->second.file->offset();
+                    q.read_bytes = (sz > off && off >= 0) ? (sz - off) : 0;
+                }
+                if (found->second.file->writable()) {
+                    q.revents |= static_cast<std::int16_t>(q.events & macosarm::kDarwinPollOut);
+                    q.write_bytes = 65536;
+                }
+            } else if (found->second.stream == 0) {
+                q.revents |= static_cast<std::int16_t>(q.events & (macosarm::kDarwinPollIn | macosarm::kDarwinPollRdnorm));
+            } else if (found->second.stream == 1 || found->second.stream == 2) {
+                q.revents |= static_cast<std::int16_t>(q.events & macosarm::kDarwinPollOut);
+                q.write_bytes = 65536;
+            }
+        }
+        return 0;
+    }
+
+    std::uint32_t descriptor_bytes_available(std::int32_t fd, std::uint32_t& bytes) override {
+        bytes = 0;
+        if (auto* io = io_of(fd)) return io_engine_->bytes_available(*io, bytes);
+        if (auto* file = file_of(fd)) {
+            if (file->directory) return kGuestErrnoEnotty;
+            const auto sz = file->size();
+            const auto off = file->offset();
+            if (sz > off && off >= 0) {
+                bytes = static_cast<std::uint32_t>(std::min<std::int64_t>(
+                    sz - off, std::numeric_limits<std::int32_t>::max()));
+            }
+            return 0;
+        }
+        return is_open(fd) ? kGuestErrnoEnotty : kGuestErrnoEbadf;
+    }
+
+    HostKqueueResult create_kqueue(bool guarded, std::uint64_t guard, std::uint32_t guard_flags) override {
+        auto created = io_engine_->create_kqueue(guarded, guard, guard_flags);
+        if (created.error != 0U) return {-1, created.error};
+        const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, false, {}, std::move(created.object)});
+        if (fd < 0) return {-1, kGuestErrnoEmfile};
+        return {fd, 0};
+    }
+
+    HostKeventResult poll_kqueue(
+        std::int32_t kq_fd,
+        std::span<const DarwinKevent> changes,
+        std::span<DarwinKevent> events,
+        std::uint64_t now_nanoseconds,
+        std::uint32_t pending_signals) override {
+        auto* io = io_of(kq_fd);
+        if (!io) return {0, is_open(kq_fd) ? macosarm::kDarwinErrnoEbadf : kGuestErrnoEbadf, std::nullopt, false};
+        return io_engine_->poll_kqueue(*io, changes, events, now_nanoseconds, pending_signals, io_bridge());
+    }
+
+    HostSocketResult create_socket(std::int32_t domain, std::int32_t type, std::int32_t protocol) override {
+        auto created = io_engine_->create_socket(domain, type, protocol);
+        if (created.error != 0U) return {-1, created.error};
+        const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, false, {}, std::move(created.object)});
+        if (fd < 0) return {-1, kGuestErrnoEmfile};
+        return {fd, 0};
+    }
+
+    HostSocketPairResult create_socketpair(std::int32_t domain, std::int32_t type, std::int32_t protocol) override {
+        auto created = io_engine_->create_socketpair(domain, type, protocol);
+        if (created.error != 0U) return {-1, -1, created.error};
+        const std::int32_t fd0 = allocate_descriptor(GuestDescriptor{-1, false, {}, std::move(created.first)});
+        if (fd0 < 0) return {-1, -1, kGuestErrnoEmfile};
+        const std::int32_t fd1 = allocate_descriptor(GuestDescriptor{-1, false, {}, std::move(created.second)});
+        if (fd1 < 0) {
+            descriptors_.erase(fd0);
+            return {-1, -1, kGuestErrnoEmfile};
+        }
+        return {fd0, fd1, 0};
+    }
+
+    macosarm::HostCloseResult bind_socket(std::int32_t fd, std::span<const std::byte> darwin_addr) override {
+        auto* io = io_of(fd);
+        if (!io) return {is_open(fd) ? macosarm::kDarwinErrnoEnotsock : kGuestErrnoEbadf};
+        return {io_engine_->bind(*io, darwin_addr)};
+    }
+
+    macosarm::HostCloseResult listen_socket(std::int32_t fd, std::int32_t backlog) override {
+        auto* io = io_of(fd);
+        if (!io) return {is_open(fd) ? macosarm::kDarwinErrnoEnotsock : kGuestErrnoEbadf};
+        return {io_engine_->listen(*io, backlog)};
+    }
+
+    HostSocketTransferResult accept_socket(std::int32_t fd, bool nonblocking) override {
+        auto* io = io_of(fd);
+        if (!io) return {0, -1, 0, {}, {}, {}, is_open(fd) ? macosarm::kDarwinErrnoEnotsock : kGuestErrnoEbadf};
+        auto accepted = io_engine_->accept(*io, nonblocking);
+        if (accepted.error != 0U) return {0, -1, 0, {}, {}, {}, accepted.error};
+        const std::int32_t client_fd = allocate_descriptor(GuestDescriptor{-1, false, {}, std::move(accepted.client)});
+        if (client_fd < 0) return {0, -1, 0, {}, {}, {}, kGuestErrnoEmfile};
+        return {0, client_fd, 0, std::move(accepted.peer_address), {}, {}, 0};
+    }
+
+    macosarm::HostCloseResult connect_socket(
+        std::int32_t fd, std::span<const std::byte> darwin_addr, bool nonblocking) override {
+        auto* io = io_of(fd);
+        if (!io) return {is_open(fd) ? macosarm::kDarwinErrnoEnotsock : kGuestErrnoEbadf};
+        return {io_engine_->connect(*io, darwin_addr, nonblocking)};
+    }
+
+    HostSocketTransferResult send_socket(
+        std::int32_t fd, std::span<const std::byte> data, std::uint32_t flags,
+        std::span<const std::byte> dest_addr, std::span<const std::int32_t> pass_fds) override {
+        auto* io = io_of(fd);
+        if (!io) return {0, -1, 0, {}, {}, {}, is_open(fd) ? macosarm::kDarwinErrnoEnotsock : kGuestErrnoEbadf};
+        return io_engine_->send(*io, data, flags, dest_addr, pass_fds, io_bridge());
+    }
+
+    HostSocketTransferResult recv_socket(
+        std::int32_t fd, std::span<std::byte> buffer, std::uint32_t flags,
+        bool want_addr, bool want_fds) override {
+        auto* io = io_of(fd);
+        if (!io) return {0, -1, 0, {}, {}, {}, is_open(fd) ? macosarm::kDarwinErrnoEnotsock : kGuestErrnoEbadf};
+        return io_engine_->recv(*io, buffer, flags, want_addr, want_fds, io_bridge());
+    }
+
+    macosarm::HostCloseResult shutdown_socket(std::int32_t fd, std::int32_t how) override {
+        auto* io = io_of(fd);
+        if (!io) return {is_open(fd) ? macosarm::kDarwinErrnoEnotsock : kGuestErrnoEbadf};
+        return {io_engine_->shutdown(*io, how)};
+    }
+
+    HostSocketTransferResult socket_address(std::int32_t fd, bool peer) override {
+        auto* io = io_of(fd);
+        if (!io) return {0, -1, 0, {}, {}, {}, is_open(fd) ? macosarm::kDarwinErrnoEnotsock : kGuestErrnoEbadf};
+        return io_engine_->address(*io, peer);
+    }
+
+    macosarm::HostCloseResult set_socket_option(
+        std::int32_t fd, std::int32_t level, std::int32_t option, std::span<const std::byte> value) override {
+        auto* io = io_of(fd);
+        if (!io) return {is_open(fd) ? macosarm::kDarwinErrnoEnotsock : kGuestErrnoEbadf};
+        return {io_engine_->set_option(*io, level, option, value)};
+    }
+
+    HostSocketTransferResult get_socket_option(
+        std::int32_t fd, std::int32_t level, std::int32_t option, std::size_t max_len) override {
+        auto* io = io_of(fd);
+        if (!io) return {0, -1, 0, {}, {}, {}, is_open(fd) ? macosarm::kDarwinErrnoEnotsock : kGuestErrnoEbadf};
+        return io_engine_->get_option(*io, level, option, max_len);
+    }
+
+    HostSpawnResult spawn_process(const HostSpawnRequest& request) override;
+    HostForkResult fork_process(const macosarm::CpuState& parent_state,
+                                const macosarm::GuestAddressSpace& parent_address_space,
+                                const macosarm::MachContext& parent_mach) override;
+    HostExecResult exec_image(const HostSpawnRequest& request) override;
+
+    HostChildWaitResult wait_child(std::int32_t pid, std::uint32_t options) override {
+        static_cast<void>(options);
+        for (auto it = children_.begin(); it != children_.end(); ++it) {
+            if (pid == -1 || pid == 0 || static_cast<std::uint32_t>(pid) == it->pid) {
+                const auto found = *it;
+                children_.erase(it);
+                return {found.pid, found.wait_status, 0};
+            }
+        }
+        return {0, 0, macosarm::kDarwinErrnoEchild};
+    }
+
+    HostChildWaitResult peek_child_exit(std::uint32_t pid) override {
+        for (const auto& entry : children_) {
+            if (entry.pid == pid) {
+                return {entry.pid, entry.wait_status, 0};
+            }
+        }
+        return {0, 0, macosarm::kDarwinErrnoEsrch};
+    }
 };
 
 // Guest image names use POSIX paths on every host. Normalize dot components
@@ -3096,6 +3678,358 @@ macosarm::dyld::ImageLookupResult read_image(const std::filesystem::path& path) 
     return {macosarm::dyld::ImageLookupStatus::found, std::move(bytes)};
 }
 
+macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const HostSpawnRequest& request) {
+    if (!spawn_env_ || !file_root_) return {0, macosarm::kDarwinErrnoEnosys};
+    if (spawn_env_->spawn_depth >= 8U) return {0, macosarm::kDarwinErrnoEagain};
+
+    std::string raw_path = request.path;
+    if (raw_path.empty()) return {0, macosarm::kDarwinErrnoEnoent};
+    if (raw_path.front() != '/') {
+        raw_path = current_directory_ + (current_directory_ == "/" ? "" : "/") + raw_path;
+    }
+    const auto normalized = guest_image_path(raw_path);
+    if (!normalized) return {0, macosarm::kDarwinErrnoEnoent};
+    const std::filesystem::path host_img =
+        *file_root_ / std::filesystem::path(std::u8string(normalized->begin() + 1, normalized->end()));
+    std::error_code ec;
+    if (std::filesystem::is_directory(host_img, ec)) return {0, macosarm::kDarwinErrnoEacces};
+    const auto image = read_image(host_img);
+    if (image.status == macosarm::dyld::ImageLookupStatus::not_found) return {0, macosarm::kDarwinErrnoEnoent};
+    if (image.status != macosarm::dyld::ImageLookupStatus::found) return {0, macosarm::kDarwinErrnoEacces};
+    const auto slice = macosarm::macho::select_arm64_slice(image.bytes);
+    if (!slice) return {0, macosarm::kDarwinErrnoEnoexec};
+    const auto parsed = macosarm::macho::parse(slice.bytes);
+    if (!parsed) return {0, macosarm::kDarwinErrnoEnoexec};
+
+    // Build child ConsoleHost sharing our GuestIoEngine (pipes & Unix sockets!).
+    ConsoleHost child_host(
+        stack_size_, file_root_, writable_files_, wait_budget_remaining_,
+        io_engine_->allow_external_network(), io_engine_);
+    child_host.current_directory_ = current_directory_;
+    SpawnEnvironment child_env = *spawn_env_;
+    ++child_env.spawn_depth;
+    child_host.set_spawn_environment(child_env);
+
+    // Snapshot parent descriptors and apply POSIX_SPAWN_CLOEXEC_DEFAULT (0x4000).
+    const bool cloexec_default = (request.flags & 0x4000U) != 0U;
+    child_host.descriptors_.clear();
+    if (!cloexec_default) {
+        for (const auto& [fd, desc] : descriptors_) {
+            if (!desc.close_on_exec) {
+                GuestDescriptor copy = desc;
+                copy.close_on_exec = false;
+                copy.guard.reset();
+                copy.guard_flags = 0;
+                child_host.descriptors_.emplace(fd, std::move(copy));
+            }
+        }
+    }
+
+    const auto lookup_source = [&](std::int32_t fd) -> const GuestDescriptor* {
+        if (const auto it = child_host.descriptors_.find(fd); it != child_host.descriptors_.end()) {
+            return &it->second;
+        }
+        if (cloexec_default) {
+            if (const auto it = descriptors_.find(fd); it != descriptors_.end()) {
+                return &it->second;
+            }
+        }
+        return nullptr;
+    };
+
+    for (const auto& act : request.file_actions) {
+        if (act.type == 1U) { // PSFA_CLOSE
+            child_host.descriptors_.erase(act.fd);
+        } else if (act.type == 2U) { // PSFA_DUP2
+            if (act.fd < 0 || act.new_fd < 0) return {0, kGuestErrnoEbadf};
+            const auto* src = lookup_source(act.fd);
+            if (!src) return {0, kGuestErrnoEbadf};
+            GuestDescriptor copy = *src;
+            copy.close_on_exec = false;
+            copy.guard.reset();
+            copy.guard_flags = 0;
+            child_host.descriptors_.insert_or_assign(act.new_fd, std::move(copy));
+        } else if (act.type == 3U) { // PSFA_INHERIT
+            const auto* src = lookup_source(act.fd);
+            if (!src) return {0, kGuestErrnoEbadf};
+            GuestDescriptor copy = *src;
+            copy.close_on_exec = false;
+            copy.guard.reset();
+            copy.guard_flags = 0;
+            child_host.descriptors_.insert_or_assign(act.fd, std::move(copy));
+        } else if (act.type == 0U) { // PSFA_OPEN
+            if (act.fd < 0) return {0, kGuestErrnoEbadf};
+            const auto opened = child_host.open_file(act.path, act.open_flags & ~0x08020000U, act.open_mode);
+            if (!opened) return {0, opened.error};
+            if (opened.descriptor != act.fd) {
+                auto moved = std::move(child_host.descriptors_.at(opened.descriptor));
+                moved.close_on_exec = false;
+                child_host.descriptors_.erase(opened.descriptor);
+                child_host.descriptors_.insert_or_assign(act.fd, std::move(moved));
+            }
+        } else if (act.type == 5U) { // PSFA_CHDIR
+            const auto ch = child_host.change_directory(act.path);
+            if (!ch) return {0, ch.error};
+        } else if (act.type == 6U) { // PSFA_FCHDIR
+            const auto ch = child_host.change_directory_fd(act.fd);
+            if (!ch) return {0, ch.error};
+        }
+    }
+
+    std::vector<std::string_view> arg_views;
+    arg_views.reserve(request.arguments.size());
+    for (const auto& a : request.arguments) arg_views.emplace_back(a);
+    std::vector<std::string_view> env_views;
+    env_views.reserve(request.environment.size());
+    for (const auto& e : request.environment) env_views.emplace_back(e);
+
+    macosarm::MachContext child_mach;
+    const std::uint32_t child_pid = child_mach.process_id();
+    macosarm::SessionConfig child_cfg{};
+    child_cfg.instruction_budget = spawn_env_->instruction_budget;
+    child_cfg.startup.arguments = arg_views;
+    child_cfg.startup.environment = env_views;
+    child_cfg.mach_context = &child_mach;
+    child_cfg.trace_sink = spawn_env_->trace_sink;
+    child_cfg.dyld.emplace();
+    child_cfg.dyld->root_path = *normalized;
+    child_cfg.dyld->executable_path = *normalized;
+    child_cfg.dyld->execute_dylinker = spawn_env_->native_dyld;
+    child_cfg.dyld->bootstrap.dependency_graph.relocate_dependencies = true;
+    child_cfg.budget_includes_initializers = true;
+    child_cfg.dyld->image_lookup = [root = *file_root_](std::string_view path) {
+        const auto norm = guest_image_path(path);
+        if (!norm) return macosarm::dyld::ImageLookupResult{macosarm::dyld::ImageLookupStatus::failure, {}};
+        try {
+            return read_image(root / std::filesystem::path(std::u8string(norm->begin() + 1, norm->end())));
+        } catch (const std::filesystem::filesystem_error&) {
+            return macosarm::dyld::ImageLookupResult{macosarm::dyld::ImageLookupStatus::failure, {}};
+        }
+    };
+    if (spawn_env_->cache_views && !spawn_env_->cache_views->empty()) {
+        auto& cache = child_cfg.dyld->bootstrap.dependency_graph;
+        cache.shared_cache = *spawn_env_->cache_views;
+        cache.max_shared_cache_bytes = 16ULL * 1024 * 1024 * 1024;
+        cache.shared_cache_fixups.max_fixups = 1U << 26;
+        cache.shared_cache_fixups.max_fixup_pages = 1U << 16;
+    }
+
+    std::optional<macosarm::PointerAuthenticator> child_auth;
+    std::optional<macosarm::DynarmicBackend> child_backend;
+    if (spawn_env_->arm64e_cache) {
+        macosarm::PointerAuthKeySet keys{};
+        if (fill_entropy(std::as_writable_bytes(std::span(&keys, 1))).error != 0) {
+            return {0, macosarm::kDarwinErrnoEio};
+        }
+        auto abi = macosarm::PointerAuthAbi::arm64e;
+        if (spawn_env_->native_dyld && (parsed.image.cpu_subtype & 0x00ffffff) < macosarm::macho::kCpuSubtypeArm64e) {
+            abi = macosarm::PointerAuthAbi::arm64;
+        }
+        child_auth.emplace(keys, abi);
+        child_backend.emplace(*child_auth);
+        child_cfg.dyld->bootstrap.fixups.pointer_auth = &*child_auth;
+    } else {
+        child_backend.emplace();
+    }
+    child_env.parent_auth = child_auth ? &*child_auth : nullptr;
+    child_host.set_spawn_environment(child_env);
+
+    const auto child_res = macosarm::run_macho_session(image.bytes, *child_backend, child_host, child_cfg);
+    std::int32_t wait_status = (1 << 8);
+    if (child_res) {
+        if (child_res.process.terminating_signal != 0U) {
+            wait_status = static_cast<std::int32_t>(child_res.process.terminating_signal & 0x7fU);
+        } else if (child_res.process.reason == macosarm::ProcessStopReason::exited) {
+            wait_status = (child_res.process.exit_status & 0xff) << 8;
+        }
+    }
+    children_.push_back({child_pid, wait_status});
+    return {child_pid, 0};
+}
+
+macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
+    const macosarm::CpuState& parent_state,
+    const macosarm::GuestAddressSpace& parent_address_space,
+    const macosarm::MachContext& parent_mach) {
+    if (!spawn_env_) return {0, macosarm::kDarwinErrnoEnosys};
+    if (spawn_env_->spawn_depth >= 8U) return {0, macosarm::kDarwinErrnoEagain};
+
+    macosarm::GuestAddressSpace child_vm = parent_address_space.clone();
+    ConsoleHost child_host(
+        stack_size_, file_root_, writable_files_, wait_budget_remaining_,
+        io_engine_->allow_external_network(), io_engine_);
+    child_host.current_directory_ = current_directory_;
+    child_host.descriptors_ = descriptors_; // fork preserves all descriptors including O_CLOEXEC
+    SpawnEnvironment child_env = *spawn_env_;
+    ++child_env.spawn_depth;
+    child_env.parent_pid = parent_mach.process_id();
+    child_host.set_spawn_environment(child_env);
+
+    macosarm::MachContext child_mach;
+    child_mach.copy_fork_state_from(parent_mach);
+    const std::uint32_t child_pid = child_mach.process_id();
+
+    macosarm::CpuState child_state = parent_state;
+    child_state.x[0] = 0U;
+    child_state.x[1] = 1U; // XNU ___fork child indicator
+    child_state.pstate &= ~macosarm::kA64PstateCarry;
+
+    std::optional<macosarm::DynarmicBackend> child_backend;
+    if (spawn_env_->parent_auth != nullptr) {
+        child_backend.emplace(*spawn_env_->parent_auth);
+    } else {
+        child_backend.emplace();
+    }
+
+    macosarm::GuestThreadGroup child_threads(child_vm, child_mach, spawn_env_->instruction_budget);
+    const auto child_proc = child_threads.run_with_workloops(
+        child_state, *child_backend, child_host, spawn_env_->trace_sink);
+
+    std::int32_t wait_status = (1 << 8);
+    if (child_proc.terminating_signal != 0U) {
+        wait_status = static_cast<std::int32_t>(child_proc.terminating_signal & 0x7fU);
+    } else if (child_proc.reason == macosarm::ProcessStopReason::exited) {
+        wait_status = (child_proc.exit_status & 0xff) << 8;
+    }
+    children_.push_back({child_pid, wait_status});
+    return {child_pid, 0};
+}
+
+macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostSpawnRequest& request) {
+    if (!spawn_env_ || !file_root_) return {macosarm::kDarwinErrnoEnosys, false, 0, 0};
+    if (spawn_env_->spawn_depth >= 12U) return {macosarm::kDarwinErrnoEagain, false, 0, 0};
+
+    std::string raw_path = request.path;
+    if (raw_path.empty()) return {macosarm::kDarwinErrnoEnoent, false, 0, 0};
+    if (raw_path.front() != '/') {
+        raw_path = current_directory_ + (current_directory_ == "/" ? "" : "/") + raw_path;
+    }
+    const auto normalized = guest_image_path(raw_path);
+    if (!normalized) return {macosarm::kDarwinErrnoEnoent, false, 0, 0};
+    const std::filesystem::path host_img =
+        *file_root_ / std::filesystem::path(std::u8string(normalized->begin() + 1, normalized->end()));
+    std::error_code ec;
+    if (std::filesystem::is_directory(host_img, ec)) return {macosarm::kDarwinErrnoEacces, false, 0, 0};
+    const auto image = read_image(host_img);
+    if (image.status == macosarm::dyld::ImageLookupStatus::not_found) return {macosarm::kDarwinErrnoEnoent, false, 0, 0};
+    if (image.status != macosarm::dyld::ImageLookupStatus::found) return {macosarm::kDarwinErrnoEacces, false, 0, 0};
+    const auto slice = macosarm::macho::select_arm64_slice(image.bytes);
+    if (!slice) return {macosarm::kDarwinErrnoEnoexec, false, 0, 0};
+    const auto parsed = macosarm::macho::parse(slice.bytes);
+    if (!parsed) return {macosarm::kDarwinErrnoEnoexec, false, 0, 0};
+
+    // Close all FD_CLOEXEC descriptors and transfer surviving descriptors into the new image.
+    ConsoleHost exec_host(
+        stack_size_, file_root_, writable_files_, wait_budget_remaining_,
+        io_engine_->allow_external_network(), io_engine_);
+    exec_host.current_directory_ = current_directory_;
+    exec_host.descriptors_.clear();
+    for (auto it = descriptors_.begin(); it != descriptors_.end();) {
+        if (it->second.close_on_exec) {
+            it = descriptors_.erase(it);
+        } else {
+            GuestDescriptor copy = it->second;
+            copy.guard.reset();
+            copy.guard_flags = 0;
+            exec_host.descriptors_.emplace(it->first, std::move(copy));
+            ++it;
+        }
+    }
+
+    std::vector<std::string_view> arg_views;
+    arg_views.reserve(request.arguments.size());
+    for (const auto& a : request.arguments) arg_views.emplace_back(a);
+    std::vector<std::string_view> env_views;
+    env_views.reserve(request.environment.size());
+    for (const auto& e : request.environment) env_views.emplace_back(e);
+
+    macosarm::MachContext exec_mach;
+    exec_mach.set_parent_process_id(spawn_env_->parent_pid);
+    macosarm::SessionConfig exec_cfg{};
+    exec_cfg.instruction_budget = spawn_env_->instruction_budget;
+    exec_cfg.startup.arguments = arg_views;
+    exec_cfg.startup.environment = env_views;
+    exec_cfg.mach_context = &exec_mach;
+    exec_cfg.trace_sink = spawn_env_->trace_sink;
+    exec_cfg.dyld.emplace();
+    exec_cfg.dyld->root_path = *normalized;
+    exec_cfg.dyld->executable_path = *normalized;
+    exec_cfg.dyld->execute_dylinker = spawn_env_->native_dyld;
+    exec_cfg.dyld->bootstrap.dependency_graph.relocate_dependencies = true;
+    exec_cfg.budget_includes_initializers = true;
+    exec_cfg.dyld->image_lookup = [root = *file_root_](std::string_view path) {
+        const auto norm = guest_image_path(path);
+        if (!norm) return macosarm::dyld::ImageLookupResult{macosarm::dyld::ImageLookupStatus::failure, {}};
+        try {
+            return read_image(root / std::filesystem::path(std::u8string(norm->begin() + 1, norm->end())));
+        } catch (const std::filesystem::filesystem_error&) {
+            return macosarm::dyld::ImageLookupResult{macosarm::dyld::ImageLookupStatus::failure, {}};
+        }
+    };
+    if (spawn_env_->cache_views && !spawn_env_->cache_views->empty()) {
+        auto& cache = exec_cfg.dyld->bootstrap.dependency_graph;
+        cache.shared_cache = *spawn_env_->cache_views;
+        cache.max_shared_cache_bytes = 16ULL * 1024 * 1024 * 1024;
+        cache.shared_cache_fixups.max_fixups = 1U << 26;
+        cache.shared_cache_fixups.max_fixup_pages = 1U << 16;
+    }
+
+    std::optional<macosarm::PointerAuthenticator> exec_auth;
+    std::optional<macosarm::DynarmicBackend> exec_backend;
+    if (spawn_env_->arm64e_cache) {
+        macosarm::PointerAuthKeySet keys{};
+        if (fill_entropy(std::as_writable_bytes(std::span(&keys, 1))).error != 0) {
+            return {macosarm::kDarwinErrnoEio, false, 0, 0};
+        }
+        auto abi = macosarm::PointerAuthAbi::arm64e;
+        if (spawn_env_->native_dyld && (parsed.image.cpu_subtype & 0x00ffffff) < macosarm::macho::kCpuSubtypeArm64e) {
+            abi = macosarm::PointerAuthAbi::arm64;
+        }
+        exec_auth.emplace(keys, abi);
+        exec_backend.emplace(*exec_auth);
+        exec_cfg.dyld->bootstrap.fixups.pointer_auth = &*exec_auth;
+    } else {
+        exec_backend.emplace();
+    }
+
+    SpawnEnvironment next_env = *spawn_env_;
+    ++next_env.spawn_depth;
+    next_env.parent_auth = exec_auth ? &*exec_auth : nullptr;
+    exec_host.set_spawn_environment(next_env);
+
+    const auto exec_res = macosarm::run_macho_session(image.bytes, *exec_backend, exec_host, exec_cfg);
+    if (!exec_res) return {0, true, 1, 0};
+    return {0, true, exec_res.process.exit_status, exec_res.process.terminating_signal};
+}
+
+bool open_shared_cache(const std::filesystem::path& path,
+                       std::vector<std::shared_ptr<const macosarm::SharedCacheFile>>& files,
+                       std::vector<macosarm::dyld::SharedCacheIndex>& indexes) {
+    for (std::size_t index = 0;; ++index) {
+        auto member_path = path;
+        if (index != 0) {
+            member_path += indexes.front().subcaches[index - 1].suffix;
+        }
+        auto file = std::make_shared<macosarm::SharedCacheFile>(member_path);
+        if (file->bytes().empty()) {
+            std::cerr << "error: unable to map shared-cache file " << member_path << '\n';
+            return false;
+        }
+        auto parsed = macosarm::dyld::parse_shared_cache_index(file->bytes());
+        if (!parsed) {
+            std::cerr << "error: shared-cache file " << member_path << " ["
+                      << macosarm::dyld::shared_cache_error_name(parsed.error) << "] at 0x"
+                      << std::hex << parsed.error_offset << std::dec << '\n';
+            return false;
+        }
+        files.push_back(std::move(file));
+        indexes.push_back(std::move(parsed.index));
+        if (index == indexes.front().subcaches.size()) {
+            return true;
+        }
+    }
+}
+
 class StderrTraceSink final : public macosarm::ProcessTraceSink {
 public:
     void on_supervisor_call(const macosarm::ProcessTrapTrace& trace) override {
@@ -3139,7 +4073,9 @@ private:
 
 int usage() {
     std::cerr << "usage: macho-run [--budget <instructions>] [--wait-budget-ms <milliseconds>] [--trace-syscalls] "
-                 "[--sysroot <directory>] [--writable-files] [--] <arm64-mach-o> [guest-args...]\n";
+                 "[--sysroot <directory>] [--shared-cache <cache-file>] [--native-dyld] [--writable-files] "
+                 "[--allow-network] [--host-bootstrap] [--host-windowserver] [--host-gpu] [--save-png <file>] [--present] [--present-ms <ms>] "
+                 "[--inject-click X,Y]... [--inject-close] [--env NAME=VALUE]... [--] <arm64-mach-o> [guest-args...]\n";
     return 2;
 }
 
@@ -3153,8 +4089,19 @@ int run_cli(int argc, char** argv) {
     std::uint64_t budget = macosarm::SessionConfig{}.instruction_budget;
     bool trace_syscalls = false;
     bool writable_files = false;
+    bool native_dyld = false;
+    bool allow_network = false;
+    bool host_bootstrap = false;
+    bool host_windowserver = false;
+    bool host_gpu = false;
+    bool present_display = false;
+    std::uint32_t present_ms = 0;
+    std::optional<std::filesystem::path> save_png_path;
+    std::vector<macosarm::HostInputEvent> injected_events;
     std::uint64_t wait_budget_ms = 5000;
     std::optional<std::filesystem::path> sysroot;
+    std::optional<std::filesystem::path> cache_path;
+    std::vector<std::string_view> environment;
     int index = 1;
     while (index < argc) {
         const std::string_view option(argv[index]);
@@ -3168,11 +4115,88 @@ int run_cli(int argc, char** argv) {
         } else if (option == "--writable-files") {
             writable_files = true;
             ++index;
+        } else if (option == "--native-dyld") {
+            native_dyld = true;
+            ++index;
+        } else if (option == "--allow-network") {
+            allow_network = true;
+            ++index;
+        } else if (option == "--host-bootstrap") {
+            host_bootstrap = true;
+            ++index;
+        } else if (option == "--host-windowserver") {
+            host_bootstrap = true;
+            host_windowserver = true;
+            ++index;
+        } else if (option == "--host-gpu") {
+            host_bootstrap = true;
+            host_gpu = true;
+            ++index;
+        } else if (option == "--present") {
+            present_display = true;
+            host_bootstrap = true;
+            ++index;
+        } else if (option == "--present-ms") {
+            if (index + 1 >= argc) return usage();
+            const std::string_view text(argv[index + 1]);
+            const char* const last = text.data() + text.size();
+            const auto parsed = std::from_chars(text.data(), last, present_ms);
+            if (parsed.ec != std::errc{} || parsed.ptr != last) {
+                std::cerr << "error: invalid --present-ms '" << text << "'\n";
+                return 2;
+            }
+            present_display = true;
+            host_bootstrap = true;
+            index += 2;
+        } else if (option == "--save-png") {
+            if (index + 1 >= argc) return usage();
+            save_png_path = utf8_host_path(argv[index + 1]);
+            host_bootstrap = true;
+            index += 2;
+        } else if (option == "--inject-click") {
+            if (index + 1 >= argc) return usage();
+            const std::string_view text(argv[index + 1]);
+            const auto comma = text.find(',');
+            std::int32_t cx = 0, cy = 0;
+            if (comma == std::string_view::npos ||
+                std::from_chars(text.data(), text.data() + comma, cx).ec != std::errc{} ||
+                std::from_chars(text.data() + comma + 1U, text.data() + text.size(), cy).ec != std::errc{}) {
+                std::cerr << "error: --inject-click requires X,Y\n";
+                return 2;
+            }
+            injected_events.push_back({macosarm::HostInputEvent::kMouseDown, cx, cy, 0U, 0U, 0U});
+            injected_events.push_back({macosarm::HostInputEvent::kMouseUp, cx, cy, 0U, 0U, 0U});
+            host_bootstrap = true;
+            index += 2;
+        } else if (option == "--inject-close") {
+            injected_events.push_back({macosarm::HostInputEvent::kClose, 0, 0, 0U, 0U, 0U});
+            host_bootstrap = true;
+            index += 1;
+        } else if (option == "--env") {
+            if (index + 1 >= argc) return usage();
+            const std::string_view entry(argv[index + 1]);
+            const auto separator = entry.find('=');
+            if (!separator || separator == std::string_view::npos) {
+                std::cerr << "error: --env requires NAME=VALUE\n";
+                return 2;
+            }
+            const auto prefix = entry.substr(0, separator + 1);
+            const auto existing = std::find_if(environment.begin(), environment.end(),
+                [prefix](std::string_view item) { return item.starts_with(prefix); });
+            if (existing == environment.end()) environment.push_back(entry);
+            else *existing = entry;
+            index += 2;
         } else if (option == "--sysroot") {
             if (index + 1 >= argc) {
                 return usage();
             }
             sysroot = utf8_host_path(argv[index + 1]);
+            index += 2;
+        } else if (option == "--shared-cache") {
+            if (index + 1 >= argc) {
+                return usage();
+            }
+            cache_path = utf8_host_path(argv[index + 1]);
             index += 2;
         } else if (option == "--wait-budget-ms") {
             if (index + 1 >= argc) return usage();
@@ -3210,6 +4234,10 @@ int run_cli(int argc, char** argv) {
         std::cerr << "error: --writable-files requires --sysroot\n";
         return 2;
     }
+    if (native_dyld && (!sysroot || !cache_path)) {
+        std::cerr << "error: --native-dyld requires --sysroot and --shared-cache\n";
+        return 2;
+    }
 
     std::string executable_path = argv[index];
     std::filesystem::path host_path = utf8_host_path(executable_path);
@@ -3230,20 +4258,29 @@ int run_cli(int argc, char** argv) {
 
     // The guest argv starts with the image path, like a native exec.
     const std::vector<std::string_view> arguments(argv + index, argv + argc);
-    macosarm::DynarmicBackend backend;
     macosarm::SessionConfig config{};
     config.instruction_budget = budget;
     config.startup.arguments = std::span<const std::string_view>(arguments);
+    config.startup.environment = environment;
     StderrTraceSink trace_sink;
     if (trace_syscalls) {
         config.trace_sink = &trace_sink;
     }
-    if (sysroot) {
+    std::string graph_path;
+    if (sysroot || cache_path) {
         config.dyld.emplace();
-        config.dyld->root_path = executable_path;
-        config.dyld->executable_path = executable_path;
+        graph_path = sysroot ? executable_path
+            : std::filesystem::absolute(host_path).lexically_normal().generic_string();
+        if (!graph_path.starts_with('/')) {
+            graph_path.insert(graph_path.begin(), '/');
+        }
+        config.dyld->root_path = graph_path;
+        config.dyld->executable_path = graph_path;
+        config.dyld->execute_dylinker = native_dyld;
         config.dyld->bootstrap.dependency_graph.relocate_dependencies = true;
         config.budget_includes_initializers = true;
+    }
+    if (sysroot) {
         config.dyld->image_lookup = [root = *sysroot](std::string_view path) {
             const auto normalized = guest_image_path(path);
             if (!normalized) {
@@ -3256,9 +4293,60 @@ int run_cli(int argc, char** argv) {
             }
         };
     }
+    std::vector<std::shared_ptr<const macosarm::SharedCacheFile>> cache_files;
+    std::vector<macosarm::dyld::SharedCacheIndex> cache_indexes;
+    std::vector<macosarm::dyld::SharedCacheFileView> cache_views;
+    if (cache_path) {
+        if (!open_shared_cache(*cache_path, cache_files, cache_indexes)) {
+            return 2;
+        }
+        for (std::size_t member = 0; member < cache_files.size(); ++member) {
+            cache_views.push_back({cache_files[member]->bytes(), &cache_indexes[member], cache_files[member]});
+        }
+        auto& cache = config.dyld->bootstrap.dependency_graph;
+        cache.shared_cache = cache_views;
+        cache.max_shared_cache_bytes = 16ULL * 1024 * 1024 * 1024;
+        cache.shared_cache_fixups.max_fixups = 1U << 26;
+        cache.shared_cache_fixups.max_fixup_pages = 1U << 16;
+    }
     // The host reports RLIMIT_STACK from the very stack mapping the session
     // creates, so it is built only after the session config is final.
-    ConsoleHost host(config.stack_size, sysroot, writable_files, wait_budget_ms * 1000000U);
+    ConsoleHost host(config.stack_size, sysroot, writable_files, wait_budget_ms * 1000000U, allow_network);
+    if (!cache_indexes.empty()) {
+        host.register_shared_cache_framework_dirs(cache_indexes);
+    }
+    const bool arm64e_cache = !cache_indexes.empty() &&
+        cache_indexes.front().architecture == macosarm::dyld::SharedCacheArchitecture::arm64e;
+    std::optional<macosarm::PointerAuthenticator> authenticator;
+    std::optional<macosarm::DynarmicBackend> backend;
+    if (arm64e_cache) {
+        macosarm::PointerAuthKeySet keys;
+        if (host.fill_entropy(std::as_writable_bytes(std::span(&keys, 1))).error != 0) {
+            std::cerr << "error: unable to initialize guest pointer authentication keys\n";
+            return 2;
+        }
+        // XNU selects the process ABI from the main executable, even when
+        // dyld and the shared cache are ARM64e. Use it for both cache slides
+        // and executed instructions so pointer representations agree.
+        auto abi = macosarm::PointerAuthAbi::arm64e;
+        if (native_dyld) {
+            const auto slice = macosarm::macho::select_arm64_slice(input.bytes);
+            if (slice) {
+                const auto parsed = macosarm::macho::parse(slice.bytes);
+                if (parsed && (parsed.image.cpu_subtype & 0x00ffffff) < macosarm::macho::kCpuSubtypeArm64e) {
+                    abi = macosarm::PointerAuthAbi::arm64;
+                }
+            }
+        }
+        authenticator.emplace(keys, abi);
+        backend.emplace(*authenticator);
+        config.dyld->bootstrap.fixups.pointer_auth = &*authenticator;
+    } else {
+        backend.emplace();
+    }
+    host.set_spawn_environment(SpawnEnvironment{
+        native_dyld, arm64e_cache, budget, &cache_views, config.trace_sink, 0,
+        authenticator ? &*authenticator : nullptr, 1U});
 
 #if defined(_WIN32)
     // Guest I/O is bytes, including CRLF and 0x1a. The CRT's default text
@@ -3271,14 +4359,60 @@ int run_cli(int argc, char** argv) {
     }
 #endif
 
-    const auto result = macosarm::run_macho_session(input.bytes, backend, host, config);
+    std::optional<macosarm::MachContext> host_mach_context;
+    std::optional<macosarm::HostDisplaySession> display_session;
+    if (host_bootstrap) {
+        host_mach_context.emplace();
+        macosarm::install_host_bootstrap(*host_mach_context);
+        if (save_png_path || present_display || !injected_events.empty()) {
+            display_session.emplace(present_display);
+            for (const auto& ev : injected_events) {
+                display_session->inject_event(ev);
+            }
+            (void)macosarm::install_host_display_service(
+                *host_mach_context,
+                [&display_session](macosarm::HostFramebuffer fb) {
+                    display_session->present(std::move(fb));
+                },
+                [&display_session](std::uint32_t timeout_ms) {
+                    return display_session->poll_event(timeout_ms);
+                });
+        }
+        if (host_windowserver) {
+            macosarm::HostFramebufferCallback ws_present{};
+            macosarm::HostEventPollCallback ws_poll{};
+            if (display_session) {
+                ws_present = [&display_session](macosarm::HostFramebuffer fb) {
+                    display_session->present(std::move(fb));
+                };
+                ws_poll = [&display_session](std::uint32_t timeout_ms) {
+                    return display_session->poll_event(timeout_ms);
+                };
+            }
+            (void)macosarm::install_host_windowserver(
+                *host_mach_context, std::move(ws_present), std::move(ws_poll));
+        }
+        if (host_gpu) {
+            macosarm::HostFramebufferCallback gpu_present{};
+            if (display_session) {
+                gpu_present = [&display_session](macosarm::HostFramebuffer fb) {
+                    display_session->present(std::move(fb));
+                };
+            }
+            (void)macosarm::install_host_gpu(*host_mach_context, std::move(gpu_present));
+        }
+        config.mach_context = &*host_mach_context;
+    }
+
+    const auto result = macosarm::run_macho_session(input.bytes, *backend, host, config);
     if (!result) {
         std::cerr << "macho-run: session error [" << macosarm::session_error_name(result.error) << ']';
         if (result.error == macosarm::SessionError::container_failure) {
             std::cerr << " slice=" << macosarm::macho::slice_error_name(result.slice_error);
         } else if (result.error == macosarm::SessionError::parse_failure) {
             std::cerr << " parse=" << macosarm::macho::error_name(result.parse_error);
-        } else if (result.error == macosarm::SessionError::load_failure) {
+        } else if (result.error == macosarm::SessionError::load_failure ||
+                   result.error == macosarm::SessionError::dylinker_failure) {
             std::cerr << " load=" << macosarm::load_error_name(result.load_error);
         } else if (result.error == macosarm::SessionError::cpu_init_failure) {
             std::cerr << " cpu=" << macosarm::cpu_init_error_name(result.cpu_error);
@@ -3292,16 +4426,45 @@ int run_cli(int argc, char** argv) {
                           << " slice=" << macosarm::macho::slice_error_name(bootstrap.loading.slice_error)
                           << " image=" << bootstrap.loading.failed_image_index
                           << " dependency=" << bootstrap.loading.failed_dependency_index;
+                if (bootstrap.loading.error == macosarm::dyld::DependencyGraphError::shared_cache_failure) {
+                    std::cerr << " cache_slide=" << macosarm::dyld::shared_cache_slide_error_name(bootstrap.loading.cache_slide_error)
+                              << " cache_vm=" << macosarm::vm_error_name(bootstrap.loading.vm_error)
+                              << " exports=" << macosarm::dyld::export_trie_error_name(bootstrap.loading.exports_error)
+                              << " initializers=" << macosarm::macho::initializer_metadata_error_name(bootstrap.loading.initializer_error)
+                              << ": " << bootstrap.loading.cache_error_detail;
+                }
             } else if (!bootstrap.fixups) {
                 std::cerr << " fixups=" << macosarm::dyld::loaded_image_graph_fixups_error_name(bootstrap.fixups.error)
                           << " metadata=" << macosarm::dyld::chained_fixups_error_name(bootstrap.fixups.metadata_error)
                           << " apply=" << macosarm::dyld::chained_fixups_apply_error_name(bootstrap.fixups.generic_error);
+                if (bootstrap.fixups.scan_error != macosarm::dyld::GraphFixupScanError::none) {
+                    std::cerr << " scan=" << macosarm::dyld::graph_fixup_scan_error_name(bootstrap.fixups.scan_error);
+                }
+                const auto index = bootstrap.fixups.failed_image_index;
+                if (index < bootstrap.loading.graph.images.size()) {
+                    std::cerr << " image=" << bootstrap.loading.graph.images[index].path;
+                }
+                if (bootstrap.fixups.vm_error != macosarm::VmError::none) {
+                    std::cerr << " fixup_vm=" << macosarm::vm_error_name(bootstrap.fixups.vm_error);
+                }
             } else {
                 std::cerr << " planning=" << macosarm::dyld::authenticated_initializer_plan_error_name(
                                   bootstrap.initialization.planning.error)
                            << " initializer=" << macosarm::dyld::initializer_execution_error_name(
                                   bootstrap.initialization.execution.error)
                            << " instructions=" << bootstrap.initialization.execution.instructions_executed;
+                const auto& execution = bootstrap.initialization.execution;
+                if (execution.failed_image_index < bootstrap.loading.graph.images.size()) {
+                    std::cerr << " image=" << bootstrap.loading.graph.images[execution.failed_image_index].path
+                              << " pc=0x" << std::hex << execution.failed_pc;
+                    if (execution.failed_instruction) {
+                        std::cerr << " instruction=0x" << *execution.failed_instruction;
+                    }
+                    if (execution.fault) {
+                        std::cerr << " address=0x" << execution.fault->address;
+                    }
+                    std::cerr << std::dec;
+                }
                 const auto trap_error = bootstrap.initialization.execution.mach_trap_error;
                 if (trap_error != macosarm::MachTrapDispatchError::none) {
                     std::cerr << " mach_trap=" << macosarm::mach_trap_dispatch_error_name(trap_error);
@@ -3324,12 +4487,33 @@ int run_cli(int argc, char** argv) {
 
     const macosarm::ProcessResult& process = result.process;
     if (process.reason == macosarm::ProcessStopReason::exited) {
+        const auto* captured_framebuffer = display_session ? display_session->last_framebuffer() : nullptr;
+        if (save_png_path) {
+            if (!captured_framebuffer) {
+                std::cerr << "macho-run: --save-png requested, but guest did not present a framebuffer\n";
+                return 1;
+            }
+            std::string png_error;
+            if (!macosarm::write_rgba_png(*save_png_path, captured_framebuffer->width,
+                                          captured_framebuffer->height, captured_framebuffer->stride,
+                                          captured_framebuffer->rgba, &png_error)) {
+                std::cerr << "macho-run: failed to save PNG: " << png_error << '\n';
+                return 1;
+            }
+        }
+        if (present_display && display_session && captured_framebuffer) {
+            display_session->hold_open(present_ms);
+        }
         return process.exit_status;
     }
     // Any other stop means the guest did not finish; never report success.
     std::cerr << "macho-run: stop=" << macosarm::process_stop_reason_name(process.reason)
               << " instructions=" << process.instructions_executed
-              << " pc=0x" << std::hex << result.final_state.pc << std::dec;
+              << " pc=0x" << std::hex << (process.fault ? process.fault->pc : result.final_state.pc);
+    if (process.fault) {
+        std::cerr << " address=0x" << process.fault->address;
+    }
+    std::cerr << std::dec;
     if (process.syscall_error != macosarm::SyscallDispatchError::none) {
         std::cerr << " syscall=" << macosarm::syscall_dispatch_error_name(process.syscall_error);
     }
@@ -3338,6 +4522,15 @@ int run_cli(int argc, char** argv) {
     }
     if (process.vm_error != macosarm::VmError::none) {
         std::cerr << " vm=" << macosarm::vm_error_name(process.vm_error);
+    }
+    if (trace_syscalls) {
+        std::cerr << std::hex
+                  << " lr=0x" << result.final_state.x[30]
+                  << " fp=0x" << result.final_state.x[29]
+                  << " x0=0x" << result.final_state.x[0]
+                  << " x16=0x" << result.final_state.x[16]
+                  << " x17=0x" << result.final_state.x[17]
+                  << std::dec;
     }
     std::cerr << '\n';
     return 1;

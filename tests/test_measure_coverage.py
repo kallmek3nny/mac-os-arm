@@ -19,6 +19,30 @@ def rows(*pairs):
     return [{"name": name, "value": value, "line": line} for line, (name, value) in enumerate(pairs, 1)]
 
 
+MACH_PORT_ROUTINES = {
+    "mach_port_type": 3201,
+    "mach_port_destroy": 3205,
+    "mach_port_get_refs": 3207,
+    "mach_port_names": 3200,
+    "mach_port_allocate": 3204,
+    "mach_port_deallocate": 3206,
+    "mach_port_mod_refs": 3208,
+    "mach_port_peek": 3209,
+    "mach_port_set_mscount": 3210,
+    "mach_port_get_set_status": 3211,
+    "mach_port_move_member": 3212,
+    "mach_port_extract_right": 3215,
+    "mach_port_set_seqno": 3216,
+    "mach_port_get_attributes": 3217,
+    "mach_port_set_attributes": 3218,
+    "mach_port_insert_member": 3226,
+    "mach_port_extract_member": 3227,
+    "mach_port_get_context": 3228,
+    "mach_port_set_context": 3229,
+    "mach_port_destruct": 3232,
+}
+
+
 def reference():
     runtime = coverage.constants("include/macosarm/darwin_syscall.hpp", "kDarwinSys")
     syscalls = [("SYS_" + name, str(value)) for name, value in sorted(runtime.items(), key=lambda item: item[1])]
@@ -36,9 +60,8 @@ def reference():
             {"subsystem": "clock", "name": "clock_alarm", "number": 1002, "source": "usr/include/mach/clock.h"},
             {"subsystem": "task", "name": "semaphore_create", "number": 3418, "source": "usr/include/mach/task.h"},
             {"subsystem": "task", "name": "semaphore_destroy", "number": 3419, "source": "usr/include/mach/task.h"},
-            {"subsystem": "mach_port", "name": "mach_port_type", "number": 3201, "source": "usr/include/mach/mach_port.h"},
-            {"subsystem": "mach_port", "name": "mach_port_destroy", "number": 3205, "source": "usr/include/mach/mach_port.h"},
-            {"subsystem": "mach_port", "name": "mach_port_get_refs", "number": 3207, "source": "usr/include/mach/mach_port.h"}],
+            *({"subsystem": "mach_port", "name": name, "number": number, "source": "usr/include/mach/mach_port.h"}
+              for name, number in MACH_PORT_ROUTINES.items())],
         "definitions": {
             "usr/include/sys/syscall.h": {"definitions": rows(*syscalls)},
             "usr/include/mach-o/loader.h": {"definitions": rows(
@@ -54,11 +77,11 @@ class MeasureCoverageTests(unittest.TestCase):
     def test_runtime_paths_are_classified_against_reference_identities(self):
         metrics = {item["id"]: item for item in coverage.validate_reference(reference())}
         status = {key: {row["name"]: row["status"] for row in item["entries"]} for key, item in metrics.items()}
-        self.assertEqual(status["bsd"]["SYS_kDarwinSysBsdthreadCreate"], "rejection only")
-        self.assertEqual(status["bsd"]["SYS_kDarwinSysBsdthreadRegister"], "rejection only")
+        self.assertEqual(status["bsd"]["SYS_kDarwinSysBsdthreadCreate"], "modeled")
+        self.assertEqual(status["bsd"]["SYS_kDarwinSysBsdthreadRegister"], "modeled")
         self.assertEqual(status["bsd"]["SYS_unmodeled_fixture"], "missing")
         self.assertNotIn("SYS_MAXSYSCALL", status["bsd"])
-        self.assertEqual(metrics["bsd"]["mapped"], metrics["bsd"]["total"] - 3)
+        self.assertEqual(metrics["bsd"]["mapped"], metrics["bsd"]["total"] - 1)
         alias = next(row for row in metrics["bsd"]["entries"] if row["id"] == 9999)
         self.assertEqual(alias["aliases"], ["SYS_alias_fixture"])
         self.assertEqual(status["loader"], {"LC_SYMTAB": "modeled", "LC_SYMSEG": "missing",
@@ -68,13 +91,13 @@ class MeasureCoverageTests(unittest.TestCase):
         self.assertEqual(status["mig"], {"host_info": "modeled", "_host_page_size": "modeled", "host_get_clock_service": "modeled",
                                          "clock_get_time": "modeled", "clock_alarm": "missing",
                                          "semaphore_create": "modeled", "semaphore_destroy": "modeled",
-                                         "mach_port_type": "modeled", "mach_port_destroy": "modeled", "mach_port_get_refs": "modeled"})
+                                         **dict.fromkeys(MACH_PORT_ROUTINES, "modeled")})
 
     def test_page_size_routine_alias_is_classified_by_subsystem_and_number(self):
         ref = reference()
         ref["mig_routines"][1]["name"] = "host_page_size"
         metrics = {item["id"]: item for item in coverage.validate_reference(ref)}
-        self.assertEqual(metrics["mig"]["mapped"], 9)
+        self.assertEqual(metrics["mig"]["mapped"], 6 + len(MACH_PORT_ROUTINES))
         ref["mig_routines"][1]["subsystem"] = "unrelated"
         with self.assertRaisesRegex(ValueError, "host_page_size"):
             coverage.validate_reference(ref)

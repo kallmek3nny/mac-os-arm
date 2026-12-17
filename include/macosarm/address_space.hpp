@@ -9,6 +9,7 @@
 #include <span>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace macosarm {
@@ -61,6 +62,9 @@ struct Mapping {
     std::uint64_t backing_offset{};
     MappingSource source{MappingSource::anonymous};
     AccessPattern access_pattern{AccessPattern::normal};
+    // Immutable file bytes retained for private mappings. An ordinary guest
+    // page shadows the source on its first write.
+    std::shared_ptr<const std::byte> private_file{};
 };
 
 enum class VmError {
@@ -101,6 +105,8 @@ public:
     static constexpr std::uint64_t kPageSize = 0x4000;
 
     [[nodiscard]] VmResult map(std::uint64_t base, std::uint64_t size, Protection protection);
+    [[nodiscard]] std::optional<std::uint64_t> find_free_range(
+        std::uint64_t minimum, std::uint64_t size, std::uint64_t alignment = kPageSize) const noexcept;
     [[nodiscard]] VmResult map(std::uint64_t base, std::uint64_t size,
                                 Protection protection, Protection maximum_protection);
     [[nodiscard]] VmResult map(std::uint64_t base, std::uint64_t size,
@@ -111,6 +117,9 @@ public:
     [[nodiscard]] VmResult map_backed(std::uint64_t base, std::uint64_t size,
                                       Protection protection, Protection maximum_protection,
                                       std::shared_ptr<MemoryBacking> backing, std::uint64_t backing_offset);
+    // The owner must keep at least size immutable bytes alive from contents.get().
+    [[nodiscard]] VmResult map_private_file(std::uint64_t base, std::uint64_t size,
+        Protection protection, Protection maximum_protection, std::shared_ptr<const std::byte> contents);
     // Atomically install a fully prepared, contiguous range. Replacement
     // preserves outside fragments and gives each new allocation a fresh ID.
     // On failure this address space and the prepared data remain unchanged.
@@ -121,23 +130,30 @@ public:
     // splits surviving mappings, and treats holes as already unmapped.
     // Unlike unmap(), this is not an exact-mapping operation.
     [[nodiscard]] VmResult unmap_range(std::uint64_t base, std::uint64_t size);
+    // Apply several page-aligned removals as one mapping-table transaction.
+    // Holes are tolerated and overlapping ranges are coalesced.
+    [[nodiscard]] VmResult unmap_ranges(
+        std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     // Reclaim only if *every* page still belongs to the original map call.
     // Reject guest-replaced mappings without touching any of their pages.
     [[nodiscard]] VmResult unmap_allocation(
         std::uint64_t base, std::uint64_t size, std::uint64_t allocation_id);
     [[nodiscard]] std::optional<std::uint64_t> allocation_id_at(
         std::uint64_t address) const noexcept;
+    void set_shared_cache_base(std::uint64_t address) noexcept;
+    [[nodiscard]] std::optional<std::uint64_t> shared_cache_base() const noexcept;
     [[nodiscard]] std::shared_ptr<MemoryBacking> backing_at(std::uint64_t address) const noexcept;
     [[nodiscard]] VmResult protect(std::uint64_t base, std::uint64_t size, Protection protection);
     // Transactional subrange permissions for BSD mprotect; reject holes
     // or requests beyond the original mapping maximum before mutation.
     [[nodiscard]] VmResult protect_range(std::uint64_t base, std::uint64_t size,
-                                         Protection protection);
+                                          Protection protection, bool make_private = false);
     // Host-only tightening of maximum protection. Cannot grant new rights or
     // remove rights required by current protection. Transactional across
     // contiguous fragments; preserves original allocation IDs for reaping.
     [[nodiscard]] VmResult restrict_maximum_protection_range(
-        std::uint64_t base, std::uint64_t size, Protection maximum_protection);
+        std::uint64_t base, std::uint64_t size, Protection maximum_protection,
+        bool clamp_current = false);
 
     // Host population path for loaders and file mappings. This ignores guest write permission
     // but still requires the complete destination range to already be mapped.
@@ -174,6 +190,11 @@ public:
         return code_generation_;
     }
 
+    // Create an isolated fork snapshot: shares read-only private_file snapshots
+    // (such as dyld_shared_cache) and MAP_SHARED backings by shared_ptr while
+    // deep-copying touched private pages.
+    [[nodiscard]] GuestAddressSpace clone() const;
+
 private:
     struct Page {
         std::array<std::byte, kPageSize> bytes{};
@@ -193,10 +214,12 @@ private:
     [[nodiscard]] Mapping* find_exact_mapping(std::uint64_t base, std::uint64_t size);
     [[nodiscard]] VmResult copy_out(std::uint64_t address, std::span<std::byte> out) const;
     [[nodiscard]] VmResult copy_into(std::uint64_t address, std::span<const std::byte> bytes, bool guest_write);
-    [[nodiscard]] Page& page_for_write(std::uint64_t page_base);
+    [[nodiscard]] Page& page_for_write(std::uint64_t page_base, const Mapping& mapping);
 
     std::map<std::uint64_t, Mapping> mappings_;
     std::uint64_t next_allocation_id_{1};
+    std::uint64_t shared_cache_address_{};
+    std::optional<std::uint64_t> shared_cache_allocation_{};
     std::uint64_t code_generation_{0};
     std::unordered_map<std::uint64_t, std::unique_ptr<Page>> pages_;
 };

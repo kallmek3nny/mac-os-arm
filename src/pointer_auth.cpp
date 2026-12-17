@@ -5,6 +5,11 @@
 namespace macosarm {
 namespace {
 
+[[nodiscard]] constexpr std::uint64_t pac_mask(PointerAuthKey key) noexcept {
+    return key == PointerAuthKey::data_a || key == PointerAuthKey::data_b
+        ? PointerAuthenticator::kDataPacMask : PointerAuthenticator::kPacMask;
+}
+
 [[nodiscard]] constexpr std::uint64_t rotate_left(
     std::uint64_t value,
     unsigned shift) noexcept {
@@ -78,6 +83,11 @@ std::uint64_t PointerAuthenticator::signature(
     return siphash24_two_words(pointer, discriminator, key) & 0xffffU;
 }
 
+std::uint64_t PointerAuthenticator::generic_code(std::uint64_t value, std::uint64_t modifier) const noexcept {
+    // PACGA accepts two full words and clears the low 32 bits of the result.
+    return siphash24_two_words(value, modifier, keys_.generic) & 0xffffffff00000000ULL;
+}
+
 PointerAuthResult PointerAuthenticator::sign(
     std::uint64_t pointer,
     PointerAuthKey key,
@@ -86,13 +96,19 @@ PointerAuthResult PointerAuthenticator::sign(
     if (material == nullptr) {
         return {0, PointerAuthError::invalid_key};
     }
-    if ((pointer & kPacMask) != 0) {
+    const auto mask = pac_mask(key);
+    const auto canonical = mask == kDataPacMask ? strip_data(pointer) : strip(pointer);
+    if (pointer != canonical) {
         return {0, PointerAuthError::pointer_out_of_range};
+    }
+
+    if (abi_ == PointerAuthAbi::arm64) {
+        return {pointer, PointerAuthError::none};
     }
 
     const std::uint64_t pac = signature(pointer, discriminator, *material);
     return {
-        pointer | (pac << kAddressBits),
+        (pointer & ~mask) | ((pac << kAddressBits) & mask),
         PointerAuthError::none,
     };
 }
@@ -101,15 +117,10 @@ PointerAuthResult PointerAuthenticator::authenticate(
     std::uint64_t signed_pointer,
     PointerAuthKey key,
     std::uint64_t discriminator) const noexcept {
-    const PointerAuthKeyMaterial* material = key_material(key);
-    if (material == nullptr) {
-        return {0, PointerAuthError::invalid_key};
-    }
-
-    const std::uint64_t pointer = strip(signed_pointer);
-    const std::uint64_t pac = signature(pointer, discriminator, *material);
-    const std::uint64_t expected = pointer | (pac << kAddressBits);
-    if (expected != signed_pointer) {
+    const auto pointer = pac_mask(key) == kDataPacMask ? strip_data(signed_pointer) : strip(signed_pointer);
+    const auto expected = sign(pointer, key, discriminator);
+    if (expected.error == PointerAuthError::invalid_key) return expected;
+    if (!expected || expected.pointer != signed_pointer) {
         return {0, PointerAuthError::invalid_signature};
     }
     return {pointer, PointerAuthError::none};

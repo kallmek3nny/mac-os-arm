@@ -1,7 +1,9 @@
 #pragma once
 
 #include "macosarm/dyld_auth_slots.hpp"
+#include "macosarm/dyld_opcodes.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +32,10 @@ enum class GraphFixupScanError {
     chain_next_out_of_segment,
     duplicate_slot,
     fixup_limit,
+    invalid_rebase_opcodes,
+    invalid_bind_opcodes,
+    bind_resolution_failure,
+    mixed_fixup_formats,
 };
 
 struct LoadedImageGraphFixupsConfig {
@@ -45,6 +51,7 @@ enum class LoadedImageGraphFixupsError {
     pointer_auth_required,
     generic_apply_failure,
     arm64e_apply_failure,
+    opcode_apply_failure,
     apply_mismatch,
     rollback_failure,
 };
@@ -117,11 +124,13 @@ enum class PreparedKind {
     none,
     generic,
     arm64e,
+    opcodes,
 };
 
 struct JournalEntry {
     std::uint64_t address{};
     std::uint64_t original{};
+    std::uint64_t replacement{};
 };
 
 struct PreparedImage {
@@ -144,6 +153,19 @@ public:
         prepared.reserve(graph_.images.size());
         for (std::size_t image_index = 0; image_index < graph_.images.size(); ++image_index) {
             const GraphImage& image = graph_.images[image_index];
+            if (!image.rebase_opcodes.empty() || !image.bind_opcodes.empty()) {
+                PreparedImage candidate;
+                candidate.image_index = image_index;
+                candidate.kind = PreparedKind::opcodes;
+                if (!scan_opcodes(image, candidate)) {
+                    result_.error = LoadedImageGraphFixupsError::scan_failure;
+                    result_.authenticated_slots.clear();
+                    prepared.clear();
+                    return std::move(result_);
+                }
+                prepared.push_back(std::move(candidate));
+                continue;
+            }
             if (image.chained_fixups_payload.empty()) {
                 continue;
             }
@@ -241,6 +263,108 @@ private:
             }
             if (!scan_segment(prepared, segment_index, starts)) {
                 return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool scan_opcode_slot(
+        const GraphImage& image, PreparedImage& prepared, std::size_t segment_index, std::uint64_t offset,
+        const opcode_detail::BindTarget* bind) {
+        constexpr auto pointer_size = sizeof(std::uint64_t);
+        constexpr auto no_page = LoadedImageGraphFixupsResult::kNoIndex;
+        const auto malformed = bind ? GraphFixupScanError::invalid_bind_opcodes : GraphFixupScanError::invalid_rebase_opcodes;
+        const auto& segment = image.image.segments[segment_index];
+        const auto protection = static_cast<Protection>(segment.initial_protection);
+        if (offset > segment.vm_size || segment.vm_size - offset < pointer_size ||
+            add_overflows(segment.vm_address, offset) || !has_protection(protection, Protection::write) ||
+            has_protection(protection, Protection::execute)) {
+            return fail_scan(malformed, prepared.image_index, segment_index, no_page, 0);
+        }
+        const auto address = segment.vm_address + offset;
+        if (result_.fixups_processed >= config_.max_total_fixups) {
+            return fail_scan(GraphFixupScanError::fixup_limit, prepared.image_index, segment_index, no_page, address);
+        }
+        if (!seen_slots_.insert(address).second) {
+            return fail_scan(GraphFixupScanError::duplicate_slot, prepared.image_index, segment_index, no_page, address);
+        }
+        std::array<std::byte, pointer_size> bytes{};
+        const auto read = address_space_.read(address, bytes);
+        if (!read) {
+            return fail_scan(GraphFixupScanError::read_failure, prepared.image_index, segment_index, no_page, address, read.error);
+        }
+        const auto original = decode_u64(bytes);
+        std::uint64_t replacement = 0;
+        if (bind != nullptr) {
+            if (bind->ordinal < -1) {
+                result_.generic_error = ChainedFixupsApplyError::unsupported_special_ordinal;
+                return fail_scan(GraphFixupScanError::bind_resolution_failure,
+                    prepared.image_index, segment_index, no_page, address);
+            }
+            const auto resolved = fixup_detail::resolve_import(graph_, prepared.image_index,
+                bind->ordinal, bind->symbol, bind->weak_import, config_.symbol_resolution);
+            result_.generic_error = resolved.error;
+            result_.symbol_error = resolved.symbol_error;
+            if (resolved.weak_null && bind->addend != 0) {
+                return fail_scan(malformed, prepared.image_index, segment_index, no_page, address);
+            }
+            if (resolved.success && !resolved.weak_null &&
+                !fixup_detail::add_signed(resolved.address, bind->addend, replacement)) {
+                result_.generic_error = ChainedFixupsApplyError::addend_overflow;
+            }
+            if (result_.generic_error != ChainedFixupsApplyError::none) {
+                return fail_scan(GraphFixupScanError::bind_resolution_failure,
+                    prepared.image_index, segment_index, no_page, address);
+            }
+        } else {
+            if (add_overflows(original, image.mapping.slide)) {
+                return fail_scan(malformed, prepared.image_index, segment_index, no_page, address);
+            }
+            replacement = original + image.mapping.slide;
+        }
+        if (replacement != original) {
+            const auto writable = address_space_.probe_write(address, pointer_size);
+            if (!writable) {
+                return fail_scan(malformed, prepared.image_index, segment_index, no_page, address, writable.error);
+            }
+        }
+        prepared.journal.push_back({address, original, replacement});
+        ++result_.fixups_processed;
+        return true;
+    }
+
+    [[nodiscard]] bool scan_opcodes(const GraphImage& image, PreparedImage& prepared) {
+        constexpr auto no_index = LoadedImageGraphFixupsResult::kNoIndex;
+        if (!image.chained_fixups_payload.empty()) {
+            return fail_scan(GraphFixupScanError::mixed_fixup_formats, prepared.image_index, no_index, no_index, 0);
+        }
+        const auto segment_count = image.image.segments.size();
+        if (!image.rebase_opcodes.empty() && !opcode_detail::for_each_pointer_rebase(
+                image.rebase_opcodes, segment_count, [&](std::size_t segment, std::uint64_t offset) {
+                    return scan_opcode_slot(image, prepared, segment, offset, nullptr);
+                })) {
+            if (result_.scan_error == GraphFixupScanError::none) {
+                return fail_scan(GraphFixupScanError::invalid_rebase_opcodes, prepared.image_index, no_index, no_index, 0);
+            }
+            return false;
+        }
+        if (!image.bind_opcodes.empty() && !opcode_detail::for_each_pointer_bind(
+                image.bind_opcodes, segment_count, kMaxChainedSymbolLength,
+                [&](std::size_t segment, std::uint64_t offset, const auto& target) {
+                    return scan_opcode_slot(image, prepared, segment, offset, &target);
+                })) {
+            if (result_.scan_error == GraphFixupScanError::none) {
+                return fail_scan(GraphFixupScanError::invalid_bind_opcodes, prepared.image_index, no_index, no_index, 0);
+            }
+            return false;
+        }
+        std::sort(prepared.journal.begin(), prepared.journal.end(), [](const auto& left, const auto& right) {
+            return left.address < right.address;
+        });
+        for (std::size_t index = 1; index < prepared.journal.size(); ++index) {
+            const auto address = prepared.journal[index].address;
+            if (address - prepared.journal[index - 1].address < sizeof(std::uint64_t)) {
+                return fail_scan(GraphFixupScanError::duplicate_slot, prepared.image_index, no_index, no_index, address);
             }
         }
         return true;
@@ -497,6 +621,9 @@ private:
     for (std::size_t image_cursor = end_exclusive; image_cursor > 0; --image_cursor) {
         const PreparedImage& image = prepared[image_cursor - 1];
         for (auto journal = image.journal.rbegin(); journal != image.journal.rend(); ++journal) {
+            if (image.kind == PreparedKind::opcodes && journal->original == journal->replacement) {
+                continue;
+            }
             restored_any = true;
             const auto encoded = encode_u64(journal->original);
             const VmResult restored = address_space.write(journal->address, encoded);
@@ -517,8 +644,8 @@ private:
 
 } // namespace graph_fixup_detail
 
-// Parses and structurally preflights every retained chained-fixup payload before
-// mutating guest memory. All raw chain words are journaled up front so a failure
+// Parses and structurally preflights each retained fixup payload before
+// mutating guest memory. Original pointer words are journaled so a failure
 // in a later image can restore fixups already committed by earlier images. The
 // returned authenticated-slot policy is published only after the entire graph
 // applies successfully.
@@ -537,13 +664,31 @@ private:
     std::size_t applied_prepared_images = 0;
     for (std::size_t prepared_index = 0;
          prepared_index < prepared.size(); ++prepared_index) {
-        const graph_fixup_detail::PreparedImage& image = prepared[prepared_index];
+        graph_fixup_detail::PreparedImage& image = prepared[prepared_index];
         if (image.kind == graph_fixup_detail::PreparedKind::none || image.journal.empty()) {
             ++applied_prepared_images;
             continue;
         }
 
-        if (image.kind == graph_fixup_detail::PreparedKind::generic) {
+        if (image.kind == graph_fixup_detail::PreparedKind::opcodes) {
+            for (std::size_t index = 0; index < image.journal.size(); ++index) {
+                const auto& patch = image.journal[index];
+                if (patch.original == patch.replacement) {
+                    continue;
+                }
+                const auto written = address_space.write(patch.address, graph_fixup_detail::encode_u64(patch.replacement));
+                if (!written) {
+                    result.error = LoadedImageGraphFixupsError::opcode_apply_failure;
+                    result.failed_image_index = image.image_index;
+                    result.address = patch.address;
+                    result.vm_error = written.error;
+                    image.journal.resize(index + 1);
+                    (void)graph_fixup_detail::restore_prepared_images(prepared, applied_prepared_images + 1U, address_space, result);
+                    result.authenticated_slots.clear();
+                    return result;
+                }
+            }
+        } else if (image.kind == graph_fixup_detail::PreparedKind::generic) {
             ChainedFixupsApplyConfig apply_config;
             apply_config.max_fixups = image.journal.size();
             apply_config.symbol_resolution = config.symbol_resolution;
@@ -638,6 +783,10 @@ private:
     case GraphFixupScanError::chain_next_out_of_segment: return "chain_next_out_of_segment";
     case GraphFixupScanError::duplicate_slot: return "duplicate_slot";
     case GraphFixupScanError::fixup_limit: return "fixup_limit";
+    case GraphFixupScanError::invalid_rebase_opcodes: return "invalid_rebase_opcodes";
+    case GraphFixupScanError::invalid_bind_opcodes: return "invalid_bind_opcodes";
+    case GraphFixupScanError::bind_resolution_failure: return "bind_resolution_failure";
+    case GraphFixupScanError::mixed_fixup_formats: return "mixed_fixup_formats";
     }
     return "unknown";
 }
@@ -651,6 +800,7 @@ private:
     case LoadedImageGraphFixupsError::pointer_auth_required: return "pointer_auth_required";
     case LoadedImageGraphFixupsError::generic_apply_failure: return "generic_apply_failure";
     case LoadedImageGraphFixupsError::arm64e_apply_failure: return "arm64e_apply_failure";
+    case LoadedImageGraphFixupsError::opcode_apply_failure: return "opcode_apply_failure";
     case LoadedImageGraphFixupsError::apply_mismatch: return "apply_mismatch";
     case LoadedImageGraphFixupsError::rollback_failure: return "rollback_failure";
     }

@@ -30,6 +30,10 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 -m unittest discover -s tests -p test_measure_coverage.py -v
         timeout-minutes: 1
+      - name: test interrupted Metal recovery
+        if: runner.os == 'Linux'
+        run: python3 -m unittest discover -s tests -p test_metal_resume.py -v
+        timeout-minutes: 1
 
   dynarmic-jit:
     runs-on: ubuntu-latest

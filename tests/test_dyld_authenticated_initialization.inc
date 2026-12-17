@@ -322,6 +322,21 @@ int dyld_authenticated_initialization_main() {
                "failed current image stays uninitialized while completed dependency remains committed");
     }
 
+    {
+        LoadedImageGraph ordered;
+        ordered.images.resize(3);
+        ordered.images[0].dependencies.push_back(plan_edge(1));
+        ordered.images[1].path = "/usr/lib/libSystem.B.dylib";
+        ordered.images[1].dependencies.push_back(plan_edge(2));
+        ordered.images[1].initializers.routines = {root_target, 0, true};
+        ordered.images[2].initializers.routines = {dependency_target, 0, true};
+        const auto result = macosarm::dyld::plan_initializers_with_pointer_auth(ordered, vm);
+        expect(result && result.plan.image_order == std::vector<std::size_t>({1, 2, 0}) &&
+                   result.plan.calls.size() == 2 && result.plan.calls[0].image_index == 1 &&
+                   result.plan.calls[1].image_index == 2,
+               "libSystem initializes once before the ordinary dependency order");
+    }
+
     expect(macosarm::dyld::authenticated_initializer_plan_error_name(
                AuthenticatedInitializerPlanError::pointer_auth_failure) == "pointer_auth_failure",
            "authenticated initializer planning errors have stable names");

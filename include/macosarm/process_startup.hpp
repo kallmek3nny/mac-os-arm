@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -17,6 +18,7 @@ struct ProcessStartupConfig {
     std::span<const std::string_view> apple{};
     std::size_t max_entries{4096};
     std::uint64_t max_string_bytes{1024ULL * 1024ULL};
+    std::optional<std::uint64_t> executable_header{};
 };
 
 enum class ProcessStartupError {
@@ -170,7 +172,7 @@ inline void encode_u64(
     }
 
     std::size_t table_words = 0;
-    if (!process_startup_detail::checked_add_size(total_entries, 4, table_words) ||
+    if (!process_startup_detail::checked_add_size(total_entries, config.executable_header ? 5 : 4, table_words) ||
         table_words > std::numeric_limits<std::size_t>::max() / sizeof(std::uint64_t)) {
         result.error = ProcessStartupError::entry_limit;
         return result;
@@ -211,7 +213,7 @@ inline void encode_u64(
     result.layout.stack_top = stack_top;
     result.layout.stack_pointer = stack_pointer;
     result.layout.argc = static_cast<std::uint64_t>(config.arguments.size());
-    result.layout.argv = stack_pointer + sizeof(std::uint64_t);
+    result.layout.argv = stack_pointer + (config.executable_header ? 2 : 1) * sizeof(std::uint64_t);
     result.layout.envp = result.layout.argv +
         static_cast<std::uint64_t>(config.arguments.size() + 1) * sizeof(std::uint64_t);
     result.layout.apple = result.layout.envp +
@@ -221,6 +223,11 @@ inline void encode_u64(
 
     std::vector<std::byte> image(static_cast<std::size_t>(bytes_used), std::byte{0});
     std::size_t table_offset = 0;
+    if (config.executable_header) {
+        // XNU enters the dynamic linker with the main Mach-O header before argc.
+        process_startup_detail::encode_u64(image, table_offset, *config.executable_header);
+        table_offset += sizeof(std::uint64_t);
+    }
     process_startup_detail::encode_u64(image, table_offset, result.layout.argc);
     table_offset += sizeof(std::uint64_t);
 

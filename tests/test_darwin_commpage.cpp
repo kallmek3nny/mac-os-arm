@@ -65,10 +65,15 @@ int main() {
                        macosarm::kDarwinCommpagePageShift,
                "arm64 user page shift is materialized for mach_init");
         expect(static_cast<bool>(address_space.read(
-                   macosarm::kDarwinCommpageKernelPageShiftAddress, kernel_shift)) &&
+                    macosarm::kDarwinCommpageKernelPageShiftAddress, kernel_shift)) &&
                    std::to_integer<unsigned int>(kernel_shift[0]) ==
                        macosarm::kDarwinCommpagePageShift,
-               "kernel page shift is materialized for mach_init");
+                "kernel page shift is materialized for mach_init");
+
+        std::array<std::byte, 3> topology{};
+        expect(address_space.read(macosarm::kDarwinCommpageDataAddress + 0x034, topology) &&
+                   topology == std::array{std::byte{1}, std::byte{1}, std::byte{1}},
+               "commpage reports one active, physical, and logical CPU");
 
         const std::array<std::byte, 1> mutation{std::byte{1}};
         expect(address_space.write(

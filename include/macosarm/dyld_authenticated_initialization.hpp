@@ -3,6 +3,7 @@
 #include "macosarm/dyld_auth_slots.hpp"
 #include "macosarm/dyld_initializer_execution.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -120,6 +121,21 @@ public:
 
         if (base_call_cursor != base.plan.calls.size()) {
             return fail(AuthenticatedInitializerPlanError::base_planning_failure);
+        }
+        // dyld launches libSystem before the ordinary bottom-up pass. Its
+        // initializer establishes libc and pthread state used by its dependencies.
+        auto& order = result_.plan.image_order;
+        const auto libsystem = std::find_if(order.begin(), order.end(), [&](std::size_t index) {
+            return index != 0 && graph_.images[index].path == "/usr/lib/libSystem.B.dylib";
+        });
+        if (libsystem != order.end()) {
+            auto& calls = result_.plan.calls;
+            const auto first = std::find_if(calls.begin(), calls.end(),
+                [&](const auto& call) { return call.image_index == *libsystem; });
+            const auto last = std::find_if(first, calls.end(),
+                [&](const auto& call) { return call.image_index != *libsystem; });
+            std::rotate(calls.begin(), first, last);
+            std::rotate(order.begin(), libsystem, libsystem + 1);
         }
         return std::move(result_);
     }

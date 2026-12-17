@@ -270,6 +270,16 @@ int main() {
                    apple_null == 0 &&
                    read_string(address_space, apple0) == "executable_path=/bin/demo",
                "startup stack stores null-terminated apple vector");
+
+        startup_config.executable_header = 0x100000000ULL;
+        const auto loader_stack = macosarm::build_process_startup(address_space, base, size, startup_config);
+        std::uint64_t header = 0;
+        expect(loader_stack && (loader_stack.layout.stack_pointer & 0xfU) == 0 &&
+                   read_u64(address_space, loader_stack.layout.stack_pointer, header) && header == 0x100000000ULL &&
+                   read_u64(address_space, loader_stack.layout.stack_pointer + 8, argc) && argc == arguments.size() &&
+                   loader_stack.layout.argv == loader_stack.layout.stack_pointer + 16 &&
+                   read_u64(address_space, loader_stack.layout.argv, argv0) && read_string(address_space, argv0) == "/bin/demo",
+               "dylinker startup receives the executable Mach header followed by argc and argv");
     }
 
     {

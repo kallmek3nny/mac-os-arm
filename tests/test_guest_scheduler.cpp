@@ -141,6 +141,286 @@ void selection_tests() {
     expect(no_threads.run_scheduled(work, empty.host).stop == GuestScheduleStop::no_threads, "empty groups do not call clocks or CPUs");
 }
 
+void workloop_tests() {
+    // Each supervisor call consumes one instruction. The guest main waits
+    // twice and a guest worker delivers a different reply on each turn.
+    struct Backend final : ExecutionBackend {
+        std::uint32_t service{}, reply{};
+        unsigned calls{}, upcalls{};
+        std::uint64_t worker_self{};
+        ExecutionResult run(CpuState& state, GuestAddressSpace& memory, std::uint64_t budget) override {
+            const auto word = [&](std::uint64_t address, unsigned size = 8) {
+                std::array<std::byte, 8> bytes{};
+                expect(static_cast<bool>(memory.read(address, std::span{bytes}.first(size))), "worker memory reads");
+                std::uint64_t value = 0;
+                for (unsigned i = 0; i < size; ++i) value |= std::to_integer<std::uint64_t>(bytes[i]) << (8 * i);
+                return value;
+            };
+            expect(budget > 0, "the scheduler checks remaining workloop budget");
+            ++calls;
+            const auto pc = state.pc;
+            state.pc += 4;
+            if (pc == code || pc == code + 4 || pc == code + 8) {
+                if (pc != code) {
+                    expect(state.x[0] == 0 && word(stack + 20, 4) == upcalls && state.x[19] == 0,
+                           "the main CPU resumes with the matching reply and its own registers");
+                }
+                if (pc == code + 8) {
+                    state.x[16] = kDarwinSysExit;
+                    state.x[0] = 43;
+                } else {
+                    state.x[16] = static_cast<std::uint32_t>(kMachTrapMessage);
+                    state.x[0] = stack;
+                    state.x[1] = kMachRcvMsg;
+                    state.x[3] = 24;
+                    state.x[4] = reply;
+                }
+            } else if (pc == code + 0x100) {
+                const auto list = state.x[3];
+                if (!upcalls) worker_self = state.x[0];
+                expect(state.x[0] == worker_self && state.tpidrro_el0 == worker_self + 224 &&
+                           word(state.tpidrro_el0 + 24) == state.x[1] && state.x[2] < state.sp && state.sp < list &&
+                           state.x[5] == 1 && ((state.x[4] & 0x20000) != 0) == (upcalls != 0),
+                       "the workloop upcall reuses a guarded stack, TLS and thread port");
+                const auto message = word(list + 40);
+                expect(word(list - 8) == 0x100000007ULL && word(list) == service && word(list + 24) == 0 &&
+                           word(list + 48) == 32 && message > state.sp && message + 32 == list - 8 &&
+                           word(message + 20, 4) == 10 + upcalls && word(message + 28, 4) == 8,
+                       "workloop ID, message, and trailer reach the guest worker stack in FIFO order");
+                std::array<std::byte, 24> response{};
+                response[0] = std::byte{kMachMsgTypeMakeSend};
+                response[4] = std::byte{24};
+                for (unsigned i = 0; i < 4; ++i) response[8 + i] = std::byte(reply >> (8 * i));
+                response[20] = std::byte(++upcalls);
+                expect(static_cast<bool>(memory.write(stack + 128, response)), "worker response writes");
+                state.x[16] = static_cast<std::uint32_t>(kMachTrapMessage);
+                state.x[0] = stack + 128;
+                state.x[1] = kMachSendMsg;
+                state.x[2] = response.size();
+                state.x[3] = state.x[4] = state.x[5] = 0;
+                state.x[19] = 99;
+            } else if (pc == code + 0x104) {
+                expect(!state.x[0], "workloop reply queued");
+                state.x[16] = kDarwinSysWorkqKernreturn;
+                state.x[0] = 0x100;
+                state.x[1] = state.x[2] = 0;
+            } else return {StopReason::exception, 1};
+            return {StopReason::supervisor_call, 1, kDarwinSvcImmediate};
+        }
+    };
+    for (unsigned budget : {2U, 7U}) {
+        Fixture f;
+        Backend backend;
+        backend.service = f.context.allocate_port(kMachPortRightReceive).value;
+        backend.reply = f.context.allocate_port(kMachPortRightReceive).value;
+        std::array<std::byte, 72> data{};
+        const auto put = [&](unsigned offset, std::uint64_t value) {
+            for (unsigned i = 0; i < 8; ++i) data[offset + i] = std::byte(value >> (8 * i));
+        };
+        const auto call = [&](std::uint64_t number, std::array<std::uint64_t, 8> args) {
+            CpuState cpu{};
+            cpu.x[16] = number;
+            std::copy(args.begin(), args.end(), cpu.x.begin());
+            return dispatch_darwin_syscall(cpu, f.memory, {StopReason::supervisor_call, 1, kDarwinSvcImmediate},
+                                           f.host, f.context) && !(cpu.pstate & kA64PstateCarry);
+        };
+        put(0, 56); put(24, 224);
+        expect(f.memory.write(stack, data) && call(kDarwinSysBsdthreadRegister, {code, code + 0x100, 16384, stack, 56}) &&
+                   call(kDarwinSysWorkqOpen, {}), "register the worker entry and open its queue");
+        put(0, backend.service); put(8, 0x000008ff0001fff8ULL); put(24, kMachRcvMsg);
+        expect(f.memory.write(stack, data) && call(kDarwinSysKeventId, {0x100000007ULL, stack, 1, 0, 0, 0, 0, 0x403}),
+               "register the Mach receive source on a named workloop");
+        for (unsigned i = 0; i < 2; ++i) {
+            std::vector<std::byte> request(24);
+            request[4] = std::byte{24}; request[20] = std::byte(10 + i);
+            expect(f.context.enqueue_message(backend.service, std::move(request)), "workloop request queues");
+        }
+        auto cpu = f.state(0);
+        {
+            GuestThreadGroup group(f.memory, f.context, budget);
+            const auto result = group.run_with_workloops(cpu, backend, f.host, nullptr);
+            expect(result.instructions_executed == budget && backend.calls == budget && !group.remaining_budget(),
+                   "main and workloop worker share a single hard instruction budget");
+            if (budget == 2) {
+                expect(result.reason == ProcessStopReason::instruction_budget && cpu.pc == code + 0x104,
+                       "a worker exhausting the budget reports its own PC");
+            } else {
+                expect(result.reason == ProcessStopReason::exited && result.exit_status == 43 && backend.upcalls == 2,
+                       "the worker can park and service another synchronous request");
+            }
+        }
+        expect(!f.memory.allocation_id_at(backend.worker_self) && !f.context.workqueue().worker_port &&
+                   !f.context.wait_continuation(f.context.main_thread_identity()), "workloop exit releases the stack and waits");
+    }
+}
+
+void pthread_tests() {
+    constexpr auto page = GuestAddressSpace::kPageSize;
+    constexpr auto base = stack + 2 * page;
+    constexpr auto self = base + 2 * page + 0x3000;
+    constexpr auto rw = Protection::read | Protection::write;
+    struct Backend final : ExecutionBackend {
+        MachContext& context;
+        std::uint32_t sem, port{};
+        bool replace;
+        Backend(MachContext& mach, std::uint32_t signal, bool remap) : context(mach), sem(signal), replace(remap) {}
+        ExecutionResult run(CpuState& cpu, GuestAddressSpace& vm, std::uint64_t) override {
+            const auto pc = cpu.pc;
+            cpu.pc += 4;
+            const auto call = [&](std::uint64_t number, std::array<std::uint64_t, 5> args) {
+                cpu.x[16] = number;
+                std::copy(args.begin(), args.end(), cpu.x.begin());
+                return ExecutionResult{StopReason::supervisor_call, 1, kDarwinSvcImmediate};
+            };
+            if (pc == code) return call(kDarwinSysBsdthreadCreate, {code + 512, 123, self, self, 0x290008ff});
+            if (pc == code + 4) {
+                expect((cpu.pstate & kA64PstateCarry) && cpu.x[0] == kDarwinErrnoEnotsup,
+                       "a suspended pthread start cannot silently become runnable");
+                return call(kDarwinSysBsdthreadCreate, {code + 512, 123, self, self + page, 0x090008ff});
+            }
+            if (pc == code + 8) {
+                expect((cpu.pstate & kA64PstateCarry) && cpu.x[0] == kDarwinErrnoEfault,
+                       "an incompletely mapped pthread structure fails before publishing a worker");
+                return call(kDarwinSysBsdthreadCreate, {code + 512, 123, self, self, 0x090008ff});
+            }
+            if (pc == code + 12) {
+                expect(!(cpu.pstate & kA64PstateCarry) && cpu.x[0] == self,
+                       "the creator receives the guest pthread address");
+                return call(static_cast<std::uint32_t>(kMachTrapSemaphoreWait), {sem});
+            }
+            if (pc == code + 0x100) {
+                port = static_cast<std::uint32_t>(cpu.x[1]);
+                std::array<std::byte, 32> slots{};
+                expect(cpu.x[0] == self && cpu.x[2] == code + 512 && cpu.x[3] == 123 && cpu.x[4] == self &&
+                           cpu.x[5] == 0x190008ff && cpu.sp == self && cpu.tpidrro_el0 == self + 224 &&
+                           context.has_thread_port(port) && port != context.thread_self_port() && vm.read(self + 224, slots),
+                       "threadstart receives the ARM64 call frame and registered TSD base");
+                std::array<std::byte, 32> expected{};
+                expected.fill(std::byte{0xa5});
+                for (unsigned i = 0; i < 8; ++i) expected[24 + i] = std::byte(cpu.x[1] >> (8 * i));
+                expect(slots == expected, "only the registered Mach port slot changes during creation");
+                if (replace) expect(vm.unmap_range(base, page) && vm.map(base, page, rw), "replace a stack page");
+                return call(kDarwinSysBsdthreadTerminate, {base, 2 * page, port, sem});
+            }
+            if (pc == code + 0x104 && replace) {
+                const auto* waiter = context.wait_continuation(context.main_thread_identity());
+                expect((cpu.pstate & kA64PstateCarry) && cpu.x[0] == kDarwinErrnoEinval &&
+                           vm.probe_mapped(base, 4 * page) && waiter && !waiter->result,
+                       "replaced stack rejects termination without releasing memory or waking a joiner");
+                return call(kDarwinSysBsdthreadTerminate, {0, 0, port, sem});
+            }
+            if (pc == code + 16) {
+                expect(cpu.x[0] == 0 && port && !context.has_thread_port(port) && vm.probe_write(self, page) &&
+                           vm.allocation_id_at(base).has_value() == replace,
+                       "the joiner sees a retired port and retained pthread data after the termination signal");
+                return call(kDarwinSysExit, {43});
+            }
+            return {StopReason::exception, 1};
+        }
+    };
+    for (const bool replace : {false, true}) {
+        Fixture f;
+        std::array<std::byte, 56> record{};
+        record[0] = std::byte{56}; record[24] = std::byte{224}; record[32] = std::byte{24};
+        std::array<std::byte, 32> slots{};
+        slots.fill(std::byte{0xa5});
+        auto registration = f.state(0, kDarwinSysBsdthreadRegister, {code + 0x100, code + 0x200, page, stack, 56});
+        expect(f.memory.map(base, 4 * page, rw) && f.memory.protect_range(base, page, Protection::none) &&
+                   f.memory.write(self + 224, slots) && f.memory.write(stack, record) &&
+                   dispatch_darwin_syscall(registration, f.memory, {StopReason::supervisor_call, 1, kDarwinSvcImmediate},
+                                           f.host, f.context) && f.context.pthread_registered(), "register guest pthread entry points");
+        Backend backend(f.context, f.semaphore(), replace);
+        auto main = f.state(0);
+        GuestThreadGroup group(f.memory, f.context, 10);
+        const auto result = group.run_with_workloops(main, backend, f.host, nullptr);
+        expect(result.reason == ProcessStopReason::exited && result.exit_status == 43 && group.size() == 1 &&
+                   result.instructions_executed == (replace ? 7U : 6U), "pthread lifecycle shares the session budget and releases the worker slot");
+    }
+}
+
+void user_lock_tests() {
+    Fixture f;
+    CallBackend backend;
+    GuestThreadGroup group(f.memory, f.context, 32);
+    const auto owner = f.context.main_thread_identity();
+    const auto lock = owner.thread_self_port & ~3U;
+    std::array<std::byte, 4> bytes{};
+    for (unsigned i = 0; i < bytes.size(); ++i) bytes[i] = std::byte(lock >> (8 * i));
+    expect(f.memory.write(stack, bytes) && group.add_main(f.state(0, kDarwinSysUlockWake, {2, stack})),
+           "unfair lock fixture holds a contended owner word");
+    const auto first = group.add_worker(f.state(1, kDarwinSysUlockWait2, {0x1050002, stack, lock}));
+    const auto second = group.add_worker(f.state(2, kDarwinSysUlockWait, {2, stack, lock}));
+    const auto late = group.add_worker(f.state(3, kDarwinSysUlockWake, {2, stack}));
+    expect(first && second && late && group.run_slice(first.thread_id, backend, f.host, 1).process.reason == ProcessStopReason::blocked &&
+               group.run_slice(second.thread_id, backend, f.host, 1).process.reason == ProcessStopReason::blocked &&
+               group.run_slice(late.thread_id, backend, f.host, 2) &&
+               group.find(first.thread_id)->status == GuestThreadStatus::blocked,
+           "a late non-owner wake cannot release either waiter");
+    expect(group.run_slice(owner.thread_id, backend, f.host, 2) &&
+               group.run_slice(first.thread_id, backend, f.host, 1) && backend.returns[1] == 1 &&
+               !(backend.flags[1] & kA64PstateCarry) && group.find(second.thread_id)->status == GuestThreadStatus::blocked,
+           "the owner wakes the oldest waiter and reports the remaining contender as a successful result");
+    expect(group.interrupt_wait(second.thread_id) && group.run_slice(second.thread_id, backend, f.host, 1) &&
+               backend.returns[2] == kDarwinErrnoEintr && (backend.flags[2] & kA64PstateCarry),
+           "interrupted private waits resume with BSD errno and carry");
+
+    Fixture timed;
+    CallBackend time_backend;
+    GuestThreadGroup timers(timed.memory, timed.context, 16);
+    expect(timers.add_main(timed.state(0, kDarwinSysUlockWait, {1, stack, 0, 2})) &&
+               timers.add_worker(timed.state(1, kDarwinSysUlockWait2, {0x3000005, stack + 8, 0, 1500})) &&
+               timers.add_worker(timed.state(2, kDarwinSysUlockWait2, {1, stack, 1})) &&
+               timers.add_worker(timed.state(3, kDarwinSysUlockWake, {0x1000001, stack + 16})) &&
+               timers.run_scheduled(time_backend, timed.host).stop == GuestScheduleStop::complete &&
+               timed.host.waits == std::vector<std::uint64_t>{1500, 3000} &&
+               time_backend.returns[0] == 60 && (time_backend.flags[0] & kA64PstateCarry) &&
+               time_backend.returns[1] == 0ULL - 60 && !(time_backend.flags[1] & kA64PstateCarry) &&
+               time_backend.returns[2] == 0 && time_backend.returns[3] == 0ULL - 2 && !(time_backend.flags[3] & kA64PstateCarry),
+           "user locks distinguish microseconds, absolute deadlines, compare misses and ULF_NO_ERRNO failures");
+}
+
+void timer_tests() {
+    Fixture f;
+    const auto trap = [&](std::int64_t number, std::array<std::uint64_t, 4> args) {
+        CpuState cpu{};
+        cpu.x[16] = static_cast<std::uint32_t>(number);
+        std::copy(args.begin(), args.end(), cpu.x.begin());
+        const auto result = dispatch_mach_trap(cpu, f.memory, {StopReason::supervisor_call, 1, kDarwinSvcImmediate},
+                                               f.context, nullptr, &f.host);
+        expect(static_cast<bool>(result), "timer trap dispatches");
+        return static_cast<std::uint32_t>(cpu.x[0]);
+    };
+    const auto timer = trap(-91, {});
+    const auto set = f.context.allocate_port(kMachPortRightPortSet);
+    const auto plain = f.context.allocate_port(kMachPortRightReceive);
+    expect(timer && set && plain && f.context.is_receive_port(timer) && !f.context.move_port_member(timer, set.value) &&
+               trap(-93, {plain.value, 1001}) == kMachKernInvalidArgument && trap(-92, {set.value}) == kMachKernInvalidRight,
+           "timer traps distinguish timers from ordinary receive rights and port sets");
+    constexpr auto far = 0x12345678abcde000ULL;
+    std::array<std::byte, 8> bytes{};
+    expect(!trap(-93, {timer, 2000}) && !trap(-95, {timer, 1, far, 100}) && f.context.next_wait_deadline() == far &&
+               !trap(-94, {timer, stack}) && !f.context.next_wait_deadline() && f.memory.read(stack, bytes),
+           "rearming replaces the deadline, and cancellation copies the last absolute expiration");
+    for (unsigned i = 0; i < bytes.size(); ++i) expect(bytes[i] == std::byte(far >> (8 * i)), "cancel time is LP64 little endian");
+    expect(!trap(-93, {timer, 3000}) && trap(-94, {timer, 1}) == kMachKernFailure && !f.context.next_wait_deadline(),
+           "copyout failure does not rearm a cancelled timer");
+    expect(!trap(-93, {timer, 0}) && !trap(-93, {timer, f.host.now}) && f.context.queued_message_count(timer) == 1 &&
+               f.context.pop_message(timer), "past deadlines expire immediately and coalesce while a message is queued");
+    GuestThreadGroup group(f.memory, f.context, 4);
+    CallBackend backend;
+    expect(!trap(-93, {timer, 4500}) && group.add_main(f.state(0, kMachTrapMessage, {stack, kMachRcvMsg, 0, 64, set.value})),
+           "start an indefinite port-set receive with a future timer");
+    const auto done = group.run_scheduled(backend, f.host);
+    std::array<std::byte, 48> message{}, expected{};
+    expected[1] = std::byte{kMachMsgTypeMoveSend}; expected[4] = std::byte{48};
+    for (unsigned i = 0; i < 4; ++i) expected[12 + i] = std::byte(timer >> (8 * i));
+    expect(done.stop == GuestScheduleStop::complete && done.idle_waits == 1 && f.host.waits == std::vector<std::uint64_t>{4500} &&
+               !backend.returns[0] && f.memory.read(stack, message) && message == expected && !f.context.next_wait_deadline(),
+           "idle scheduler delivers the kernel timer message to the set exactly once");
+    expect(!trap(-93, {timer, 6000}) && !trap(-92, {timer}) && !f.context.next_wait_deadline() &&
+               trap(-92, {timer}) == kMachKernInvalidName, "destroying a timer releases the right and scheduled deadline");
+}
+
 void idle_tests() {
     for (const bool oversleep : {false, true}) {
         Fixture f;
@@ -261,6 +541,10 @@ void failure_tests() {
 
 int main() {
     selection_tests();
+    workloop_tests();
+    pthread_tests();
+    user_lock_tests();
+    timer_tests();
     idle_tests();
     failure_tests();
     expect(macosarm::guest_schedule_stop_name(macosarm::GuestScheduleStop::waiting) == "waiting", "scheduler stop names are stable");

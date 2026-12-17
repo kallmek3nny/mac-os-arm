@@ -1,6 +1,7 @@
 #include "macosarm/session.hpp"
 
 #include "macosarm/darwin_commpage.hpp"
+#include "macosarm/guest_threads.hpp"
 
 #include <algorithm>
 #include <array>
@@ -178,6 +179,105 @@ void encode_main_thread_u64(
     return entry;
 }
 
+[[nodiscard]] LoadResult load_dylinker(const SessionDyldBootstrapConfig& config,
+    const macho::Image& executable, GuestAddressSpace& vm) {
+    if (!config.image_lookup || executable.dynamic_linker.empty()) {
+        return {{}, LoadError::wrong_file_type, VmError::none};
+    }
+    const auto file = config.image_lookup(executable.dynamic_linker);
+    if (file.status != dyld::ImageLookupStatus::found) {
+        return {{}, LoadError::wrong_file_type, VmError::none};
+    }
+    const auto slice = macho::select_arm64_slice(file.bytes);
+    if (!slice) return {{}, LoadError::wrong_file_type, VmError::none};
+    auto parsed = macho::parse(slice.bytes);
+    if (!parsed || parsed.image.file_type != macho::kMhDylinker) {
+        return {{}, LoadError::wrong_file_type, VmError::none};
+    }
+    auto& image = parsed.image;
+    if (!image.has_dylinker_entry) return {{}, LoadError::missing_entry_point, VmError::none};
+
+    // Place the loader under the same bounded address policy as other dylibs.
+    const auto& graph = config.bootstrap.dependency_graph;
+    std::uint64_t end = 0;
+    for (const auto& segment : image.segments) {
+        end = std::max(end, segment.vm_address + segment.vm_size);
+    }
+    constexpr auto mask = GuestAddressSpace::kPageSize - 1;
+    if (end == 0 || end > UINT64_MAX - mask) return {{}, LoadError::malformed_segment, VmError::none};
+    const auto size = (end + mask) & ~mask;
+    const auto base = vm.find_free_range(graph.relocation_base, size);
+    if (!base || *base >= graph.relocation_limit || size > graph.relocation_limit - *base) {
+        return {{}, LoadError::address_space_exhausted, VmError::none};
+    }
+    const auto text = std::find_if(image.segments.begin(), image.segments.end(), [](const auto& segment) {
+        return segment.name == "__TEXT";
+    });
+    if (text == image.segments.end() || text->vm_address < text->file_offset ||
+        image.dylinker_entry_address < text->vm_address - text->file_offset) {
+        return {{}, LoadError::bad_entry_point, VmError::none};
+    }
+    image.entry_file_offset = image.dylinker_entry_address - (text->vm_address - text->file_offset);
+    image.has_entry_point = true;
+    for (auto& segment : image.segments) segment.vm_address += *base;
+    return load_shared_image(image, slice.bytes, vm);
+}
+
+[[nodiscard]] bool materialize_native_cache(const SessionDyldBootstrapConfig& config,
+    GuestAddressSpace& vm, SessionResult& result) {
+    const auto& graph = config.bootstrap.dependency_graph;
+    auto fixups = graph.shared_cache_fixups;
+    fixups.pointer_auth = config.bootstrap.fixups.pointer_auth;
+    const auto mapped = dyld::map_shared_cache_set(graph.shared_cache, vm, fixups,
+                                                 graph.max_shared_cache_bytes, false);
+    if (!mapped) {
+        result.message = mapped.detail;
+        if (mapped.mapping.slide_error != dyld::SharedCacheSlideError::none) {
+            result.message += " [";
+            result.message += dyld::shared_cache_slide_error_name(mapped.mapping.slide_error);
+            result.message += ']';
+        }
+        result.vm_error = mapped.mapping.vm_error;
+        return false;
+    }
+    const auto& index = *graph.shared_cache.front().index;
+    const auto& header = index.mappings.front();
+    const auto base = header.address + fixups.slide;
+    constexpr auto page = GuestAddressSpace::kPageSize;
+    if (header.file_offset != 0 || index.dynamic_data_offset == 0 ||
+        (index.dynamic_data_offset & (page - 1)) != 0 || index.dynamic_data_offset > UINT64_MAX - base ||
+        index.dynamic_data_max_size < page || index.dynamic_data_offset >= index.shared_region_size ||
+        page > index.shared_region_size - index.dynamic_data_offset) {
+        result.message = "invalid shared-cache dynamic data region";
+        return false;
+    }
+    const auto address = base + index.dynamic_data_offset;
+    const auto region = vm.map(address, page, Protection::read);
+    if (!region) {
+        result.vm_error = region.error;
+        return false;
+    }
+    // dyld's DynamicRegion v3 uses a synthetic file ID and zero CPU-variant flags.
+    constexpr std::string_view magic = "dyld_data    v3";
+    constexpr std::string_view cache_path = "/System/Library/dyld/dyld_shared_cache_";
+    const auto suffix = index.architecture == dyld::SharedCacheArchitecture::arm64e ? "arm64e" : "arm64";
+    constexpr std::size_t path_offset = 80;
+    std::array<std::byte, path_offset + cache_path.size() + sizeof("arm64e")> data{};
+    std::ranges::copy(std::as_bytes(std::span(magic.data(), magic.size())), data.begin());
+    data[16] = std::byte{1}; // fsid
+    data[24] = std::byte{1}; // inode
+    data[36] = static_cast<std::byte>(path_offset);
+    const std::string path = std::string(cache_path) + suffix;
+    std::ranges::copy(std::as_bytes(std::span(path.data(), path.size())), data.begin() + path_offset);
+    const auto written = vm.load_bytes(address, data);
+    if (!written) {
+        result.vm_error = written.error;
+        return false;
+    }
+    vm.set_shared_cache_base(base);
+    return true;
+}
+
 [[nodiscard]] ProgramVarsMaterializationResult materialize_program_vars(
     GuestAddressSpace& address_space,
     const ProcessStartupLayout& startup,
@@ -332,6 +432,7 @@ SessionResult run_macho_session(
         return result;
     }
     result.image = loaded.image;
+    const bool native_dyld = config.dyld && config.dyld->execute_dylinker;
 
     const DarwinCommpageResult commpage = materialize_darwin_commpage(address_space);
     if (!commpage) {
@@ -353,6 +454,9 @@ SessionResult run_macho_session(
     ProcessStartupConfig startup_config = config.startup;
     std::string generated_main_stack;
     std::string generated_ptr_munge;
+    std::string executable_path_apple;
+    std::string stack_guard_apple;
+    std::string malloc_entropy_apple;
     std::vector<std::string_view> augmented_apple;
     if (config.dyld.has_value()) {
         const bool needs_main_stack = !has_apple_key(config.startup.apple, kMainStackAppleKey);
@@ -382,6 +486,29 @@ SessionResult run_macho_session(
             generated_ptr_munge = *ptr_munge;
             augmented_apple.emplace_back(generated_ptr_munge);
         }
+        if (native_dyld) {
+            if (!needs_main_stack && !needs_ptr_munge) {
+                augmented_apple.assign(config.startup.apple.begin(), config.startup.apple.end());
+            }
+            if (!has_apple_key(augmented_apple, "executable_path=")) {
+                executable_path_apple = "executable_path=";
+                executable_path_apple += config.dyld->executable_path;
+                augmented_apple.emplace_back(executable_path_apple);
+            }
+            if (!has_apple_key(augmented_apple, "stack_guard=")) {
+                stack_guard_apple = "stack_guard=";
+                (void)append_hex_u64(stack_guard_apple, make_ptr_munge_token() & ~0xffULL);
+                augmented_apple.emplace_back(stack_guard_apple);
+            }
+            if (!has_apple_key(augmented_apple, "malloc_entropy=")) {
+                malloc_entropy_apple = "malloc_entropy=";
+                (void)append_hex_u64(malloc_entropy_apple, make_ptr_munge_token());
+                malloc_entropy_apple.push_back(',');
+                (void)append_hex_u64(malloc_entropy_apple, make_ptr_munge_token());
+                augmented_apple.emplace_back(malloc_entropy_apple);
+            }
+            startup_config.executable_header = loaded.image.preferred_load_address;
+        }
         if (!augmented_apple.empty()) {
             startup_config.apple = augmented_apple;
         }
@@ -399,6 +526,37 @@ SessionResult run_macho_session(
     }
 
     CpuState state{};
+    MachContext owned_mach_context;
+    MachContext& mach_context = config.mach_context != nullptr ? *config.mach_context : owned_mach_context;
+    mach_context.set_executable_uuid(parsed.image.uuid);
+    if (config.dyld.has_value() && !config.dyld->executable_path.empty()) {
+        mach_context.set_executable_path(std::string(config.dyld->executable_path));
+    } else if (!config.startup.arguments.empty()) {
+        mach_context.set_executable_path(std::string(config.startup.arguments.front()));
+    }
+    if (native_dyld) {
+        if (!materialize_native_cache(*config.dyld, address_space, result)) {
+            result.error = SessionError::dylinker_failure;
+            return result;
+        }
+        const auto dylinker = load_dylinker(*config.dyld, parsed.image, address_space);
+        if (!dylinker) {
+            result.error = SessionError::dylinker_failure;
+            result.load_error = dylinker.error;
+            result.vm_error = dylinker.vm_error;
+            return result;
+        }
+        const auto initialized = initialize_cpu(state, dylinker.image, result.startup.layout.stack_pointer);
+        if (!initialized) {
+            result.error = SessionError::cpu_init_failure;
+            result.cpu_error = initialized.error;
+            return result;
+        }
+        GuestThreadGroup threads(address_space, mach_context, remaining_budget);
+        result.process = threads.run_with_workloops(state, backend, host, config.trace_sink);
+        result.final_state = state;
+        return result;
+    }
     const CpuInitResult initialized = initialize_cpu(
         state,
         loaded.image,
@@ -417,15 +575,11 @@ SessionResult run_macho_session(
     }
     initialize_main_arguments(state, result.startup.layout);
 
-    MachContext owned_mach_context;
-    MachContext& mach_context =
-        config.mach_context != nullptr ? *config.mach_context : owned_mach_context;
-
     if (config.dyld.has_value()) {
         const SessionDyldBootstrapConfig& dyld_config = *config.dyld;
         if (dyld_config.root_path.empty() ||
             dyld_config.executable_path.empty() ||
-            !dyld_config.image_lookup) {
+            (!dyld_config.image_lookup && dyld_config.bootstrap.dependency_graph.shared_cache.empty())) {
             result.error = SessionError::bootstrap_config_failure;
             return result;
         }
@@ -557,6 +711,7 @@ std::string_view session_error_name(SessionError error) noexcept {
     case SessionError::bootstrap_failure: return "bootstrap_failure";
     case SessionError::entry_return_failure: return "entry_return_failure";
     case SessionError::container_failure: return "container_failure";
+    case SessionError::dylinker_failure: return "dylinker_failure";
     }
     return "unknown";
 }

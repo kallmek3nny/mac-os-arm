@@ -134,12 +134,8 @@ private:
     return rhs > std::numeric_limits<std::uint64_t>::max() - lhs;
 }
 
-} // namespace initializer_detail
-
-[[nodiscard]] inline InitializerMetadataResult parse_initializer_metadata(
-    std::span<const std::byte> bytes) {
-    using namespace initializer_detail;
-
+[[nodiscard]] inline InitializerMetadataResult parse_metadata(
+    std::span<const std::byte> bytes, bool standalone) {
     constexpr std::size_t kHeaderSize = 32;
     constexpr std::size_t kLoadCommandHeaderSize = 8;
     constexpr std::uint64_t kSegment64Size = 72;
@@ -220,7 +216,7 @@ private:
             }
             if (add_overflows(segment_address, segment_size) ||
                 add_overflows(segment_file_offset, segment_file_size) ||
-                segment_file_offset + segment_file_size > bytes.size()) {
+                (standalone && segment_file_offset + segment_file_size > bytes.size())) {
                 return fail(InitializerMetadataError::malformed_segment,
                             "initializer segment range overflows image bounds");
             }
@@ -267,7 +263,7 @@ private:
                     if (add_overflows(section_file_begin, section_size) ||
                         section_file_begin < segment_file_offset ||
                         section_file_begin + section_size > segment_file_end ||
-                        section_file_begin + section_size > bytes.size()) {
+                         (standalone && section_file_begin + section_size > bytes.size())) {
                         return fail(InitializerMetadataError::malformed_initializer_section,
                                     type_name + " file range escapes its segment");
                     }
@@ -311,6 +307,18 @@ private:
     }
 
     return result;
+}
+
+} // namespace initializer_detail
+
+[[nodiscard]] inline InitializerMetadataResult parse_initializer_metadata(std::span<const std::byte> bytes) {
+    return initializer_detail::parse_metadata(bytes, true);
+}
+
+// Embedded images retain container-relative file offsets. The cache loader
+// validates their backing mappings before using this initializer metadata.
+[[nodiscard]] inline InitializerMetadataResult parse_embedded_initializer_metadata(std::span<const std::byte> bytes) {
+    return initializer_detail::parse_metadata(bytes, false);
 }
 
 [[nodiscard]] inline std::string_view initializer_metadata_error_name(

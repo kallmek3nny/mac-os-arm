@@ -1,4 +1,5 @@
 static volatile int initialized;
+static const char* volatile message = "compiled dylib\n";
 extern long library_getpid(void);
 
 __attribute__((constructor)) static void initialize_library(void) {
@@ -10,5 +11,5 @@ int guest_add(int value) {
 }
 
 const char* guest_message(void) {
-    return "compiled dylib\n";
+    return message;
 }

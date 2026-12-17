@@ -216,6 +216,17 @@ int main() {
         const auto result = macosarm::dyld::parse_image_exports(image, file);
         expect(static_cast<bool>(result) && result.symbols.size() == 1 && result.symbols[0].value == 9,
                "Mach-O exports range dispatches into trie parser");
+        image.dyld_info.present = true;
+        image.dyld_info.command = macosarm::macho::kLcDyldInfoOnly;
+        image.dyld_info.export_trie = image.exports_trie;
+        image.exports_trie = {0, 0, true};
+        const auto legacy = macosarm::dyld::parse_image_exports(image, file);
+        expect(legacy && legacy.symbols.size() == 1 && legacy.symbols[0].name == "_file" && legacy.symbols[0].value == 9,
+               "empty standalone trie falls back to the dyld info export stream");
+        image.dyld_info.export_trie = {63, 2, true};
+        const auto invalid_legacy = macosarm::dyld::parse_image_exports(image, file);
+        expect(invalid_legacy.error == ExportTrieError::range_out_of_bounds && invalid_legacy.error_offset == 63,
+               "legacy export range is checked against the selected image bytes");
     }
 
     {
@@ -294,6 +305,28 @@ int main() {
             std::byte{0}, std::byte{1}, std::byte{'b'}, std::byte{0}, std::byte{5}};
         const auto result = macosarm::dyld::parse_exports_trie(bytes);
         expect(result.error == ExportTrieError::cycle, "active-path cycle rejected");
+    }
+
+    {
+        // Both edges at every level lead to the same node. The tiny payload
+        // describes more than a million distinct paths even without cycles.
+        constexpr unsigned node_width = 10;
+        std::vector<std::byte> bytes;
+        for (unsigned node = 1; node <= 20; ++node) {
+            push_byte(bytes, 0);
+            push_byte(bytes, 2);
+            const unsigned target = node * node_width;
+            for (const unsigned edge : {'a', 'b'}) {
+                push_byte(bytes, edge);
+                push_byte(bytes, 0);
+                push_byte(bytes, (target & 0x7fU) | 0x80U);
+                push_byte(bytes, target >> 7U);
+            }
+        }
+        push_byte(bytes, 0);
+        push_byte(bytes, 0);
+        const auto result = macosarm::dyld::parse_exports_trie(bytes);
+        expect(result.error == ExportTrieError::visit_limit, "export trie traversal bounds repeated node visits");
     }
 
     {

@@ -85,12 +85,12 @@ def measure(reference):
     syscall_constants = constants("include/macosarm/darwin_syscall.hpp", "kDarwinSys")
     dispatch = set(re.findall(r"case (kDarwinSys\w+)\s*:", syscall_source))
     mapped_syscalls = {syscall_constants[name] for name in dispatch}
-    # Rejection preflight is not a working API implementation.
-    register = function_body(syscall_source, "dispatch_bsdthread_register_preflight")
+    # Verify pthread registration and thread creation have real success paths.
+    register = function_body(syscall_source, "dispatch_bsdthread_register")
     create = re.search(r"case kDarwinSysBsdthreadCreate:(.*?)case kDarwinSysThreadSelfid:", syscall_source, re.S)
-    if "return reject(kDarwinErrnoEnosys);" not in register or "set_success(" in register or not create or "set_success(" in create.group(1):
+    if "set_success(" not in register or not create or "set_success(" not in create.group(1):
         raise ValueError("Re-audit pthread creation/registration before changing coverage classification")
-    rejected = {syscall_constants["kDarwinSysBsdthreadCreate"], syscall_constants["kDarwinSysBsdthreadRegister"]}
+    rejected = set()
     syscalls = from_defines(reference, "usr/include/sys/syscall.h", "SYS_", {"SYS_MAXSYSCALL", "SYS_invalid"})
     unknown = mapped_syscalls - {row["id"] for row in syscalls}
     if unknown:
@@ -106,10 +106,27 @@ def measure(reference):
             ("mach_host", ("host_get_clock_service",), 206, "kHostGetClockServiceMessageId"),
             ("clock", ("clock_get_time",), 1000, "kClockGetTimeMessageId"),
             ("task", ("semaphore_create",), 3418, "kSemaphoreCreateMessageId"),
-            ("task", ("semaphore_destroy",), 3419, "kSemaphoreDestroyMessageId"),
+             ("task", ("semaphore_destroy",), 3419, "kSemaphoreDestroyMessageId"),
+             ("mach_port", ("mach_port_names", "_kernelrpc_mach_port_names"), 3200, "kPortNamesMessageId"),
             ("mach_port", ("mach_port_type", "_kernelrpc_mach_port_type"), 3201, "kPortTypeMessageId"),
             ("mach_port", ("mach_port_destroy", "_kernelrpc_mach_port_destroy"), 3205, "kPortDestroyMessageId"),
-            ("mach_port", ("mach_port_get_refs", "_kernelrpc_mach_port_get_refs"), 3207, "kPortGetRefsMessageId")]:
+            ("mach_port", ("mach_port_get_refs", "_kernelrpc_mach_port_get_refs"), 3207, "kPortGetRefsMessageId"),
+            ("mach_port", ("mach_port_allocate", "_kernelrpc_mach_port_allocate"), 3204, "kPortAllocateMessageId"),
+            ("mach_port", ("mach_port_deallocate", "_kernelrpc_mach_port_deallocate"), 3206, "kPortDeallocateMessageId"),
+            ("mach_port", ("mach_port_mod_refs", "_kernelrpc_mach_port_mod_refs"), 3208, "kPortModRefsMessageId"),
+            ("mach_port", ("mach_port_peek", "_kernelrpc_mach_port_peek"), 3209, "kPortPeekMessageId"),
+            ("mach_port", ("mach_port_set_mscount", "_kernelrpc_mach_port_set_mscount"), 3210, "kPortSetMakeSendCountMessageId"),
+            ("mach_port", ("mach_port_get_set_status", "_kernelrpc_mach_port_get_set_status"), 3211, "kPortGetSetStatusMessageId"),
+            ("mach_port", ("mach_port_move_member", "_kernelrpc_mach_port_move_member"), 3212, "kPortMoveMemberMessageId"),
+            ("mach_port", ("mach_port_extract_right", "_kernelrpc_mach_port_extract_right"), 3215, "kPortExtractRightMessageId"),
+            ("mach_port", ("mach_port_set_seqno", "_kernelrpc_mach_port_set_seqno"), 3216, "kPortSetSeqnoMessageId"),
+            ("mach_port", ("mach_port_get_attributes", "_kernelrpc_mach_port_get_attributes"), 3217, "kPortGetAttributesMessageId"),
+            ("mach_port", ("mach_port_set_attributes", "_kernelrpc_mach_port_set_attributes"), 3218, "kPortSetAttributesMessageId"),
+            ("mach_port", ("mach_port_insert_member", "_kernelrpc_mach_port_insert_member"), 3226, "kPortInsertMemberMessageId"),
+            ("mach_port", ("mach_port_extract_member", "_kernelrpc_mach_port_extract_member"), 3227, "kPortExtractMemberMessageId"),
+            ("mach_port", ("mach_port_get_context", "_kernelrpc_mach_port_get_context"), 3228, "kPortGetContextMessageId"),
+            ("mach_port", ("mach_port_set_context", "_kernelrpc_mach_port_set_context"), 3229, "kPortSetContextMessageId"),
+            ("mach_port", ("mach_port_destruct", "_kernelrpc_mach_port_destruct"), 3232, "kPortDestructMessageId")]:
         matches = [row["id"] for row in mig if row["name"] in aliases and row["number"] == number
                    and row["id"].startswith(subsystem + ":")]
         if len(matches) != 1 or f"{constant} = {number}U" not in mach_source:

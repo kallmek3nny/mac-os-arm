@@ -155,21 +155,18 @@ int dynarmic_pthread_main_thread_init_main() {
         0xf900253fU, // str xzr, [x9, #72] -> SEMAPHORE_CACHE slot 9
         // First kernel-facing operation after _pthread_main_thread_init:
         // _pthread_bsdthread_init calls __bsdthread_register (BSD #366).
-        // Only assert its *current unsupported boundary*; do not manufacture
-        // a successful thread registration or advertise kernel feature bits.
         0xaa1a03e0U, // mov x0, x26 -> thread_start fixture
         0xaa1a03e1U, // mov x1, x26 -> start_wqthread fixture
         0xd2880002U, // mov x2, #16384 -> bounded fixture pthread allocation
         0xaa1b03e3U, // mov x3, x27 -> registration data pointer
-        0xd2800704U, // mov x4, #56 -> registration data size
+        0xd2800784U, // mov x4, #60 -> macOS 27 registration data size
         0xd2801405U, // mov x5, #160 -> dispatch queue TSD offset
         0xd2802dd0U, // mov x16, #366 -> bsdthread_register
         0xd4001001U, // svc #0x80
-        0x54000163U, // b.cc failure -> unsupported syscall must set carry
-        0x7101381fU, // cmp w0, #78 -> Darwin ENOSYS
+        0x54000162U, // b.cs failure -> registration must clear carry
+        0x6b1c001fU, // cmp w0, w28 -> expected feature mask
         0x54000121U, // b.ne failure
-        // Prove that the immediately following malformed registration also
-        // receives the XNU size-preflight EINVAL without claiming support.
+        // Repeat registration cannot replace the live registration.
         0xd28000e4U, // mov x4, #7 -> version field cannot fit
         0xd4001001U, // svc #0x80, x16 still BSD #366
         0x540000c3U, // b.cc failure -> EINVAL must set carry
@@ -206,13 +203,11 @@ int dynarmic_pthread_main_thread_init_main() {
         return EXIT_FAILURE;
     }
 
-    // Apple libpthread/kern/kern_internal.h defines a packed 56-byte
-    // registration record; only source-observed input fields are populated.
-    // The syscall is intentionally still unsupported, so this is not a
-    // simulation of a completed bsdthread_register kernel registration.
+    // Verify negotiation of the known 56-byte prefix from a 60-byte caller.
     constexpr std::uint64_t registration_address = data_base + 0xa00ULL;
-    std::array<std::byte, 56> registration_data{};
-    pthread_main_put_u32(registration_data, 0U, 56U);   // version
+    std::array<std::byte, 60> registration_data{};
+    pthread_main_put_u32(registration_data, 0U, 60U);   // version
+    pthread_main_put_u32(registration_data, 56U, 0xabcdef12U);
     pthread_main_put_u32(registration_data, 8U, 160U);  // dispatch_queue_offset
     pthread_main_put_u32(registration_data, 24U, 224U); // tsd_offset
     pthread_main_put_u32(registration_data, 28U, 40U);  // return_to_kernel_offset
@@ -237,6 +232,7 @@ int dynarmic_pthread_main_thread_init_main() {
     state.x[23] = name_address;
     state.x[26] = code_base;
     state.x[27] = registration_address;
+    state.x[28] = 0x400000dfU;
 
     PthreadMainThreadHost host;
     MachContext context;
@@ -251,12 +247,11 @@ int dynarmic_pthread_main_thread_init_main() {
         return EXIT_FAILURE;
     }
 
-    // The translated ARM64 #366 path must decode the same packed fields
-    // without fabricating registration success or changing the record.
+    // The second request must preserve the successful registration.
     const auto& preflight = context.pthread_registration_preflight();
     if (!preflight || preflight->threadstart != code_base ||
         preflight->wqthread != code_base || preflight->pthread_size != 16384U ||
-        preflight->record_size != 56U || preflight->tsd_offset != 224U ||
+        preflight->record_size != 60U || preflight->tsd_offset != 224U ||
         preflight->dispatch_queue_offset != 160U ||
         preflight->return_to_kernel_offset != 40U ||
         preflight->mach_thread_self_offset != 24U ||
@@ -266,7 +261,9 @@ int dynarmic_pthread_main_thread_init_main() {
         preflight->copyout_size != 56U ||
         !preflight->threadstart_executable ||
         !preflight->wqthread_executable ||
-        !preflight->copyout_writable || context.pthread_registered()) {
+        !preflight->copyout_writable || !context.pthread_registered() ||
+        pthread_main_read_u64(vm, registration_address) != 56 ||
+        pthread_main_read_u32(vm, registration_address + 56) != 0xabcdef12U) {
         std::cerr << "FAIL: translated bsdthread_register preflight data\n";
         return EXIT_FAILURE;
     }

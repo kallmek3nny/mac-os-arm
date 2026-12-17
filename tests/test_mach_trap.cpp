@@ -73,6 +73,28 @@ int main() {
     macosarm::MachContext context;
     macosarm::CpuState state{};
 
+    {
+        macosarm::CpuState thread{};
+        thread.x[16] = 0x80000000U;
+        thread.x[0] = 0x400001234ULL;
+        thread.x[3] = 2;
+        thread.pstate = macosarm::kA64PstateCarry;
+        auto platform = macosarm::dispatch_mach_trap(thread, vm, svc(), context);
+        expect(platform && thread.tpidrro_el0 == 0x400001234ULL && thread.x[0] == 0x400001234ULL &&
+                   thread.pstate == macosarm::kA64PstateCarry && state.tpidrro_el0 == 0,
+               "platform set_cthread_self updates only the calling CPU's TSD register");
+        thread.x[0] = 0;
+        thread.x[3] = 3;
+        platform = macosarm::dispatch_mach_trap(thread, vm, svc(), context);
+        expect(platform && thread.x[0] == 0x400001234ULL && thread.pstate == macosarm::kA64PstateCarry,
+               "platform get_cthread_self returns the current TSD base and preserves carry");
+        thread.x[0] = UINT64_MAX;
+        thread.x[3] = 2;
+        platform = macosarm::dispatch_mach_trap(thread, vm, svc(), context);
+        expect(platform && thread.tpidrro_el0 == 0 && thread.x[0] == UINT64_MAX,
+               "platform set_cthread_self clears out-of-range user addresses");
+    }
+
     set_trap(state, macosarm::kMachTrapTaskSelf);
     auto result = macosarm::dispatch_mach_trap(state, vm, svc(), context);
     expect(static_cast<bool>(result), "task_self trap succeeds");
@@ -115,6 +137,50 @@ int main() {
                macosarm::GuestAddressSpace::kPageSize,
                macosarm::Protection::read | macosarm::Protection::write)),
            "Mach VM control page maps");
+
+    {
+        constexpr auto page = macosarm::GuestAddressSpace::kPageSize;
+        constexpr std::uint64_t alignment = 4 * page;
+        constexpr auto minimum = macosarm::MachContext::kVmAnywhereBase;
+        expect(static_cast<bool>(vm.map(minimum, page, macosarm::Protection::read)),
+               "a mapping occupies the first aligned candidate");
+        macosarm::CpuState mapping{};
+        set_trap(mapping, macosarm::kMachTrapVmMap);
+        mapping.x[0] = context.task_self_port();
+        mapping.x[1] = control_base;
+        mapping.x[2] = page - 1;
+        mapping.x[3] = alignment - 1;
+        mapping.x[4] = 0x3c000001U;
+        mapping.x[5] = macosarm::kMachVmProtRead;
+        auto mapped = macosarm::dispatch_mach_trap(mapping, vm, svc(), context);
+        const auto address = read_u64(vm, control_base);
+        expect(mapped && mapping.x[0] == macosarm::kMachKernSuccess && address >= minimum + page &&
+                   address % alignment == 0 && has_mapping(vm, address, page, macosarm::Protection::read),
+               "anonymous mach_vm_map honors its alignment mask, tag, size and protection");
+        expect(static_cast<bool>(vm.unmap(address, page)) && static_cast<bool>(vm.unmap(minimum, page)),
+               "anonymous mach_vm_map test releases both mappings");
+        const auto before = vm.mappings().size();
+        mapping.x[0] = context.task_self_port();
+        mapping.x[1] = 0;
+        mapped = macosarm::dispatch_mach_trap(mapping, vm, svc(), context);
+        expect(mapped && mapping.x[0] == macosarm::kMachKernInvalidAddress && vm.mappings().size() == before,
+               "anonymous mach_vm_map validates output without creating a mapping");
+        set_trap(mapping, macosarm::kMachTrapVmAllocate);
+        mapping.x[0] = context.task_self_port();
+        mapping.x[1] = control_base;
+        mapping.x[2] = page;
+        mapping.x[3] = 0x3c000001U;
+        mapped = macosarm::dispatch_mach_trap(mapping, vm, svc(), context);
+        expect(mapped && mapping.x[0] == 0 && read_u64(vm, control_base) == minimum &&
+                   has_mapping(vm, minimum, page, macosarm::Protection::read | macosarm::Protection::write),
+               "dyld's allocation tag preserves anywhere placement and read/write protection");
+        mapping.x[0] = context.task_self_port();
+        mapping.x[3] = 0x3c004001U;
+        mapped = macosarm::dispatch_mach_trap(mapping, vm, svc(), context);
+        expect(mapped && mapping.x[0] == macosarm::kMachKernInvalidArgument &&
+                   read_u64(vm, control_base) == minimum && vm.mappings().size() == before + 1 && vm.unmap(minimum, page),
+               "a tag cannot mask an unsupported allocation flag or change the output on failure");
+    }
 
     state.x[0] = context.task_self_port();
     state.x[1] = control_base;
@@ -209,8 +275,8 @@ int main() {
 
     set_trap(state, macosarm::kMachTrapVmMap);
     result = macosarm::dispatch_mach_trap(state, vm, svc(), context);
-    expect(result.error == macosarm::MachTrapDispatchError::unsupported_trap,
-           "mach_vm_map remains explicitly unsupported until object semantics exist");
+    expect(result && state.x[0] == macosarm::kMachSendInvalidDest,
+           "mach_vm_map reports MACH_SEND_INVALID_DEST for a different task");
 
     {
         // A write-only guest page is a valid Mach port name output target.

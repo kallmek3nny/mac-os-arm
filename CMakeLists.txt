@@ -14,13 +14,16 @@ endfunction()
 
 add_library(macosarm_macho
     src/macho.cpp
+    src/macho_function_starts.cpp
     src/macho_container.cpp
+    src/macho_signature.cpp
     src/address_space.cpp
     src/image_loader.cpp
     src/dyld_paths.cpp
     src/dyld_dependencies.cpp
     src/dyld_exports.cpp
     src/dyld_graph.cpp
+    src/dyld_shared_cache.cpp
     src/dyld_symbols.cpp
     src/dyld_fixups.cpp
     src/dyld_fixup_apply.cpp
@@ -28,11 +31,23 @@ add_library(macosarm_macho
     src/pointer_auth.cpp
     src/execution.cpp
     src/darwin_syscall.cpp
+    src/darwin_io.cpp
+    src/darwin_io_syscalls.cpp
+    src/darwin_psynch.cpp
+    src/darwin_signal.cpp
     src/darwin_sysctl.cpp
     src/darwin_time.cpp
     src/darwin_commpage.cpp
     src/mach_trap.cpp
     src/mach_port.cpp
+    src/mach_bootstrap.cpp
+    src/host_windowserver.cpp
+    src/darwin_iokit.cpp
+    src/host_gpu.cpp
+    src/host_gpu_d3d11.cpp
+    src/msl_translator.cpp
+    src/air_metallib.cpp
+    src/host_display.cpp
     src/mach_wait.cpp
     src/mach_continuation.cpp
     src/mach_semaphore.cpp
@@ -41,6 +56,16 @@ add_library(macosarm_macho
     src/session.cpp
 )
 target_include_directories(macosarm_macho PUBLIC include)
+if(WIN32)
+    target_compile_definitions(macosarm_macho PRIVATE _WIN32_WINNT=0x0A00)
+    target_link_libraries(macosarm_macho PRIVATE bcrypt ws2_32 gdi32 user32)
+elseif(NOT APPLE)
+    find_package(OpenSSL QUIET COMPONENTS Crypto)
+    if(OpenSSL_FOUND)
+        target_compile_definitions(macosarm_macho PRIVATE MACOSARM_USE_OPENSSL)
+        target_link_libraries(macosarm_macho PRIVATE OpenSSL::Crypto)
+    endif()
+endif()
 macosarm_enable_warnings(macosarm_macho)
 
 add_executable(macho-inspect src/macho_inspect.cpp)
@@ -112,10 +137,28 @@ if(MACOSARM_ENABLE_COMPILED_GUEST_TESTS AND (NOT BUILD_TESTING OR NOT MACOSARM_E
     message(FATAL_ERROR "Compiled guest tests require BUILD_TESTING and MACOSARM_ENABLE_DYNARMIC")
 endif()
 if(BUILD_TESTING)
+    find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME macos-system-boot-control
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_macos_boot.py")
+        set(MACOSARM_SYSTEM_QEMU "" CACHE FILEPATH "Optional qemu-system-aarch64 for the translated system reset test")
+        if(MACOSARM_SYSTEM_QEMU)
+            add_test(NAME macos-system-arm64-reset
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_macos_boot.py"
+                    --qemu "${MACOSARM_SYSTEM_QEMU}")
+            set_tests_properties(macos-system-arm64-reset PROPERTIES TIMEOUT 45)
+        endif()
+    endif()
+
     add_executable(test_macho tests/test_macho.cpp)
     target_link_libraries(test_macho PRIVATE macosarm_macho)
     macosarm_enable_warnings(test_macho)
     add_test(NAME macho-parser COMMAND test_macho)
+
+    add_executable(test_macho_function_starts tests/test_macho_function_starts.cpp)
+    target_link_libraries(test_macho_function_starts PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_macho_function_starts)
+    add_test(NAME macho-function-starts COMMAND test_macho_function_starts)
 
     add_executable(test_macho_container tests/test_macho_container.cpp)
     target_link_libraries(test_macho_container PRIVATE macosarm_macho)
@@ -151,6 +194,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_dyld_graph PRIVATE macosarm_macho)
     macosarm_enable_warnings(test_dyld_graph)
     add_test(NAME dyld-loaded-image-graph COMMAND test_dyld_graph)
+
+    add_executable(test_dyld_shared_cache tests/test_dyld_shared_cache.cpp)
+    target_link_libraries(test_dyld_shared_cache PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_dyld_shared_cache)
+    add_test(NAME dyld-shared-cache-index COMMAND test_dyld_shared_cache)
 
     add_executable(test_dyld_symbols tests/test_dyld_symbols.cpp)
     target_link_libraries(test_dyld_symbols PRIVATE macosarm_macho)
@@ -196,6 +244,26 @@ if(BUILD_TESTING)
     target_link_libraries(test_darwin_syscall PRIVATE macosarm_macho)
     macosarm_enable_warnings(test_darwin_syscall)
     add_test(NAME darwin-syscall-dispatch COMMAND test_darwin_syscall)
+
+    add_executable(test_darwin_signals tests/test_darwin_signals.cpp)
+    target_link_libraries(test_darwin_signals PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_signals)
+    add_test(NAME darwin-signals COMMAND test_darwin_signals)
+
+    add_executable(test_darwin_io_sockets tests/test_darwin_io_sockets.cpp)
+    target_link_libraries(test_darwin_io_sockets PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_io_sockets)
+    add_test(NAME darwin-io-sockets COMMAND test_darwin_io_sockets)
+
+    add_executable(test_darwin_psynch tests/test_darwin_psynch.cpp)
+    target_link_libraries(test_darwin_psynch PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_psynch)
+    add_test(NAME darwin-psynch COMMAND test_darwin_psynch)
+
+    add_executable(test_darwin_bsd_extra tests/test_darwin_bsd_extra.cpp)
+    target_link_libraries(test_darwin_bsd_extra PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_bsd_extra)
+    add_test(NAME darwin-bsd-extra COMMAND test_darwin_bsd_extra)
 
     add_executable(test_darwin_open tests/test_darwin_open.cpp)
     target_link_libraries(test_darwin_open PRIVATE macosarm_macho)
@@ -281,6 +349,24 @@ if(BUILD_TESTING)
     target_link_libraries(test_mach_msg PRIVATE macosarm_macho)
     macosarm_enable_warnings(test_mach_msg)
     add_test(NAME mach-msg-transport COMMAND test_mach_msg)
+
+    add_executable(test_mach_bootstrap tests/test_mach_bootstrap.cpp)
+    target_link_libraries(test_mach_bootstrap PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_mach_bootstrap)
+    if(MINGW)
+        target_link_options(test_mach_bootstrap PRIVATE -static -static-libstdc++ -static-libgcc)
+    endif()
+    add_test(NAME mach-bootstrap-services COMMAND test_mach_bootstrap)
+
+    add_executable(test_darwin_iokit tests/test_darwin_iokit.cpp)
+    target_link_libraries(test_darwin_iokit PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_darwin_iokit)
+    add_test(NAME darwin-iokit COMMAND test_darwin_iokit)
+
+    add_executable(test_host_gpu tests/test_host_gpu.cpp)
+    target_link_libraries(test_host_gpu PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_host_gpu)
+    add_test(NAME host-gpu-translation COMMAND test_host_gpu)
 
     add_executable(test_mach_host tests/test_mach_host.cpp)
     target_link_libraries(test_mach_host PRIVATE macosarm_macho)

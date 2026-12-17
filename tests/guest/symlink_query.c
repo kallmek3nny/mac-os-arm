@@ -56,7 +56,13 @@ int main(int argc, char** argv) {
         (word(stat + 4, 2) & 0170000) != 0100000 || word(stat + 8, 8) != word(regular + 8, 8)) return 101;
     if (path_readlink("regular", bytes, sizeof(bytes)) != -22 || path_readlink("dir", 0, 0) != -22 ||
         path_readlink("missing", bytes, 1) != -2 || path_readlink(0, 0, -1) != -22) return 102;
+    const int plain = (int)file_open("regular", 0x01000104, 0); // O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+    if (plain < 0 || file_close(plain) != 0) return 116;
     if (argc == 3 && argv[2][0] == 'b') return file_write(1, "symlinks ok\n", 12) == 12 ? 0 : 103;
+    if (file_open("file-link", 0x100, 0) != -62 || file_open("dangling", 0x100, 0) != -62) return 117;
+    const int through_dir = (int)file_open("dir-link/../regular", 0x100, 0);
+    if (through_dir < 0 || file_close(through_dir) != 0 ||
+        file_open("dir-link/../regular", 0x20000000, 0) != -62) return 118;
     const unsigned long link_id = link_is("file-link", "regular");
     if (!link_id || link_id == word(regular + 8, 8) || dir_stat("file-link", stat) != 0 ||
         word(stat + 8, 8) != word(regular + 8, 8)) return 104;

@@ -134,6 +134,7 @@ MachSemaphoreWaitResult MachContext::begin_semaphore_wait(
         saved.result.reset();
         saved.kind = MachWaitKind::semaphore;
         saved.wakeup_nanoseconds = 0;
+        saved.receive_member = 0;
         *slot = WaitRecord{saved, next_wait_sequence_++};
     } else if (!continuation && same && !acquired && !polling &&
                (!has_semaphore_waiters(wait_port) || (waiter.policy & 2U) != 0)) {

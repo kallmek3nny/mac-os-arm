@@ -62,11 +62,17 @@ enum class StopReason {
     backend_error,
 };
 
+struct ExecutionMemoryFault {
+    std::uint64_t pc{};
+    std::uint64_t address{};
+};
+
 struct ExecutionResult {
     StopReason reason{StopReason::backend_error};
     std::uint64_t instructions_executed{};
     std::uint32_t supervisor_call{};
     VmError vm_error{VmError::none};
+    std::optional<ExecutionMemoryFault> fault{};
 };
 
 // Architectural timer ticks are nanoseconds in this runtime. The source is
@@ -85,6 +91,9 @@ public:
 class ExecutionBackend {
 public:
     virtual ~ExecutionBackend() = default;
+
+    // A scheduler may replace the active context even if it reuses CPU storage.
+    virtual void clear_exclusive_reservation() noexcept {}
 
     [[nodiscard]] virtual ExecutionResult run(
         CpuState& state,

@@ -1,0 +1,77 @@
+// Exercises real stock macOS 27 fork() with private memory isolation, getpid/getppid,
+// pipe IPC, waitpid, and classic Unix fork() + dup2() + execve("/usr/bin/sort").
+extern int fork(void);
+extern int execve(const char *, char *const[], char *const[]);
+extern int pipe(int[2]);
+extern int dup2(int, int);
+extern int close(int);
+extern long read(int, void *, unsigned long);
+extern long write(int, const void *, unsigned long);
+extern int waitpid(int, int *, int);
+extern int getpid(void);
+extern int getppid(void);
+extern int memcmp(const void *, const void *, unsigned long);
+extern int puts(const char *);
+extern void _exit(int);
+
+static volatile int g_shared_var = 100;
+
+int main(void) {
+    int parent_pid = getpid();
+
+    // 1. Pure fork() + COW isolation + pipe + getpid()/getppid() + waitpid().
+    int p1[2];
+    if (pipe(p1) != 0) return 1;
+    int pid1 = fork();
+    if (pid1 < 0) return 2;
+    if (pid1 == 0) {
+        close(p1[0]);
+        g_shared_var = 999;
+        int info[3] = { getpid(), getppid(), g_shared_var };
+        (void)write(p1[1], info, sizeof(info));
+        close(p1[1]);
+        _exit(27);
+    }
+    close(p1[1]);
+    int child_info[3] = {0, 0, 0};
+    if (read(p1[0], child_info, sizeof(child_info)) != (long)sizeof(child_info)) return 3;
+    close(p1[0]);
+    int st1 = 0;
+    if (waitpid(pid1, &st1, 0) != pid1) return 4;
+    if (g_shared_var != 100 || child_info[2] != 999 || child_info[0] != pid1 ||
+        child_info[1] != parent_pid || ((st1 >> 8) & 0xff) != 27) {
+        return 5;
+    }
+
+    // 2. fork() + pipe() + dup2() + execve("/usr/bin/sort") + waitpid().
+    int in_p[2], out_p[2];
+    if (pipe(in_p) != 0 || pipe(out_p) != 0) return 6;
+    const char *unsorted = "pear\napple\norange\nbanana\n";
+    if (write(in_p[1], unsorted, 25) != 25) return 7;
+    close(in_p[1]);
+
+    int pid2 = fork();
+    if (pid2 < 0) return 8;
+    if (pid2 == 0) {
+        dup2(in_p[0], 0);
+        dup2(out_p[1], 1);
+        close(in_p[0]);
+        close(out_p[0]);
+        close(out_p[1]);
+        char *argv[] = { "/usr/bin/sort", 0 };
+        char *envp[] = { "LC_ALL=C", 0 };
+        execve("/usr/bin/sort", argv, envp);
+        _exit(127);
+    }
+    close(in_p[0]);
+    close(out_p[1]);
+    char sorted[64] = {0};
+    long got = read(out_p[0], sorted, sizeof(sorted) - 1);
+    close(out_p[0]);
+    int st2 = 0;
+    if (waitpid(pid2, &st2, 0) != pid2) return 9;
+    const char *expected = "apple\nbanana\norange\npear\n";
+    if (got != 25 || memcmp(sorted, expected, 25) != 0 || ((st2 >> 8) & 0xff) != 0) return 10;
+
+    return puts("stock fork execve") < 0 ? 11 : 43;
+}
