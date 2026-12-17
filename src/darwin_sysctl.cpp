@@ -207,6 +207,79 @@ std::uint32_t write_oid_name(Output& output, std::span<const std::int32_t> oid) 
     return output.string("", true);
 }
 
+[[nodiscard]] std::vector<std::byte> build_darwin_loopback_iflist(
+    std::int32_t af_filter,
+    bool iflist2,
+    std::int32_t if_filter) {
+    // Authentic XNU CTL_NET / PF_ROUTE / NET_RT_IFLIST[2] record stream for lo0 (index 1).
+    // Uses #pragma pack(4) sizes verified from XNU bsd/net/if.h & bsd/net/if_var.h:
+    //   if_msghdr = 112B, if_msghdr2 = 160B, ifa_msghdr = 20B, sockaddr_dl("lo0") = 20B.
+    if (if_filter != 0 && if_filter != 1) return {};
+
+    std::vector<std::byte> out;
+    const auto put16 = [](std::vector<std::byte>& b, std::size_t off, std::uint16_t v) {
+        b[off + 0U] = static_cast<std::byte>(v & 0xffU);
+        b[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xffU);
+    };
+    const auto put32 = [](std::vector<std::byte>& b, std::size_t off, std::uint32_t v) {
+        for (std::size_t i = 0U; i < 4U; ++i) b[off + i] = static_cast<std::byte>((v >> (i * 8U)) & 0xffU);
+    };
+
+    // 1. RTM_IFINFO (0x0e) / RTM_IFINFO2 (0x12) + sockaddr_dl("lo0").
+    const std::size_t ifm_hdr = iflist2 ? 160U : 112U;
+    const std::size_t ifm_total = ifm_hdr + 20U;
+    std::vector<std::byte> ifm(ifm_total, std::byte{0});
+    put16(ifm, 0U, static_cast<std::uint16_t>(ifm_total));
+    ifm[2U] = std::byte{5};                            // RTM_VERSION
+    ifm[3U] = static_cast<std::byte>(iflist2 ? 0x12U : 0x0eU); // RTM_IFINFO2 / RTM_IFINFO
+    put32(ifm, 4U, 0x10U);                             // RTA_IFP
+    put32(ifm, 8U, 0x8049U);                           // IFF_UP|IFF_LOOPBACK|IFF_RUNNING|IFF_MULTICAST
+    put16(ifm, 12U, 1U);                               // ifm_index = 1
+    const std::size_t data_off = iflist2 ? 32U : 16U;
+    ifm[data_off + 0U] = std::byte{0x18};              // IFT_LOOP
+    put32(ifm, data_off + 8U, 16384U);                 // ifi_mtu = 16384
+    // sockaddr_dl @ ifm_hdr
+    ifm[ifm_hdr + 0U] = std::byte{20};                 // sdl_len
+    ifm[ifm_hdr + 1U] = std::byte{18};                 // AF_LINK
+    put16(ifm, ifm_hdr + 2U, 1U);                      // sdl_index = 1
+    ifm[ifm_hdr + 4U] = std::byte{0x18};               // IFT_LOOP
+    ifm[ifm_hdr + 5U] = std::byte{3};                  // sdl_nlen = 3 ("lo0")
+    ifm[ifm_hdr + 8U] = std::byte{'l'};
+    ifm[ifm_hdr + 9U] = std::byte{'o'};
+    ifm[ifm_hdr + 10U] = std::byte{'0'};
+    out.insert(out.end(), ifm.begin(), ifm.end());
+
+    // 2. RTM_NEWADDR (0x0c) for IPv4 127.0.0.1 / 255.0.0.0 (AF_INET = 2).
+    if (af_filter == 0 || af_filter == 2) {
+        std::vector<std::byte> a4(20U + 16U + 16U, std::byte{0});
+        put16(a4, 0U, static_cast<std::uint16_t>(a4.size()));
+        a4[2U] = std::byte{5};       // RTM_VERSION
+        a4[3U] = std::byte{0x0c};    // RTM_NEWADDR
+        put32(a4, 4U, 0x24U);        // RTA_NETMASK | RTA_IFA
+        put32(a4, 8U, 0x8049U);
+        put16(a4, 12U, 1U);          // ifam_index = 1
+        a4[20U] = std::byte{16}; a4[21U] = std::byte{2}; a4[24U] = std::byte{255};
+        a4[36U] = std::byte{16}; a4[37U] = std::byte{2}; a4[40U] = std::byte{127}; a4[43U] = std::byte{1};
+        out.insert(out.end(), a4.begin(), a4.end());
+    }
+
+    // 3. RTM_NEWADDR (0x0c) for IPv6 ::1 /128 (AF_INET6 = 30).
+    if (af_filter == 0 || af_filter == 30) {
+        std::vector<std::byte> a6(20U + 28U + 28U, std::byte{0});
+        put16(a6, 0U, static_cast<std::uint16_t>(a6.size()));
+        a6[2U] = std::byte{5};       // RTM_VERSION
+        a6[3U] = std::byte{0x0c};    // RTM_NEWADDR
+        put32(a6, 4U, 0x24U);        // RTA_NETMASK | RTA_IFA
+        put32(a6, 8U, 0x8049U);
+        put16(a6, 12U, 1U);          // ifam_index = 1
+        a6[20U] = std::byte{28}; a6[21U] = std::byte{30};
+        for (std::size_t i = 0U; i < 16U; ++i) a6[28U + i] = std::byte{0xff};
+        a6[48U] = std::byte{28}; a6[49U] = std::byte{30}; a6[48U + 23U] = std::byte{1};
+        out.insert(out.end(), a6.begin(), a6.end());
+    }
+    return out;
+}
+
 } // namespace
 
 SyscallDispatchResult dispatch_darwin_sysctl(
@@ -247,6 +320,21 @@ SyscallDispatchResult dispatch_darwin_sysctl(
             count = node->depth;
             std::copy(node->oid().begin(), node->oid().end(), components.begin());
         } else {
+            // CTL_NET (4) / PF_ROUTE (17) / 0 / af / NET_RT_IFLIST (3) | NET_RT_IFLIST2 (6) / ifindex
+            if (count == 6U && components[0] == 4 && components[1] == 17 &&
+                (components[4] == 3 || components[4] == 6)) {
+                if (new_address != 0 && new_length != 0) return finish(kDarwinErrnoEperm);
+                const auto blob = build_darwin_loopback_iflist(
+                    components[3], components[4] == 6, components[5]);
+                Output output{memory, old_address, capacity, 0};
+                const auto err = output.write(blob);
+                if (err != 0 && err != kDarwinErrnoEnomem) return finish(err);
+                if (length_address != 0) {
+                    const auto bytes = word_bytes(output.used);
+                    if (!memory.write(length_address, bytes)) return finish(kDarwinErrnoEfault);
+                }
+                return finish(err);
+            }
             const auto found = lookup(std::span{components}.first(count));
             if (found.error != 0) return finish(found.error);
             node = found.node;

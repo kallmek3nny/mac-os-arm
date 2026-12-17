@@ -3687,6 +3687,25 @@ public:
         return 0;
     }
 
+    macosarm::HostOpenResult open_necp(std::uint32_t flags) override {
+        auto created = io_engine_->open_necp(flags);
+        if (created.error != 0U) return {0, created.error};
+        const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, true /* CLOEXEC */, {}, std::move(created.object)});
+        if (fd < 0) return {0, kGuestErrnoEmfile};
+        return {fd, 0};
+    }
+
+    macosarm::DarwinHostServices::HostNecpActionResult necp_client_action(
+        std::int32_t fd,
+        std::uint32_t action,
+        std::span<const std::byte> client_id,
+        std::span<const std::byte> in_buffer,
+        std::size_t out_buffer_cap) override {
+        auto* io = io_of(fd);
+        if (!io) return {0, {}, {}, is_open(fd) ? macosarm::kDarwinErrnoEinval : kGuestErrnoEbadf};
+        return io_engine_->necp_client_action(*io, action, client_id, in_buffer, out_buffer_cap);
+    }
+
     std::uint32_t descriptor_pty_ioctl(
         std::int32_t fd,
         std::uint32_t command,

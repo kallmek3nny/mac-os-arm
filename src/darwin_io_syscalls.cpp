@@ -657,6 +657,166 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
         return finish();
     }
 
+    case kDarwinSysConnectx: {
+        // int connectx(int s, const sa_endpoints_t *endpoints, sae_associd_t aid,
+        //              unsigned int flags, const struct iovec *iov, unsigned int iovcnt,
+        //              size_t *len, sae_connid_t *connid);
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const std::uint64_t ep_ptr = state.x[1];
+        const std::uint64_t iov_ptr = state.x[4];
+        const auto iov_cnt = static_cast<std::uint32_t>(state.x[5]);
+        const std::uint64_t len_out_ptr = state.x[6];
+        const std::uint64_t connid_out_ptr = state.x[7];
+        if (fd < 0) return reject(kDarwinErrnoEbadf);
+
+        const auto finish_connectx = [&]() -> SyscallDispatchResult {
+            std::uint64_t bytes_sent = 0U;
+            if (iov_ptr != 0U && iov_cnt > 0U) {
+                if (iov_cnt > 1024U) return reject(kDarwinErrnoEinval);
+                std::vector<std::byte> payload;
+                for (std::uint32_t i = 0U; i < iov_cnt && payload.size() < kMaxSocketIoChunk; ++i) {
+                    std::array<std::byte, 16> iov_raw{};
+                    if (!address_space.read(iov_ptr + static_cast<std::uint64_t>(i) * 16U, iov_raw)) {
+                        return reject(kDarwinErrnoEfault);
+                    }
+                    const std::uint64_t base = read_u64_le(iov_raw, 0U);
+                    const std::uint64_t ilen = read_u64_le(iov_raw, 8U);
+                    if (ilen == 0U) continue;
+                    const std::size_t take = static_cast<std::size_t>(
+                        std::min<std::uint64_t>(ilen, kMaxSocketIoChunk - payload.size()));
+                    const std::size_t old_sz = payload.size();
+                    payload.resize(old_sz + take);
+                    if (!address_space.read(base, std::span<std::byte>(payload.data() + old_sz, take))) {
+                        return reject(kDarwinErrnoEfault);
+                    }
+                }
+                if (!payload.empty()) {
+                    const auto sent = host.send_socket(fd, payload, 0U, {}, {});
+                    if (sent.error == 0U) bytes_sent = sent.bytes;
+                }
+            }
+            if (len_out_ptr != 0U) {
+                std::array<std::byte, 8> out_len{};
+                for (std::size_t i = 0U; i < 8U; ++i) {
+                    out_len[i] = static_cast<std::byte>((bytes_sent >> (i * 8U)) & 0xffU);
+                }
+                if (!address_space.write(len_out_ptr, out_len)) return reject(kDarwinErrnoEfault);
+            }
+            if (connid_out_ptr != 0U) {
+                std::array<std::byte, 4> cid{};
+                cid[0] = std::byte{1};
+                if (!address_space.write(connid_out_ptr, cid)) return reject(kDarwinErrnoEfault);
+            }
+            set_success(state, 0U);
+            return finish();
+        };
+
+        if (from_io_resume) {
+            const auto opt = host.get_socket_option(fd, kDarwinSolSocket, kDarwinSoError, 4U);
+            if (!opt) return reject(opt.error);
+            const std::uint32_t so_err = opt.option_value.size() >= 4U ? read_u32_le(opt.option_value, 0) : 0U;
+            if (so_err != 0U) return reject(so_err);
+            return finish_connectx();
+        }
+        if (ep_ptr == 0U) return reject(kDarwinErrnoEinval);
+        std::array<std::byte, 40> ep{};
+        if (!address_space.read(ep_ptr, ep)) return reject(kDarwinErrnoEfault);
+        const std::uint64_t src_ptr = read_u64_le(ep, 8U);
+        const std::uint32_t src_len = read_u32_le(ep, 16U);
+        const std::uint64_t dst_ptr = read_u64_le(ep, 24U);
+        const std::uint32_t dst_len = read_u32_le(ep, 32U);
+        if (src_ptr != 0U && src_len >= 2U) {
+            if (src_len > kMaxSockaddrSize) return reject(kDarwinErrnoEinval);
+            std::vector<std::byte> src_bytes(src_len);
+            if (!address_space.read(src_ptr, src_bytes)) return reject(kDarwinErrnoEfault);
+            const auto bres = host.bind_socket(fd, src_bytes);
+            if (!bres) return reject(bres.error);
+        }
+        if (dst_ptr == 0U || dst_len < 2U || dst_len > kMaxSockaddrSize) return reject(kDarwinErrnoEinval);
+        std::vector<std::byte> dst_bytes(dst_len);
+        if (!address_space.read(dst_ptr, dst_bytes)) return reject(kDarwinErrnoEfault);
+        const bool nonblocking = fd_is_nonblocking(host, fd);
+        const auto res = host.connect_socket(fd, dst_bytes, nonblocking);
+        if (!res) {
+            if (res.error == kDarwinErrnoEinprogress && !nonblocking && cooperative) {
+                GuestIoWaitSpec spec{};
+                spec.mode = GuestIoWaitMode::fd_write;
+                spec.fd = fd;
+                spec.has_host_socket = true;
+                return park_io(state, context, current_thread, syscall_number, std::move(spec));
+            }
+            return reject(res.error);
+        }
+        return finish_connectx();
+    }
+
+    case kDarwinSysDisconnectx: {
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        if (fd < 0) return reject(kDarwinErrnoEbadf);
+        const auto res = host.shutdown_socket(fd, 2 /* SHUT_RDWR */);
+        if (!res && res.error != kDarwinErrnoEnotconn) return reject(res.error);
+        set_success(state, 0U);
+        return finish();
+    }
+
+    case kDarwinSysNecpOpen: {
+        const auto flags = static_cast<std::uint32_t>(state.x[0]);
+        const auto opened = host.open_necp(flags);
+        if (opened.error != 0U) return reject(opened.error);
+        set_success(state, static_cast<std::uint64_t>(opened.descriptor));
+        return finish();
+    }
+
+    case kDarwinSysNecpClientAction: {
+        // int necp_client_action(int necp_fd, uint32_t action, uuid_t client_id,
+        //                        size_t client_id_len, uint8_t *buffer, size_t buffer_size);
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const auto action = static_cast<std::uint32_t>(state.x[1]);
+        const std::uint64_t cid_ptr = state.x[2];
+        const std::size_t cid_len = static_cast<std::size_t>(std::min<std::uint64_t>(state.x[3], 64U));
+        const std::uint64_t buf_ptr = state.x[4];
+        const std::size_t buf_sz = static_cast<std::size_t>(std::min<std::uint64_t>(state.x[5], 65536U));
+        if (fd < 0) return reject(kDarwinErrnoEbadf);
+
+        if (action == 13U) { // NECP_CLIENT_ACTION_MAP_SYSCTLS -> return read-only zeroed page address!
+            if (buf_ptr == 0U || buf_sz < 8U) return reject(kDarwinErrnoEinval);
+            const auto page_addr = address_space.find_free_range(MachContext::kVmAnywhereBase, GuestAddressSpace::kPageSize);
+            if (!page_addr || !address_space.map(*page_addr, GuestAddressSpace::kPageSize, Protection::read, Protection::read)) {
+                return reject(kDarwinErrnoEnomem);
+            }
+            std::array<std::byte, 8> addr_bytes{};
+            for (std::size_t i = 0U; i < 8U; ++i) {
+                addr_bytes[i] = static_cast<std::byte>((*page_addr >> (i * 8U)) & 0xffU);
+            }
+            if (!address_space.write(buf_ptr, addr_bytes)) return reject(kDarwinErrnoEfault);
+            set_success(state, 0U);
+            return finish();
+        }
+
+        std::vector<std::byte> cid_bytes(cid_len);
+        if (cid_len != 0U && cid_ptr != 0U && action != 1U) {
+            if (!address_space.read(cid_ptr, cid_bytes)) return reject(kDarwinErrnoEfault);
+        }
+        std::vector<std::byte> in_buf;
+        if ((action == 1U || action == 17U || action == 21U) && buf_ptr != 0U && buf_sz > 0U) {
+            in_buf.resize(buf_sz);
+            if (!address_space.read(buf_ptr, in_buf)) return reject(kDarwinErrnoEfault);
+        }
+
+        const auto res = host.necp_client_action(fd, action, cid_bytes, in_buf, buf_sz);
+        if (res.error != 0U) return reject(res.error);
+        if (!res.out_client_id.empty()) {
+            if (cid_ptr == 0U || cid_len < res.out_client_id.size()) return reject(kDarwinErrnoEinval);
+            if (!address_space.write(cid_ptr, res.out_client_id)) return reject(kDarwinErrnoEfault);
+        }
+        if (!res.out_buffer.empty()) {
+            if (buf_ptr == 0U || buf_sz < res.out_buffer.size()) return reject(kDarwinErrnoEnobufs);
+            if (!address_space.write(buf_ptr, res.out_buffer)) return reject(kDarwinErrnoEfault);
+        }
+        set_success(state, static_cast<std::uint64_t>(res.retval));
+        return finish();
+    }
+
     case kDarwinSysSendto:
     case kDarwinSysSendtoNocancel: {
         const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));

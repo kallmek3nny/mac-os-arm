@@ -2156,10 +2156,11 @@ constexpr unsigned ev_udata_specific = 0x100, ev_vanished = 0x200, ev_error = 0x
     const auto notes = pthread_record_u32(record, 24);
     const bool thread_request = filter == GuestWorkqueue::workloop_filter;
     const bool fd_filter = filter == GuestWorkqueue::read_filter || filter == GuestWorkqueue::write_filter;
+    const bool sock_filter = filter == GuestWorkqueue::sock_filter;
     const bool proc_filter = filter == GuestWorkqueue::proc_filter;
     const bool timer_filter = filter == GuestWorkqueue::timer_filter;
     const bool signal_filter = filter == GuestWorkqueue::signal_filter;
-    if (!thread_request && !fd_filter && !proc_filter && !timer_filter && !signal_filter &&
+    if (!thread_request && !fd_filter && !sock_filter && !proc_filter && !timer_filter && !signal_filter &&
         filter != GuestWorkqueue::user_filter && filter != GuestWorkqueue::memory_filter &&
         filter != GuestWorkqueue::mach_filter) return kDarwinErrnoEnotsup;
     if (action & ~0x3ffU) return kDarwinErrnoEnotsup;
@@ -2237,11 +2238,13 @@ constexpr unsigned ev_udata_specific = 0x100, ev_vanished = 0x200, ev_error = 0x
         return 0;
     }
     if (creating && !(action & ev_add)) return kDarwinErrnoEnoent;
-    if (fd_filter) {
+    if (fd_filter || sock_filter) {
         if (id > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) return kDarwinErrnoEbadf;
         DarwinHostServices::HostPollQuery q{};
         q.fd = static_cast<std::int32_t>(id);
-        q.events = filter == GuestWorkqueue::read_filter ? kDarwinPollIn : kDarwinPollOut;
+        q.events = sock_filter
+            ? static_cast<std::int16_t>(kDarwinPollIn | kDarwinPollOut)
+            : (filter == GuestWorkqueue::read_filter ? kDarwinPollIn : kDarwinPollOut);
         std::array<DarwinHostServices::HostPollQuery, 1> arr{q};
         if (host.query_descriptor_readiness(arr) == 0U && (arr[0].revents & kDarwinPollNval) != 0) {
             return kDarwinErrnoEbadf;
@@ -2291,8 +2294,9 @@ constexpr unsigned ev_udata_specific = 0x100, ev_vanished = 0x200, ev_error = 0x
         std::copy(record.begin() + 40, record.end(), it->record.begin() + 40);
         it->value = notes;
         it->ready = true;
-    } else if (fd_filter) {
+    } else if (fd_filter || sock_filter) {
         it->interests = notes;
+        if (creating && sock_filter) it->value = 0U;
         store_guest_word(it->record, 12, pthread_record_u32(record, 12), 4);
     } else if (timer_filter) {
         it->interests = notes;
@@ -2496,6 +2500,34 @@ void deliver_mach_event(MachContext& context, GuestAddressSpace& memory, const M
                 const auto avail = (event.filter == GuestWorkqueue::read_filter) ? arr[0].read_bytes : arr[0].write_bytes;
                 store_guest_word(output, 24, 0, 8);
                 store_guest_word(output, 32, static_cast<std::uint64_t>(avail), 8);
+            }
+        } else if (event.filter == GuestWorkqueue::sock_filter) {
+            DarwinHostServices::HostPollQuery q{};
+            q.fd = static_cast<std::int32_t>(event.ident);
+            q.events = static_cast<std::int16_t>(kDarwinPollIn | kDarwinPollOut);
+            std::array<DarwinHostServices::HostPollQuery, 1> arr{q};
+            if (host.query_descriptor_readiness(arr) != 0U) continue;
+            if (arr[0].revents & kDarwinPollNval) {
+                behavior |= ev_oneshot | (event.report_vanish ? ev_vanished : ev_eof);
+                store_guest_word(output, 10, behavior, 2);
+                store_guest_word(output, 32, 0, 8);
+            } else {
+                const std::uint32_t matched = arr[0].sock_notes & event.interests;
+                const std::uint32_t newly_ready = matched & ~(event.value & kDarwinEvfiltSockLevelMask);
+                if (newly_ready == 0U && arr[0].sock_error == 0U) continue;
+                event.value |= (newly_ready & kDarwinEvfiltSockLevelMask);
+                store_guest_word(output, 24, newly_ready, 4);
+                store_guest_word(output, 28, 0, 4);
+                if (arr[0].sock_error != 0U) {
+                    behavior |= ev_eof;
+                    store_guest_word(output, 10, behavior, 2);
+                    store_guest_word(output, 32, arr[0].sock_error, 8);
+                } else {
+                    std::uint32_t sstate = 0U;
+                    if (arr[0].sock_notes & kDarwinNoteConnected) sstate |= kDarwinSockevConnected;
+                    if (arr[0].sock_notes & kDarwinNoteDisconnected) sstate |= kDarwinSockevDisconnected;
+                    store_guest_word(output, 32, sstate, 8);
+                }
             }
         } else if (event.filter == GuestWorkqueue::timer_filter) {
             if (event.timer_absolute && event.timer_fired_once) continue;
@@ -4790,6 +4822,63 @@ SyscallDispatchResult dispatch_darwin_syscall(
         else set_success(state, 0U);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
+    case kDarwinSysChangeFdguardNp: {
+        // int change_fdguard_np(int fd, const guardid_t *guard, u_int guardflags,
+        //                       const guardid_t *nguard, u_int nguardflags, int *fdflagsp);
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const std::uint64_t old_guard_ptr = state.x[1];
+        const std::uint64_t new_guard_ptr = state.x[3];
+        const auto new_gflags = static_cast<std::uint32_t>(state.x[4]);
+        const std::uint64_t fdflags_ptr = state.x[5];
+        if (fd < 0) {
+            set_error(state, kDarwinErrnoEbadf);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (old_guard_ptr != 0U) {
+            std::array<std::byte, 8> gbytes{};
+            if (!address_space.read(old_guard_ptr, gbytes)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            const auto chk = host.check_descriptor_guard(fd, guest_record_u64(gbytes, 0), 0U);
+            if (!chk) {
+                set_error(state, chk.error);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
+        if (new_guard_ptr != 0U) {
+            std::array<std::byte, 8> gbytes{};
+            if (!address_space.read(new_guard_ptr, gbytes)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            const auto setr = host.set_descriptor_guard(fd, guest_record_u64(gbytes, 0), new_gflags);
+            if (!setr) {
+                set_error(state, setr.error);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        } else {
+            const auto clr = host.set_descriptor_guard(fd, 0U, 0U);
+            if (!clr) {
+                set_error(state, clr.error);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
+        if (fdflags_ptr != 0U) {
+            std::array<std::byte, 4> fraw{};
+            if (!address_space.read(fdflags_ptr, fraw)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            std::uint32_t fflags = 0U;
+            for (std::size_t i = 0U; i < 4U; ++i) {
+                fflags |= static_cast<std::uint32_t>(std::to_integer<unsigned char>(fraw[i])) << (i * 8U);
+            }
+            (void)host.set_close_on_exec(fd, (fflags & 1U) != 0U);
+        }
+        set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysGuardedWriteNp:
     case kDarwinSysGuardedPwriteNp:
     case kDarwinSysGuardedWritevNp: {
@@ -5085,6 +5174,10 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysAcceptNocancel:
     case kDarwinSysConnect:
     case kDarwinSysConnectNocancel:
+    case kDarwinSysConnectx:
+    case kDarwinSysDisconnectx:
+    case kDarwinSysNecpOpen:
+    case kDarwinSysNecpClientAction:
     case kDarwinSysSendto:
     case kDarwinSysSendtoNocancel:
     case kDarwinSysRecvfrom:

@@ -312,10 +312,27 @@ int test_guarded_fds_and_locks() {
         CHECK(!has_carry(st));
     }
 
-    // guarded_close_np with matching guard succeeds.
+    // change_fdguard_np rotates the descriptor guard to the second guard value at 0x100108.
     st = {};
     st.x[0] = static_cast<std::uint64_t>(fd);
     st.x[1] = 0x100100ULL;
+    st.x[2] = kDarwinGuardClose;
+    st.x[3] = 0x100108ULL;
+    st.x[4] = kDarwinGuardClose;
+    st.x[5] = 0U;
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysChangeFdguardNp));
+    CHECK(!has_carry(st));
+
+    // Old guard must now be rejected by guarded_close_np; rotated guard succeeds.
+    st = {};
+    st.x[0] = static_cast<std::uint64_t>(fd);
+    st.x[1] = 0x100100ULL;
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysGuardedCloseNp));
+    CHECK(has_carry(st) && st.x[0] == kDarwinErrnoEperm);
+
+    st = {};
+    st.x[0] = static_cast<std::uint64_t>(fd);
+    st.x[1] = 0x100108ULL;
     CHECK(call_bsd(st, vm, host, mach, kDarwinSysGuardedCloseNp));
     CHECK(!has_carry(st) && host.fds.empty());
     return 0;

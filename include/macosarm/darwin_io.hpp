@@ -23,6 +23,7 @@ enum class GuestIoKind {
     pty_master,
     pty_slave,
     char_device,
+    necp,
 };
 
 enum class CharDeviceKind {
@@ -89,6 +90,13 @@ public:
     [[nodiscard]] SocketObjectResult open_pty_master(bool nonblocking);
     [[nodiscard]] SocketObjectResult open_pty_slave(std::string_view slave_path, bool nonblocking);
     [[nodiscard]] SocketObjectResult open_char_device(CharDeviceKind device, bool nonblocking);
+    [[nodiscard]] SocketObjectResult open_necp(std::uint32_t flags);
+    [[nodiscard]] DarwinHostServices::HostNecpActionResult necp_client_action(
+        GuestIoObject& object,
+        std::uint32_t action,
+        std::span<const std::byte> client_id,
+        std::span<const std::byte> in_buffer,
+        std::size_t out_buffer_cap);
     [[nodiscard]] bool has_pty_slave(std::string_view slave_path) const;
     [[nodiscard]] std::string pty_slave_path(const GuestIoObject& object) const;
     [[nodiscard]] std::string virtual_device_path(const GuestIoObject& object) const;

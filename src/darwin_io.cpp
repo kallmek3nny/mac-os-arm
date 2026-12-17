@@ -626,6 +626,34 @@ private:
     bool no_sigpipe_{};
 };
 
+class NecpClientObject final : public GuestIoObject {
+public:
+    explicit NecpClientObject(std::uint32_t flags) noexcept : flags_(flags) {}
+
+    GuestIoKind kind() const noexcept override { return GuestIoKind::necp; }
+    bool nonblocking() const noexcept override { return nonblocking_; }
+    void set_nonblocking(bool value) noexcept override { nonblocking_ = value; }
+    bool no_sigpipe() const noexcept override { return no_sigpipe_; }
+    void set_no_sigpipe(bool value) noexcept override { no_sigpipe_ = value; }
+    std::uint32_t status_flags() const noexcept override {
+        return kDarwinOpenReadWrite | (nonblocking_ ? kDarwinOpenNonblock : 0U);
+    }
+    std::uint16_t darwin_mode() const noexcept override { return 0; }
+
+    struct ClientEntry {
+        std::array<std::byte, 16> uuid{};
+        std::vector<std::byte> parameters;
+        std::vector<std::array<std::byte, 16>> flow_ids;
+        bool result_copied{false};
+    };
+
+    std::uint32_t flags_{};
+    bool nonblocking_{};
+    bool no_sigpipe_{};
+    std::uint32_t next_client_seq_{1U};
+    std::vector<ClientEntry> clients_;
+};
+
 [[nodiscard]] std::uint64_t timer_duration_ns(std::uint32_t fflags, std::int64_t data) noexcept {
     if (data <= 0) return 0;
     const auto count = static_cast<std::uint64_t>(data);
@@ -715,6 +743,213 @@ GuestIoEngine::SocketObjectResult GuestIoEngine::open_char_device(CharDeviceKind
         return {std::make_shared<CharDeviceObject>(device, nonblocking), 0U};
     } catch (const std::bad_alloc&) {
         return {{}, kDarwinErrnoEnomem};
+    }
+}
+
+GuestIoEngine::SocketObjectResult GuestIoEngine::open_necp(std::uint32_t flags) {
+    try {
+        return {std::make_shared<NecpClientObject>(flags), 0U};
+    } catch (const std::bad_alloc&) {
+        return {{}, kDarwinErrnoEnomem};
+    }
+}
+
+DarwinHostServices::HostNecpActionResult GuestIoEngine::necp_client_action(
+    GuestIoObject& object,
+    std::uint32_t action,
+    std::span<const std::byte> client_id,
+    std::span<const std::byte> in_buffer,
+    std::size_t out_buffer_cap) {
+    if (object.kind() != GuestIoKind::necp) {
+        return {0, {}, {}, kDarwinErrnoEinval};
+    }
+    auto& necp = static_cast<NecpClientObject&>(object);
+
+    const auto append_tlv = [](std::vector<std::byte>& out, std::uint8_t type, std::span<const std::byte> val) {
+        out.push_back(static_cast<std::byte>(type));
+        const auto len = static_cast<std::uint32_t>(val.size());
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            out.push_back(static_cast<std::byte>((len >> (i * 8U)) & 0xffU));
+        }
+        out.insert(out.end(), val.begin(), val.end());
+    };
+    const auto append_tlv_u32 = [&](std::vector<std::byte>& out, std::uint8_t type, std::uint32_t v) {
+        std::array<std::byte, 4> raw{};
+        for (std::size_t i = 0U; i < 4U; ++i) raw[i] = static_cast<std::byte>((v >> (i * 8U)) & 0xffU);
+        append_tlv(out, type, raw);
+    };
+    const auto find_client = [&](std::span<const std::byte> id) -> NecpClientObject::ClientEntry* {
+        bool all_zero = true;
+        for (std::byte b : id) {
+            if (b != std::byte{0}) { all_zero = false; break; }
+        }
+        if (id.empty() || all_zero) {
+            for (auto& c : necp.clients_) {
+                if (!c.result_copied) return &c;
+            }
+            return necp.clients_.empty() ? nullptr : &necp.clients_.front();
+        }
+        if (id.size() != 16U) return nullptr;
+        for (auto& c : necp.clients_) {
+            if (std::equal(c.uuid.begin(), c.uuid.end(), id.begin())) return &c;
+            for (const auto& fid : c.flow_ids) {
+                if (std::equal(fid.begin(), fid.end(), id.begin())) return &c;
+            }
+        }
+        return nullptr;
+    };
+
+    switch (action) {
+    case 1U: { // NECP_CLIENT_ACTION_ADD
+        if (client_id.size() != 16U) return {0, {}, {}, kDarwinErrnoEinval};
+        NecpClientObject::ClientEntry entry{};
+        const std::uint32_t seq = necp.next_client_seq_++;
+        entry.uuid[0] = std::byte{0x4e}; // 'N'
+        entry.uuid[1] = std::byte{0x45}; // 'E'
+        entry.uuid[2] = std::byte{0x43}; // 'C'
+        entry.uuid[3] = std::byte{0x50}; // 'P'
+        entry.uuid[6] = std::byte{0x40}; // UUID v4
+        entry.uuid[8] = std::byte{0x80};
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            entry.uuid[12U + i] = static_cast<std::byte>((seq >> (i * 8U)) & 0xffU);
+        }
+        entry.parameters.assign(in_buffer.begin(), in_buffer.end());
+        std::vector<std::byte> out_id(entry.uuid.begin(), entry.uuid.end());
+        necp.clients_.push_back(std::move(entry));
+        return {0, std::move(out_id), {}, 0U};
+    }
+    case 2U: { // NECP_CLIENT_ACTION_REMOVE
+        if (client_id.size() != 16U) return {0, {}, {}, kDarwinErrnoEinval};
+        std::erase_if(necp.clients_, [&](const NecpClientObject::ClientEntry& c) {
+            return std::equal(c.uuid.begin(), c.uuid.end(), client_id.begin());
+        });
+        return {0, {}, {}, 0U};
+    }
+    case 3U: { // NECP_CLIENT_ACTION_COPY_PARAMETERS
+        auto* c = find_client(client_id);
+        if (!c) return {0, {}, {}, kDarwinErrnoEnoent};
+        if (out_buffer_cap < c->parameters.size()) return {0, {}, {}, kDarwinErrnoEnobufs};
+        return {static_cast<std::int64_t>(c->parameters.size()), {}, c->parameters, 0U};
+    }
+    case 4U:   // NECP_CLIENT_ACTION_COPY_RESULT
+    case 16U:  // NECP_CLIENT_ACTION_COPY_UPDATED_RESULT
+    case 26U: { // NECP_CLIENT_ACTION_COPY_UPDATED_RESULT_FINAL
+        auto* c = find_client(client_id);
+        if (!c) return {0, {}, {}, kDarwinErrnoEnoent};
+        if ((action == 16U || action == 26U) && c->result_copied) {
+            return {0, {}, {}, 0U}; // unchanged
+        }
+        std::vector<std::byte> res;
+        res.reserve(160U);
+        // XNU necp_client_update_result writes FLAGS first, then CLIENT_ID, POLICY_RESULT, INTERFACE_INDEX, INTERFACE, MTU, LOCAL_ENDPOINT.
+        // IS_LOCAL(0x1) | IS_DIRECT(0x2) | HAS_IPV4(0x4) | HAS_IPV6(0x8) | SATISFIED(0x20)
+        append_tlv_u32(res, 7U /* FLAGS */, 0x002fU);
+        append_tlv(res, 1U /* CLIENT_ID */, c->uuid);
+        append_tlv_u32(res, 2U /* POLICY_RESULT */, 1U /* NECP_KERNEL_POLICY_RESULT_PASS */);
+        append_tlv_u32(res, 5U /* INTERFACE_INDEX */, 1U /* lo0 */);
+        std::array<std::byte, 8> iface{}; // {generation=1, index=1}
+        iface[0] = std::byte{1};
+        iface[4] = std::byte{1};
+        append_tlv(res, 8U /* INTERFACE */, iface);
+        append_tlv_u32(res, 10U /* EFFECTIVE_MTU */, 16384U);
+        // Local endpoint: 127.0.0.1
+        std::array<std::byte, 16> lo_ep{};
+        lo_ep[0] = std::byte{16};
+        lo_ep[1] = std::byte{2}; // AF_INET
+        lo_ep[4] = std::byte{127};
+        lo_ep[7] = std::byte{1};
+        append_tlv(res, 200U /* LOCAL_ENDPOINT */, lo_ep);
+        // Append NECP_CLIENT_RESULT_FLOW (11) for every registered flow (FLOW_ASSIGNED | FLOW_VIABLE).
+        for (const auto& fid : c->flow_ids) {
+            std::vector<std::byte> flow_tlv;
+            flow_tlv.reserve(80U);
+            append_tlv(flow_tlv, 16U /* FLOW_ID */, fid);
+            append_tlv_u32(flow_tlv, 7U /* FLAGS */, 0x00efU /* IS_LOCAL|IS_DIRECT|HAS_IPV4|HAS_IPV6|SATISFIED|FLOW_ASSIGNED|FLOW_VIABLE */);
+            append_tlv(flow_tlv, 8U /* INTERFACE */, iface);
+            append_tlv(flow_tlv, 200U /* LOCAL_ENDPOINT */, lo_ep);
+            append_tlv(res, 11U /* NECP_CLIENT_RESULT_FLOW */, flow_tlv);
+        }
+        if (out_buffer_cap < res.size()) {
+            return {0, {}, {}, kDarwinErrnoEnobufs};
+        }
+        c->result_copied = true;
+        return {static_cast<std::int64_t>(res.size()), {}, std::move(res), 0U};
+    }
+    case 5U: { // NECP_CLIENT_ACTION_COPY_LIST
+        const std::size_t need = 4U + necp.clients_.size() * 16U;
+        if (out_buffer_cap < need) return {0, {}, {}, kDarwinErrnoEnobufs};
+        std::vector<std::byte> out(need, std::byte{0});
+        const auto cnt = static_cast<std::uint32_t>(necp.clients_.size());
+        for (std::size_t i = 0U; i < 4U; ++i) out[i] = static_cast<std::byte>((cnt >> (i * 8U)) & 0xffU);
+        for (std::size_t idx = 0U; idx < necp.clients_.size(); ++idx) {
+            std::copy(necp.clients_[idx].uuid.begin(), necp.clients_[idx].uuid.end(),
+                      out.begin() + static_cast<std::ptrdiff_t>(4U + idx * 16U));
+        }
+        return {static_cast<std::int64_t>(need), {}, std::move(out), 0U};
+    }
+    case 9U: { // NECP_CLIENT_ACTION_COPY_INTERFACE
+        if (client_id.size() < 4U || out_buffer_cap < 116U) return {0, {}, {}, kDarwinErrnoEinval};
+        std::uint32_t ifidx = 0U;
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            ifidx |= static_cast<std::uint32_t>(std::to_integer<unsigned char>(client_id[i])) << (i * 8U);
+        }
+        if (ifidx != 1U) return {0, {}, {}, kDarwinErrnoEnoent};
+        const std::size_t det_sz = std::min<std::size_t>(out_buffer_cap, 256U);
+        std::vector<std::byte> det(det_sz, std::byte{0});
+        const auto put32 = [&](std::size_t off, std::uint32_t v) {
+            for (std::size_t i = 0U; i < 4U; ++i) det[off + i] = static_cast<std::byte>((v >> (i * 8U)) & 0xffU);
+        };
+        det[0] = std::byte{'l'}; det[1] = std::byte{'o'}; det[2] = std::byte{'0'};
+        put32(24U, 1U);      // index = 1
+        put32(28U, 1U);      // generation = 1
+        put32(32U, 1U);      // IFRTYPE_FUNCTIONAL_LOOPBACK
+        put32(36U, 0U);      // delegate_index
+        put32(40U, 0x3080U); // HAS_NETMASK | IPV4_ROUTABLE | IPV6_ROUTABLE
+        put32(44U, 16384U);  // mtu
+        put32(92U, 0x000000ffU); // 255.0.0.0 netmask
+        return {0, {}, std::move(det), 0U};
+    }
+    case 17U: { // NECP_CLIENT_ACTION_ADD_FLOW
+        auto* c = find_client(client_id);
+        if (!c) return {0, {}, {}, kDarwinErrnoEnoent};
+        if (in_buffer.size() < 36U || out_buffer_cap < in_buffer.size()) return {0, {}, {}, kDarwinErrnoEinval};
+        std::vector<std::byte> out(in_buffer.begin(), in_buffer.end());
+        const std::uint32_t fseq = necp.next_client_seq_++;
+        std::array<std::byte, 16> fid{};
+        fid[0] = std::byte{0x46}; fid[1] = std::byte{0x4c}; fid[2] = std::byte{0x4f}; fid[3] = std::byte{0x57};
+        fid[6] = std::byte{0x40};
+        fid[8] = std::byte{0x80};
+        fid[9] = std::byte{0x01}; // necp_client_id_is_flow: byte 9 bit 0 == 1
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            fid[12U + i] = static_cast<std::byte>((fseq >> (i * 8U)) & 0xffU);
+        }
+        std::copy(fid.begin(), fid.end(), out.begin() + 16);
+        c->flow_ids.push_back(fid);
+        c->result_copied = false; // wake kqueue EVFILT_READ so Network.framework fetches assigned flow!
+        return {0, {}, std::move(out), 0U};
+    }
+    case 18U: { // NECP_CLIENT_ACTION_REMOVE_FLOW
+        if (auto* c = find_client(client_id); c != nullptr && client_id.size() == 16U) {
+            std::erase_if(c->flow_ids, [&](const std::array<std::byte, 16>& fid) {
+                return std::equal(fid.begin(), fid.end(), client_id.begin());
+            });
+        }
+        return {0, {}, {}, 0U};
+    }
+    case 21U: { // NECP_CLIENT_ACTION_GET_INTERFACE_ADDRESS
+        if (out_buffer_cap < 16U) return {0, {}, {}, kDarwinErrnoEinval};
+        std::vector<std::byte> sa(16U, std::byte{0});
+        sa[0] = std::byte{16};
+        sa[1] = std::byte{2}; // AF_INET
+        sa[4] = std::byte{127};
+        sa[7] = std::byte{1};
+        return {0, {}, std::move(sa), 0U};
+    }
+    case 14U: // UPDATE_CACHE
+    case 19U: // CLAIM
+        return {0, {}, {}, 0U};
+    default:
+        return {0, {}, {}, kDarwinErrnoEnoent};
     }
 }
 
@@ -987,6 +1222,7 @@ HostReadResult GuestIoEngine::read(GuestIoObject& object, std::span<std::byte> o
     }
     case GuestIoKind::pipe_write:
     case GuestIoKind::kqueue:
+    case GuestIoKind::necp:
         return {0, kDarwinErrnoEbadf};
     case GuestIoKind::unix_socket:
     case GuestIoKind::inet_socket: {
@@ -1053,6 +1289,7 @@ HostWriteResult GuestIoEngine::write(GuestIoObject& object, std::span<const std:
     }
     case GuestIoKind::pipe_read:
     case GuestIoKind::kqueue:
+    case GuestIoKind::necp:
         return {0, kDarwinErrnoEbadf};
     case GuestIoKind::unix_socket:
     case GuestIoKind::inet_socket: {
@@ -1170,6 +1407,7 @@ std::uint32_t GuestIoEngine::bytes_available(GuestIoObject& object, std::uint32_
         return 0;
     }
     case GuestIoKind::kqueue:
+    case GuestIoKind::necp:
         return kDarwinErrnoEnotty;
     case GuestIoKind::pty_master: {
         auto& p = static_cast<PtyEndpointObject&>(object).pair();
@@ -1246,6 +1484,9 @@ void GuestIoEngine::query_object_readiness(GuestIoObject& object, DarwinHostServ
             const auto& out = sock.outgoing_half();
             query.read_bytes = static_cast<std::int64_t>(in.bytes.size());
             query.eof = in.write_closed || out.read_closed;
+            query.sock_notes |= kDarwinNoteConnected;
+            if (in.write_closed && in.bytes.empty()) query.sock_notes |= kDarwinNoteReadclosed;
+            if (out.read_closed || out.write_closed) query.sock_notes |= kDarwinNoteWriteclosed;
             if (!in.bytes.empty() || in.write_closed) {
                 query.revents |= static_cast<std::int16_t>(query.events & (kDarwinPollIn | kDarwinPollRdnorm));
             }
@@ -1337,10 +1578,31 @@ void GuestIoEngine::query_object_readiness(GuestIoObject& object, DarwinHostServ
         if (query.revents & kDarwinPollOut) {
             query.write_bytes = static_cast<std::int64_t>(kSocketBufferCapacity);
         }
+        if (sock.connected_) query.sock_notes |= kDarwinNoteConnected;
+        if (sock.shut_wr_) query.sock_notes |= kDarwinNoteWriteclosed;
+        if (query.eof || (query.revents & kDarwinPollHup)) {
+            query.sock_notes |= kDarwinNoteReadclosed;
+        }
+        if ((query.revents & kDarwinPollErr) != 0 || sock.pending_error_ != 0U) {
+            query.sock_notes |= kDarwinNoteConnreset | kDarwinNoteDisconnected;
+            query.sock_error = sock.pending_error_ != 0U ? sock.pending_error_ : kDarwinErrnoEconnreset;
+        }
         return;
     }
     case GuestIoKind::kqueue:
         return;
+    case GuestIoKind::necp: {
+        const auto& necp = static_cast<const NecpClientObject&>(object);
+        bool has_unread = false;
+        for (const auto& c : necp.clients_) {
+            if (!c.result_copied) { has_unread = true; break; }
+        }
+        if (has_unread) {
+            query.read_bytes = 1;
+            query.revents |= static_cast<std::int16_t>(query.events & (kDarwinPollIn | kDarwinPollRdnorm));
+        }
+        return;
+    }
     case GuestIoKind::pty_master:
     case GuestIoKind::pty_slave: {
         auto& p = static_cast<PtyEndpointObject&>(object).pair();
@@ -1928,7 +2190,12 @@ std::uint32_t GuestIoEngine::set_option(
     }
     auto& sock = static_cast<InetSocketObject&>(object);
     if (level == kDarwinSolSocket) {
-        if (option == kDarwinSoReuseport) return 0; // no-op on Windows, harmless on POSIX
+        if (option == kDarwinSoReuseport || option == 0x1109 /* SO_NECP_ATTRIBUTES */ ||
+            option == 0x1111 /* SO_NECP_CLIENTUUID */ || option == 0x1105 /* SO_NET_SERVICE_TYPE */ ||
+            option == 0x1106 /* SO_RECV_ANYIF */ || option == 0x1022 /* SO_NOSIGPIPE */ ||
+            option == 0x20000 /* SO_NOAPNFALLBK */) {
+            return 0;
+        }
         if (option == kDarwinSoLinger || option == kDarwinSoLingerSec) {
             if (value.size() < 8U) return kDarwinErrnoEinval;
             struct linger lg {};
@@ -2111,7 +2378,8 @@ DarwinHostServices::HostKeventResult GuestIoEngine::poll_kqueue(
         const bool supported_filter =
             change.filter == kDarwinEvfiltRead || change.filter == kDarwinEvfiltWrite ||
             change.filter == kDarwinEvfiltTimer || change.filter == kDarwinEvfiltUser ||
-            change.filter == kDarwinEvfiltSignal || change.filter == kDarwinEvfiltVnode;
+            change.filter == kDarwinEvfiltSignal || change.filter == kDarwinEvfiltVnode ||
+            change.filter == kDarwinEvfiltSock;
         if (!supported_filter) {
             emit_receipt_or_error(change, kDarwinErrnoEinval);
             continue;
@@ -2132,7 +2400,7 @@ DarwinHostServices::HostKeventResult GuestIoEngine::poll_kqueue(
         if (change.flags & kDarwinEvAdd) {
             // Validate descriptor-backed filters exist on add.
             if (change.filter == kDarwinEvfiltRead || change.filter == kDarwinEvfiltWrite ||
-                change.filter == kDarwinEvfiltVnode) {
+                change.filter == kDarwinEvfiltVnode || change.filter == kDarwinEvfiltSock) {
                 if (change.ident > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
                     emit_receipt_or_error(change, kDarwinErrnoEbadf);
                     continue;
@@ -2140,7 +2408,9 @@ DarwinHostServices::HostKeventResult GuestIoEngine::poll_kqueue(
                 if (bridge.query_readiness) {
                     DarwinHostServices::HostPollQuery q{};
                     q.fd = static_cast<std::int32_t>(change.ident);
-                    q.events = change.filter == kDarwinEvfiltRead ? kDarwinPollIn : kDarwinPollOut;
+                    q.events = change.filter == kDarwinEvfiltRead
+                        ? kDarwinPollIn
+                        : (change.filter == kDarwinEvfiltWrite ? kDarwinPollOut : static_cast<std::int16_t>(kDarwinPollIn | kDarwinPollOut));
                     std::array<DarwinHostServices::HostPollQuery, 1> arr{q};
                     (void)bridge.query_readiness(arr);
                     if (arr[0].revents & kDarwinPollNval) {
@@ -2246,6 +2516,35 @@ DarwinHostServices::HostKeventResult GuestIoEngine::poll_kqueue(
                 } else if (!peek_only) {
                     f.clear_armed = true;
                     f.last_reported_data = 0;
+                }
+            }
+        } else if (f.filter == kDarwinEvfiltSock) {
+            if (bridge.query_readiness) {
+                DarwinHostServices::HostPollQuery q{};
+                q.fd = static_cast<std::int32_t>(f.ident);
+                q.events = static_cast<std::int16_t>(kDarwinPollIn | kDarwinPollOut);
+                std::array<DarwinHostServices::HostPollQuery, 1> arr{q};
+                (void)bridge.query_readiness(arr);
+                if (arr[0].is_host_socket) result.has_host_socket_filters = true;
+                if (arr[0].revents & kDarwinPollNval) {
+                    if (!peek_only) to_delete.push_back(idx);
+                    continue;
+                }
+                const std::uint32_t matched = arr[0].sock_notes & f.fflags;
+                const std::uint32_t newly_ready = matched & ~(f.user_fflags & kDarwinEvfiltSockLevelMask);
+                if (newly_ready != 0U || arr[0].sock_error != 0U) {
+                    ready = true;
+                    out.fflags = newly_ready;
+                    if (arr[0].sock_error != 0U) {
+                        out.flags |= kDarwinEvEof;
+                        out.data = static_cast<std::int64_t>(arr[0].sock_error);
+                    } else {
+                        std::uint32_t sstate = 0U;
+                        if (arr[0].sock_notes & kDarwinNoteConnected) sstate |= kDarwinSockevConnected;
+                        if (arr[0].sock_notes & kDarwinNoteDisconnected) sstate |= kDarwinSockevDisconnected;
+                        out.data = static_cast<std::int64_t>(sstate);
+                    }
+                    if (!peek_only) f.user_fflags |= (newly_ready & kDarwinEvfiltSockLevelMask);
                 }
             }
         } else if (f.filter == kDarwinEvfiltUser) {

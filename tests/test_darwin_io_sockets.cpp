@@ -156,6 +156,21 @@ public:
         if (created.error) return {-1, created.error};
         return {alloc_fd(std::move(created.object)), 0};
     }
+    HostOpenResult open_necp(std::uint32_t flags) override {
+        auto created = io_engine_.open_necp(flags);
+        if (created.error) return {0, created.error};
+        return {alloc_fd(std::move(created.object)), 0};
+    }
+    HostNecpActionResult necp_client_action(
+        std::int32_t fd,
+        std::uint32_t action,
+        std::span<const std::byte> client_id,
+        std::span<const std::byte> in_buffer,
+        std::size_t out_buffer_cap) override {
+        const auto it = fds_.find(fd);
+        if (it == fds_.end()) return {0, {}, {}, kDarwinErrnoEbadf};
+        return io_engine_.necp_client_action(*it->second.io, action, client_id, in_buffer, out_buffer_cap);
+    }
     HostKeventResult poll_kqueue(std::int32_t kq_fd, std::span<const DarwinKevent> changes,
                                  std::span<DarwinKevent> events, std::uint64_t now_ns,
                                  std::uint32_t pending_signals) override {
@@ -718,11 +733,211 @@ int test_pty_termios_and_job_control() {
     return 0;
 }
 
+int test_necp_connectx_and_evfilt_sock() {
+    GuestAddressSpace vm;
+    CHECK(vm.map(0x100000, 0x10000, Protection::read | Protection::write));
+    TestIoHost host;
+    MachContext mach;
+    CpuState s{};
+
+    // 1. necp_open + ADD + COPY_RESULT + COPY_INTERFACE + ADD_FLOW + COPY_UPDATED_RESULT + REMOVE_FLOW + REMOVE.
+    s = {};
+    s.x[0] = 0;
+    CHECK(call(s, vm, host, mach, kDarwinSysNecpOpen) && (s.pstate & kA64PstateCarry) == 0);
+    const auto nfd = static_cast<std::int32_t>(s.x[0]);
+
+    // ADD client (action=1) with empty parameters -> writes 16-byte client UUID.
+    const std::uint64_t cid_addr = 0x100100;
+    const std::uint64_t buf_addr = 0x100200;
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(nfd);
+    s.x[1] = 1U; // NECP_CLIENT_ACTION_ADD
+    s.x[2] = cid_addr;
+    s.x[3] = 16U;
+    s.x[4] = buf_addr;
+    s.x[5] = 0U;
+    CHECK(call(s, vm, host, mach, kDarwinSysNecpClientAction) && (s.pstate & kA64PstateCarry) == 0);
+    std::array<std::byte, 16> cid{};
+    CHECK(vm.read(cid_addr, cid));
+    CHECK(cid[0] == std::byte{0x4e} && cid[1] == std::byte{0x45}); // "NE..."
+
+    // COPY_RESULT (action=4) returns satisfied loopback TLV stream.
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(nfd);
+    s.x[1] = 4U; // NECP_CLIENT_ACTION_COPY_RESULT
+    s.x[2] = cid_addr;
+    s.x[3] = 16U;
+    s.x[4] = buf_addr;
+    s.x[5] = 512U;
+    CHECK(call(s, vm, host, mach, kDarwinSysNecpClientAction) && (s.pstate & kA64PstateCarry) == 0);
+    CHECK(s.x[0] > 32U);
+
+    // COPY_INTERFACE (action=9) for ifindex=1 returns lo0 details (116 bytes).
+    put_u32(vm, 0x100140, 1U);
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(nfd);
+    s.x[1] = 9U; // NECP_CLIENT_ACTION_COPY_INTERFACE
+    s.x[2] = 0x100140;
+    s.x[3] = 4U;
+    s.x[4] = buf_addr;
+    s.x[5] = 116U;
+    CHECK(call(s, vm, host, mach, kDarwinSysNecpClientAction) && (s.pstate & kA64PstateCarry) == 0);
+    std::array<std::byte, 3> ifname{};
+    CHECK(vm.read(buf_addr, ifname));
+    CHECK(ifname[0] == std::byte{'l'} && ifname[1] == std::byte{'o'} && ifname[2] == std::byte{'0'});
+    CHECK(get_u32(vm, buf_addr + 24U) == 1U);
+
+    // ADD_FLOW (action=17) generates a flow UUID (byte 9 bit 0 == 1) and triggers unread status.
+    std::array<std::byte, 36> flow_req{};
+    CHECK(vm.write(buf_addr, flow_req));
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(nfd);
+    s.x[1] = 17U; // NECP_CLIENT_ACTION_ADD_FLOW
+    s.x[2] = cid_addr;
+    s.x[3] = 16U;
+    s.x[4] = buf_addr;
+    s.x[5] = 36U;
+    CHECK(call(s, vm, host, mach, kDarwinSysNecpClientAction) && (s.pstate & kA64PstateCarry) == 0);
+    std::array<std::byte, 16> fid{};
+    CHECK(vm.read(buf_addr + 16U, fid));
+    CHECK((std::to_integer<unsigned>(fid[9]) & 1U) == 1U);
+
+    // COPY_UPDATED_RESULT (action=16) returns updated result with NECP_CLIENT_RESULT_FLOW (11), then 0 on second call.
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(nfd);
+    s.x[1] = 16U; // NECP_CLIENT_ACTION_COPY_UPDATED_RESULT
+    s.x[2] = cid_addr;
+    s.x[3] = 16U;
+    s.x[4] = buf_addr;
+    s.x[5] = 1024U;
+    CHECK(call(s, vm, host, mach, kDarwinSysNecpClientAction) && (s.pstate & kA64PstateCarry) == 0 && s.x[0] > 90U);
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(nfd);
+    s.x[1] = 16U;
+    s.x[2] = cid_addr;
+    s.x[3] = 16U;
+    s.x[4] = buf_addr;
+    s.x[5] = 1024U;
+    CHECK(call(s, vm, host, mach, kDarwinSysNecpClientAction) && (s.pstate & kA64PstateCarry) == 0 && s.x[0] == 0U);
+
+    // REMOVE_FLOW (action=18) & REMOVE (action=2).
+    CHECK(vm.write(0x100180, fid));
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(nfd);
+    s.x[1] = 18U;
+    s.x[2] = 0x100180;
+    s.x[3] = 16U;
+    CHECK(call(s, vm, host, mach, kDarwinSysNecpClientAction) && (s.pstate & kA64PstateCarry) == 0);
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(nfd);
+    s.x[1] = 2U;
+    s.x[2] = cid_addr;
+    s.x[3] = 16U;
+    CHECK(call(s, vm, host, mach, kDarwinSysNecpClientAction) && (s.pstate & kA64PstateCarry) == 0);
+
+    // 2. TCP loopback server + connectx + SO_NECP_CLIENTUUID / SO_NOAPNFALLBK + EVFILT_SOCK + disconnectx.
+    s = {}; s.x[0] = kDarwinAfInet; s.x[1] = kDarwinSockStream; s.x[2] = 0;
+    CHECK(call(s, vm, host, mach, kDarwinSysSocket) && (s.pstate & kA64PstateCarry) == 0);
+    const auto srv = static_cast<std::int32_t>(s.x[0]);
+    std::array<std::byte, 16> sin{};
+    sin[0] = std::byte{16}; sin[1] = std::byte{kDarwinAfInet};
+    sin[4] = std::byte{127}; sin[7] = std::byte{1};
+    CHECK(vm.write(0x101000, sin));
+    s = {}; s.x[0] = static_cast<std::uint64_t>(srv); s.x[1] = 0x101000; s.x[2] = 16;
+    CHECK(call(s, vm, host, mach, kDarwinSysBind) && (s.pstate & kA64PstateCarry) == 0);
+    put_u32(vm, 0x101020, 16U);
+    s = {}; s.x[0] = static_cast<std::uint64_t>(srv); s.x[1] = 0x101000; s.x[2] = 0x101020;
+    CHECK(call(s, vm, host, mach, kDarwinSysGetsockname) && (s.pstate & kA64PstateCarry) == 0);
+    s = {}; s.x[0] = static_cast<std::uint64_t>(srv); s.x[1] = 4;
+    CHECK(call(s, vm, host, mach, kDarwinSysListen) && (s.pstate & kA64PstateCarry) == 0);
+
+    s = {}; s.x[0] = kDarwinAfInet; s.x[1] = kDarwinSockStream; s.x[2] = 0;
+    CHECK(call(s, vm, host, mach, kDarwinSysSocket) && (s.pstate & kA64PstateCarry) == 0);
+    const auto cli = static_cast<std::int32_t>(s.x[0]);
+
+    // Accept Apple NECP / APN socket options.
+    put_u32(vm, 0x101040, 1U);
+    s = {}; s.x[0] = static_cast<std::uint64_t>(cli); s.x[1] = kDarwinSolSocket;
+    s.x[2] = 0x20000U; /* SO_NOAPNFALLBK */ s.x[3] = 0x101040; s.x[4] = 4U;
+    CHECK(call(s, vm, host, mach, kDarwinSysSetsockopt) && (s.pstate & kA64PstateCarry) == 0);
+    s = {}; s.x[0] = static_cast<std::uint64_t>(cli); s.x[1] = kDarwinSolSocket;
+    s.x[2] = 0x1111U; /* SO_NECP_CLIENTUUID */ s.x[3] = cid_addr; s.x[4] = 16U;
+    CHECK(call(s, vm, host, mach, kDarwinSysSetsockopt) && (s.pstate & kA64PstateCarry) == 0);
+
+    // sa_endpoints_t: { sae_srcif=0, sae_srcaddr=0, sae_srcaddrlen=0, sae_dstaddr=0x101000, sae_dstaddrlen=16 }
+    std::array<std::byte, 40> sae{};
+    for (std::size_t i = 0; i < 8; ++i) sae[24 + i] = static_cast<std::byte>((0x101000ULL >> (i * 8U)) & 0xffU);
+    sae[32] = std::byte{16};
+    CHECK(vm.write(0x101080, sae));
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(cli);
+    s.x[1] = 0x101080; // endpoints
+    s.x[2] = 0; // associd
+    s.x[3] = 0; // flags
+    s.x[4] = 0; // iov
+    s.x[5] = 0; // iovcnt
+    s.x[6] = 0; // len
+    s.x[7] = 0; // connid
+    CHECK(call(s, vm, host, mach, kDarwinSysConnectx));
+    CHECK((s.pstate & kA64PstateCarry) == 0 || s.x[0] == kDarwinErrnoEinprogress);
+
+    // Register EVFILT_SOCK on kqueue -> fires NOTE_CONNECTED with data=SOCKEV_CONNECTED once, then deduplicates.
+    s = {};
+    CHECK(call(s, vm, host, mach, kDarwinSysKqueue) && (s.pstate & kA64PstateCarry) == 0);
+    const auto kq = static_cast<std::int32_t>(s.x[0]);
+    std::array<std::byte, 32> kev{};
+    for (std::size_t i = 0; i < 8; ++i) kev[i] = static_cast<std::byte>((static_cast<std::uint64_t>(cli) >> (i * 8U)) & 0xffU);
+    const auto filt_u16 = static_cast<std::uint16_t>(kDarwinEvfiltSock);
+    kev[8] = static_cast<std::byte>(filt_u16 & 0xffU);
+    kev[9] = static_cast<std::byte>((filt_u16 >> 8U) & 0xffU);
+    const std::uint16_t kflags = kDarwinEvAdd | kDarwinEvEnable | kDarwinEvClear;
+    kev[10] = static_cast<std::byte>(kflags & 0xffU);
+    kev[11] = static_cast<std::byte>((kflags >> 8U) & 0xffU);
+    const std::uint32_t knotes = kDarwinNoteConnected | kDarwinNoteReadclosed;
+    for (std::size_t i = 0; i < 4; ++i) kev[12 + i] = static_cast<std::byte>((knotes >> (i * 8U)) & 0xffU);
+    CHECK(vm.write(0x101100, kev));
+    std::array<std::byte, 16> zero_ts{};
+    CHECK(vm.write(0x101200, zero_ts));
+
+    bool got_connected = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (int attempt = 0; std::chrono::steady_clock::now() < deadline; ++attempt) {
+        s = {};
+        s.x[0] = static_cast<std::uint64_t>(kq);
+        s.x[1] = attempt == 0 ? 0x101100 : 0;
+        s.x[2] = attempt == 0 ? 1 : 0;
+        s.x[3] = 0x101140; s.x[4] = 1;
+        s.x[5] = 0x101200;
+        CHECK(call(s, vm, host, mach, kDarwinSysKevent) && (s.pstate & kA64PstateCarry) == 0);
+        if (s.x[0] == 1U) {
+            got_connected = true;
+            break;
+        }
+    }
+    CHECK(got_connected);
+    CHECK((get_u32(vm, 0x101140 + 12U) & kDarwinNoteConnected) != 0U);
+    CHECK((get_u32(vm, 0x101140 + 16U) & kDarwinSockevConnected) != 0U);
+
+    // Second poll without state change must not re-fire level-triggered NOTE_CONNECTED.
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(kq);
+    s.x[1] = 0; s.x[2] = 0;
+    s.x[3] = 0x101140; s.x[4] = 1;
+    s.x[5] = 0x101200;
+    CHECK(call(s, vm, host, mach, kDarwinSysKevent) && (s.pstate & kA64PstateCarry) == 0 && s.x[0] == 0U);
+
+    // disconnectx shuts down client socket cleanly.
+    s = {}; s.x[0] = static_cast<std::uint64_t>(cli); s.x[1] = 0; s.x[2] = 0;
+    CHECK(call(s, vm, host, mach, kDarwinSysDisconnectx) && (s.pstate & kA64PstateCarry) == 0);
+    return 0;
+}
+
 } // namespace
 
 int main() {
     if (test_pipe_poll_select_kqueue() != 0) return 1;
     if (test_unix_and_inet_sockets() != 0) return 1;
     if (test_pty_termios_and_job_control() != 0) return 1;
+    if (test_necp_connectx_and_evfilt_sock() != 0) return 1;
     return 0;
 }

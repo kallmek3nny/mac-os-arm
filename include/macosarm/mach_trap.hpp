@@ -230,6 +230,7 @@ struct GuestWorkqueue {
     static constexpr std::uint16_t timer_filter = 0xfff9; // EVFILT_TIMER (-7)
     static constexpr std::uint16_t mach_filter = 0xfff8; // EVFILT_MACHPORT
     static constexpr std::uint16_t user_filter = 0xfff6; // EVFILT_USER
+    static constexpr std::uint16_t sock_filter = 0xfff3; // EVFILT_SOCK (-13)
     static constexpr std::uint16_t memory_filter = 0xfff2; // EVFILT_MEMORYSTATUS
     static constexpr std::uint16_t workloop_filter = 0xffef; // EVFILT_WORKLOOP
     static constexpr std::size_t max_events = 256;

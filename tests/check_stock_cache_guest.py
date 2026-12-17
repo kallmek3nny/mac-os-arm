@@ -204,6 +204,7 @@ def main():
     modes.add_argument("--fs-b7", action="store_true", help="Exercise stock renameatx_np SWAP/EXCL, exchangedata, chown, chflags, setattrlist/fsetattrlist and fsgetpath")
     modes.add_argument("--pty", action="store_true", help="Exercise stock posix_openpt, grantpt, unlockpt, ptsname, ttyname, termios, winsize, setsid/TIOCSCTTY, /dev/tty and /dev/null|zero|urandom")
     modes.add_argument("--audio-security", action="store_true", help="Exercise stock Security ECDSA P-256, CoreImage CIFilter/CIContext, AudioToolboxCore AudioConverter and HostAudioSession WAV output")
+    modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
     modes.add_argument("--objc", action="store_true", help="Allocate and message an NSObject through libobjc")
     modes.add_argument("--foundation", action="store_true", help="Read and decode a JSON file through stock Foundation")
     modes.add_argument("--graphics", choices=("coregraphics", "appkit", "dispatch", "png"), help="Render an offscreen bitmap")
@@ -278,7 +279,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.appkit_metal or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.http_net or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -412,6 +413,11 @@ def main():
         inspect_name = install_name
         symbol = "_SecKeyCreateRandomKey"
         expected_stdout = b"stock audio coreimage security\n"
+    elif args.http_net:
+        install_name = "/usr/lib/libcurl.4.dylib"
+        inspect_name = install_name
+        symbol = "_curl_easy_perform"
+        expected_stdout = b"stock http libcurl archive\n"
     elif args.graphics:
         core_graphics = "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
         appkit = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
@@ -881,6 +887,42 @@ def main():
                 write_stub(root, "/System/Library/PrivateFrameworks/AudioToolboxCore.framework/Versions/A/AudioToolboxCore", [
                     "_AudioConverterNew", "_AudioConverterConvertBuffer", "_AudioConverterDispose"]),
             ]
+        elif args.http_net:
+            test_source = Path(__file__).resolve().parent / "guest" / "network_http_probe.m"
+            compiler.extend(["-fblocks", "-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_socket", "_bind", "_listen", "_accept", "_getsockname", "_setsockopt",
+                    "_recv", "_send", "_close", "_pthread_create", "_pthread_join",
+                    "_dispatch_semaphore_create", "_dispatch_semaphore_signal",
+                    "_dispatch_semaphore_wait", "_dispatch_time",
+                    "__NSConcreteStackBlock", "__Block_object_assign", "__Block_object_dispose",
+                    "_snprintf", "_strcmp", "_memcmp", "_memcpy", "_bzero", "_strlen", "_strstr", "_puts"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_getClass", "_sel_registerName", "_objc_msgSend",
+                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "_OBJC_CLASS_$_NSURL"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSString"]),
+                write_stub(root, "/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork", [
+                    "_OBJC_CLASS_$_NSURLSession", "_OBJC_CLASS_$_NSURLSessionConfiguration"]),
+                write_stub(root, "/usr/lib/libcurl.4.dylib", [
+                    "_curl_global_init", "_curl_easy_init", "_curl_easy_setopt",
+                    "_curl_easy_perform", "_curl_easy_getinfo", "_curl_easy_cleanup",
+                    "_curl_slist_append", "_curl_slist_free_all"]),
+                write_stub(root, "/usr/lib/libarchive.2.dylib", [
+                    "_archive_write_new", "_archive_write_set_format_ustar", "_archive_write_open_memory",
+                    "_archive_entry_new", "_archive_entry_set_pathname", "_archive_entry_set_size",
+                    "_archive_entry_set_filetype", "_archive_entry_set_perm",
+                    "_archive_write_header", "_archive_write_data", "_archive_entry_free",
+                    "_archive_write_close", "_archive_write_free",
+                    "_archive_read_new", "_archive_read_support_format_tar", "_archive_read_open_memory",
+                    "_archive_read_next_header", "_archive_entry_pathname", "_archive_read_data",
+                    "_archive_read_free"]),
+                write_stub(root, "/usr/lib/libbz2.1.0.dylib", [
+                    "_BZ2_bzBuffToBuffCompress", "_BZ2_bzBuffToBuffDecompress"]),
+            ]
         elif args.fork_exec:
             test_source = Path(__file__).resolve().parent / "guest" / "fork_exec_probe.c"
             dst = root / "usr" / "bin" / "sort"
@@ -1075,7 +1117,7 @@ def main():
             budget = 50000000 if args.graphics else 20000000
             if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc:
                 budget = 100000000
-            elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.audio_security:
+            elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.audio_security or args.http_net:
                 budget = 200000000
             elif args.jsc:
                 budget = 400000000

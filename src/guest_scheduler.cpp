@@ -169,6 +169,17 @@ bool GuestThreadGroup::start_workqueue_turn(DarwinHostServices& host) {
             if (host.query_descriptor_readiness(arr) != 0U) return false;
             return arr[0].revents != 0;
         }
+        if (event.filter == GuestWorkqueue::sock_filter) {
+            DarwinHostServices::HostPollQuery q{};
+            q.fd = static_cast<std::int32_t>(event.ident);
+            q.events = static_cast<std::int16_t>(kDarwinPollIn | kDarwinPollOut);
+            std::array<DarwinHostServices::HostPollQuery, 1> arr{q};
+            if (host.query_descriptor_readiness(arr) != 0U) return false;
+            if (arr[0].revents & kDarwinPollNval) return true;
+            const std::uint32_t matched = arr[0].sock_notes & event.interests;
+            const std::uint32_t newly_ready = matched & ~(event.value & kDarwinEvfiltSockLevelMask);
+            return newly_ready != 0U || arr[0].sock_error != 0U;
+        }
         if (event.filter == GuestWorkqueue::timer_filter) {
             if (event.timer_absolute && event.timer_fired_once) return false;
             const bool continuous = (event.interests & 0x80U) != 0U;

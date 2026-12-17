@@ -227,5 +227,21 @@ int main() {
                word(base + page - 4) == marker && word(length) == 8 &&
                memory.protect_range(base + page, page, Protection::read | Protection::write),
            "a protected later fragment prevents a prefix write within one output chunk");
+
+    // CTL_NET (4) / PF_ROUTE (17) / 0 / af / NET_RT_IFLIST (3) & NET_RT_IFLIST2 (6) / ifindex
+    expect(numeric({4, 17, 0, 0, 3, 0}, 0, 0) && ok() && word(length) == (132U + 52U + 76U),
+           "NET_RT_IFLIST size probe reports lo0 RTM_IFINFO + IPv4 + IPv6 records");
+    expect(numeric({4, 17, 0, 0, 6, 0}, 512) && ok() && word(length) == (180U + 52U + 76U) &&
+               word(output, 2) == 180U && word(output + 2, 1) == 5U && word(output + 3, 1) == 0x12U &&
+               word(output + 12, 2) == 1U && word(output + 160 + 1, 1) == 18U &&
+               word(output + 160 + 5, 1) == 3U && word(output + 160 + 8, 1) == 'l' &&
+               word(output + 160 + 9, 1) == 'o' && word(output + 160 + 10, 1) == '0',
+           "NET_RT_IFLIST2 emits packed XNU if_msghdr2 + sockaddr_dl(lo0) followed by IPv4/IPv6 addresses");
+    expect(numeric({4, 17, 0, 2, 3, 1}, 256) && ok() && word(length) == (132U + 52U) &&
+               word(output + 132 + 37, 1) == 2U && word(output + 132 + 40, 1) == 127U &&
+               word(output + 132 + 43, 1) == 1U,
+           "NET_RT_IFLIST filters by address family (AF_INET -> 127.0.0.1) and interface index");
+    expect(numeric({4, 17, 0, 0, 6, 9}, 256) && ok() && word(length) == 0U,
+           "NET_RT_IFLIST2 returns empty list for non-existent interface index");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

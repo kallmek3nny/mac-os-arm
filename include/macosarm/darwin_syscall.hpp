@@ -501,6 +501,10 @@ constexpr std::uint64_t kDarwinSysRecvfromNocancel = 403;
 constexpr std::uint64_t kDarwinSysAcceptNocancel = 404;
 constexpr std::uint64_t kDarwinSysSelectNocancel = 407;
 constexpr std::uint64_t kDarwinSysConnectNocancel = 409;
+constexpr std::uint64_t kDarwinSysConnectx = 447;
+constexpr std::uint64_t kDarwinSysDisconnectx = 448;
+constexpr std::uint64_t kDarwinSysNecpOpen = 501;
+constexpr std::uint64_t kDarwinSysNecpClientAction = 502;
 constexpr std::uint64_t kDarwinSysSendtoNocancel = 413;
 constexpr std::uint64_t kDarwinSysPollNocancel = 417;
 constexpr std::uint64_t kDarwinSysGuardedKqueueNp = 443;
@@ -541,6 +545,7 @@ constexpr std::uint64_t kDarwinSysLchown = 364;
 constexpr std::uint64_t kDarwinSysFsgetpath = 427;
 constexpr std::uint64_t kDarwinSysGuardedOpenNp = 441;
 constexpr std::uint64_t kDarwinSysGuardedCloseNp = 442;
+constexpr std::uint64_t kDarwinSysChangeFdguardNp = 444;
 constexpr std::uint64_t kDarwinSysFchmodat = 467;
 constexpr std::uint64_t kDarwinSysFchownat = 468;
 constexpr std::uint64_t kDarwinSysGuardedOpenDprotectedNp = 484;
@@ -621,6 +626,18 @@ constexpr std::int16_t kDarwinEvfiltVnode = -4;
 constexpr std::int16_t kDarwinEvfiltSignal = -6;
 constexpr std::int16_t kDarwinEvfiltTimer = -7;
 constexpr std::int16_t kDarwinEvfiltUser = -10;
+constexpr std::int16_t kDarwinEvfiltSock = -13;
+constexpr std::uint32_t kDarwinNoteConnreset = 0x00000001U;
+constexpr std::uint32_t kDarwinNoteReadclosed = 0x00000002U;
+constexpr std::uint32_t kDarwinNoteWriteclosed = 0x00000004U;
+constexpr std::uint32_t kDarwinNoteTimeout = 0x00000008U;
+constexpr std::uint32_t kDarwinNoteConnected = 0x00000800U;
+constexpr std::uint32_t kDarwinNoteDisconnected = 0x00001000U;
+constexpr std::uint32_t kDarwinNoteConninfoUpdated = 0x00002000U;
+constexpr std::uint32_t kDarwinEvfiltSockLevelMask =
+    kDarwinNoteReadclosed | kDarwinNoteWriteclosed | kDarwinNoteConnected | kDarwinNoteDisconnected;
+constexpr std::uint32_t kDarwinSockevConnected = 0x00000001U;
+constexpr std::uint32_t kDarwinSockevDisconnected = 0x00000002U;
 constexpr std::uint16_t kDarwinEvAdd = 0x0001;
 constexpr std::uint16_t kDarwinEvDelete = 0x0002;
 constexpr std::uint16_t kDarwinEvEnable = 0x0004;
@@ -1691,6 +1708,32 @@ public:
     // An open descriptor that is not a terminal reports ENOTTY. Hosts that
     // do not override this expose no descriptors and report EBADF, never a
     // fabricated terminal.
+    struct HostNecpActionResult {
+        std::int64_t retval{0};
+        std::vector<std::byte> out_client_id;
+        std::vector<std::byte> out_buffer;
+        std::uint32_t error{0};
+    };
+
+    [[nodiscard]] virtual HostOpenResult open_necp(std::uint32_t flags) {
+        static_cast<void>(flags);
+        return {0, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostNecpActionResult necp_client_action(
+        std::int32_t fd,
+        std::uint32_t action,
+        std::span<const std::byte> client_id,
+        std::span<const std::byte> in_buffer,
+        std::size_t out_buffer_cap) {
+        static_cast<void>(fd);
+        static_cast<void>(action);
+        static_cast<void>(client_id);
+        static_cast<void>(in_buffer);
+        static_cast<void>(out_buffer_cap);
+        return {0, {}, {}, kDarwinErrnoEnosys};
+    }
+
     [[nodiscard]] virtual HostTerminalResult terminal_status(std::int32_t fd) {
         static_cast<void>(fd);
         return {0, 0, 0, 0, kDarwinErrnoEbadf};
@@ -1888,6 +1931,8 @@ public:
         std::int16_t revents{};
         std::int64_t read_bytes{};
         std::int64_t write_bytes{};
+        std::uint32_t sock_notes{};
+        std::uint32_t sock_error{};
         bool eof{};
         bool is_host_socket{};
     };

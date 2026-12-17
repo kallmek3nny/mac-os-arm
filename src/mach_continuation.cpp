@@ -160,6 +160,13 @@ bool MachContext::has_host_socket_io_wait() const noexcept {
             return true;
         }
     }
+    for (const auto& ev : workqueue_.events) {
+        if (!ev.disabled &&
+            (ev.filter == GuestWorkqueue::read_filter || ev.filter == GuestWorkqueue::write_filter ||
+             ev.filter == GuestWorkqueue::sock_filter)) {
+            return true;
+        }
+    }
     return false;
 }
 
