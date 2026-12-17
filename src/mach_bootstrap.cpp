@@ -1,8 +1,10 @@
 #include "macosarm/mach_bootstrap.hpp"
 #include "macosarm/darwin_iokit.hpp"
+#include "macosarm/host_trustd.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -23,9 +25,6 @@ constexpr std::uint32_t kXpcMagicV5 = 0x40585043U;        // "CPX@"
 constexpr std::uint32_t kXpcMagicLegacy = 0x42133742U;    // legacy XPC
 constexpr std::uint32_t kXpcVersion5 = 5U;
 
-constexpr std::uint32_t kXpcMessageIdReply = 0x20000000U;
-constexpr std::uint32_t kXpcMessageIdW00t = 0x77303074U;       // "w00t" xpc_connection handshake
-constexpr std::uint32_t kXpcMessageIdW00tInline = 0x77494e74U; // "wINt" xpc_connection handshake + inline msg
 constexpr std::uint32_t kMigBootstrapLookUp = 402U;
 constexpr std::uint32_t kMigBootstrapLookUp2 = 404U;
 constexpr std::uint32_t kBootstrapUnknownService = 1102U;
@@ -74,25 +73,6 @@ void pad_to_4(std::vector<std::byte>& out) {
 
 [[nodiscard]] std::size_t align4(std::size_t value) noexcept {
     return (value + 3U) & ~std::size_t{3U};
-}
-
-// Skip Mach message header and any complex descriptors to locate the inline body.
-[[nodiscard]] std::optional<std::size_t> mach_inline_body_offset(
-    std::span<const std::byte> bytes, bool complex) noexcept {
-    if (bytes.size() < kMachMsgHeaderSize) return std::nullopt;
-    std::size_t offset = kMachMsgHeaderSize;
-    if (!complex) return offset;
-    if (bytes.size() - offset < 4U) return std::nullopt;
-    const auto descriptor_count = read_u32(bytes, offset);
-    offset += 4U;
-    for (std::uint32_t i = 0; i < descriptor_count; ++i) {
-        if (bytes.size() - offset < 12U) return std::nullopt;
-        const auto type = std::to_integer<std::uint32_t>(bytes[offset + 11U]);
-        const std::size_t desc_size = type == 0U ? 12U : 16U;
-        if (bytes.size() - offset < desc_size) return std::nullopt;
-        offset += desc_size;
-    }
-    return offset;
 }
 
 [[nodiscard]] bool parse_xpc_value(
@@ -688,10 +668,34 @@ std::optional<std::uint64_t> XpcDictionary::get_uint64(std::string_view key) con
     return val->uint64_value;
 }
 
+std::optional<double> XpcDictionary::get_double(std::string_view key) const noexcept {
+    const auto* val = find(key);
+    if (!val || val->kind != XpcValue::Kind::double_value) return std::nullopt;
+    return std::bit_cast<double>(val->uint64_value);
+}
+
 std::optional<std::span<const std::byte>> XpcDictionary::get_data(std::string_view key) const noexcept {
     const auto* val = find(key);
     if (!val || val->kind != XpcValue::Kind::data) return std::nullopt;
     return std::span<const std::byte>{val->data_value};
+}
+
+std::optional<std::size_t> mach_inline_body_offset(
+    std::span<const std::byte> bytes, bool complex) noexcept {
+    if (bytes.size() < kMachMsgHeaderSize) return std::nullopt;
+    std::size_t offset = kMachMsgHeaderSize;
+    if (!complex) return offset;
+    if (bytes.size() - offset < 4U) return std::nullopt;
+    const auto descriptor_count = read_u32(bytes, offset);
+    offset += 4U;
+    for (std::uint32_t i = 0; i < descriptor_count; ++i) {
+        if (bytes.size() - offset < 12U) return std::nullopt;
+        const auto type = std::to_integer<std::uint32_t>(bytes[offset + 11U]);
+        const std::size_t desc_size = type == 0U ? 12U : 16U;
+        if (bytes.size() - offset < desc_size) return std::nullopt;
+        offset += desc_size;
+    }
+    return offset;
 }
 
 std::optional<XpcDictionary> parse_xpc_dictionary(std::span<const std::byte> bytes) {
@@ -789,6 +793,7 @@ void install_host_bootstrap(MachContext& context) {
             [pboard = std::move(pboard_state)](MachContext& ctx, const HostMachRequest& req) {
                 return pboard->handle(ctx, req, pboard);
             });
+        install_host_trustd(context);
         (void)install_host_iokit(context);
     }
 }

@@ -59,8 +59,20 @@ struct XpcDictionary {
     [[nodiscard]] std::optional<std::string_view> get_string(std::string_view key) const noexcept;
     [[nodiscard]] std::optional<std::int64_t> get_int64(std::string_view key) const noexcept;
     [[nodiscard]] std::optional<std::uint64_t> get_uint64(std::string_view key) const noexcept;
+    [[nodiscard]] std::optional<double> get_double(std::string_view key) const noexcept;
     [[nodiscard]] std::optional<std::span<const std::byte>> get_data(std::string_view key) const noexcept;
 };
+
+// Standard libxpc Mach message IDs.
+inline constexpr std::uint32_t kXpcMessageIdRequest = 0x10000000U;
+inline constexpr std::uint32_t kXpcMessageIdReply = 0x20000000U;
+inline constexpr std::uint32_t kXpcMessageIdW00t = 0x77303074U;       // 'w00t'
+inline constexpr std::uint32_t kXpcMessageIdW00tInline = 0x77494e74U; // 'wINt'
+
+// Compute byte offset of the inline Mach message body (past header and any
+// complex descriptor array). Returns std::nullopt if truncated.
+[[nodiscard]] std::optional<std::size_t> mach_inline_body_offset(
+    std::span<const std::byte> bytes, bool complex) noexcept;
 
 // Parse an "XPC@" v5 serialized dictionary from a Mach message body (starting at
 // the XPC magic). Returns std::nullopt if malformed or truncated.

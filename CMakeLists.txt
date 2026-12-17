@@ -41,6 +41,7 @@ add_library(macosarm_macho
     src/mach_trap.cpp
     src/mach_port.cpp
     src/mach_bootstrap.cpp
+    src/host_trustd.cpp
     src/host_windowserver.cpp
     src/darwin_iokit.cpp
     src/host_gpu.cpp
@@ -358,6 +359,14 @@ if(BUILD_TESTING)
         target_link_options(test_mach_bootstrap PRIVATE -static -static-libstdc++ -static-libgcc)
     endif()
     add_test(NAME mach-bootstrap-services COMMAND test_mach_bootstrap)
+
+    add_executable(test_host_trustd tests/test_host_trustd.cpp)
+    target_link_libraries(test_host_trustd PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_host_trustd)
+    if(MINGW)
+        target_link_options(test_host_trustd PRIVATE -static -static-libstdc++ -static-libgcc)
+    endif()
+    add_test(NAME host-trustd-x509 COMMAND test_host_trustd)
 
     add_executable(test_darwin_iokit tests/test_darwin_iokit.cpp)
     target_link_libraries(test_darwin_iokit PRIVATE macosarm_macho)
