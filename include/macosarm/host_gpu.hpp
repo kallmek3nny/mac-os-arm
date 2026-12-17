@@ -95,6 +95,8 @@ enum class GpuIrOp : std::uint8_t {
     select_u32 = 49,   // r[dst] = r[imm & 127] ? r[src1] : r[src2]
     jmp = 50,          // pc = imm
     jmp_if_nz = 51,    // if (r[src1] != 0) pc = imm
+    tex_read_2d = 52,  // f[dst..dst+3] = read2d(tex[imm & 3], x=r[src1], y=r[src2])
+    tex_write_2d = 53, // write2d(tex[imm & 3], x=r[dst], y=r[src1], rgba=f[src2..src2+3])
 };
 
 struct GpuIrInstruction {
@@ -161,6 +163,8 @@ struct GpuComputeKernel {
     std::uint32_t stage{0U}; // 0=compute, 1=vertex, 2=fragment
     std::string hlsl_source;
     std::string hlsl_entry;
+    std::uint32_t read_texture_mask{0U};
+    std::uint32_t write_texture_mask{0U};
 };
 
 struct GpuRenderPipeline {
@@ -248,6 +252,7 @@ private:
         GuestAddressSpace& memory,
         const GpuComputeKernel& kernel,
         std::span<const std::uint32_t, 8> buffer_ids,
+        std::span<const std::uint32_t, 4> texture_ids,
         std::span<const float, 16> uniforms,
         std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z);
 

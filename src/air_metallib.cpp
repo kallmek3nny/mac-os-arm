@@ -821,7 +821,7 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
     std::vector<GpuIrInstruction> prologue_ir;
     std::vector<GpuIrInstruction> body_ir;
     std::uint8_t next_freg = 0U;
-    std::uint8_t next_rreg = 1U; // r[0] reserved for tid.x
+    std::uint8_t next_rreg = 2U; // r[0] reserved for tid.x, r[1] reserved for tid.y
     // f[120..126] and r[120..126] reserved as scratch for parallel PHI edge copies.
     constexpr std::uint8_t kRegAllocLimit = 120U;
     bool ir_valid = true;
@@ -862,9 +862,13 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
         return reg;
     };
     prologue_ir.push_back({GpuIrOp::get_tid_x, 0U, 0U, 0U, 0U});
+    prologue_ir.push_back({GpuIrOp::get_tid_y, 1U, 0U, 0U, 0U});
 
     std::uint32_t bound_buf_mask = 0U;
+    std::uint32_t read_tex_mask = 0U;
+    std::uint32_t write_tex_mask = 0U;
     std::uint32_t next_buf_slot = 0U;
+    std::uint32_t next_tid_dim = 0U;
     for (const std::uint32_t pty_id : fn_ty.param_types) {
         AirValue av{};
         av.type_id = pty_id;
@@ -876,8 +880,14 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
             av.hlsl_expr = "buf" + std::to_string(slot);
         } else {
             av.kind = AirValue::Kind::arg_tid;
-            av.hlsl_expr = "_tid";
-            av.ir_reg = 0U; // r[0] == tid.x
+            if (next_tid_dim == 0U) {
+                av.hlsl_expr = "_tid";
+                av.ir_reg = 0U; // r[0] == tid.x
+            } else {
+                av.hlsl_expr = "_tid_y";
+                av.ir_reg = 1U; // r[1] == tid.y
+            }
+            ++next_tid_dim;
         }
         values.push_back(std::move(av));
     }
@@ -935,7 +945,26 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
         if (rec.code == 33U || rec.code == 35U || rec.code == 47U) continue; // debug / bundle tags
         const bool is_term = (rec.code == 10U || rec.code == 11U);
         const bool is_store = (rec.code == 24U || rec.code == 44U);
-        const bool prod = !is_term && !is_store;
+        bool is_void_call = false;
+        if (rec.code == 34U && rec.ops.size() >= 3U) {
+            const bool explicit_ty = (rec.ops[1] & (1ULL << 15U)) != 0U;
+            std::uint32_t call_fty = UINT32_MAX;
+            if (explicit_ty) {
+                call_fty = static_cast<std::uint32_t>(rec.ops[2]);
+            } else {
+                const auto rel32 = static_cast<std::int32_t>(static_cast<std::uint32_t>(rec.ops[2]));
+                const std::int64_t cid = static_cast<std::int64_t>(values.size()) - static_cast<std::int64_t>(rel32);
+                if (cid >= 0 && static_cast<std::size_t>(cid) < values.size()) {
+                    call_fty = values[static_cast<std::size_t>(cid)].type_id;
+                }
+            }
+            if (call_fty < types.size() && types[call_fty].kind == AirType::Kind::func_ty &&
+                types[call_fty].ret_type < types.size() &&
+                types[types[call_fty].ret_type].kind == AirType::Kind::void_ty) {
+                is_void_call = true;
+            }
+        }
+        const bool prod = !is_term && !is_store && !is_void_call;
         if (rec.code == 11U || rec.code == 16U) has_branch_or_phi = true;
         const std::size_t vid = values.size();
         if (prod) values.push_back(AirValue{});
@@ -1092,7 +1121,8 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
                 if (!callee_id) continue;
                 const std::string_view fname = values[*callee_id].name;
                 if (fname.find("sample_texture_2d") != std::string_view::npos ||
-                    fname.find("sample2d") != std::string_view::npos) {
+                    fname.find("sample2d") != std::string_view::npos ||
+                    fname.find("read_texture_2d") != std::string_view::npos) {
                     slot.kind = AirValue::Kind::vec_f32;
                     slot.vec_len = 4U;
                 } else if (fname.find("dot") != std::string_view::npos) {
@@ -1366,6 +1396,52 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
             }
             emitted_store = true;
             continue;
+        }
+        if (rec.code == 34U && !ie.produces_value && rec.ops.size() >= 3U) { // Void CALL (e.g. write_texture_2d)
+            const bool explicit_ty = (rec.ops[1] & (1ULL << 15U)) != 0U;
+            std::size_t op_i = explicit_ty ? 3U : 2U;
+            const auto callee_id = consume_rel_val(cur_id, rec, op_i);
+            if (!callee_id) return std::nullopt;
+            const std::string_view fname = values[*callee_id].name;
+            std::vector<AirValue*> args;
+            while (op_i < rec.ops.size()) {
+                const auto av_id = consume_rel_val(cur_id, rec, op_i);
+                if (!av_id) return std::nullopt;
+                args.push_back(&values[*av_id]);
+            }
+            if (fname.find("write_texture_2d") != std::string_view::npos && args.size() >= 3U) {
+                // Accepts (slot_or_ptr, x, y, float4 color) or (x, y, float4 color).
+                std::uint32_t tslot = 0U;
+                std::size_t ai = 0U;
+                if (args.size() >= 4U) {
+                    if (args[0]->kind == AirValue::Kind::const_int) {
+                        tslot = static_cast<std::uint32_t>(args[0]->int_val) & 3U;
+                    } else if (args[0]->kind == AirValue::Kind::arg_ptr) {
+                        tslot = args[0]->buf_slot & 3U;
+                    }
+                    ai = 1U;
+                }
+                AirValue* xv = args[ai + 0U];
+                AirValue* yv = args[ai + 1U];
+                AirValue* cv = args[ai + 2U];
+                write_tex_mask |= (1U << tslot);
+                hlsl_body << ind << "_rwtex" << tslot << "[uint2(" << xv->hlsl_expr << ", " << yv->hlsl_expr
+                          << ")] = float4(" << lane_hlsl_expr(*cv, 0U) << ", " << lane_hlsl_expr(*cv, 1U)
+                          << ", " << lane_hlsl_expr(*cv, 2U) << ", " << lane_hlsl_expr(*cv, 3U) << ");\n";
+                if (ir_valid) {
+                    const std::uint8_t rx = ensure_rreg(*xv);
+                    const std::uint8_t ry = ensure_rreg(*yv);
+                    const std::uint8_t base = alloc_freg4();
+                    for (std::uint32_t l = 0U; l < 4U; ++l) {
+                        const std::uint8_t src_r = ensure_lane_freg(*cv, l);
+                        body_ir.push_back({GpuIrOp::mov_f32, static_cast<std::uint8_t>(base + l), src_r, 0U, 0U});
+                    }
+                    body_ir.push_back({GpuIrOp::tex_write_2d, rx, ry, base, tslot});
+                }
+                emitted_store = true;
+                continue;
+            }
+            return std::nullopt;
         }
 
         AirValue& out_val = values[cur_id];
@@ -1818,7 +1894,47 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
                 }
             };
 
-            if (fname.find("sample_texture_2d") != std::string_view::npos ||
+            if (fname.find("read_texture_2d") != std::string_view::npos && args.size() >= 2U) {
+                std::uint32_t tslot = 0U;
+                std::size_t ai = 0U;
+                if (args.size() >= 3U) {
+                    if (args[0]->kind == AirValue::Kind::const_int) {
+                        tslot = static_cast<std::uint32_t>(args[0]->int_val) & 3U;
+                    } else if (args[0]->kind == AirValue::Kind::arg_ptr) {
+                        tslot = args[0]->buf_slot & 3U;
+                    }
+                    ai = 1U;
+                }
+                AirValue* xv = args[ai + 0U];
+                AirValue* yv = args[ai + 1U];
+                read_tex_mask |= (1U << tslot);
+                const std::string tname = "_tx" + std::to_string(++temp_id);
+                hlsl_body << ind << "float4 " << tname << " = _ctex" << tslot << ".Load(int3("
+                          << xv->hlsl_expr << ", " << yv->hlsl_expr << ", 0));\n";
+                out_val.kind = AirValue::Kind::vec_f32;
+                out_val.vec_len = 4U;
+                const char comps[4] = {'x', 'y', 'z', 'w'};
+                if (ir_valid) {
+                    const std::uint8_t rx = ensure_rreg(*xv);
+                    const std::uint8_t ry = ensure_rreg(*yv);
+                    const std::uint8_t base = alloc_freg4();
+                    body_ir.push_back({GpuIrOp::tex_read_2d, base, rx, ry, tslot});
+                    for (std::uint32_t l = 0U; l < 4U; ++l) {
+                        if (is_multi_block) {
+                            assign_lane_hlsl(l, tname + "." + comps[l]);
+                            body_ir.push_back({GpuIrOp::mov_f32, dst_lane_freg(l), static_cast<std::uint8_t>(base + l), 0U, 0U});
+                        } else {
+                            out_val.lane_hlsl[l] = tname + "." + comps[l];
+                            out_val.lane_ir[l] = static_cast<std::uint8_t>(base + l);
+                        }
+                    }
+                } else {
+                    for (std::uint32_t l = 0U; l < 4U; ++l) {
+                        if (is_multi_block) assign_lane_hlsl(l, tname + "." + comps[l]);
+                        else out_val.lane_hlsl[l] = tname + "." + comps[l];
+                    }
+                }
+            } else if (fname.find("sample_texture_2d") != std::string_view::npos ||
                 fname.find("sample2d") != std::string_view::npos) {
                 std::string u_hlsl, v_hlsl;
                 std::uint8_t u_reg = 0U, v_reg = 0U;
@@ -2013,6 +2129,8 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
     res.stage = stage;
     res.entry_name = target_decl->name;
     res.bound_buffer_mask = bound_buf_mask;
+    res.read_texture_mask = read_tex_mask;
+    res.write_texture_mask = write_tex_mask;
 
     if (stage == GpuShaderStage::vertex) {
         // AIR vertex shader lowering -> HLSL vs_5_0 matching D3D11GpuBackend's VSIn/VSOut/_MvpBuf ABI.
@@ -2063,9 +2181,18 @@ std::optional<MslTranslatedShader> translate_air_bitcode(
                 hlsl << "RWStructuredBuffer<float> buf" << slot << " : register(u" << slot << ");\n";
             }
         }
+        for (std::uint32_t slot = 0U; slot < 4U; ++slot) {
+            if ((read_tex_mask & (1U << slot)) != 0U) {
+                hlsl << "Texture2D<float4> _ctex" << slot << " : register(t" << slot << ");\n";
+            }
+            if ((write_tex_mask & (1U << slot)) != 0U) {
+                hlsl << "RWTexture2D<float4> _rwtex" << slot << " : register(u" << (4U + slot) << ");\n";
+            }
+        }
         hlsl << "[numthreads(1, 1, 1)]\n"
              << "void CSMain(uint3 _dtid : SV_DispatchThreadID) {\n"
              << "    uint _tid = _dtid.x;\n"
+             << "    uint _tid_y = _dtid.y;\n"
              << hlsl_assembled.str()
              << "}\n";
         res.hlsl_entry = "CSMain";

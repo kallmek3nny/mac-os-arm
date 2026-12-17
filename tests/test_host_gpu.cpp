@@ -299,6 +299,7 @@ void test_iokit_accelerator_property_and_csrctl() {
 #include "test_air_vec4_bc.inc"
 #include "test_air_textured_bc.inc"
 #include "test_air_cfg_bc.inc"
+#include "test_air_tex2d_bc.inc"
 
 void test_metallib_and_air_bitcode(bool enable_hw) {
     const auto bc_span = std::as_bytes(std::span{kAirBlendBitcode});
@@ -971,6 +972,93 @@ void test_metallib_control_flow_loops(bool enable_hw) {
                      : "software IR AIR Mandelbrot 16-iter CFG fragment shader exact");
 }
 
+void test_metallib_compute_2d_textures(bool enable_hw) {
+    const auto bc = std::as_bytes(std::span{kAirTex2dBitcode});
+    std::vector<MetallibFunctionInfo> funcs{
+        {"air_tex_invert_tint", GpuShaderStage::compute, {bc.begin(), bc.end()}},
+    };
+    const auto mtlb = build_metallib(funcs);
+
+    GuestAddressSpace vm;
+    HostGpuDevice gpu(nullptr, enable_hw);
+    const auto cs_id = gpu.compile_metallib_shader(mtlb, "air_tex_invert_tint");
+    expect(cs_id != 0U,
+           enable_hw ? "compile AIR 2D compute texture read/write kernel (D3D11)"
+                     : "compile AIR 2D compute texture read/write kernel (software)");
+
+    constexpr std::uint32_t kW = 16U, kH = 16U;
+    for (const auto fmt : {GpuPixelFormat::rgba8_unorm, GpuPixelFormat::bgra8_unorm}) {
+        std::uint64_t in_va = 0U, out_va = 0U;
+        std::uint32_t in_bpr = 0U, out_bpr = 0U;
+        const auto in_tid = gpu.create_texture(vm, kW, kH, fmt, 0U, 0U, 0U, 0U, in_va, in_bpr);
+        const auto out_tid = gpu.create_texture(vm, kW, kH, fmt, 0U, 0U, 0U, 0U, out_va, out_bpr);
+        expect(in_tid != 0U && out_tid != 0U, "create 2D compute input/output textures");
+
+        std::vector<std::byte> src(static_cast<std::size_t>(in_bpr) * kH, std::byte{0});
+        for (std::uint32_t y = 0U; y < kH; ++y) {
+            for (std::uint32_t x = 0U; x < kW; ++x) {
+                const auto r = static_cast<std::uint8_t>(x * 16U);
+                const auto g = static_cast<std::uint8_t>(y * 16U);
+                const auto b = static_cast<std::uint8_t>((x + y) * 8U);
+                const std::size_t off = static_cast<std::size_t>(y) * in_bpr + static_cast<std::size_t>(x) * 4U;
+                if (fmt == GpuPixelFormat::bgra8_unorm) {
+                    src[off + 0U] = std::byte{b}; src[off + 1U] = std::byte{g};
+                    src[off + 2U] = std::byte{r}; src[off + 3U] = std::byte{255U};
+                } else {
+                    src[off + 0U] = std::byte{r}; src[off + 1U] = std::byte{g};
+                    src[off + 2U] = std::byte{b}; src[off + 3U] = std::byte{255U};
+                }
+            }
+        }
+        expect(static_cast<bool>(vm.write(in_va, src)), "write compute input 2D texture");
+
+        std::vector<std::byte> cmd;
+        append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+        append_u32(cmd, 8U + 48U + 64U + 16U);
+        append_u32(cmd, cs_id);
+        append_u32(cmd, kW);
+        append_u32(cmd, kH);
+        append_u32(cmd, 1U);
+        for (int i = 0; i < 8; ++i) append_u32(cmd, 0U);
+        for (int i = 0; i < 16; ++i) append_u32(cmd, 0U);
+        append_u32(cmd, in_tid);
+        append_u32(cmd, out_tid);
+        append_u32(cmd, 0U);
+        append_u32(cmd, 0U);
+        expect(gpu.submit_command_stream(vm, cmd) == 0U, "submit 2D compute texture dispatch");
+
+        std::vector<std::byte> dst(static_cast<std::size_t>(out_bpr) * kH);
+        expect(static_cast<bool>(vm.read(out_va, dst)), "read compute output 2D texture");
+        bool exact = true;
+        for (std::uint32_t y = 0U; y < kH && exact; ++y) {
+            for (std::uint32_t x = 0U; x < kW; ++x) {
+                const int want_r = 255 - static_cast<int>(x * 16U);
+                const int want_g = static_cast<int>(y * 16U) / 2;
+                const int want_b = static_cast<int>((x + y) * 8U);
+                const std::size_t off = static_cast<std::size_t>(y) * out_bpr + static_cast<std::size_t>(x) * 4U;
+                const int got_0 = std::to_integer<int>(dst[off + 0U]);
+                const int got_1 = std::to_integer<int>(dst[off + 1U]);
+                const int got_2 = std::to_integer<int>(dst[off + 2U]);
+                const int got_3 = std::to_integer<int>(dst[off + 3U]);
+                const int gr = (fmt == GpuPixelFormat::bgra8_unorm) ? got_2 : got_0;
+                const int gg = got_1;
+                const int gb = (fmt == GpuPixelFormat::bgra8_unorm) ? got_0 : got_2;
+                if (std::abs(gr - want_r) > 2 || std::abs(gg - want_g) > 2 ||
+                    std::abs(gb - want_b) > 2 || got_3 != 255) {
+                    exact = false;
+                    break;
+                }
+            }
+        }
+        expect(exact,
+               enable_hw
+                   ? (fmt == GpuPixelFormat::bgra8_unorm ? "hardware D3D11 AIR 2D compute texture BGRA8 exact"
+                                                         : "hardware D3D11 AIR 2D compute texture RGBA8 exact")
+                   : (fmt == GpuPixelFormat::bgra8_unorm ? "software IR AIR 2D compute texture BGRA8 exact"
+                                                         : "software IR AIR 2D compute texture RGBA8 exact"));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -988,6 +1076,8 @@ int main() {
     test_metallib_textured_and_math(true);        // Hardware D3D11 AIR 2D texture + math intrinsics DXBC
     test_metallib_control_flow_loops(false);      // Portable software reference AIR multi-block CFG/loops/PHIs
     test_metallib_control_flow_loops(true);       // Hardware D3D11 AIR multi-block CFG/loops/PHIs DXBC
+    test_metallib_compute_2d_textures(false);     // Portable software reference AIR 2D compute texture read/write
+    test_metallib_compute_2d_textures(true);      // Hardware D3D11 AIR 2D compute texture read/write DXBC
     test_iokit_accelerator_property_and_csrctl();
     if (g_failures != 0) return 1;
     std::cout << "host gpu translation tests passed\n";

@@ -40,6 +40,15 @@ struct GpuDrawCall {
     std::array<float, 4> frag_tint{1.0f, 1.0f, 1.0f, 1.0f};
 };
 
+struct GpuComputeTextureBinding {
+    std::vector<std::byte>* pixels{nullptr};
+    std::uint32_t width{0U};
+    std::uint32_t height{0U};
+    std::uint32_t bytes_per_row{0U};
+    GpuPixelFormat format{GpuPixelFormat::rgba8_unorm};
+    bool writable{false};
+};
+
 // Optional hardware GPU execution backend behind HostGpuDevice.
 // On Windows this is backed by Direct3D 11 + DXBC (D3DCompile) on the host
 // hardware GPU (with WARP fallback). Non-Windows platforms return nullptr and
@@ -63,6 +72,7 @@ public:
     [[nodiscard]] virtual bool dispatch_compute(
         std::uint32_t kernel_id,
         std::array<std::vector<std::byte>*, 8> buffers,
+        std::array<GpuComputeTextureBinding, 4> textures,
         std::span<const float, 16> uniforms,
         std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z) = 0;
 

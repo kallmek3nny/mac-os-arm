@@ -263,6 +263,11 @@ void run_portable_float_ir(
         case GpuIrOp::jmp_if_nz:
             if (r[s1] != 0U) pc = ins.imm;
             break;
+        case GpuIrOp::tex_read_2d:
+            if (d <= 124U) { f[d] = 0.0f; f[d + 1U] = 0.0f; f[d + 2U] = 0.0f; f[d + 3U] = 1.0f; }
+            break;
+        case GpuIrOp::tex_write_2d:
+            break;
         }
     }
 }
@@ -400,7 +405,8 @@ std::uint32_t HostGpuDevice::compile_msl_shader(
         return 0U;
     }
     kernels_[id] = GpuComputeKernel{
-        id, translated->portable_compute_ir, hw_ok, stage, translated->hlsl_source, translated->hlsl_entry};
+        id, translated->portable_compute_ir, hw_ok, stage, translated->hlsl_source, translated->hlsl_entry,
+        translated->read_texture_mask, translated->write_texture_mask};
     return id;
 }
 
@@ -418,7 +424,8 @@ std::uint32_t HostGpuDevice::compile_metallib_shader(
     }
     kernels_[id] = GpuComputeKernel{
         id, translated->portable_compute_ir, hw_ok,
-        static_cast<std::uint32_t>(translated->stage), translated->hlsl_source, translated->hlsl_entry};
+        static_cast<std::uint32_t>(translated->stage), translated->hlsl_source, translated->hlsl_entry,
+        translated->read_texture_mask, translated->write_texture_mask};
     return id;
 }
 
@@ -452,6 +459,7 @@ std::uint32_t HostGpuDevice::execute_compute(
     GuestAddressSpace& memory,
     const GpuComputeKernel& kernel,
     std::span<const std::uint32_t, 8> buffer_ids,
+    std::span<const std::uint32_t, 4> texture_ids,
     std::span<const float, 16> uniforms,
     std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z) {
     if (grid_x == 0U || grid_y == 0U || grid_z == 0U) return kGpuOk;
@@ -471,15 +479,45 @@ std::uint32_t HostGpuDevice::execute_compute(
         if (!memory.read(bound[i]->guest_address, host_bufs[i])) return kGpuErrBadArg;
     }
 
+    // Cache bound 2D compute textures (read-only SRV or writable UAV).
+    std::array<const GpuTexture*, 4> bound_texs{};
+    std::array<std::vector<std::byte>, 4> host_texs{};
+    std::array<bool, 4> dirty_tex{};
+    for (std::size_t i = 0U; i < 4U; ++i) {
+        if (texture_ids[i] == 0U) continue;
+        bound_texs[i] = find_texture(texture_ids[i]);
+        if (!bound_texs[i]) return kGpuErrNotFound;
+        const std::size_t total_bytes =
+            static_cast<std::size_t>(bound_texs[i]->bytes_per_row) * bound_texs[i]->height;
+        host_texs[i].resize(total_bytes);
+        if (!memory.read(bound_texs[i]->guest_address, host_texs[i])) return kGpuErrBadArg;
+    }
+
     // Prefer real hardware GPU execution (D3D11 compute shader on host GPU) when compiled.
     if (hw_backend_ && kernel.has_hw_shader) {
         std::array<std::vector<std::byte>*, 8> ptrs{};
         for (std::size_t i = 0U; i < 8U; ++i) {
             if (bound[i]) ptrs[i] = &host_bufs[i];
         }
-        if (hw_backend_->dispatch_compute(kernel.id, ptrs, uniforms, grid_x, grid_y, grid_z)) {
+        std::array<GpuComputeTextureBinding, 4> tex_binds{};
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            if (!bound_texs[i]) continue;
+            tex_binds[i].pixels = &host_texs[i];
+            tex_binds[i].width = bound_texs[i]->width;
+            tex_binds[i].height = bound_texs[i]->height;
+            tex_binds[i].bytes_per_row = bound_texs[i]->bytes_per_row;
+            tex_binds[i].format = bound_texs[i]->format;
+            tex_binds[i].writable = ((kernel.write_texture_mask & (1U << i)) != 0U);
+        }
+        if (hw_backend_->dispatch_compute(kernel.id, ptrs, tex_binds, uniforms, grid_x, grid_y, grid_z)) {
             for (std::size_t i = 0U; i < 8U; ++i) {
                 if (bound[i] && !memory.write(bound[i]->guest_address, host_bufs[i])) return kGpuErrBadArg;
+            }
+            for (std::size_t i = 0U; i < 4U; ++i) {
+                if (bound_texs[i] && tex_binds[i].writable &&
+                    !memory.write(bound_texs[i]->guest_address, host_texs[i])) {
+                    return kGpuErrBadArg;
+                }
             }
             return kGpuOk;
         }
@@ -629,6 +667,47 @@ std::uint32_t HostGpuDevice::execute_compute(
                     case GpuIrOp::jmp_if_nz:
                         if (r[s1] != 0U) pc = ins.imm;
                         break;
+                    case GpuIrOp::tex_read_2d: {
+                        const std::size_t slot = ins.imm & 3U;
+                        float sr = 0.0f, sg = 0.0f, sb = 0.0f, sa = 1.0f;
+                        if (bound_texs[slot] && bound_texs[slot]->width > 0U && bound_texs[slot]->height > 0U) {
+                            const std::uint32_t tx_i = std::min<std::uint32_t>(r[s1], bound_texs[slot]->width - 1U);
+                            const std::uint32_t ty_i = std::min<std::uint32_t>(r[s2], bound_texs[slot]->height - 1U);
+                            const std::size_t poff = static_cast<std::size_t>(ty_i) * bound_texs[slot]->bytes_per_row +
+                                static_cast<std::size_t>(tx_i) * 4U;
+                            if (poff + 4U <= host_texs[slot].size()) {
+                                const auto b0 = static_cast<float>(std::to_integer<unsigned>(host_texs[slot][poff + 0U])) / 255.0f;
+                                const auto b1 = static_cast<float>(std::to_integer<unsigned>(host_texs[slot][poff + 1U])) / 255.0f;
+                                const auto b2 = static_cast<float>(std::to_integer<unsigned>(host_texs[slot][poff + 2U])) / 255.0f;
+                                const auto b3 = static_cast<float>(std::to_integer<unsigned>(host_texs[slot][poff + 3U])) / 255.0f;
+                                if (bound_texs[slot]->format == GpuPixelFormat::bgra8_unorm) {
+                                    sr = b2; sg = b1; sb = b0; sa = b3;
+                                } else {
+                                    sr = b0; sg = b1; sb = b2; sa = b3;
+                                }
+                            }
+                        }
+                        if (d <= 124U) { f[d + 0U] = sr; f[d + 1U] = sg; f[d + 2U] = sb; f[d + 3U] = sa; }
+                        break;
+                    }
+                    case GpuIrOp::tex_write_2d: {
+                        const std::size_t slot = ins.imm & 3U;
+                        if (bound_texs[slot] && s2 <= 124U) {
+                            const std::uint32_t tx_i = r[d];
+                            const std::uint32_t ty_i = r[s1];
+                            if (tx_i < bound_texs[slot]->width && ty_i < bound_texs[slot]->height) {
+                                const std::size_t poff = static_cast<std::size_t>(ty_i) * bound_texs[slot]->bytes_per_row +
+                                    static_cast<std::size_t>(tx_i) * 4U;
+                                if (poff + 4U <= host_texs[slot].size()) {
+                                    std::array<std::byte, 4> px{};
+                                    pack_pixel(bound_texs[slot]->format, f[s2], f[s2 + 1U], f[s2 + 2U], f[s2 + 3U], px);
+                                    std::copy(px.begin(), px.end(), host_texs[slot].begin() + static_cast<std::ptrdiff_t>(poff));
+                                    dirty_tex[slot] = true;
+                                }
+                            }
+                        }
+                        break;
+                    }
                     }
                 }
             }
@@ -638,6 +717,11 @@ std::uint32_t HostGpuDevice::execute_compute(
     for (std::size_t i = 0U; i < 8U; ++i) {
         if (dirty[i] && bound[i]) {
             if (!memory.write(bound[i]->guest_address, host_bufs[i])) return kGpuErrBadArg;
+        }
+    }
+    for (std::size_t i = 0U; i < 4U; ++i) {
+        if (dirty_tex[i] && bound_texs[i]) {
+            if (!memory.write(bound_texs[i]->guest_address, host_texs[i])) return kGpuErrBadArg;
         }
     }
     return kGpuOk;
@@ -1066,9 +1150,13 @@ std::uint32_t HostGpuDevice::submit_command_stream(
             for (std::size_t i = 0U; i < 8U; ++i) buf_ids[i] = read_u32(payload, 16U + i * 4U);
             std::array<float, 16> uniforms{};
             for (std::size_t i = 0U; i < 16U; ++i) uniforms[i] = read_f32(payload, 48U + i * 4U);
+            std::array<std::uint32_t, 4> tex_ids{};
+            if (payload.size() >= 128U) {
+                for (std::size_t i = 0U; i < 4U; ++i) tex_ids[i] = read_u32(payload, 112U + i * 4U);
+            }
             const auto kit = kernels_.find(kernel_id);
             if (kit == kernels_.end()) return kGpuErrNotFound;
-            const auto status = execute_compute(memory, kit->second, buf_ids, uniforms, grid_x, grid_y, grid_z);
+            const auto status = execute_compute(memory, kit->second, buf_ids, tex_ids, uniforms, grid_x, grid_y, grid_z);
             if (status != kGpuOk) return status;
             break;
         }

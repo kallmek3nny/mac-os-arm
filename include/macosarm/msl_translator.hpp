@@ -24,6 +24,8 @@ struct MslTranslatedShader {
     std::string hlsl_target; // "cs_5_0", "vs_5_0", "ps_5_0"
     std::vector<GpuIrInstruction> portable_compute_ir;
     std::uint32_t bound_buffer_mask{};
+    std::uint32_t read_texture_mask{};
+    std::uint32_t write_texture_mask{};
     bool uses_uniform_scalar{};
 };
 

@@ -204,6 +204,7 @@ public:
     bool dispatch_compute(
         std::uint32_t kernel_id,
         std::array<std::vector<std::byte>*, 8> buffers,
+        std::array<GpuComputeTextureBinding, 4> textures,
         std::span<const float, 16> uniforms,
         std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z) override {
         const auto sit = compute_shaders_.find(kernel_id);
@@ -212,6 +213,9 @@ public:
 
         std::array<ID3D11Buffer*, 8> gpu_bufs{};
         std::array<ID3D11UnorderedAccessView*, 8> uavs{};
+        std::array<ID3D11Texture2D*, 4> gpu_texs{};
+        std::array<ID3D11ShaderResourceView*, 4> tex_srvs{};
+        std::array<std::vector<std::byte>, 4> tex_rgba_stage{};
         bool ok = true;
 
         for (std::size_t i = 0U; i < 8U; ++i) {
@@ -234,6 +238,59 @@ public:
             ud.Buffer.FirstElement = 0U;
             ud.Buffer.NumElements = byte_len / 4U;
             if (FAILED(device_->CreateUnorderedAccessView(gpu_bufs[i], &ud, &uavs[i]))) { ok = false; break; }
+        }
+
+        // Bind compute 2D textures: read-only -> SRV t0..t3, writable -> UAV u4..u7 (RGBA8_UNORM).
+        for (std::size_t i = 0U; i < 4U && ok; ++i) {
+            const auto& tb = textures[i];
+            if (!tb.pixels || tb.width == 0U || tb.height == 0U || tb.bytes_per_row < tb.width * 4U) continue;
+            if (tb.writable && uavs[4U + i] != nullptr) { ok = false; break; }
+            const std::uint32_t tight_bpr = tb.width * 4U;
+            tex_rgba_stage[i].resize(static_cast<std::size_t>(tight_bpr) * tb.height);
+            const bool swap_rb = (tb.format == GpuPixelFormat::bgra8_unorm);
+            for (std::uint32_t y = 0U; y < tb.height; ++y) {
+                const std::size_t src_row = static_cast<std::size_t>(y) * tb.bytes_per_row;
+                const std::size_t dst_row = static_cast<std::size_t>(y) * tight_bpr;
+                if (src_row + tight_bpr > tb.pixels->size()) break;
+                if (!swap_rb) {
+                    std::memcpy(tex_rgba_stage[i].data() + dst_row, tb.pixels->data() + src_row, tight_bpr);
+                } else {
+                    for (std::uint32_t x = 0U; x < tb.width; ++x) {
+                        const std::size_t s = src_row + static_cast<std::size_t>(x) * 4U;
+                        const std::size_t d = dst_row + static_cast<std::size_t>(x) * 4U;
+                        tex_rgba_stage[i][d + 0U] = (*tb.pixels)[s + 2U];
+                        tex_rgba_stage[i][d + 1U] = (*tb.pixels)[s + 1U];
+                        tex_rgba_stage[i][d + 2U] = (*tb.pixels)[s + 0U];
+                        tex_rgba_stage[i][d + 3U] = (*tb.pixels)[s + 3U];
+                    }
+                }
+            }
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = tb.width;
+            td.Height = tb.height;
+            td.MipLevels = 1U;
+            td.ArraySize = 1U;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            td.SampleDesc.Count = 1U;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = tb.writable ? D3D11_BIND_UNORDERED_ACCESS : D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA tinit{};
+            tinit.pSysMem = tex_rgba_stage[i].data();
+            tinit.SysMemPitch = tight_bpr;
+            if (FAILED(device_->CreateTexture2D(&td, &tinit, &gpu_texs[i]))) { ok = false; break; }
+            if (tb.writable) {
+                D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+                ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+                ud.Texture2D.MipSlice = 0U;
+                if (FAILED(device_->CreateUnorderedAccessView(gpu_texs[i], &ud, &uavs[4U + i]))) { ok = false; break; }
+            } else {
+                D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+                sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                sd.Texture2D.MipLevels = 1U;
+                if (FAILED(device_->CreateShaderResourceView(gpu_texs[i], &sd, &tex_srvs[i]))) { ok = false; break; }
+            }
         }
 
         // Uniform cbuffer (80 bytes: 16 floats + 4 uints grid dims).
@@ -261,11 +318,14 @@ public:
         if (ok) {
             ctx_->CSSetShader(sit->second, nullptr, 0U);
             ctx_->CSSetConstantBuffers(0U, 1U, &cbuf);
+            ctx_->CSSetShaderResources(0U, 4U, tex_srvs.data());
             ctx_->CSSetUnorderedAccessViews(0U, 8U, uavs.data(), nullptr);
             ctx_->Dispatch(grid_x, grid_y, grid_z);
 
             std::array<ID3D11UnorderedAccessView*, 8> null_uavs{};
+            std::array<ID3D11ShaderResourceView*, 4> null_srvs{};
             ctx_->CSSetUnorderedAccessViews(0U, 8U, null_uavs.data(), nullptr);
+            ctx_->CSSetShaderResources(0U, 4U, null_srvs.data());
             ID3D11Buffer* null_cb = nullptr;
             ctx_->CSSetConstantBuffers(0U, 1U, &null_cb);
             ctx_->CSSetShader(nullptr, nullptr, 0U);
@@ -290,9 +350,58 @@ public:
                 }
                 safe_release(staging);
             }
+
+            // Read back writable compute textures via staging textures.
+            for (std::size_t i = 0U; i < 4U && ok; ++i) {
+                const auto& tb = textures[i];
+                if (!tb.writable || !gpu_texs[i] || !tb.pixels) continue;
+                D3D11_TEXTURE2D_DESC sd{};
+                sd.Width = tb.width;
+                sd.Height = tb.height;
+                sd.MipLevels = 1U;
+                sd.ArraySize = 1U;
+                sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                sd.SampleDesc.Count = 1U;
+                sd.Usage = D3D11_USAGE_STAGING;
+                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                ID3D11Texture2D* staging = nullptr;
+                if (FAILED(device_->CreateTexture2D(&sd, nullptr, &staging))) { ok = false; break; }
+                ctx_->CopyResource(staging, gpu_texs[i]);
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (SUCCEEDED(ctx_->Map(staging, 0U, D3D11_MAP_READ, 0U, &mapped)) && mapped.pData) {
+                    const auto* src_base = static_cast<const std::byte*>(mapped.pData);
+                    const bool swap_rb = (tb.format == GpuPixelFormat::bgra8_unorm);
+                    const std::uint32_t tight_bpr = tb.width * 4U;
+                    for (std::uint32_t y = 0U; y < tb.height; ++y) {
+                        const std::size_t src_row = static_cast<std::size_t>(y) * mapped.RowPitch;
+                        const std::size_t dst_row = static_cast<std::size_t>(y) * tb.bytes_per_row;
+                        if (dst_row + tight_bpr > tb.pixels->size()) break;
+                        if (!swap_rb) {
+                            std::memcpy(tb.pixels->data() + dst_row, src_base + src_row, tight_bpr);
+                        } else {
+                            for (std::uint32_t x = 0U; x < tb.width; ++x) {
+                                const std::size_t s = src_row + static_cast<std::size_t>(x) * 4U;
+                                const std::size_t d = dst_row + static_cast<std::size_t>(x) * 4U;
+                                (*tb.pixels)[d + 0U] = src_base[s + 2U];
+                                (*tb.pixels)[d + 1U] = src_base[s + 1U];
+                                (*tb.pixels)[d + 2U] = src_base[s + 0U];
+                                (*tb.pixels)[d + 3U] = src_base[s + 3U];
+                            }
+                        }
+                    }
+                    ctx_->Unmap(staging, 0U);
+                } else {
+                    ok = false;
+                }
+                safe_release(staging);
+            }
         }
 
         safe_release(cbuf);
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            safe_release(tex_srvs[i]);
+            safe_release(gpu_texs[i]);
+        }
         for (std::size_t i = 0U; i < 8U; ++i) {
             safe_release(uavs[i]);
             safe_release(gpu_bufs[i]);
