@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -23,10 +24,13 @@ constexpr std::uint32_t kXpcMagicLegacy = 0x42133742U;    // legacy XPC
 constexpr std::uint32_t kXpcVersion5 = 5U;
 
 constexpr std::uint32_t kXpcMessageIdReply = 0x20000000U;
+constexpr std::uint32_t kXpcMessageIdW00t = 0x77303074U;       // "w00t" xpc_connection handshake
+constexpr std::uint32_t kXpcMessageIdW00tInline = 0x77494e74U; // "wINt" xpc_connection handshake + inline msg
 constexpr std::uint32_t kMigBootstrapLookUp = 402U;
 constexpr std::uint32_t kMigBootstrapLookUp2 = 404U;
 constexpr std::uint32_t kBootstrapUnknownService = 1102U;
 constexpr std::uint32_t kXpcRoutineBootstrapLookUp = 207U; // 0xcf
+constexpr std::uint32_t kXpcRoutineDomainLookUp = 804U;    // 0x324 (xpc_connection_create_mach_service)
 
 constexpr std::array<std::byte, 8> kLittleEndianNdr{
     std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0},
@@ -113,11 +117,21 @@ void pad_to_4(std::vector<std::byte>& out) {
         offset += 8U;
         return true;
     case 0x00004000U: // UINT64
-    case 0x00005000U: // DOUBLE
     case 0x00006000U: // POINTER
-    case 0x00007000U: // DATE
         if (data.size() - offset < 8U) return false;
         out = {XpcValue::Kind::uint64};
+        out.uint64_value = read_u64(data, offset);
+        offset += 8U;
+        return true;
+    case 0x00005000U: // DOUBLE
+        if (data.size() - offset < 8U) return false;
+        out = {XpcValue::Kind::double_value};
+        out.uint64_value = read_u64(data, offset);
+        offset += 8U;
+        return true;
+    case 0x00007000U: // DATE
+        if (data.size() - offset < 8U) return false;
+        out = {XpcValue::Kind::date};
         out.uint64_value = read_u64(data, offset);
         offset += 8U;
         return true;
@@ -163,14 +177,50 @@ void pad_to_4(std::vector<std::byte>& out) {
         offset += 8U;
         out = {XpcValue::Kind::null_value};
         return true;
-    case 0x0000e000U: // ARRAY
-    case 0x0000f000U: { // DICTIONARY (nested — skip body_len)
+    case 0x0000e000U: { // ARRAY
         if (data.size() - offset < 4U) return false;
         const auto body_len = read_u32(data, offset);
         offset += 4U;
-        if (data.size() - offset < body_len) return false;
-        offset += body_len;
+        if (body_len < 4U || data.size() - offset < body_len) return false;
+        const std::size_t end = offset + body_len;
+        const auto count = read_u32(data, offset);
+        offset += 4U;
+        if (count > 1024U) return false;
+        out = {XpcValue::Kind::array};
+        out.array_value.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            XpcValue elem{};
+            if (!parse_xpc_value(data.first(end), offset, elem, depth + 1)) return false;
+            out.array_value.push_back(std::move(elem));
+        }
+        offset = end;
+        return true;
+    }
+    case 0x0000f000U: { // DICTIONARY
+        if (data.size() - offset < 4U) return false;
+        const auto body_len = read_u32(data, offset);
+        offset += 4U;
+        if (body_len < 4U || data.size() - offset < body_len) return false;
+        const std::size_t end = offset + body_len;
+        const auto count = read_u32(data, offset);
+        offset += 4U;
+        if (count > 256U) return false;
         out = {XpcValue::Kind::dictionary};
+        out.dict_value = std::make_shared<XpcDictionary>();
+        out.dict_value->entries.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::size_t key_start = offset;
+            while (offset < end && data[offset] != std::byte{0}) ++offset;
+            if (offset >= end) return false;
+            std::string key(offset - key_start, '\0');
+            if (!key.empty()) std::memcpy(key.data(), data.data() + key_start, key.size());
+            offset = align4(offset + 1U);
+            if (offset > end) return false;
+            XpcValue val{};
+            if (!parse_xpc_value(data.first(end), offset, val, depth + 1)) return false;
+            out.dict_value->entries.push_back({std::move(key), std::move(val)});
+        }
+        offset = end;
         return true;
     }
     default:
@@ -193,6 +243,8 @@ void append_xpc_value(
         append_u64(out, static_cast<std::uint64_t>(value.int64_value));
         break;
     case XpcValue::Kind::uint64:
+    case XpcValue::Kind::double_value:
+    case XpcValue::Kind::date:
         append_u64(out, value.uint64_value);
         break;
     case XpcValue::Kind::data:
@@ -218,10 +270,33 @@ void append_xpc_value(
     case XpcValue::Kind::mach_send:
         out_ports.push_back(value.port_value);
         break;
-    case XpcValue::Kind::dictionary:
-        append_u32(out, 4U); // body_len = 4 (count only)
-        append_u32(out, 0U); // empty nested dict
+    case XpcValue::Kind::array: {
+        const std::size_t len_offset = out.size();
+        append_u32(out, 0U);
+        append_u32(out, static_cast<std::uint32_t>(value.array_value.size()));
+        for (const auto& elem : value.array_value) {
+            append_xpc_value(out, elem, out_ports);
+        }
+        write_u32(out, len_offset, static_cast<std::uint32_t>(out.size() - (len_offset + 4U)));
         break;
+    }
+    case XpcValue::Kind::dictionary: {
+        const std::size_t len_offset = out.size();
+        append_u32(out, 0U);
+        if (value.dict_value) {
+            append_u32(out, static_cast<std::uint32_t>(value.dict_value->entries.size()));
+            for (const auto& entry : value.dict_value->entries) {
+                for (char c : entry.key) out.push_back(static_cast<std::byte>(c));
+                out.push_back(std::byte{0});
+                pad_to_4(out);
+                append_xpc_value(out, entry.value, out_ports);
+            }
+        } else {
+            append_u32(out, 0U);
+        }
+        write_u32(out, len_offset, static_cast<std::uint32_t>(out.size() - (len_offset + 4U)));
+        break;
+    }
     }
 }
 
@@ -278,7 +353,7 @@ void append_xpc_value(
         : static_cast<std::uint32_t>(dict ? dict->get_uint64("routine").value_or(0U) : 0U);
 
     XpcDictionary reply_dict{};
-    if (dict && routine == kXpcRoutineBootstrapLookUp) {
+    if (dict && (routine == kXpcRoutineBootstrapLookUp || routine == kXpcRoutineDomainLookUp)) {
         const auto name = dict->get_string("name");
         const auto found = name ? context.lookup_host_service(*name) : std::nullopt;
         if (found) {
@@ -291,6 +366,9 @@ void append_xpc_value(
             XpcValue rec_execcnt{XpcValue::Kind::uint64};
             rec_execcnt.uint64_value = 1U;
             reply_dict.entries.push_back({"rec_execcnt", rec_execcnt});
+            XpcValue non_launch{XpcValue::Kind::boolean};
+            non_launch.bool_value = false;
+            reply_dict.entries.push_back({"non-launching", non_launch});
             XpcValue port_val{XpcValue::Kind::mach_send};
             port_val.port_value = *found;
             reply_dict.entries.push_back({"port", port_val});
@@ -320,6 +398,263 @@ void append_xpc_value(
     return kMachMsgSuccess;
 }
 
+// Per-MachContext in-memory host pasteboard daemon ("com.apple.pasteboard.1").
+// Implements the CoreFoundation CFPasteboard / AppKit NSPasteboard XPC protocol:
+// create, begin-generation, register-entries, get-counts, refresh-cache,
+// request-data, has-entries, and barrier/flush/release acknowledgements.
+struct HostPasteboardState {
+    struct Board {
+        std::vector<std::byte> uuid;
+        std::uint64_t generation{1U};
+        std::uint64_t change{0U};
+        std::vector<XpcValue> entries;
+    };
+    std::unordered_map<std::string, Board> boards;
+    std::uint32_t next_board_id{1U};
+    std::uint32_t client_notify_port{0U};
+
+    Board& get_or_create(std::string_view name) {
+        const std::string key = name.empty() ? std::string("Apple CFPasteboard general") : std::string(name);
+        auto it = boards.find(key);
+        if (it != boards.end()) return it->second;
+        Board b{};
+        const std::uint32_t id = next_board_id++;
+        b.uuid.resize(16U, std::byte{0});
+        b.uuid[0] = std::byte{'P'}; b.uuid[1] = std::byte{'B'};
+        b.uuid[2] = std::byte{'R'}; b.uuid[3] = std::byte{'D'};
+        b.uuid[6] = std::byte{0x40}; // RFC 4122 version 4 marker
+        b.uuid[8] = std::byte{0x80}; // variant
+        b.uuid[12] = static_cast<std::byte>((id >> 24) & 0xffU);
+        b.uuid[13] = static_cast<std::byte>((id >> 16) & 0xffU);
+        b.uuid[14] = static_cast<std::byte>((id >> 8) & 0xffU);
+        b.uuid[15] = static_cast<std::byte>(id & 0xffU);
+        return boards.emplace(key, std::move(b)).first->second;
+    }
+
+    static XpcValue make_bool(bool v) {
+        XpcValue x{XpcValue::Kind::boolean};
+        x.bool_value = v;
+        return x;
+    }
+    static XpcValue make_i64(std::int64_t v) {
+        XpcValue x{XpcValue::Kind::int64};
+        x.int64_value = v;
+        return x;
+    }
+    static XpcValue make_u64(std::uint64_t v) {
+        XpcValue x{XpcValue::Kind::uint64};
+        x.uint64_value = v;
+        return x;
+    }
+    static XpcValue make_uuid(const std::vector<std::byte>& bytes) {
+        XpcValue x{XpcValue::Kind::uuid};
+        x.data_value = bytes;
+        return x;
+    }
+
+    static bool same_entry(const XpcDictionary& a, const XpcDictionary& b) noexcept {
+        if (const auto* ua = a.find("uuid"), *ub = b.find("uuid");
+            ua && ub && ua->kind == XpcValue::Kind::uuid && ub->kind == XpcValue::Kind::uuid &&
+            ua->data_value == ub->data_value && !ua->data_value.empty()) {
+            return true;
+        }
+        const auto fa = a.get_string("flavorName");
+        const auto fb = b.get_string("flavorName");
+        if (!fa || !fb || *fa != *fb) return false;
+        const auto ia = a.get_int64("identifier");
+        const auto ib = b.get_int64("identifier");
+        if (ia && ib) return *ia == *ib;
+        const auto uia = a.get_uint64("identifier");
+        const auto uib = b.get_uint64("identifier");
+        return uia && uib && *uia == *uib;
+    }
+
+    std::uint32_t handle(MachContext& context, const HostMachRequest& req,
+                         const std::shared_ptr<HostPasteboardState>& self) {
+        // Handle libxpc xpc_connection_create_mach_service "w00t" / "wINt" handshake:
+        // Descriptor 0 carries MOVE_RECEIVE for the per-connection server port that
+        // the client will send all subsequent XPC requests to.
+        if (req.message_id == kXpcMessageIdW00t || req.message_id == kXpcMessageIdW00tInline) {
+            if (req.complex && req.bytes.size() >= 40U && read_u32(req.bytes, 24) >= 1U) {
+                const std::uint32_t peer_server_port = read_u32(req.bytes, 28);
+                if (req.bytes.size() >= 52U && read_u32(req.bytes, 24) >= 2U) {
+                    client_notify_port = read_u32(req.bytes, 40);
+                }
+                (void)context.adopt_host_service_port(
+                    peer_server_port,
+                    [pboard = self](MachContext& ctx, const HostMachRequest& sub_req) {
+                        return pboard->handle(ctx, sub_req, pboard);
+                    });
+            }
+            if (req.message_id == kXpcMessageIdW00t) return kMachMsgSuccess;
+        }
+        const auto body_off = mach_inline_body_offset(req.bytes, req.complex);
+        std::optional<XpcDictionary> dict;
+        if (body_off && *body_off < req.bytes.size()) {
+            dict = parse_xpc_dictionary(req.bytes.subspan(*body_off));
+        }
+        if (!dict) {
+            if (req.reply_port != 0U) {
+                XpcDictionary empty{};
+                auto reply = build_xpc_mach_message(req.reply_port, kXpcMessageIdReply, empty);
+                (void)context.enqueue_host_reply(req.reply_port, std::move(reply), 1U);
+            }
+            return kMachMsgSuccess;
+        }
+
+        const std::string_view msg = dict->get_string("com.apple.pboard.message").value_or("");
+        const std::string_view pboard_name = dict->get_string("com.apple.pboard.pboardName").value_or("");
+        Board& board = get_or_create(pboard_name);
+
+        XpcDictionary reply_dict{};
+        if (msg == "com.apple.pboard.create") {
+            reply_dict.entries.push_back({"com.apple.pboard.uuid", make_uuid(board.uuid)});
+            reply_dict.entries.push_back({"com.apple.pboard.generation", make_i64(static_cast<std::int64_t>(board.generation))});
+            reply_dict.entries.push_back({"com.apple.pboard.change", make_i64(static_cast<std::int64_t>(board.change))});
+            reply_dict.entries.push_back({"com.apple.pboard.isOwner", make_bool(true)});
+            reply_dict.entries.push_back({"com.apple.pboard.error", make_i64(0)});
+        } else if (msg == "com.apple.pboard.begin-generation") {
+            ++board.generation;
+            ++board.change;
+            board.entries.clear();
+            reply_dict.entries.push_back({"com.apple.pboard.generation", make_u64(board.generation)});
+            reply_dict.entries.push_back({"com.apple.pboard.change", make_u64(board.change)});
+            reply_dict.entries.push_back({"com.apple.pboard.error", make_i64(0)});
+        } else if (msg == "com.apple.pboard.register-entries") {
+            auto upsert_entry = [&](const XpcValue& item) {
+                if (item.kind != XpcValue::Kind::dictionary || !item.dict_value) return;
+                for (auto& existing : board.entries) {
+                    if (existing.dict_value && same_entry(*existing.dict_value, *item.dict_value)) {
+                        existing = item;
+                        return;
+                    }
+                }
+                board.entries.push_back(item);
+            };
+            if (const auto* arr = dict->find("com.apple.pboard.entry-array");
+                arr != nullptr && arr->kind == XpcValue::Kind::array) {
+                for (const auto& item : arr->array_value) {
+                    if (item.kind != XpcValue::Kind::dictionary || !item.dict_value) continue;
+                    upsert_entry(item);
+                    // On minimal sysroots without a LaunchServices UTI database, AppKit maps
+                    // NSStringPboardType to its dynamic UTI instead of public.utf8-plain-text.
+                    // Mirror string pasteboard flavors between NSStringPboardType and
+                    // public.utf8-plain-text (matching macOS pboard UTI translation) so
+                    // unmodified Cmd+C / Cmd+V works across AppKit controls.
+                    const auto flavor = item.dict_value->get_string("flavorName");
+                    std::string_view alias;
+                    if (flavor && (*flavor == "NSStringPboardType" ||
+                                   *flavor == "dyn.ah62d4rv4gu8y6y4xsv3gw5xhnbvg82pwqvnhw6df")) {
+                        alias = "public.utf8-plain-text";
+                    } else if (flavor && *flavor == "public.utf8-plain-text") {
+                        alias = "NSStringPboardType";
+                    }
+                    if (!alias.empty()) {
+                        auto cloned = std::make_shared<XpcDictionary>(*item.dict_value);
+                        for (auto& kv : cloned->entries) {
+                            if (kv.key == "flavorName" && kv.value.kind == XpcValue::Kind::string) {
+                                kv.value.string_value = std::string(alias);
+                            } else if (kv.key == "uuid" && kv.value.kind == XpcValue::Kind::uuid &&
+                                       !kv.value.data_value.empty()) {
+                                kv.value.data_value.back() = static_cast<std::byte>(
+                                    std::to_integer<unsigned char>(kv.value.data_value.back()) ^ 0xa5U);
+                            }
+                        }
+                        XpcValue alias_val{XpcValue::Kind::dictionary};
+                        alias_val.dict_value = std::move(cloned);
+                        bool has_alias = false;
+                        for (const auto& existing : board.entries) {
+                            if (existing.dict_value && same_entry(*existing.dict_value, *alias_val.dict_value)) {
+                                has_alias = true;
+                                break;
+                            }
+                        }
+                        if (!has_alias) {
+                            board.entries.push_back(std::move(alias_val));
+                            ++board.generation;
+                            if (client_notify_port != 0U && context.is_receive_port(client_notify_port)) {
+                                XpcDictionary inv{};
+                                XpcValue m{XpcValue::Kind::string};
+                                m.string_value = "com.apple.pboard.invalidate-cache";
+                                inv.entries.push_back({"com.apple.pboard.message", std::move(m)});
+                                XpcValue pn{XpcValue::Kind::string};
+                                pn.string_value = pboard_name.empty() ? std::string("Apple CFPasteboard general") : std::string(pboard_name);
+                                inv.entries.push_back({"com.apple.pboard.pboardName", std::move(pn)});
+                                inv.entries.push_back({"com.apple.pboard.uuid", make_uuid(board.uuid)});
+                                inv.entries.push_back({"com.apple.pboard.generation", make_u64(board.generation)});
+                                auto push_msg = build_xpc_mach_message(client_notify_port, 0x10000000U, inv);
+                                (void)context.enqueue_host_reply(client_notify_port, std::move(push_msg), 1U);
+                            }
+                        }
+                    }
+                }
+            }
+            ++board.change;
+            reply_dict.entries.push_back({"com.apple.pboard.generation", make_u64(board.generation)});
+            reply_dict.entries.push_back({"com.apple.pboard.change", make_u64(board.change)});
+            reply_dict.entries.push_back({"com.apple.pboard.error", make_i64(0)});
+        } else if (msg == "com.apple.pboard.refresh-cache") {
+            XpcValue arr{XpcValue::Kind::array};
+            arr.array_value = board.entries;
+            reply_dict.entries.push_back({"com.apple.pboard.generation", make_u64(board.generation)});
+            reply_dict.entries.push_back({"com.apple.pboard.change", make_u64(board.change)});
+            reply_dict.entries.push_back({"com.apple.pboard.entry-array", std::move(arr)});
+            reply_dict.entries.push_back({"com.apple.pboard.error", make_i64(0)});
+        } else if (msg == "com.apple.pboard.request-data") {
+            const XpcValue* req_uuid = dict->find("com.apple.pboard.entry-uuid");
+            const auto req_flavor = dict->get_string("flavorName");
+            const auto req_item_id = dict->get_int64("com.apple.pboard.itemIdentifier");
+            const XpcDictionary* matched = nullptr;
+            for (const auto& existing : board.entries) {
+                if (!existing.dict_value) continue;
+                if (req_uuid && req_uuid->kind == XpcValue::Kind::uuid) {
+                    const auto* eu = existing.dict_value->find("uuid");
+                    if (eu && eu->kind == XpcValue::Kind::uuid && eu->data_value == req_uuid->data_value) {
+                        matched = existing.dict_value.get();
+                        break;
+                    }
+                }
+                if (req_flavor) {
+                    const auto ef = existing.dict_value->get_string("flavorName");
+                    if (ef && *ef == *req_flavor) {
+                        const auto eid = existing.dict_value->get_int64("identifier");
+                        if (!req_item_id || !eid || *eid == *req_item_id) {
+                            matched = existing.dict_value.get();
+                            break;
+                        }
+                    }
+                }
+            }
+            if (matched) {
+                if (const auto* d = matched->find("data")) {
+                    reply_dict.entries.push_back({"data", *d});
+                }
+                if (const auto* df = matched->find("dataflags")) {
+                    reply_dict.entries.push_back({"dataflags", *df});
+                }
+                reply_dict.entries.push_back({"com.apple.pboard.error", make_i64(0)});
+            } else {
+                reply_dict.entries.push_back({"com.apple.pboard.error", make_i64(-1)});
+            }
+        } else if (msg == "com.apple.pboard.has-entries") {
+            reply_dict.entries.push_back({"com.apple.pboard.has-entries", make_bool(!board.entries.empty())});
+            reply_dict.entries.push_back({"com.apple.pboard.generation", make_u64(board.generation)});
+            reply_dict.entries.push_back({"com.apple.pboard.change", make_u64(board.change)});
+            reply_dict.entries.push_back({"com.apple.pboard.error", make_i64(0)});
+        } else {
+            reply_dict.entries.push_back({"com.apple.pboard.generation", make_u64(board.generation)});
+            reply_dict.entries.push_back({"com.apple.pboard.change", make_u64(board.change)});
+            reply_dict.entries.push_back({"com.apple.pboard.error", make_i64(0)});
+        }
+
+        if (req.reply_port != 0U) {
+            auto reply = build_xpc_mach_message(req.reply_port, kXpcMessageIdReply, reply_dict);
+            (void)context.enqueue_host_reply(req.reply_port, std::move(reply), 1U);
+        }
+        return kMachMsgSuccess;
+    }
+};
+
 } // namespace
 
 const XpcValue* XpcDictionary::find(std::string_view key) const noexcept {
@@ -327,6 +662,12 @@ const XpcValue* XpcDictionary::find(std::string_view key) const noexcept {
         if (entry.key == key) return &entry.value;
     }
     return nullptr;
+}
+
+std::optional<bool> XpcDictionary::get_bool(std::string_view key) const noexcept {
+    const auto* val = find(key);
+    if (!val || val->kind != XpcValue::Kind::boolean) return std::nullopt;
+    return val->bool_value;
 }
 
 std::optional<std::string_view> XpcDictionary::get_string(std::string_view key) const noexcept {
@@ -442,6 +783,12 @@ void install_host_bootstrap(MachContext& context) {
         context.set_bootstrap_port(port);
         (void)context.register_host_service("com.apple.cfprefsd.daemon", handle_empty_xpc_service);
         (void)context.register_host_service("com.apple.cfprefsd.agent", handle_empty_xpc_service);
+        auto pboard_state = std::make_shared<HostPasteboardState>();
+        (void)context.register_host_service(
+            "com.apple.pasteboard.1",
+            [pboard = std::move(pboard_state)](MachContext& ctx, const HostMachRequest& req) {
+                return pboard->handle(ctx, req, pboard);
+            });
         (void)install_host_iokit(context);
     }
 }

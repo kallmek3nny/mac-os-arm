@@ -743,6 +743,7 @@ public:
     [[nodiscard]] const std::shared_ptr<void>& iokit_state() const noexcept { return iokit_state_; }
     [[nodiscard]] std::uint32_t register_host_service(std::string name, HostMachServiceHandler handler);
     [[nodiscard]] std::uint32_t register_host_service_at(std::uint32_t port, std::string name, HostMachServiceHandler handler);
+    [[nodiscard]] bool adopt_host_service_port(std::uint32_t port, HostMachServiceHandler handler);
     void unregister_host_service(std::uint32_t port) noexcept;
     [[nodiscard]] std::optional<std::uint32_t> lookup_host_service(std::string_view name) const noexcept;
     [[nodiscard]] bool is_host_service_port(std::uint32_t port) const noexcept;

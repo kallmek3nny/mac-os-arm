@@ -809,6 +809,156 @@ void test_skylight_carenderserver_and_workloop_sync() {
            "NOTE_WL_SYNC_WAKE completed blocked workloop_sync waiter with success");
 }
 
+void test_pasteboard_xpc_service() {
+    Fixture f;
+    install_host_bootstrap(f.ctx);
+    const auto pboard_port = f.ctx.lookup_host_service("com.apple.pasteboard.1");
+    expect(pboard_port.has_value() && *pboard_port != 0U, "com.apple.pasteboard.1 is registered in host bootstrap");
+    const auto reply = f.mach_trap(kMachTrapReplyPort, {});
+    expect(reply != 0U, "pasteboard reply port allocates");
+
+    auto send_xpc = [&](const XpcDictionary& req_dict) -> std::optional<XpcDictionary> {
+        std::vector<std::uint32_t> ports;
+        const auto payload = serialize_xpc_dictionary(req_dict, ports);
+        std::vector<std::byte> msg(kMachMsgHeaderSize + payload.size(), std::byte{0});
+        put_u32(msg, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+        put_u32(msg, 4, static_cast<std::uint32_t>(msg.size()));
+        put_u32(msg, 8, *pboard_port);
+        put_u32(msg, 12, reply);
+        put_u32(msg, 20, 0x10000000U);
+        std::copy(payload.begin(), payload.end(), msg.begin() + kMachMsgHeaderSize);
+        if (!f.vm.write(kBufBase, msg)) return std::nullopt;
+        if (f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, msg.size(), 1024U, reply, 0, 0}) != 0U) {
+            return std::nullopt;
+        }
+        std::array<std::byte, 1024> rep{};
+        if (!f.vm.read(kBufBase, rep)) return std::nullopt;
+        const std::uint32_t rep_sz = get_u32(rep, 4);
+        if (rep_sz <= kMachMsgHeaderSize || rep_sz > rep.size()) return std::nullopt;
+        return parse_xpc_dictionary(std::span<const std::byte>{rep}.subspan(kMachMsgHeaderSize, rep_sz - kMachMsgHeaderSize));
+    };
+
+    auto str_val = [](std::string s) {
+        XpcValue v{XpcValue::Kind::string};
+        v.string_value = std::move(s);
+        return v;
+    };
+
+    // 1. create
+    XpcDictionary create_req{};
+    create_req.entries.push_back({"com.apple.pboard.message", str_val("com.apple.pboard.create")});
+    create_req.entries.push_back({"com.apple.pboard.pboardName", str_val("Apple CFPasteboard general")});
+    const auto create_rep = send_xpc(create_req);
+    expect(create_rep.has_value() && create_rep->find("com.apple.pboard.uuid") != nullptr &&
+               create_rep->get_int64("com.apple.pboard.generation") == std::optional<std::int64_t>{1} &&
+               create_rep->get_bool("com.apple.pboard.isOwner") == std::optional<bool>{true},
+           "pasteboard create returns uuid, int64 generation=1, and isOwner=true");
+
+    // 2. begin-generation
+    XpcDictionary begin_req{};
+    begin_req.entries.push_back({"com.apple.pboard.message", str_val("com.apple.pboard.begin-generation")});
+    begin_req.entries.push_back({"com.apple.pboard.pboardName", str_val("Apple CFPasteboard general")});
+    const auto begin_rep = send_xpc(begin_req);
+    expect(begin_rep.has_value() &&
+               begin_rep->get_uint64("com.apple.pboard.generation") == std::optional<std::uint64_t>{2U},
+           "pasteboard begin-generation increments uint64 generation");
+
+    // 3. register-entries with nested array + dict + data
+    auto entry_dict = std::make_shared<XpcDictionary>();
+    entry_dict->entries.push_back({"flavorName", str_val("public.utf8-plain-text")});
+    XpcValue id_val{XpcValue::Kind::int64};
+    id_val.int64_value = 1;
+    entry_dict->entries.push_back({"identifier", id_val});
+    XpcValue data_val{XpcValue::Kind::data};
+    data_val.data_value = {std::byte{'h'}, std::byte{'i'}};
+    entry_dict->entries.push_back({"data", data_val});
+    XpcValue entry_obj{XpcValue::Kind::dictionary};
+    entry_obj.dict_value = entry_dict;
+    XpcValue entry_arr{XpcValue::Kind::array};
+    entry_arr.array_value.push_back(entry_obj);
+
+    XpcDictionary reg_req{};
+    reg_req.entries.push_back({"com.apple.pboard.message", str_val("com.apple.pboard.register-entries")});
+    reg_req.entries.push_back({"com.apple.pboard.pboardName", str_val("Apple CFPasteboard general")});
+    reg_req.entries.push_back({"com.apple.pboard.entry-array", entry_arr});
+    const auto reg_rep = send_xpc(reg_req);
+    expect(reg_rep.has_value() && reg_rep->get_int64("com.apple.pboard.error") == std::optional<std::int64_t>{0},
+           "pasteboard register-entries stores nested XPC entry array");
+
+    // 4. refresh-cache returns exact entry array back (including mirrored NSStringPboardType alias)
+    XpcDictionary refresh_req{};
+    refresh_req.entries.push_back({"com.apple.pboard.message", str_val("com.apple.pboard.refresh-cache")});
+    refresh_req.entries.push_back({"com.apple.pboard.pboardName", str_val("Apple CFPasteboard general")});
+    const auto refresh_rep = send_xpc(refresh_req);
+    const auto* got_arr = refresh_rep ? refresh_rep->find("com.apple.pboard.entry-array") : nullptr;
+    expect(got_arr != nullptr && got_arr->kind == XpcValue::Kind::array && got_arr->array_value.size() == 2U &&
+               got_arr->array_value[0].dict_value != nullptr &&
+               got_arr->array_value[0].dict_value->get_string("flavorName") == std::optional<std::string_view>{"public.utf8-plain-text"} &&
+               got_arr->array_value[0].dict_value->get_data("data")->size() == 2U &&
+               got_arr->array_value[1].dict_value != nullptr &&
+               got_arr->array_value[1].dict_value->get_string("flavorName") == std::optional<std::string_view>{"NSStringPboardType"},
+           "pasteboard refresh-cache round-trips nested entry array and mirrors string alias");
+
+    // 5. request-data returns payload directly
+    XpcDictionary data_req{};
+    data_req.entries.push_back({"com.apple.pboard.message", str_val("com.apple.pboard.request-data")});
+    data_req.entries.push_back({"com.apple.pboard.pboardName", str_val("Apple CFPasteboard general")});
+    data_req.entries.push_back({"flavorName", str_val("public.utf8-plain-text")});
+    const auto data_rep = send_xpc(data_req);
+    const auto got_data = data_rep ? data_rep->get_data("data") : std::nullopt;
+    expect(got_data.has_value() && got_data->size() == 2U && (*got_data)[0] == std::byte{'h'} && (*got_data)[1] == std::byte{'i'},
+           "pasteboard request-data retrieves flavor payload");
+
+    // 6. Launchd routine 804 (0x324) + libxpc w00t (0x77303074) handshake adopts peer port and notifies client port.
+    XpcDictionary dom_req{};
+    dom_req.entries.push_back({"name", str_val("com.apple.pasteboard.1")});
+    std::vector<std::uint32_t> dom_ports;
+    const auto dom_payload = serialize_xpc_dictionary(dom_req, dom_ports);
+    std::vector<std::byte> dom_msg(kMachMsgHeaderSize + dom_payload.size(), std::byte{0});
+    put_u32(dom_msg, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(dom_msg, 4, static_cast<std::uint32_t>(dom_msg.size()));
+    put_u32(dom_msg, 8, f.ctx.bootstrap_port());
+    put_u32(dom_msg, 12, reply);
+    put_u32(dom_msg, 20, 0x40000324U);
+    std::copy(dom_payload.begin(), dom_payload.end(), dom_msg.begin() + kMachMsgHeaderSize);
+    expect(static_cast<bool>(f.vm.write(kBufBase, dom_msg)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, dom_msg.size(), 512U, reply, 0, 0}) == 0U,
+           "launchd routine 804 lookup succeeds for com.apple.pasteboard.1");
+    std::array<std::byte, 512> dom_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, dom_rep)) && get_u32(dom_rep, 28) == *pboard_port,
+           "launchd routine 804 returns pasteboard service port");
+
+    const auto peer_srv = f.mach_trap(kMachTrapReplyPort, {});
+    const auto client_notify = f.mach_trap(kMachTrapReplyPort, {});
+    expect(peer_srv != 0U && client_notify != 0U, "allocate w00t peer and client notify ports");
+    std::array<std::byte, 52> w00t{};
+    put_u32(w00t, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend);
+    put_u32(w00t, 4, 52U);
+    put_u32(w00t, 8, *pboard_port);
+    put_u32(w00t, 20, 0x77303074U);
+    put_u32(w00t, 24, 2U);
+    put_u32(w00t, 28, peer_srv);
+    w00t[38] = std::byte{16}; // MOVE_RECEIVE
+    put_u32(w00t, 40, client_notify);
+    w00t[50] = std::byte{20}; // MAKE_SEND
+    expect(static_cast<bool>(f.vm.write(kBufBase, w00t)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg, 52U, 0U, 0U, 0, 0}) == 0U &&
+               f.ctx.is_host_service_port(peer_srv),
+           "w00t handshake adopts peer_srv as a host service port");
+
+    // 7. _kernelrpc_mach_port_get_attributes_trap (-40) returns queue limit for a receive port.
+    const std::uint64_t info_addr = kBufBase + 0x200U;
+    const std::uint64_t cnt_addr = kBufBase + 0x240U;
+    std::array<std::byte, 4> cnt_in{};
+    put_u32(cnt_in, 0, 1U);
+    expect(static_cast<bool>(f.vm.write(cnt_addr, cnt_in)) &&
+               f.mach_trap(-40, {f.ctx.task_self_port(), reply, 1U, info_addr, cnt_addr}) == 0U,
+           "mach_port_get_attributes trap (-40) returns LIMITS_INFO");
+    std::array<std::byte, 4> lim_out{};
+    expect(static_cast<bool>(f.vm.read(info_addr, lim_out)) && get_u32(lim_out, 0) >= 1U,
+           "mach_port_get_attributes trap (-40) writes positive queue limit");
+}
+
 } // namespace
 
 int main() {
@@ -816,6 +966,7 @@ int main() {
     test_host_bootstrap_and_display();
     test_exception_port_and_guard_context();
     test_skylight_carenderserver_and_workloop_sync();
+    test_pasteboard_xpc_service();
     if (g_failures != 0) return 1;
     std::cout << "mach bootstrap and host display tests passed\n";
     return 0;

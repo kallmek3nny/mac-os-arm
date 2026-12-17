@@ -896,6 +896,17 @@ std::uint32_t MachContext::register_host_service_at(
     return port;
 }
 
+bool MachContext::adopt_host_service_port(std::uint32_t port, HostMachServiceHandler handler) {
+    if (port == 0U || !handler || host_services_.size() >= kMaxHostServices) return false;
+    std::uint32_t refs = 1U;
+    if (const auto it = local_ports_.find(port); it != local_ports_.end()) {
+        refs = std::max<std::uint32_t>(1U, it->second.refs);
+        local_ports_.erase(it);
+    }
+    host_services_[port] = HostServiceEntry{"", std::move(handler), refs};
+    return true;
+}
+
 std::uint32_t MachContext::register_host_service(std::string name, HostMachServiceHandler handler) {
     if (!name.empty()) {
         if (const auto existing = host_service_names_.find(name); existing != host_service_names_.end()) {

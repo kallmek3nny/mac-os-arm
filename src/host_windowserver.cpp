@@ -338,6 +338,46 @@ void send_simple_reply(
     return out;
 }
 
+// Encode a macOS 27 TokenizedCoding v2 NSEventTypeAppKitDefined (13) datagram
+// (e.g. subtype=1 NSEventSubtypeApplicationActivated so NSApplication sets
+// isActive=YES and makes its front window keyWindow for responder-chain actions).
+[[nodiscard]] std::vector<std::byte> encode_sls_appkit_event(
+    std::uint32_t subtype,
+    std::uint32_t window_id,
+    std::uint32_t data1,
+    std::uint32_t data2,
+    std::uint64_t timestamp_ns) {
+    std::vector<std::byte> out;
+    out.reserve(176U);
+    append_u32_be(out, 2U); // TokenizedCoding v2
+    const auto tok_u32 = [&](std::uint32_t token, std::uint32_t val) {
+        append_u32_be(out, token);
+        append_u32_be(out, val);
+    };
+    tok_u32(0x00014035U, 0U);
+    tok_u32(0x00014036U, 0U);
+    tok_u32(0x00014037U, 13U); // NX_KITDEFINED / NSEventTypeAppKitDefined
+    append_u32_be(out, 0x0002c038U);
+    append_f32_be(out, 0.0f);
+    append_f32_be(out, 0.0f);
+    append_u32_be(out, 0x0002c039U);
+    append_f32_be(out, 0.0f);
+    append_f32_be(out, 0.0f);
+    append_u32_be(out, 0x0001003aU);
+    append_u64_be(out, timestamp_ns);
+    tok_u32(0x0001403bU, 0U);
+    tok_u32(0x00014033U, window_id);
+    tok_u32(0x00014034U, 0U);
+    tok_u32(0x0001406aU, 0U);
+    tok_u32(0x0001406bU, 0U);
+    tok_u32(0x00014053U, subtype);
+    append_u32_be(out, 0x000f4054U); // 15 u32s compound data
+    append_u32_be(out, data1);
+    append_u32_be(out, data2);
+    for (int i = 0; i < 13; ++i) append_u32_be(out, 0U);
+    return out;
+}
+
 [[nodiscard]] std::vector<std::byte> encode_sls_scroll_event(
     float screen_x,
     float screen_y,
@@ -469,6 +509,8 @@ struct WindowRecord {
     std::uint32_t height{288U};
     std::string title{"macOS 27 Window"};
     bool has_commit{false};
+    bool has_origin{false};
+    bool has_explicit_title{false};
     std::vector<ParsedCaLayer> retained_layers;
     std::vector<ParsedCaImage> retained_images;
 };
@@ -495,12 +537,21 @@ struct WindowServerState {
     std::unordered_map<std::uint32_t, std::uint32_t> ca_ctx_to_wid;
     std::uint32_t primary_wid{0U};
     bool left_button_down{false};
+    bool app_activated{false};
     std::deque<std::vector<std::byte>> pending_datagrams;
     HostFramebufferCallback on_present;
     HostEventPollCallback on_poll_event;
 
+    [[nodiscard]] static bool is_user_window(const WindowRecord& w) noexcept {
+        return w.has_origin && !(w.screen_x == 0 && w.screen_y == 0 && !w.has_explicit_title);
+    }
+
     [[nodiscard]] bool is_multiwindow() const noexcept {
-        return windows.size() >= 2U;
+        std::size_t visible = 0U;
+        for (const auto& [_, win] : windows) {
+            if (is_user_window(win)) ++visible;
+        }
+        return visible >= 2U;
     }
 
     void raise_window(std::uint32_t wid) {
@@ -510,6 +561,11 @@ struct WindowServerState {
     }
 
     [[nodiscard]] std::uint32_t key_wid() const noexcept {
+        for (auto it = z_order.rbegin(); it != z_order.rend(); ++it) {
+            if (const auto w = windows.find(*it); w != windows.end() && is_user_window(w->second)) {
+                return *it;
+            }
+        }
         if (!z_order.empty()) return z_order.back();
         return primary_wid != 0U ? primary_wid : 100U;
     }
@@ -587,6 +643,12 @@ struct WindowServerState {
         for (int limit = 0; limit < 16; ++limit) {
             const HostInputEvent ev = on_poll_event(0U);
             if (ev.kind == HostInputEvent::kNone) break;
+            if (!app_activated && !windows.empty()) {
+                app_activated = true;
+                const std::uint64_t act_ts = (++event_seq) * 1000000ULL;
+                pending_datagrams.push_back(encode_sls_appkit_event(1U, key_wid(), 0U, 0U, act_ts));
+                queued_any = true;
+            }
             const std::uint64_t ts = (++event_seq) * 1000000ULL;
             if (ev.kind == HostInputEvent::kMouseDown || ev.kind == HostInputEvent::kMouseUp ||
                 ev.kind == HostInputEvent::kMouseMove) {
@@ -844,7 +906,7 @@ void present_desktop_framebuffer(WindowServerState& state) {
     std::uint32_t max_y = 480U;
     for (const std::uint32_t wid : state.z_order) {
         const auto it = state.windows.find(wid);
-        if (it == state.windows.end()) continue;
+        if (it == state.windows.end() || !WindowServerState::is_user_window(it->second)) continue;
         const auto& w = it->second;
         if (w.screen_x >= 0) {
             max_x = std::max(max_x, static_cast<std::uint32_t>(w.screen_x) + w.width + 48U);
@@ -873,7 +935,7 @@ void present_desktop_framebuffer(WindowServerState& state) {
     const std::uint32_t top_wid = state.key_wid();
     for (const std::uint32_t wid : state.z_order) {
         const auto it = state.windows.find(wid);
-        if (it == state.windows.end()) continue;
+        if (it == state.windows.end() || !WindowServerState::is_user_window(it->second)) continue;
         draw_window_into_framebuffer(fb, it->second, it->second.screen_x, it->second.screen_y, wid == top_wid, true);
     }
     state.on_present(std::move(fb));
@@ -1104,6 +1166,7 @@ void parse_sls_transaction_origins(WindowServerState& state, std::span<const std
             auto& w = state.windows[static_cast<std::uint32_t>(wid_i)];
             w.screen_x = sx;
             w.screen_y = sy;
+            w.has_origin = true;
             k = p - 1U;
         }
     }
@@ -1263,6 +1326,7 @@ std::uint32_t install_host_windowserver(
                             if (const auto it = state->windows.find(wid); it != state->windows.end()) {
                                 it->second.title.assign(
                                     reinterpret_cast<const char*>(ob.data() + soff), slen);
+                                it->second.has_explicit_title = true;
                             }
                         }
                     }

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -15,6 +16,8 @@ namespace macosarm {
 
 using HostMachRequest = MachContext::HostMachRequest;
 
+struct XpcDictionary;
+
 // Decoded subset of Apple's XPC binary wire format ("XPC@", version 5).
 struct XpcValue {
     enum class Kind : std::uint32_t {
@@ -22,10 +25,13 @@ struct XpcValue {
         boolean = 0x00002000U,
         int64 = 0x00003000U,
         uint64 = 0x00004000U,
+        double_value = 0x00005000U,
+        date = 0x00007000U,
         data = 0x00008000U,
         string = 0x00009000U,
         uuid = 0x0000a000U,
         mach_send = 0x0000d000U,
+        array = 0x0000e000U,
         dictionary = 0x0000f000U,
     };
 
@@ -36,6 +42,8 @@ struct XpcValue {
     std::string string_value{};
     std::vector<std::byte> data_value{};
     std::uint32_t port_value{};
+    std::vector<XpcValue> array_value{};
+    std::shared_ptr<XpcDictionary> dict_value{};
 };
 
 struct XpcEntry {
@@ -47,6 +55,7 @@ struct XpcDictionary {
     std::vector<XpcEntry> entries;
 
     [[nodiscard]] const XpcValue* find(std::string_view key) const noexcept;
+    [[nodiscard]] std::optional<bool> get_bool(std::string_view key) const noexcept;
     [[nodiscard]] std::optional<std::string_view> get_string(std::string_view key) const noexcept;
     [[nodiscard]] std::optional<std::int64_t> get_int64(std::string_view key) const noexcept;
     [[nodiscard]] std::optional<std::uint64_t> get_uint64(std::string_view key) const noexcept;

@@ -1356,7 +1356,9 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
     if (wants_send && (options & kMachMsgStrictReply)) {
         const auto reply = static_cast<std::uint32_t>(state.x[3] >> 32);
         const auto disposition = (state.x[2] & kMachMsgBitsLocalMask) >> 8;
-        if (disposition != kMachMsgTypeMakeSendOnce || !context.owns_special_reply_port(reply, caller)) {
+        const bool valid_null = (reply == 0U && disposition == 0U);
+        const bool valid_reply = (reply != 0U && disposition == kMachMsgTypeMakeSendOnce && context.is_receive_port(reply));
+        if (!valid_null && !valid_reply) {
             return guest_mach_return(state, trap_number, kMachSendInvalidReply);
         }
     }
@@ -1906,6 +1908,61 @@ MachTrapDispatchResult dispatch_mach_trap(
             if (error != MachTrapDispatchError::none) return {error, trap_number, 0};
         }
         return dispatch_mach_port(state, address_space, context, trap_number);
+    case -40: { // _kernelrpc_mach_port_get_attributes_trap(target, name, flavor, info_out, count_inout)
+        if (!valid_task_target(state, context)) return guest_mach_return(state, trap_number, kMachSendInvalidDest);
+        const auto name = static_cast<std::uint32_t>(state.x[1]);
+        const auto flavor = static_cast<std::uint32_t>(state.x[2]);
+        const auto info_out_addr = state.x[3];
+        const auto count_addr = state.x[4];
+        std::array<std::byte, 4> cnt_bytes{};
+        if (count_addr == 0U || !address_space.read(count_addr, cnt_bytes)) {
+            return guest_mach_return(state, trap_number, kMachKernInvalidAddress);
+        }
+        const std::uint32_t capacity = read_u32_le(cnt_bytes, 0);
+        std::array<std::uint32_t, kPortExtendedInfoCount> values{};
+        std::uint32_t count = 0U;
+        std::uint32_t result = kMachKernSuccess;
+        if (flavor == kPortLimitsInfoFlavor) {
+            if (capacity < 1U) {
+                result = kMachKernFailure;
+            } else {
+                const auto limit = context.port_queue_limit(name);
+                result = limit.result;
+                values[0] = limit.value;
+                count = 1U;
+            }
+        } else if (flavor == kPortReceiveStatusFlavor || flavor == kPortExtendedInfoFlavor) {
+            count = (flavor == kPortExtendedInfoFlavor) ? kPortExtendedInfoCount : kPortReceiveStatusCount;
+            if (capacity < count) {
+                result = kMachKernFailure;
+            } else {
+                MachPortReceiveStatus status{};
+                result = context.port_receive_status(name, status);
+                values = {status.in_port_set, status.sequence, status.make_send_count, status.queue_limit,
+                    status.message_count, status.send_once_rights, status.has_send_rights,
+                    status.port_destroyed_requested, status.no_senders_requested};
+            }
+        } else if (flavor == 3U || flavor == 9U) { // MACH_PORT_DNREQUESTS_SIZE / MACH_PORT_SERVICE_THROTTLED
+            if (capacity < 1U) {
+                result = kMachKernFailure;
+            } else {
+                values[0] = 0U;
+                count = 1U;
+            }
+        } else {
+            result = kMachKernInvalidArgument;
+        }
+        if (result == kMachKernSuccess) {
+            std::vector<std::byte> out_buf(static_cast<std::size_t>(count) * 4U, std::byte{0});
+            for (std::uint32_t i = 0; i < count; ++i) write_u32_le(out_buf, static_cast<std::size_t>(i) * 4U, values[i]);
+            write_u32_le(cnt_bytes, 0, count);
+            if ((count > 0U && (info_out_addr == 0U || !address_space.write(info_out_addr, out_buf))) ||
+                !address_space.write(count_addr, cnt_bytes)) {
+                return guest_mach_return(state, trap_number, kMachKernInvalidAddress);
+            }
+        }
+        return guest_mach_return(state, trap_number, result);
+    }
     case kMachTrapPortGuard: {
         if (!valid_task_target(state, context)) return guest_mach_return(state, trap_number, kMachSendInvalidDest);
         const auto name = static_cast<std::uint32_t>(state.x[1]);

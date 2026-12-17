@@ -1214,7 +1214,9 @@ def main():
                 budget = 400000000
             elif args.jsc_jit or args.nswindow:
                 budget = 800000000
-            elif args.unmodified_appkit or args.multiwindow_appkit or args.appkit_metal:
+            elif args.multiwindow_appkit:
+                budget = 1600000000
+            elif args.unmodified_appkit or args.appkit_metal:
                 budget = 900000000
             elif args.view:
                 budget = 160000000
@@ -1268,7 +1270,11 @@ def main():
                     "--save-png", str(multiwin_png),
                     "--inject-click", "220,382",   # Window A button (screen x=60+160=220, y=172+210=382)
                     "--inject-click", "600,382",   # Window B button (screen x=440+160=600, y=172+210=382)
-                    "--inject-text", "ok",         # Direct NSTextField typing via unmodified NSTextInputContext/TSM!
+                    "--inject-text", "ok",         # Direct NSTextField typing into Window B via NSTextInputContext/TSM!
+                    "--inject-cmd-key", "a",       # Genuine NSMenu Edit -> Select All (Cmd+A)!
+                    "--inject-cmd-key", "c",       # Genuine NSMenu Edit -> Copy (Cmd+C) -> NSPasteboard -> com.apple.pasteboard.1!
+                    "--inject-click", "220,353",   # Click inside Window A's NSTextField to focus it!
+                    "--inject-cmd-key", "v",       # Genuine NSMenu Edit -> Paste (Cmd+V) <- NSPasteboard <- com.apple.pasteboard.1!
                     "--inject-cmd-key", "1",       # Genuine NSMenu Cmd+1 shortcut via HIToolbox UCKeyTranslate!
                     "--inject-close",              # Genuine NSMenu Cmd+Q shortcut -> menuQuit: -> exits [NSApp run]!
                 ])

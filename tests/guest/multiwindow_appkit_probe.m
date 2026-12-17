@@ -33,6 +33,7 @@ static id g_win_a = 0;
 static id g_win_b = 0;
 static id g_banner_a = 0;
 static id g_banner_b = 0;
+static id g_tf_a = 0;
 static id g_tf_b = 0;
 static id g_ping_item = 0;
 static id g_font = 0;
@@ -119,7 +120,7 @@ static void on_menu_quit(id self, SEL _cmd, id sender) {
 static void on_timer(id self, SEL _cmd, id timer) {
     (void)self; (void)_cmd;
     ++g_timer_ticks;
-    if (g_timer_ticks >= 4) {
+    if (g_timer_ticks >= 8) {
         ((void (*)(id, SEL))objc_msgSend)(timer, sel_registerName("invalidate"));
         ((void (*)(id, SEL, id))objc_msgSend)(g_app, sel_registerName("stop:"), 0);
         id dummy = ((id (*)(id, SEL, long, CGPoint, unsigned long, double, long, id, short, long, long))objc_msgSend)(
@@ -138,7 +139,7 @@ static id make_window(CGRect frame, const char *title, Class viewCls, id target,
     ((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("setTitle:"), make_str(title));
     id cv = ((id (*)(id, SEL))objc_msgSend)(win, sel_registerName("contentView"));
 
-    CGRect banner_rect = {{16.0, 76.0}, {frame.size.width - 32.0, frame.size.height - 96.0}};
+    CGRect banner_rect = {{16.0, 82.0}, {frame.size.width - 32.0, frame.size.height - 102.0}};
     id banner = ((id (*)(id, SEL))objc_msgSend)((id)viewCls, sel_registerName("alloc"));
     banner = ((id (*)(id, SEL, CGRect))objc_msgSend)(banner, sel_registerName("initWithFrame:"), banner_rect);
     ((void (*)(id, SEL, signed char))objc_msgSend)(banner, sel_registerName("setWantsLayer:"), 1);
@@ -204,6 +205,26 @@ int main(void) {
     ((void (*)(id, SEL, id))objc_msgSend)(appMenu, sel_registerName("addItem:"), quitItem);
 
     ((void (*)(id, SEL, id))objc_msgSend)(appMenuItem, sel_registerName("setSubmenu:"), appMenu);
+
+    // Standard unmodified macOS clipboard actions (Select All Cmd+A, Copy Cmd+C, Paste Cmd+V -> First Responder chain!)
+    id editMenuItem = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSMenuItem"), sel_registerName("new"));
+    ((void (*)(id, SEL, id))objc_msgSend)(mainMenu, sel_registerName("addItem:"), editMenuItem);
+    id editMenu = ((id (*)(id, SEL, id))objc_msgSend)(
+        ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSMenu"), sel_registerName("alloc")),
+        sel_registerName("initWithTitle:"), make_str("Clipboard"));
+    const struct { const char *title; const char *sel; const char *key; } edit_items[] = {
+        {"Select All", "selectAll:", "a"},
+        {"Copy", "copy:", "c"},
+        {"Paste", "paste:", "v"},
+    };
+    for (int i = 0; i < 3; ++i) {
+        id it = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSMenuItem"), sel_registerName("alloc"));
+        it = ((id (*)(id, SEL, id, SEL, id))objc_msgSend)(
+            it, sel_registerName("initWithTitle:action:keyEquivalent:"),
+            make_str(edit_items[i].title), sel_registerName(edit_items[i].sel), make_str(edit_items[i].key));
+        ((void (*)(id, SEL, id))objc_msgSend)(editMenu, sel_registerName("addItem:"), it);
+    }
+    ((void (*)(id, SEL, id))objc_msgSend)(editMenuItem, sel_registerName("setSubmenu:"), editMenu);
     ((void (*)(id, SEL, id))objc_msgSend)(g_app, sel_registerName("setMainMenu:"), mainMenu);
 
     g_font = load_font("/System/Library/Fonts/Arial.ttf", 13.0);
@@ -215,9 +236,17 @@ int main(void) {
     g_win_a = make_window(frame_a, "Window A", redCls, ctrl, sel_registerName("clickA:"), "Action A", &g_banner_a);
     g_win_b = make_window(frame_b, "Window B", blueCls, ctrl, sel_registerName("clickB:"), "Action B", &g_banner_b);
 
+    CGRect tf_rect = {{16.0, 56.0}, {288.0, 22.0}};
+    id cv_a = ((id (*)(id, SEL))objc_msgSend)(g_win_a, sel_registerName("contentView"));
+    g_tf_a = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSTextField"), sel_registerName("alloc"));
+    g_tf_a = ((id (*)(id, SEL, CGRect))objc_msgSend)(g_tf_a, sel_registerName("initWithFrame:"), tf_rect);
+    ((void (*)(id, SEL, signed char))objc_msgSend)(g_tf_a, sel_registerName("setEditable:"), 1);
+    ((void (*)(id, SEL, signed char))objc_msgSend)(g_tf_a, sel_registerName("setSelectable:"), 1);
+    if (g_font) ((void (*)(id, SEL, id))objc_msgSend)(g_tf_a, sel_registerName("setFont:"), g_font);
+    ((void (*)(id, SEL, id))objc_msgSend)(cv_a, sel_registerName("addSubview:"), g_tf_a);
+
     id cv_b = ((id (*)(id, SEL))objc_msgSend)(g_win_b, sel_registerName("contentView"));
     g_tf_b = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSTextField"), sel_registerName("alloc"));
-    CGRect tf_rect = {{16.0, 56.0}, {160.0, 22.0}};
     g_tf_b = ((id (*)(id, SEL, CGRect))objc_msgSend)(g_tf_b, sel_registerName("initWithFrame:"), tf_rect);
     ((void (*)(id, SEL, signed char))objc_msgSend)(g_tf_b, sel_registerName("setEditable:"), 1);
     ((void (*)(id, SEL, signed char))objc_msgSend)(g_tf_b, sel_registerName("setSelectable:"), 1);
@@ -240,14 +269,26 @@ int main(void) {
 
     ((void (*)(id, SEL))objc_msgSend)(g_app, sel_registerName("run"));
 
-    id tf_str = g_tf_b ? ((id (*)(id, SEL))objc_msgSend)(g_tf_b, sel_registerName("stringValue")) : 0;
-    const char *tf_c = tf_str ? ((const char *(*)(id, SEL))objc_msgSend)(tf_str, sel_registerName("UTF8String")) : "";
-    int tf_ok = tf_c && tf_c[0] == 'o' && tf_c[1] == 'k' && tf_c[2] == '\0';
+    id tf_str_b = g_tf_b ? ((id (*)(id, SEL))objc_msgSend)(g_tf_b, sel_registerName("stringValue")) : 0;
+    const char *tf_cb = tf_str_b ? ((const char *(*)(id, SEL))objc_msgSend)(tf_str_b, sel_registerName("UTF8String")) : "";
+    int tf_b_ok = tf_cb && tf_cb[0] == 'o' && tf_cb[1] == 'k' && tf_cb[2] == '\0';
 
-    if (g_clicks_a < 1 || g_clicks_b < 1 || g_menu_pings < 1 || g_menu_quits < 1 || g_timer_ticks < 1 || !tf_ok) {
-        char dbg[160];
-        snprintf(dbg, sizeof(dbg), "multiwindow fail: a=%d b=%d menu=%d quit=%d timer=%d tf='%s'",
-                 g_clicks_a, g_clicks_b, g_menu_pings, g_menu_quits, g_timer_ticks, tf_c ? tf_c : "");
+    id tf_str_a = g_tf_a ? ((id (*)(id, SEL))objc_msgSend)(g_tf_a, sel_registerName("stringValue")) : 0;
+    const char *tf_ca = tf_str_a ? ((const char *(*)(id, SEL))objc_msgSend)(tf_str_a, sel_registerName("UTF8String")) : "";
+    int tf_a_ok = tf_ca && tf_ca[0] == 'o' && tf_ca[1] == 'k' && tf_ca[2] == '\0';
+
+    id pb = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSPasteboard"), sel_registerName("generalPasteboard"));
+    id pb_str = pb ? ((id (*)(id, SEL, id))objc_msgSend)(pb, sel_registerName("stringForType:"), make_str("public.utf8-plain-text")) : 0;
+    if (!pb_str && pb) pb_str = ((id (*)(id, SEL, id))objc_msgSend)(pb, sel_registerName("stringForType:"), make_str("NSStringPboardType"));
+    const char *pb_c = pb_str ? ((const char *(*)(id, SEL))objc_msgSend)(pb_str, sel_registerName("UTF8String")) : "";
+    int pb_ok = pb_c && pb_c[0] == 'o' && pb_c[1] == 'k' && pb_c[2] == '\0';
+
+    if (g_clicks_a < 1 || g_clicks_b < 1 || g_menu_pings < 1 || g_menu_quits < 1 || g_timer_ticks < 1 ||
+        !tf_b_ok || !tf_a_ok || !pb_ok) {
+        char dbg[240];
+        snprintf(dbg, sizeof(dbg), "multiwindow fail: a=%d b=%d menu=%d quit=%d timer=%d tfB='%s' tfA='%s' pb='%s'",
+                 g_clicks_a, g_clicks_b, g_menu_pings, g_menu_quits, g_timer_ticks,
+                 tf_cb ? tf_cb : "", tf_ca ? tf_ca : "", pb_c ? pb_c : "");
         puts(dbg);
         objc_autoreleasePoolPop(pool);
         return 10;

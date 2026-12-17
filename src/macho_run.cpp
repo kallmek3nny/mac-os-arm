@@ -1704,6 +1704,162 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
         }
         return std::make_shared<const std::vector<std::byte>>(std::move(out));
     }
+
+    // Minimal clean-room bplist00 NSKeyedArchiver nib containing an empty NSIBObjectData
+    // so AppKit's standard Edit menu / NSTextView context-menu nib lookup does not throw
+    // NSInternalInconsistencyException on minimal sysroots without AppKit .nib resources.
+    static std::shared_ptr<const std::vector<std::byte>> build_synthetic_empty_nib() {
+        std::vector<std::byte> out;
+        for (char c : std::string_view{"bplist00"}) out.push_back(static_cast<std::byte>(c));
+        std::vector<std::uint16_t> offsets;
+        auto begin_obj = [&]() -> std::uint8_t {
+            offsets.push_back(static_cast<std::uint16_t>(out.size()));
+            return static_cast<std::uint8_t>(offsets.size() - 1U);
+        };
+        auto emit_int_marker = [&](std::uint8_t marker, std::size_t count) {
+            if (count < 15U) {
+                out.push_back(static_cast<std::byte>(marker | static_cast<std::uint8_t>(count)));
+            } else {
+                out.push_back(static_cast<std::byte>(marker | 0x0fU));
+                out.push_back(std::byte{0x10});
+                out.push_back(static_cast<std::byte>(count & 0xffU));
+            }
+        };
+        auto add_str = [&](std::string_view s) -> std::uint8_t {
+            const auto idx = begin_obj();
+            emit_int_marker(0x50U, s.size());
+            for (char c : s) out.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+            return idx;
+        };
+        auto add_u32 = [&](std::uint32_t v) -> std::uint8_t {
+            const auto idx = begin_obj();
+            out.push_back(std::byte{0x12}); // 4-byte BE integer
+            out.push_back(static_cast<std::byte>((v >> 24) & 0xffU));
+            out.push_back(static_cast<std::byte>((v >> 16) & 0xffU));
+            out.push_back(static_cast<std::byte>((v >> 8) & 0xffU));
+            out.push_back(static_cast<std::byte>(v & 0xffU));
+            return idx;
+        };
+        auto add_uid = [&](std::uint8_t uid) -> std::uint8_t {
+            const auto idx = begin_obj();
+            out.push_back(std::byte{0x80}); // 1-byte CF$UID
+            out.push_back(static_cast<std::byte>(uid));
+            return idx;
+        };
+        auto add_array = [&](std::initializer_list<std::uint8_t> items) -> std::uint8_t {
+            const auto idx = begin_obj();
+            emit_int_marker(0xa0U, items.size());
+            for (auto it : items) out.push_back(static_cast<std::byte>(it));
+            return idx;
+        };
+        auto add_dict = [&](std::initializer_list<std::pair<std::uint8_t, std::uint8_t>> kvs) -> std::uint8_t {
+            const auto idx = begin_obj();
+            emit_int_marker(0xd0U, kvs.size());
+            for (const auto& [k, _] : kvs) out.push_back(static_cast<std::byte>(k));
+            for (const auto& [_, v] : kvs) out.push_back(static_cast<std::byte>(v));
+            return idx;
+        };
+
+        // Reserve object 0 as root dict (filled by pointing topObject to root_idx).
+        const auto k_version = add_str("$version");
+        const auto v_version = add_u32(100000U);
+        const auto k_archiver = add_str("$archiver");
+        const auto v_archiver = add_str("NSKeyedArchiver");
+        const auto k_top = add_str("$top");
+        const auto k_ib_data = add_str("IB.objectdata");
+        const auto u_1 = add_uid(1U);
+        const auto u_2 = add_uid(2U);
+        const auto u_3 = add_uid(3U);
+        const auto u_4 = add_uid(4U);
+        const auto u_5 = add_uid(5U);
+        const auto u_6 = add_uid(6U);
+        const auto u_7 = add_uid(7U);
+        const auto top_dict = add_dict({{k_ib_data, u_1}});
+
+        const auto o_null = add_str("$null");
+        const auto k_class = add_str("$class");
+        const auto k_classname = add_str("$classname");
+        const auto k_classes = add_str("$classes");
+        const auto s_ibdata = add_str("NSIBObjectData");
+        const auto s_nsobj = add_str("NSObject");
+        const auto s_mutarr = add_str("NSMutableArray");
+        const auto s_nsarr = add_str("NSArray");
+        const auto s_mutset = add_str("NSMutableSet");
+        const auto s_nsset = add_str("NSSet");
+        const auto s_custobj = add_str("NSCustomObject");
+        const auto k_nsobjects = add_str("NS.objects");
+        const auto k_nsclassname = add_str("NSClassName");
+        const auto a_empty = add_array({});
+        const auto a_ibdata_cls = add_array({s_ibdata, s_nsobj});
+        const auto a_mutarr_cls = add_array({s_mutarr, s_nsarr, s_nsobj});
+        const auto a_mutset_cls = add_array({s_mutset, s_nsset, s_nsobj});
+        const auto a_custobj_cls = add_array({s_custobj, s_nsobj});
+
+        const auto cls_ibdata = add_dict({{k_classname, s_ibdata}, {k_classes, a_ibdata_cls}});
+        const auto cls_mutarr = add_dict({{k_classname, s_mutarr}, {k_classes, a_mutarr_cls}});
+        const auto cls_mutset = add_dict({{k_classname, s_mutset}, {k_classes, a_mutset_cls}});
+        const auto cls_custobj = add_dict({{k_classname, s_custobj}, {k_classes, a_custobj_cls}});
+        const auto obj_empty_arr = add_dict({{k_class, u_4}, {k_nsobjects, a_empty}});
+        const auto obj_empty_set = add_dict({{k_class, u_7}, {k_nsobjects, a_empty}});
+        const auto obj_root = add_dict({{k_class, add_uid(8U)}, {k_nsclassname, add_uid(10U)}});
+        const auto s_cocoa = add_str("IBCocoaFramework");
+        const auto v_next_oid = add_u32(1U);
+
+        const auto obj_ibdata = add_dict({
+            {k_class, u_2},
+            {add_str("NSRoot"), u_6},
+            {add_str("NSNextOid"), v_next_oid},
+            {add_str("NSObjectsKeys"), u_3},
+            {add_str("NSObjectsValues"), u_3},
+            {add_str("NSNamesKeys"), u_3},
+            {add_str("NSNamesValues"), u_3},
+            {add_str("NSConnections"), u_3},
+            {add_str("NSVisibleWindows"), add_uid(9U)},
+            {add_str("NSOidsKeys"), u_3},
+            {add_str("NSOidsValues"), u_3},
+            {add_str("NSClassesKeys"), u_3},
+            {add_str("NSClassesValues"), u_3},
+            {add_str("NSFramework"), u_5},
+        });
+        const auto k_objects = add_str("$objects");
+        const auto objects_arr = add_array({
+            o_null,        // 0
+            obj_ibdata,    // 1
+            cls_ibdata,    // 2
+            obj_empty_arr, // 3
+            cls_mutarr,    // 4
+            s_cocoa,       // 5
+            obj_root,      // 6
+            cls_mutset,    // 7
+            cls_custobj,   // 8
+            obj_empty_set, // 9
+            s_nsobj,       // 10
+        });
+        const auto root_idx = add_dict({
+            {k_version, v_version},
+            {k_archiver, v_archiver},
+            {k_top, top_dict},
+            {k_objects, objects_arr},
+        });
+
+        const std::uint64_t off_table_offset = out.size();
+        for (const auto off : offsets) {
+            out.push_back(static_cast<std::byte>((off >> 8) & 0xffU));
+            out.push_back(static_cast<std::byte>(off & 0xffU));
+        }
+        auto push64_be = [&](std::uint64_t v) {
+            for (int shift = 56; shift >= 0; shift -= 8) {
+                out.push_back(static_cast<std::byte>((v >> shift) & 0xffU));
+            }
+        };
+        for (int i = 0; i < 6; ++i) out.push_back(std::byte{0});
+        out.push_back(std::byte{2}); // offsetIntSize = 2
+        out.push_back(std::byte{1}); // objectRefSize = 1
+        push64_be(offsets.size());
+        push64_be(root_idx);
+        push64_be(off_table_offset);
+        return std::make_shared<const std::vector<std::byte>>(std::move(out));
+    }
     std::unordered_set<std::string> virtual_cache_images_;
     std::string controlling_tty_;
 
@@ -2239,6 +2395,21 @@ public:
         virtual_files_.emplace("/usr/share/langid/langid_base.inv", std::move(langid_inv));
         virtual_framework_dirs_.insert("/usr/share/icu");
         virtual_files_.emplace("/usr/share/icu/icudt78l.dat", build_synthetic_icudt78l_dat());
+        virtual_framework_dirs_.insert("/System/Library/Frameworks/AppKit.framework/Versions/C/Resources/Base.lproj");
+        virtual_framework_dirs_.insert("/System/Library/Frameworks/AppKit.framework/Base.lproj");
+        auto empty_nib = build_synthetic_empty_nib();
+        virtual_files_.emplace(
+            "/System/Library/Frameworks/AppKit.framework/Versions/C/Resources/Base.lproj/NSTextViewContextMenu.nib",
+            empty_nib);
+        virtual_files_.emplace(
+            "/System/Library/Frameworks/AppKit.framework/Versions/C/Resources/NSTextViewContextMenu.nib",
+            empty_nib);
+        virtual_files_.emplace(
+            "/System/Library/Frameworks/AppKit.framework/Base.lproj/NSTextViewContextMenu.nib",
+            empty_nib);
+        virtual_files_.emplace(
+            "/System/Library/Frameworks/AppKit.framework/NSTextViewContextMenu.nib",
+            std::move(empty_nib));
     }
 
     macosarm::HostFilesystemResult root_filesystem() const {
@@ -2251,7 +2422,15 @@ public:
 
     macosarm::HostFilesystemResult filesystem_status_path(std::string_view path) override {
         const auto location = resolve_path(path);
-        return location.error != 0 ? macosarm::HostFilesystemResult{{}, location.error} : root_filesystem();
+        if (location.error != 0) {
+            if (location.error == macosarm::kDarwinErrnoEnoent &&
+                (is_virtual_framework_dir(path) || find_virtual_file(path) != nullptr ||
+                 virtual_framework_symlink_target(path).has_value())) {
+                return root_filesystem();
+            }
+            return {{}, location.error};
+        }
+        return root_filesystem();
     }
 
     macosarm::HostFilesystemResult filesystem_status_fd(std::int32_t fd) override {
@@ -2274,7 +2453,16 @@ public:
 
     macosarm::HostAttributesResult attributes_path(std::string_view path, bool nofollow, bool nofollow_any) override {
         const auto location = resolve_path(path, nofollow || nofollow_any ? LeafMode::no_follow : LeafMode::follow, nofollow_any);
-        if (location.error != 0) return {{}, {}, {}, location.error};
+        if (location.error != 0) {
+            if (location.error == macosarm::kDarwinErrnoEnoent) {
+                auto vres = (nofollow || nofollow_any) ? link_status(path) : path_status(path);
+                if (vres) {
+                    const std::string norm = expand_virtual_framework_symlinks(path, !(nofollow || nofollow_any));
+                    return {vres.status, attribute_name(norm.empty() ? path : std::string_view(norm)), {1, 0}, 0};
+                }
+            }
+            return {{}, {}, {}, location.error};
+        }
         auto result = nofollow || nofollow_any ? link_status(location.guest) : path_status(location.guest);
         if (!result) return {{}, {}, {}, result.error};
         return {result.status, attribute_name(location.guest), {1, 0}, 0};
