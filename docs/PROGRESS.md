@@ -4,7 +4,7 @@
 
 ![mac-os-arm capability and verification status](assets/status.svg)
 
-Snapshot: **2026-12-17**, runtime source [`06f859d`](https://github.com/kallmek3nny/mac-os-arm/commit/06f859dc77254000c55de3d7d4231283aabdb3ea). Local verification: Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3.
+Snapshot: **2026-12-17**, runtime source [`db3e8ae`](https://github.com/kallmek3nny/mac-os-arm/commit/db3e8ae485e78a0ecee15f36280052e3b7e7e31d). Local verification: Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3.
 
 **50/50 scoped capability checks (100.0%)** have fixture/model evidence; **0 remain pending**. **130/130 registered CTest suites passed** in the full JIT-enabled build, which includes the 57 core suites. The separate core build also passed 57/57.
 
