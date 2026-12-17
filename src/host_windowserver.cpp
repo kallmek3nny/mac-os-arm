@@ -317,28 +317,24 @@ void send_simple_reply(
     append_f32_be(out, 0.0f);
     append_u32_be(out, 0x0001003aU);
     append_u64_be(out, timestamp_ns);
-    tok_u32(0x0001403bU, modifiers | 0x20000000U);
+    tok_u32(0x0001403bU, modifiers);
     tok_u32(0x00014033U, window_id); // SLSEventRecord.window (CGSWindowID)
     tok_u32(0x00014034U, 0U);
     tok_u32(0x0001406aU, 0U);
     tok_u32(0x0001406bU, 0U);
     tok_u32(0x00014009U, keycode);
     tok_u32(0x00014008U, 0U);
-    tok_u32(0x0001400aU, 0xc6U);
-    tok_u32(0x0001404cU, 0U);
+    tok_u32(0x0001400aU, 0U);
+    tok_u32(0x0001404cU, char_code != 0U ? 0xfdU : 0U);
     tok_u32(0x0001404dU, char_code);
     tok_u32(0x0001404eU, char_code);
     tok_u32(0x0001404fU, 0U);
-    tok_u32(0x00014050U, char_code != 0U ? 0x30U : 0x20U);
+    tok_u32(0x00014050U, 0U);
     tok_u32(0x00014051U, 0U);
     tok_u32(0x0001405bU, window_id);
     tok_u32(0x0001407fU, 0U);
     tok_u32(0x00014080U, 0U);
-    if (char_code != 0U) {
-        tok_u32(0x00014052U, char_code);
-    } else {
-        append_u32_be(out, 0x00004052U);
-    }
+    append_u32_be(out, 0x00004052U);
     return out;
 }
 
@@ -625,11 +621,11 @@ struct WindowServerState {
                 pending_datagrams.push_back(encode_sls_key_event(et, ev.button_or_key, ev.char_code, key_wid(), ts, ev.modifiers));
                 queued_any = true;
             } else if (ev.kind == HostInputEvent::kClose) {
-                // Deliver Cmd+Q (keycode 12 = 'q', NSEventModifierFlagCommand = 0x100108)
+                // Deliver Cmd+Q (keycode 12 = 'q', kCGEventFlagMaskCommand | NX_DEVICELCMDKEYMASK)
                 // so unmodified AppKit apps terminate cleanly from [NSApp run].
                 const std::uint32_t kw = key_wid();
-                pending_datagrams.push_back(encode_sls_key_event(10U, 12U, 'q', kw, ts, 0x100108U));
-                pending_datagrams.push_back(encode_sls_key_event(11U, 12U, 'q', kw, ts + 500000ULL, 0x100108U));
+                pending_datagrams.push_back(encode_sls_key_event(10U, 12U, 'q', kw, ts, 0x00100008U));
+                pending_datagrams.push_back(encode_sls_key_event(11U, 12U, 'q', kw, ts + 500000ULL, 0x00100008U));
                 queued_any = true;
             }
         }

@@ -579,7 +579,8 @@ int test_unix_and_inet_sockets() {
 
     // Poll briefly until loopback datagram arrives.
     bool recvd_ok = false;
-    for (int attempt = 0; attempt < 50; ++attempt) {
+    const auto udp_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < udp_deadline) {
         put_u32(vm, 0x100470, 16);
         s.x[0] = static_cast<std::uint64_t>(udp_srv);
         s.x[1] = 0x100500;

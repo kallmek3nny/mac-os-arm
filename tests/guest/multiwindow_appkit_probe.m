@@ -38,6 +38,7 @@ static id g_font = 0;
 static int g_clicks_a = 0;
 static int g_clicks_b = 0;
 static int g_menu_pings = 0;
+static int g_menu_quits = 0;
 static int g_timer_ticks = 0;
 
 static id load_font(const char *path, double size) {
@@ -54,19 +55,6 @@ static id load_font(const char *path, double size) {
 static signed char view_accepts_first(id self, SEL _cmd) {
     (void)self; (void)_cmd;
     return 1;
-}
-
-static void view_key_down(id self, SEL _cmd, id event) {
-    (void)self; (void)_cmd;
-    if (!event) return;
-    id chars = ((id (*)(id, SEL))objc_msgSend)(event, sel_registerName("characters"));
-    const char *s = chars ? ((const char *(*)(id, SEL))objc_msgSend)(chars, sel_registerName("UTF8String")) : 0;
-    if (s && s[0] == '1' && g_ping_item) {
-        SEL act = ((SEL (*)(id, SEL))objc_msgSend)(g_ping_item, sel_registerName("action"));
-        id tgt = ((id (*)(id, SEL))objc_msgSend)(g_ping_item, sel_registerName("target"));
-        ((signed char (*)(id, SEL, SEL, id, id))objc_msgSend)(
-            g_app, sel_registerName("sendAction:to:from:"), act, tgt, g_ping_item);
-    }
 }
 
 static id make_str(const char *s) {
@@ -123,15 +111,21 @@ static void on_menu_ping(id self, SEL _cmd, id sender) {
 
 static void on_menu_quit(id self, SEL _cmd, id sender) {
     (void)self; (void)_cmd; (void)sender;
+    ++g_menu_quits;
     ((void (*)(id, SEL, id))objc_msgSend)(g_app, sel_registerName("stop:"), 0);
 }
 
 static void on_timer(id self, SEL _cmd, id timer) {
     (void)self; (void)_cmd;
     ++g_timer_ticks;
-    if (g_timer_ticks >= 4 || (g_timer_ticks >= 2 && g_clicks_a > 0 && g_clicks_b > 0 && g_menu_pings > 0)) {
+    if (g_timer_ticks >= 4) {
         ((void (*)(id, SEL))objc_msgSend)(timer, sel_registerName("invalidate"));
         ((void (*)(id, SEL, id))objc_msgSend)(g_app, sel_registerName("stop:"), 0);
+        id dummy = ((id (*)(id, SEL, long, CGPoint, unsigned long, double, long, id, short, long, long))objc_msgSend)(
+            (id)objc_getClass("NSEvent"),
+            sel_registerName("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+            15L, (CGPoint){0.0, 0.0}, 0UL, 0.0, 0L, 0, (short)0, 0L, 0L);
+        if (dummy) ((void (*)(id, SEL, id, signed char))objc_msgSend)(g_app, sel_registerName("postEvent:atStart:"), dummy, 1);
     }
 }
 
@@ -168,13 +162,11 @@ int main(void) {
     Class redCls = objc_allocateClassPair(objc_getClass("NSView"), "MultiWinRedView", 0);
     class_addMethod(redCls, sel_registerName("drawRect:"), (IMP)red_view_draw, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
     class_addMethod(redCls, sel_registerName("acceptsFirstResponder"), (IMP)view_accepts_first, "c@:");
-    class_addMethod(redCls, sel_registerName("keyDown:"), (IMP)view_key_down, "v@:@");
     objc_registerClassPair(redCls);
 
     Class blueCls = objc_allocateClassPair(objc_getClass("NSView"), "MultiWinBlueView", 0);
     class_addMethod(blueCls, sel_registerName("drawRect:"), (IMP)blue_view_draw, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
     class_addMethod(blueCls, sel_registerName("acceptsFirstResponder"), (IMP)view_accepts_first, "c@:");
-    class_addMethod(blueCls, sel_registerName("keyDown:"), (IMP)view_key_down, "v@:@");
     objc_registerClassPair(blueCls);
 
     Class ctrlCls = objc_allocateClassPair(objc_getClass("NSObject"), "MultiWinController", 0);
@@ -237,10 +229,10 @@ int main(void) {
 
     ((void (*)(id, SEL))objc_msgSend)(g_app, sel_registerName("run"));
 
-    if (g_clicks_a < 1 || g_clicks_b < 1 || g_menu_pings < 1 || g_timer_ticks < 1) {
-        char dbg[128];
-        snprintf(dbg, sizeof(dbg), "multiwindow fail: a=%d b=%d menu=%d timer=%d",
-                 g_clicks_a, g_clicks_b, g_menu_pings, g_timer_ticks);
+    if (g_clicks_a < 1 || g_clicks_b < 1 || g_menu_pings < 1 || g_menu_quits < 1 || g_timer_ticks < 1) {
+        char dbg[160];
+        snprintf(dbg, sizeof(dbg), "multiwindow fail: a=%d b=%d menu=%d quit=%d timer=%d",
+                 g_clicks_a, g_clicks_b, g_menu_pings, g_menu_quits, g_timer_ticks);
         puts(dbg);
         objc_autoreleasePoolPop(pool);
         return 10;

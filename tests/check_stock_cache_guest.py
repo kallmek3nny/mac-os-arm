@@ -1268,7 +1268,8 @@ def main():
                     "--save-png", str(multiwin_png),
                     "--inject-click", "220,382",   # Window A button (screen x=60+160=220, y=172+210=382)
                     "--inject-click", "600,382",   # Window B button (screen x=440+160=600, y=172+210=382)
-                    "--inject-text", "1",          # Triggers NSMenuItem target/action via keyDown -> sendAction:
+                    "--inject-cmd-key", "1",       # Genuine NSMenu Cmd+1 shortcut via HIToolbox UCKeyTranslate!
+                    "--inject-close",              # Genuine NSMenu Cmd+Q shortcut -> menuQuit: -> exits [NSApp run]!
                 ])
             unmod_png = None
             if args.unmodified_appkit:

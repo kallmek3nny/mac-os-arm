@@ -941,6 +941,8 @@ struct GuestFile {
     bool directory{};
     bool virtual_dev_dir{};
     bool virtual_framework_dir{};
+    std::shared_ptr<const std::vector<std::byte>> virtual_file_bytes;
+    std::uint64_t virtual_file_offset{};
     bool unlinked{};
 #if defined(_WIN32)
     bool identity_handle{};
@@ -972,6 +974,7 @@ struct GuestFile {
 
     [[nodiscard]] std::int64_t size() const {
         if (directory) return 0;
+        if (virtual_file_bytes) return static_cast<std::int64_t>(virtual_file_bytes->size());
 #if defined(_WIN32)
         struct _stat64 status {};
         if (::_fstat64(native_fd, &status) != 0 || (status.st_mode & _S_IFMT) != _S_IFREG) return -1;
@@ -984,6 +987,7 @@ struct GuestFile {
 
     [[nodiscard]] std::int64_t offset() const {
         if (directory) return static_cast<std::int64_t>(directory_position);
+        if (virtual_file_bytes) return static_cast<std::int64_t>(virtual_file_offset);
 #if defined(_WIN32)
         return ::_lseeki64(native_fd, 0, SEEK_CUR);
 #else
@@ -1001,6 +1005,10 @@ struct GuestFile {
                 return false;
             }
             directory_position = static_cast<std::size_t>(position);
+            return true;
+        }
+        if (virtual_file_bytes) {
+            virtual_file_offset = static_cast<std::uint64_t>(position);
             return true;
         }
 #if defined(_WIN32)
@@ -1039,6 +1047,14 @@ struct GuestFile {
         if (!readable()) return {0, macosarm::kDarwinErrnoEbadf};
         if (directory) return {0, macosarm::kDarwinErrnoEisdir};
         if (bytes.empty()) return {0, 0};
+        if (virtual_file_bytes) {
+            if (virtual_file_offset >= virtual_file_bytes->size()) return {0, 0};
+            const std::size_t avail = virtual_file_bytes->size() - static_cast<std::size_t>(virtual_file_offset);
+            const std::size_t take = std::min<std::size_t>(bytes.size(), avail);
+            std::copy_n(virtual_file_bytes->data() + virtual_file_offset, take, bytes.data());
+            virtual_file_offset += take;
+            return {take, 0};
+        }
 #if defined(_WIN32)
         const auto count = ::_read(native_fd, bytes.data(), static_cast<unsigned>(
             std::min<std::size_t>(bytes.size(), static_cast<std::size_t>(std::numeric_limits<int>::max()))));
@@ -1062,6 +1078,7 @@ struct GuestFile {
     macosarm::HostWriteResult write(std::span<const std::byte> bytes, bool honor_append = true) {
         if (!writable()) return {0, macosarm::kDarwinErrnoEbadf};
         if (directory) return {0, macosarm::kDarwinErrnoEisdir};
+        if (virtual_file_bytes) return {0, macosarm::kDarwinErrnoEbadf};
         if (bytes.empty()) return {0, 0};
         // Append is implemented in the serialized guest operation, so pwrite
         // can ignore it consistently on Linux and Windows as Darwin does.
@@ -1298,6 +1315,154 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     // cache-resident un-versioned macOS .framework paths automatically.
     std::unordered_set<std::string> virtual_framework_dirs_;
     std::unordered_map<std::string, std::string> virtual_framework_symlinks_;
+    std::unordered_map<std::string, std::shared_ptr<const std::vector<std::byte>>> virtual_files_;
+
+    [[nodiscard]] std::shared_ptr<const std::vector<std::byte>> find_virtual_file(std::string_view path) const {
+        if (virtual_files_.empty()) return nullptr;
+        const std::string norm = expand_virtual_framework_symlinks(path, true);
+        if (const auto it = virtual_files_.find(norm); it != virtual_files_.end()) return it->second;
+        return nullptr;
+    }
+
+    static std::shared_ptr<const std::vector<std::byte>> build_synthetic_us_keyboard_layouts_dat() {
+        // Clean-room US-ANSI AppleKeyboardLayouts-L.dat container + Apple TN2056 UCKeyboardLayout (uchr).
+        // Contains zero proprietary data; encodes standard US-ANSI QWERTY ADB keycodes (0..127).
+        std::vector<std::byte> out;
+        out.reserve(1024U);
+        const auto put16 = [](std::vector<std::byte>& b, std::size_t off, std::uint16_t v) {
+            b[off + 0U] = static_cast<std::byte>(v & 0xffU);
+            b[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xffU);
+        };
+        const auto put32 = [](std::vector<std::byte>& b, std::size_t off, std::uint32_t v) {
+            for (std::size_t i = 0U; i < 4U; ++i) b[off + i] = static_cast<std::byte>((v >> (i * 8U)) & 0xffU);
+        };
+        const auto append_str = [&](std::string_view s) -> std::uint32_t {
+            const auto off = static_cast<std::uint32_t>(out.size());
+            for (char c : s) out.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+            out.push_back(std::byte{0});
+            return off;
+        };
+
+        // Reserve 24B header + 64B layout record + 8B name index + 8B id index = 104B.
+        out.resize(104U, std::byte{0});
+        const std::uint32_t id_str_off = append_str("com.apple.keylayout.US");
+        const std::uint32_t name_str_off = append_str("U.S.");
+        const std::uint32_t lang_str_off = append_str("en");
+        while ((out.size() & 3U) != 0U) out.push_back(std::byte{0});
+
+        // Build standard Apple TN2056 UCKeyboardLayout (uchr):
+        //   12B UCKeyboardLayout + 28B UCKeyboardTypeHeader[0]
+        // + 16B UCKeyModifiersToTableNum (8 modifier combinations -> tables 0/1/2)
+        // + 24B UCKeyToCharTableIndex (3 tables x 128 UTF-16 entries)
+        // + 768B key-to-char tables = 848B total.
+        const std::uint32_t uchr_off = static_cast<std::uint32_t>(out.size());
+        constexpr std::uint32_t kUchrSize = 12U + 28U + 16U + 24U + 3U * 128U * 2U;
+        out.resize(uchr_off + kUchrSize, std::byte{0});
+
+        put16(out, uchr_off + 0U, 0x1002U); // kUCKeyLayoutHeaderFormat
+        put16(out, uchr_off + 2U, 0U);      // keyLayoutDataVersion
+        put32(out, uchr_off + 4U, 0U);      // keyLayoutFeatureInfoOffset
+        put32(out, uchr_off + 8U, 1U);      // keyboardTypeCount
+
+        // UCKeyboardTypeHeader[0] @ uchr + 12
+        put32(out, uchr_off + 12U, 0U);     // keyboardTypeFirst
+        put32(out, uchr_off + 16U, 255U);   // keyboardTypeLast
+        put32(out, uchr_off + 20U, 40U);    // keyModifiersToTableNumOffset
+        put32(out, uchr_off + 24U, 56U);    // keyToCharTableIndexOffset
+
+        // UCKeyModifiersToTableNum @ uchr + 40
+        put16(out, uchr_off + 40U, 0x3001U); // kUCKeyModifiersToTableNumFormat
+        put16(out, uchr_off + 42U, 0U);      // defaultTableNum
+        put32(out, uchr_off + 44U, 8U);      // modifiersCount (bits: 0=Cmd, 1=Shift, 2=Caps)
+        constexpr std::array<std::uint8_t, 8> kModMap{0U, 0U, 1U, 1U, 2U, 2U, 1U, 1U};
+        for (std::size_t i = 0U; i < 8U; ++i) out[uchr_off + 48U + i] = static_cast<std::byte>(kModMap[i]);
+
+        // UCKeyToCharTableIndex @ uchr + 56
+        put16(out, uchr_off + 56U, 0x4001U); // kUCKeyToCharTableIndexFormat
+        put16(out, uchr_off + 58U, 128U);    // keyToCharTableSize
+        put32(out, uchr_off + 60U, 3U);      // keyToCharTableCount
+        put32(out, uchr_off + 64U, 80U);
+        put32(out, uchr_off + 68U, 80U + 256U);
+        put32(out, uchr_off + 72U, 80U + 512U);
+
+        // Populate 3 tables (0=unshifted, 1=shifted, 2=capslock) for all 128 ADB keycodes.
+        const std::size_t t0 = uchr_off + 80U;
+        const std::size_t t1 = uchr_off + 80U + 256U;
+        const std::size_t t2 = uchr_off + 80U + 512U;
+        for (std::size_t kc = 0U; kc < 128U; ++kc) {
+            put16(out, t0 + kc * 2U, 0xffffU);
+            put16(out, t1 + kc * 2U, 0xffffU);
+            put16(out, t2 + kc * 2U, 0xffffU);
+        }
+        const auto bind_key = [&](std::uint8_t kc, std::uint16_t lo, std::uint16_t hi, bool letter) {
+            put16(out, t0 + static_cast<std::size_t>(kc) * 2U, lo);
+            put16(out, t1 + static_cast<std::size_t>(kc) * 2U, hi);
+            put16(out, t2 + static_cast<std::size_t>(kc) * 2U, letter ? hi : lo);
+        };
+        bind_key(0x00, 'a', 'A', true);  bind_key(0x01, 's', 'S', true);  bind_key(0x02, 'd', 'D', true);
+        bind_key(0x03, 'f', 'F', true);  bind_key(0x04, 'h', 'H', true);  bind_key(0x05, 'g', 'G', true);
+        bind_key(0x06, 'z', 'Z', true);  bind_key(0x07, 'x', 'X', true);  bind_key(0x08, 'c', 'C', true);
+        bind_key(0x09, 'v', 'V', true);  bind_key(0x0b, 'b', 'B', true);  bind_key(0x0c, 'q', 'Q', true);
+        bind_key(0x0d, 'w', 'W', true);  bind_key(0x0e, 'e', 'E', true);  bind_key(0x0f, 'r', 'R', true);
+        bind_key(0x10, 'y', 'Y', true);  bind_key(0x11, 't', 'T', true);  bind_key(0x12, '1', '!', false);
+        bind_key(0x13, '2', '@', false); bind_key(0x14, '3', '#', false); bind_key(0x15, '4', '$', false);
+        bind_key(0x16, '6', '^', false); bind_key(0x17, '5', '%', false); bind_key(0x18, '=', '+', false);
+        bind_key(0x19, '9', '(', false); bind_key(0x1a, '7', '&', false); bind_key(0x1b, '-', '_', false);
+        bind_key(0x1c, '8', '*', false); bind_key(0x1d, '0', ')', false); bind_key(0x1e, ']', '}', false);
+        bind_key(0x1f, 'o', 'O', true);  bind_key(0x20, 'u', 'U', true);  bind_key(0x21, '[', '{', false);
+        bind_key(0x22, 'i', 'I', true);  bind_key(0x23, 'p', 'P', true);  bind_key(0x24, '\r', '\r', false);
+        bind_key(0x25, 'l', 'L', true);  bind_key(0x26, 'j', 'J', true);  bind_key(0x27, '\'', '"', false);
+        bind_key(0x28, 'k', 'K', true);  bind_key(0x29, ';', ':', false); bind_key(0x2a, '\\', '|', false);
+        bind_key(0x2b, ',', '<', false); bind_key(0x2c, '/', '?', false); bind_key(0x2d, 'n', 'N', true);
+        bind_key(0x2e, 'm', 'M', true);  bind_key(0x2f, '.', '>', false); bind_key(0x30, '\t', '\t', false);
+        bind_key(0x31, ' ', ' ', false); bind_key(0x32, '`', '~', false); bind_key(0x33, '\b', '\b', false);
+        bind_key(0x35, 0x1b, 0x1b, false);
+        bind_key(0x7b, 0x1c, 0x1c, false); bind_key(0x7c, 0x1d, 0x1d, false);
+        bind_key(0x7d, 0x1f, 0x1f, false); bind_key(0x7e, 0x1e, 0x1e, false);
+
+        // Header @ 0
+        put32(out, 0U, 0xabcdef02U);
+        put32(out, 4U, 1U);   // count
+        put32(out, 8U, 24U);  // entries_offset
+        put32(out, 12U, 0U);
+        put32(out, 16U, 88U); // name_index_offset
+        put32(out, 20U, 96U); // id_index_offset
+
+        // Layout record[0] @ 24 (64 bytes)
+        put32(out, 24U + 0x00U, id_str_off);   // prop 26: InputSourceID
+        put32(out, 24U + 0x04U, name_str_off); // prop 15: Name
+        put32(out, 24U + 0x08U, 0U);           // prop 2:  Identifier (0 = US)
+        put32(out, 24U + 0x0cU, 1U);           // prop 24: Flags (bit0 = ASCII-capable)
+        put32(out, 24U + 0x10U, lang_str_off); // prop 22: Intended languages
+        put16(out, 24U + 0x14U, 0U);           // prop 23: smRoman
+        put16(out, 24U + 0x16U, 2U);           // prop 6:  kKLuchrKind (2 = uchr only)
+        put32(out, 24U + 0x18U, kUchrSize);    // prop 12: kKLuchrData size (bytes)
+        put32(out, 24U + 0x1cU, uchr_off);     // prop 1:  kKLuchrData offset
+        put32(out, 24U + 0x20U, 0U);           // prop 27: optional localized/extra size
+
+        // Name index @ 88 & ID index @ 96
+        put32(out, 88U, name_str_off);
+        put32(out, 92U, 0U);
+        put32(out, 96U, 0U);
+        put32(out, 100U, 0U);
+        return std::make_shared<const std::vector<std::byte>>(std::move(out));
+    }
+
+    static std::shared_ptr<const std::vector<std::byte>> build_synthetic_keyboard_layouts_info_plist() {
+        constexpr std::string_view kPlist =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\"><dict>\n"
+            "<key>CFBundleIdentifier</key><string>com.apple.keyboardlayout.all</string>\n"
+            "<key>CFBundleName</key><string>AppleKeyboardLayouts</string>\n"
+            "<key>CFBundlePackageType</key><string>BNDL</string>\n"
+            "<key>CFBundleVersion</key><string>1</string>\n"
+            "</dict></plist>\n";
+        std::vector<std::byte> out;
+        out.reserve(kPlist.size());
+        for (char c : kPlist) out.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+        return std::make_shared<const std::vector<std::byte>>(std::move(out));
+    }
     std::unordered_set<std::string> virtual_cache_images_;
     std::string controlling_tty_;
 
@@ -1769,6 +1934,19 @@ public:
                 search = ver_end + 1U;
             }
         }
+        // Provide a clean-room fallback US-ANSI AppleKeyboardLayouts.bundle when the minimal
+        // sysroot omits Apple's proprietary keyboard layout data, enabling HIToolbox/TSM
+        // UCKeyTranslate, NSMenu Cmd+key shortcuts, and direct NSTextField typing.
+        virtual_framework_dirs_.insert("/System/Library/Keyboard Layouts");
+        virtual_framework_dirs_.insert("/System/Library/Keyboard Layouts/AppleKeyboardLayouts.bundle");
+        virtual_framework_dirs_.insert("/System/Library/Keyboard Layouts/AppleKeyboardLayouts.bundle/Contents");
+        virtual_framework_dirs_.insert("/System/Library/Keyboard Layouts/AppleKeyboardLayouts.bundle/Contents/Resources");
+        virtual_files_.emplace(
+            "/System/Library/Keyboard Layouts/AppleKeyboardLayouts.bundle/Contents/Info.plist",
+            build_synthetic_keyboard_layouts_info_plist());
+        virtual_files_.emplace(
+            "/System/Library/Keyboard Layouts/AppleKeyboardLayouts.bundle/Contents/Resources/AppleKeyboardLayouts-L.dat",
+            build_synthetic_us_keyboard_layouts_dat());
     }
 
     macosarm::HostFilesystemResult root_filesystem() const {
@@ -1831,7 +2009,8 @@ public:
                 if ((mode & macosarm::kDarwinAccessExtendedMask) != 0) return {macosarm::kDarwinErrnoEnotsup};
                 return {0};
             }
-            if (location.error == macosarm::kDarwinErrnoEnoent && is_virtual_framework_dir(path)) {
+            if (location.error == macosarm::kDarwinErrnoEnoent &&
+                (is_virtual_framework_dir(path) || find_virtual_file(path) != nullptr)) {
                 if ((mode & macosarm::kDarwinAccessExtendedMask) != 0) return {macosarm::kDarwinErrnoEnotsup};
                 if ((mode & macosarm::kDarwinAccessWrite) != 0) return {macosarm::kDarwinErrnoEacces};
                 return {0};
@@ -1967,18 +2146,31 @@ public:
             (flags & macosarm::kDarwinOpenNoFollow) != 0);
         if (location.error != 0) {
             if (location.error == macosarm::kDarwinErrnoEnoent &&
-                (flags & (macosarm::kDarwinOpenCreate | macosarm::kDarwinOpenWriteOnly | macosarm::kDarwinOpenReadWrite)) == 0U &&
-                is_virtual_framework_dir(path)) {
-                const std::string canonical = expand_virtual_framework_symlinks(path, true);
-                auto file = std::make_shared<GuestFile>();
-                file->status_flags = macosarm::kDarwinOpenReadOnly | (nb ? macosarm::kDarwinOpenNonblock : 0U);
-                file->directory = true;
-                file->virtual_framework_dir = true;
-                file->guest_path = canonical;
-                file->identity = identity_for(canonical);
-                const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, cloexec, std::move(file)});
-                if (fd < 0) return {0, kGuestErrnoEmfile};
-                return {fd, 0};
+                (flags & (macosarm::kDarwinOpenCreate | macosarm::kDarwinOpenWriteOnly | macosarm::kDarwinOpenReadWrite)) == 0U) {
+                if (is_virtual_framework_dir(path)) {
+                    const std::string canonical = expand_virtual_framework_symlinks(path, true);
+                    auto file = std::make_shared<GuestFile>();
+                    file->status_flags = macosarm::kDarwinOpenReadOnly | (nb ? macosarm::kDarwinOpenNonblock : 0U);
+                    file->directory = true;
+                    file->virtual_framework_dir = true;
+                    file->guest_path = canonical;
+                    file->identity = identity_for(canonical);
+                    const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, cloexec, std::move(file)});
+                    if (fd < 0) return {0, kGuestErrnoEmfile};
+                    return {fd, 0};
+                }
+                if (auto vbytes = find_virtual_file(path)) {
+                    if ((flags & macosarm::kDarwinOpenDirectory) != 0U) return {0, macosarm::kDarwinErrnoEnotdir};
+                    const std::string canonical = expand_virtual_framework_symlinks(path, true);
+                    auto file = std::make_shared<GuestFile>();
+                    file->status_flags = macosarm::kDarwinOpenReadOnly | (nb ? macosarm::kDarwinOpenNonblock : 0U);
+                    file->virtual_file_bytes = std::move(vbytes);
+                    file->guest_path = canonical;
+                    file->identity = identity_for(canonical);
+                    const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, cloexec, std::move(file)});
+                    if (fd < 0) return {0, kGuestErrnoEmfile};
+                    return {fd, 0};
+                }
             }
             return {0, location.error};
         }
@@ -2537,10 +2729,17 @@ public:
         }
         const auto resolved = resolve_path(path);
         if (resolved.error != 0) {
-            if (resolved.error == macosarm::kDarwinErrnoEnoent && is_virtual_framework_dir(path)) {
-                auto status = status_for(true, 0, identity_for(expand_virtual_framework_symlinks(path, true)));
-                status.mode = macosarm::kDarwinModeDirectory | 0555U;
-                return {status, 0};
+            if (resolved.error == macosarm::kDarwinErrnoEnoent) {
+                if (is_virtual_framework_dir(path)) {
+                    auto status = status_for(true, 0, identity_for(expand_virtual_framework_symlinks(path, true)));
+                    status.mode = macosarm::kDarwinModeDirectory | 0555U;
+                    return {status, 0};
+                }
+                if (auto vbytes = find_virtual_file(path)) {
+                    auto status = status_for(false, vbytes->size(), identity_for(expand_virtual_framework_symlinks(path, true)));
+                    status.mode = static_cast<std::uint16_t>(0100000U | 0444U);
+                    return {status, 0};
+                }
             }
             return {{}, resolved.error};
         }
@@ -2609,6 +2808,11 @@ public:
                     status.mode = macosarm::kDarwinModeDirectory | 0555U;
                     return {status, 0};
                 }
+                if (auto vbytes = find_virtual_file(path)) {
+                    auto status = status_for(false, vbytes->size(), identity_for(expand_virtual_framework_symlinks(path, true)));
+                    status.mode = static_cast<std::uint16_t>(0100000U | 0444U);
+                    return {status, 0};
+                }
             }
             return {{}, location.error};
         }
@@ -2658,6 +2862,28 @@ public:
                 for (const auto& name : io_engine_->list_pty_slave_names()) {
                     entries.push_back({identity_for("/dev/" + name), 0, 2, name});
                 }
+                std::sort(entries.begin() + 2, entries.end(), [](const auto& l, const auto& r) { return l.name < r.name; });
+                for (std::size_t index = 0; index < entries.size(); ++index) entries[index].seek_offset = index + 1;
+                file->directory_snapshot = std::move(entries);
+                file->directory_loaded = true;
+            } else if (file->virtual_framework_dir) {
+                std::string parent = file->guest_path.substr(0, file->guest_path.find_last_of('/'));
+                if (parent.empty()) parent = "/";
+                std::vector<macosarm::HostDirectoryEntry> entries{
+                    {file->identity, 0, 4, "."}, {identity_for(parent), 0, 4, ".."}};
+                std::unordered_set<std::string> seen;
+                const std::string prefix = file->guest_path == "/" ? "/" : (file->guest_path + "/");
+                const auto add_child = [&](const std::string& full, std::uint8_t dtype) {
+                    if (!full.starts_with(prefix)) return;
+                    const std::string_view rest(full.data() + prefix.size(), full.size() - prefix.size());
+                    if (rest.empty() || rest.find('/') != std::string_view::npos) return;
+                    if (seen.insert(std::string(rest)).second) {
+                        entries.push_back({identity_for(full), 0, dtype, std::string(rest)});
+                    }
+                };
+                for (const auto& d : virtual_framework_dirs_) add_child(d, 4U);
+                for (const auto& [lnk, _] : virtual_framework_symlinks_) add_child(lnk, 10U);
+                for (const auto& [vf, _] : virtual_files_) add_child(vf, 8U);
                 std::sort(entries.begin() + 2, entries.end(), [](const auto& l, const auto& r) { return l.name < r.name; });
                 for (std::size_t index = 0; index < entries.size(); ++index) entries[index].seek_offset = index + 1;
                 file->directory_snapshot = std::move(entries);
@@ -2975,6 +3201,11 @@ public:
                 auto status = status_for(true, 0, file->identity);
                 if (file->unlinked) status.link_count = 0;
                 file->directory_times.copy_to(status);
+                return {status, 0};
+            }
+            if (file->virtual_file_bytes) {
+                auto status = status_for(false, file->virtual_file_bytes->size(), file->identity);
+                status.mode = static_cast<std::uint16_t>(0100000U | 0444U);
                 return {status, 0};
             }
             if (file->native_fd < 0) {
@@ -3960,6 +4191,7 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     child_host.current_directory_ = current_directory_;
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
+    child_host.virtual_files_ = virtual_files_;
     child_host.virtual_cache_images_ = virtual_cache_images_;
     child_host.controlling_tty_ = controlling_tty_;
     SpawnEnvironment child_env = *spawn_env_;
@@ -4117,6 +4349,7 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
     child_host.current_directory_ = current_directory_;
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
+    child_host.virtual_files_ = virtual_files_;
     child_host.virtual_cache_images_ = virtual_cache_images_;
     child_host.controlling_tty_ = controlling_tty_;
     child_host.descriptors_ = descriptors_; // fork preserves all descriptors including O_CLOEXEC
@@ -4185,6 +4418,7 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     exec_host.current_directory_ = current_directory_;
     exec_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     exec_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
+    exec_host.virtual_files_ = virtual_files_;
     exec_host.virtual_cache_images_ = virtual_cache_images_;
     exec_host.controlling_tty_ = controlling_tty_;
     exec_host.descriptors_.clear();
@@ -4501,7 +4735,7 @@ int run_cli(int argc, char** argv) {
             case 'k': vk = 0x28U; break; case 'n': vk = 0x2dU; break; case 'm': vk = 0x2eU; break;
             default: vk = 0x00U; break;
             }
-            constexpr std::uint32_t kCmdMod = 0x100108U; // NSEventModifierFlagCommand
+            constexpr std::uint32_t kCmdMod = 0x00100008U; // kCGEventFlagMaskCommand | NX_DEVICELCMDKEYMASK
             injected_events.push_back({macosarm::HostInputEvent::kKeyDown, 0, 0, vk, kCmdMod, ch});
             injected_events.push_back({macosarm::HostInputEvent::kKeyUp, 0, 0, vk, kCmdMod, ch});
             host_bootstrap = true;
