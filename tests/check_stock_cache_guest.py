@@ -193,6 +193,7 @@ def main():
     modes.add_argument("--frameworks", type=Path, metavar="SYSROOT", help="Exercise CommonCrypto, zlib, LZFSE, libxml2, Accelerate, Swift, CFRunLoop, ImageIO, QuartzCore and AppKit")
     modes.add_argument("--nswindow", type=Path, metavar="SYSROOT", help="Create stock AppKit NSWindow + controls and present framebuffer over Mach bootstrap IPC")
     modes.add_argument("--unmodified-appkit", type=Path, metavar="SYSROOT", help="Launch unmodified stock AppKit [NSApp run] via SkyLight WindowServer + CARenderServer with live click & PNG")
+    modes.add_argument("--multiwindow-appkit", type=Path, metavar="SYSROOT", help="Launch unmodified multi-window AppKit with 2 NSWindows, NSMenu Cmd+key shortcuts, and NSTimer inside [NSApp run]")
     modes.add_argument("--appkit-metal", type=Path, metavar="SYSROOT", help="Render 3D Metal GPU triangle to IOSurface and composite zero-copy inside unmodified AppKit NSWindow")
     modes.add_argument("--signals", action="store_true", help="Exercise stock sigaction, __sigtramp, sigreturn and pthread_kill")
     modes.add_argument("--fault-recovery", action="store_true", help="Exercise synchronous SIGSEGV/SIGTRAP hardware fault recovery via stock __sigtramp")
@@ -215,7 +216,7 @@ def main():
     modes.add_argument("--files", type=Path, metavar="SYSROOT", help="Check stock ls, plutil and sw_vers")
     parser.add_argument("--dylinker", type=Path, help="Use a stock /usr/lib/dyld for guest startup")
     args = parser.parse_args()
-    if args.save_png and args.graphics != "png" and not args.appkit_metal and not args.unmodified_appkit:
+    if args.save_png and args.graphics != "png" and not args.appkit_metal and not args.unmodified_appkit and not args.multiwindow_appkit:
         parser.error("--save-png requires --graphics png, --unmodified-appkit, or --appkit-metal")
     if args.view:
         if args.dylinker:
@@ -242,11 +243,15 @@ def main():
         if args.dylinker:
             parser.error("--unmodified-appkit uses the dylinker from its sysroot")
         args.dylinker = args.unmodified_appkit / "usr/lib/dyld"
+    if args.multiwindow_appkit:
+        if args.dylinker:
+            parser.error("--multiwindow-appkit uses the dylinker from its sysroot")
+        args.dylinker = args.multiwindow_appkit / "usr/lib/dyld"
     if args.appkit_metal:
         if args.dylinker:
             parser.error("--appkit-metal uses the dylinker from its sysroot")
         args.dylinker = args.appkit_metal / "usr/lib/dyld"
-    if args.graphics == "png" or args.nswindow or args.unmodified_appkit or args.appkit_metal or args.metal:
+    if args.graphics == "png" or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_metal or args.metal:
         try:
             from PIL import Image
         except ImportError:
@@ -278,7 +283,7 @@ def main():
     requires_dyld = (
         args.pthread or args.psynch or args.dispatch_source or args.sqlite or args.spawn or
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
-        args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.appkit_metal or
+        args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_metal or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
         args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.http_net or args.system_stack or args.objc or args.foundation or args.graphics
     )
@@ -350,6 +355,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
         symbol = "_OBJC_CLASS_$_NSApplication"
         expected_stdout = b"unmodified appkit ok\n"
+    elif args.multiwindow_appkit:
+        install_name = inspect_name = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+        symbol = "_OBJC_CLASS_$_NSMenu"
+        expected_stdout = b"stock multiwindow appkit\n"
     elif args.appkit_metal:
         install_name = inspect_name = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
         symbol = "_OBJC_CLASS_$_NSApplication"
@@ -596,6 +605,45 @@ def main():
                     "_CGColorSpaceCreateDeviceRGB", "_CGColorSpaceRelease", "_CGBitmapContextCreate",
                     "_CGContextRelease", "_CGContextSetRGBFillColor", "_CGContextFillRect",
                     "_CGDataProviderCreateWithData", "_CGFontCreateWithDataProvider"]),
+                write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", ["_NSApp"]),
+            ]
+        elif args.multiwindow_appkit:
+            test_source = Path(__file__).resolve().parent / "guest" / "multiwindow_appkit_probe.m"
+            compiler.extend(["-fno-objc-exceptions"])
+            appkit_res = root / "System" / "Library" / "Frameworks" / "AppKit.framework" / "Versions" / "C" / "Resources"
+            appkit_res.mkdir(parents=True, exist_ok=True)
+            (appkit_res / "Info.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                '<plist version="1.0"><dict>\n'
+                '<key>CFBundleIdentifier</key><string>com.apple.AppKit</string>\n'
+                '<key>CFBundleName</key><string>AppKit</string>\n'
+                '<key>CFBundleExecutable</key><string>AppKit</string>\n'
+                '<key>CFBundlePackageType</key><string>FMWK</string>\n'
+                '</dict></plist>\n',
+                encoding="utf-8",
+            )
+            if coretext_font is not None:
+                fonts_dir = root / "System" / "Library" / "Fonts"
+                fonts_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
+                shutil.copyfile(coretext_font, fonts_dir / "SFNS.ttf")
+                bold_candidate = coretext_font.with_name("arialbd.ttf")
+                shutil.copyfile(bold_candidate if bold_candidate.is_file() else coretext_font, fonts_dir / "Arial-Bold.ttf")
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_snprintf"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_getClass", "_objc_allocateClassPair", "_objc_registerClassPair", "_class_addMethod",
+                    "_sel_registerName", "_objc_msgSend",
+                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
+                    "_CGDataProviderCreateWithFilename", "_CGDataProviderRelease",
+                    "_CGFontCreateWithDataProvider", "_CGFontRelease",
+                    "_CGContextSetRGBFillColor", "_CGContextFillRect"]),
+                write_stub(root, "/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText", [
+                    "_CTFontCreateWithGraphicsFont"]),
+                write_stub(root, "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore", [
+                    "_OBJC_CLASS_$_CATransaction"]),
                 write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", ["_NSApp"]),
             ]
         elif args.unmodified_appkit:
@@ -1138,11 +1186,12 @@ def main():
                     asset = bundle / "Resources" / (name + ".car")
                     if (args.view / asset).is_file():
                         shutil.copyfile(args.view / asset, root / asset)
-            elif args.frameworks or args.nswindow or args.unmodified_appkit or args.appkit_metal:
+            elif args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_metal:
                 src_root = (
                     args.frameworks if args.frameworks else
                     args.nswindow if args.nswindow else
                     args.unmodified_appkit if args.unmodified_appkit else
+                    args.multiwindow_appkit if args.multiwindow_appkit else
                     args.appkit_metal
                 )
                 trampoline = "usr/lib/libobjc-trampolines.dylib"
@@ -1165,7 +1214,7 @@ def main():
                 budget = 400000000
             elif args.jsc_jit or args.nswindow:
                 budget = 800000000
-            elif args.unmodified_appkit or args.appkit_metal:
+            elif args.unmodified_appkit or args.multiwindow_appkit or args.appkit_metal:
                 budget = 900000000
             elif args.view:
                 budget = 160000000
@@ -1210,6 +1259,17 @@ def main():
                     "--inject-click", "60,101",
                     "--inject-close",
                 ])
+            multiwin_png = None
+            if args.multiwindow_appkit:
+                multiwin_png = root / "multiwindow_appkit.png"
+                runner.extend([
+                    "--wait-budget-ms", "15000",
+                    "--host-bootstrap", "--host-windowserver", "--host-gpu",
+                    "--save-png", str(multiwin_png),
+                    "--inject-click", "220,382",   # Window A button (screen x=60+160=220, y=172+210=382)
+                    "--inject-click", "600,382",   # Window B button (screen x=440+160=600, y=172+210=382)
+                    "--inject-text", "1",          # Triggers NSMenuItem target/action via keyDown -> sendAction:
+                ])
             unmod_png = None
             if args.unmodified_appkit:
                 unmod_png = root / "unmodified_appkit.png"
@@ -1241,6 +1301,23 @@ def main():
                 distinct = len({raw[i:i+4] for i in range(0, len(raw), 16)})
                 if distinct < 12:
                     raise AssertionError(f"NSWindow PNG looks blank (only {distinct} sampled RGBA colors)")
+        if args.multiwindow_appkit and result.returncode == 43:
+            if not multiwin_png.is_file() or multiwin_png.stat().st_size == 0:
+                raise AssertionError("Multi-window AppKit guest did not present desktop PNG via CARenderServer")
+            if args.save_png:
+                shutil.copyfile(multiwin_png, args.save_png)
+            with Image.open(multiwin_png, formats=["PNG"]) as img:
+                if img.mode != "RGBA" or img.size[0] < 780 or img.size[1] < 440:
+                    raise AssertionError(f"unexpected multi-window desktop PNG size/mode: {img.size}, {img.mode}")
+                px_a = img.getpixel((140, 260))   # Window A banner (orange after click A)
+                px_gap = img.getpixel((410, 260)) # Desktop backdrop between Window A & Window B
+                px_b = img.getpixel((520, 260))   # Window B banner (emerald green after click B)
+                if not (px_a[0] > 200 and px_a[1] > 80 and px_a[2] < 70):
+                    raise AssertionError(f"Window A did not redraw orange after click: pixel={px_a} gap={px_gap} b={px_b} size={img.size}")
+                if not (px_b[0] < 70 and px_b[1] > 150 and px_b[2] > 60):
+                    raise AssertionError(f"Window B did not redraw emerald green after click: pixel={px_b}")
+                if not (195 <= px_gap[0] <= 230 and 205 <= px_gap[1] <= 235 and 215 <= px_gap[2] <= 245):
+                    raise AssertionError(f"Expected macOS desktop backdrop between windows: pixel={px_gap}")
         if args.unmodified_appkit and result.returncode == 43:
             if not unmod_png.is_file() or unmod_png.stat().st_size == 0:
                 raise AssertionError("Unmodified AppKit guest did not present PNG via SkyLight/CARenderServer")

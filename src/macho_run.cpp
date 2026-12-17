@@ -4339,7 +4339,7 @@ int usage() {
     std::cerr << "usage: macho-run [--budget <instructions>] [--wait-budget-ms <milliseconds>] [--trace-syscalls] "
                  "[--sysroot <directory>] [--shared-cache <cache-file>] [--native-dyld] [--writable-files] "
                  "[--allow-network] [--host-bootstrap] [--host-windowserver] [--host-gpu] [--save-png <file>] [--save-wav <file>] [--play-audio] [--present] [--present-ms <ms>] "
-                 "[--inject-click X,Y]... [--inject-text STR]... [--inject-scroll X,Y,DY]... [--inject-close] [--env NAME=VALUE]... [--] <arm64-mach-o> [guest-args...]\n";
+                 "[--inject-click X,Y]... [--inject-text STR]... [--inject-cmd-key CHAR]... [--inject-scroll X,Y,DY]... [--inject-close] [--env NAME=VALUE]... [--] <arm64-mach-o> [guest-args...]\n";
     return 2;
 }
 
@@ -4476,6 +4476,34 @@ int run_cli(int argc, char** argv) {
                 injected_events.push_back({macosarm::HostInputEvent::kKeyDown, 0, 0, vk, mods, uc});
                 injected_events.push_back({macosarm::HostInputEvent::kKeyUp, 0, 0, vk, mods, uc});
             }
+            host_bootstrap = true;
+            index += 2;
+        } else if (option == "--inject-cmd-key") {
+            if (index + 1 >= argc) return usage();
+            const std::string_view text(argv[index + 1]);
+            if (text.empty()) return usage();
+            const auto ch_raw = static_cast<unsigned char>(text[0]);
+            const unsigned char ch = (ch_raw >= 'A' && ch_raw <= 'Z')
+                ? static_cast<unsigned char>(ch_raw - 'A' + 'a') : ch_raw;
+            std::uint32_t vk = 0x00U;
+            switch (ch) {
+            case 'a': vk = 0x00U; break; case 's': vk = 0x01U; break; case 'd': vk = 0x02U; break;
+            case 'f': vk = 0x03U; break; case 'h': vk = 0x04U; break; case 'g': vk = 0x05U; break;
+            case 'z': vk = 0x06U; break; case 'x': vk = 0x07U; break; case 'c': vk = 0x08U; break;
+            case 'v': vk = 0x09U; break; case 'b': vk = 0x0bU; break; case 'q': vk = 0x0cU; break;
+            case 'w': vk = 0x0dU; break; case 'e': vk = 0x0eU; break; case 'r': vk = 0x0fU; break;
+            case 'y': vk = 0x10U; break; case 't': vk = 0x11U; break; case '1': vk = 0x12U; break;
+            case '2': vk = 0x13U; break; case '3': vk = 0x14U; break; case '4': vk = 0x15U; break;
+            case '5': vk = 0x17U; break; case '6': vk = 0x16U; break; case '7': vk = 0x1aU; break;
+            case '8': vk = 0x1cU; break; case '9': vk = 0x19U; break; case '0': vk = 0x1dU; break;
+            case 'o': vk = 0x1fU; break; case 'u': vk = 0x20U; break; case 'i': vk = 0x22U; break;
+            case 'p': vk = 0x23U; break; case 'l': vk = 0x25U; break; case 'j': vk = 0x26U; break;
+            case 'k': vk = 0x28U; break; case 'n': vk = 0x2dU; break; case 'm': vk = 0x2eU; break;
+            default: vk = 0x00U; break;
+            }
+            constexpr std::uint32_t kCmdMod = 0x100108U; // NSEventModifierFlagCommand
+            injected_events.push_back({macosarm::HostInputEvent::kKeyDown, 0, 0, vk, kCmdMod, ch});
+            injected_events.push_back({macosarm::HostInputEvent::kKeyUp, 0, 0, vk, kCmdMod, ch});
             host_bootstrap = true;
             index += 2;
         } else if (option == "--inject-scroll") {

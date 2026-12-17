@@ -698,6 +698,67 @@ void test_skylight_carenderserver_and_workloop_sync() {
            get_u32(rep64, 52) >= 240U,
            "SkyLight 0x75a5 returns packed TokenizedCoding v2 event datagram");
 
+    // 7b. Multi-window desktop compositing: second window (wid=101), 0x7638 CA context bind,
+    //     0x76de opcode 0x42 origins (60,172) & (440,172), and second CARenderServer commit!
+    put_u32(simple_req, 8, conn_port);
+    put_u32(simple_req, 20, 0x7637U);
+    expect(static_cast<bool>(f.vm.write(kBufBase, simple_req)), "write second SkyLight 0x7637");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 80U, reply, 0, 0}) == 0U,
+           "second SkyLight 0x7637 succeeds");
+    expect(static_cast<bool>(f.vm.read(kBufBase, rep80)) && get_u32(rep80, 48) == 101U,
+           "second SkyLight 0x7637 creates window wid=101");
+
+    // Register a second CARenderServer client (ctx_id=2) and bind wid=100->ctx 1, wid=101->ctx 2 via 0x7638.
+    put_u32(simple_req, 8, *ca_port);
+    put_u32(simple_req, 20, 0x9d0aU);
+    expect(static_cast<bool>(f.vm.write(kBufBase, simple_req)), "write second CARenderServer 0x9d0a");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 96U, reply, 0, 0}) == 0U,
+           "second CARenderServer 0x9d0a succeeds");
+    expect(static_cast<bool>(f.vm.read(kBufBase, ca_rep)) && get_u32(ca_rep, 28) != 0U,
+           "second CARenderServer client port valid");
+    const std::uint32_t ca_client2 = get_u32(ca_rep, 28);
+    const std::uint32_t ca_ctx2 = get_u32(ca_rep, 60);
+
+    for (const auto [w, cid] : std::array<std::pair<std::uint32_t, std::uint32_t>, 2>{{{100U, 1U}, {101U, ca_ctx2}}}) {
+        std::array<std::byte, 40> bind_req{};
+        put_u32(bind_req, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+        put_u32(bind_req, 4, 40U);
+        put_u32(bind_req, 8, conn_port);
+        put_u32(bind_req, 12, reply);
+        put_u32(bind_req, 20, 0x7638U);
+        put_u32(bind_req, 32, w);
+        put_u32(bind_req, 36, cid);
+        expect(static_cast<bool>(f.vm.write(kBufBase, bind_req)), "write SkyLight 0x7638 bind");
+        expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 40U, 64U, reply, 0, 0}) == 0U,
+               "SkyLight 0x7638 bind succeeds");
+    }
+
+    // Send 0x76de SLSTransaction with opcode 0x42 origins: wid=100@(60,172), wid=101@(440,172).
+    std::array<std::byte, 92> tx_req{};
+    put_u32(tx_req, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(tx_req, 4, 92U);
+    put_u32(tx_req, 8, conn_port);
+    put_u32(tx_req, 12, reply);
+    put_u32(tx_req, 20, 0x76deU);
+    // @68: 0x42 0x10 0x64 0x10 0x3c 0x10 0xac  (wid=100 -> x=60, y=172)
+    tx_req[68] = std::byte{0x42}; tx_req[69] = std::byte{0x10}; tx_req[70] = std::byte{0x64};
+    tx_req[71] = std::byte{0x10}; tx_req[72] = std::byte{0x3c};
+    tx_req[73] = std::byte{0x10}; tx_req[74] = std::byte{0xac};
+    // @75: 0x42 0x10 0x65 0x20 0x01 0xb8 0x10 0xac (wid=101 -> x=440, y=172)
+    tx_req[75] = std::byte{0x42}; tx_req[76] = std::byte{0x10}; tx_req[77] = std::byte{0x65};
+    tx_req[78] = std::byte{0x20}; tx_req[79] = std::byte{0x01}; tx_req[80] = std::byte{0xb8};
+    tx_req[81] = std::byte{0x10}; tx_req[82] = std::byte{0xac};
+    expect(static_cast<bool>(f.vm.write(kBufBase, tx_req)), "write SkyLight 0x76de origin tx");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 92U, 64U, reply, 0, 0}) == 0U,
+           "SkyLight 0x76de origin tx succeeds");
+
+    put_u32(ca_commit, 8, ca_client2);
+    expect(static_cast<bool>(f.vm.write(kBufBase, ca_commit)), "write second window CA commit");
+    expect(f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg, 60U, 0U, 0U, 0, 0}) == 0U,
+           "second window CARenderServer commit succeeds");
+    expect(presented.size() == 2U && presented[1].width >= 800U && presented[1].height >= 480U,
+           "multi-window CARenderServer composites desktop canvas with both windows");
+
     // 8. Verify EVFILT_WORKLOOP NOTE_WL_SYNC_WAIT / NOTE_WL_SYNC_WAKE (pre-wake + live block/wake).
     f.ctx.workqueue().open = true;
     struct DummyHost final : DarwinHostServices {
