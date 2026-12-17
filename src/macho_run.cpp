@@ -940,6 +940,7 @@ struct GuestFile {
     std::uint32_t status_flags{};
     bool directory{};
     bool virtual_dev_dir{};
+    bool virtual_framework_dir{};
     bool unlinked{};
 #if defined(_WIN32)
     bool identity_handle{};
@@ -1972,6 +1973,7 @@ public:
                 auto file = std::make_shared<GuestFile>();
                 file->status_flags = macosarm::kDarwinOpenReadOnly | (nb ? macosarm::kDarwinOpenNonblock : 0U);
                 file->directory = true;
+                file->virtual_framework_dir = true;
                 file->guest_path = canonical;
                 file->identity = identity_for(canonical);
                 const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, cloexec, std::move(file)});
@@ -2958,9 +2960,9 @@ public:
         }
         if (auto* file = file_of(fd)) {
             if (file->directory) {
-                if (file->virtual_dev_dir || file->native_fd < 0) {
+                if (file->virtual_dev_dir || file->virtual_framework_dir) {
                     auto status = status_for(true, 0, file->identity);
-                    if (!file->virtual_dev_dir) status.mode = macosarm::kDarwinModeDirectory | 0555U;
+                    if (file->virtual_framework_dir) status.mode = macosarm::kDarwinModeDirectory | 0555U;
                     return {status, 0};
                 }
                 if (!file->unlinked) {

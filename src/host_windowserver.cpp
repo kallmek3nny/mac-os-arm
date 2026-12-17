@@ -695,15 +695,18 @@ void present_window_framebuffer(
             layer.height >= static_cast<double>(fb.height) - 32.0) {
             continue;
         }
-        if (layer.label == "NSButton") {
+        if (layer.label == "NSButton" || layer.label == "NSTextField") {
             const std::int32_t bx = static_cast<std::int32_t>(std::lround(layer.pos_x));
             const std::int32_t by = static_cast<std::int32_t>(fb.height) -
                 static_cast<std::int32_t>(std::lround(layer.pos_y + layer.height));
             const std::int32_t bw = static_cast<std::int32_t>(std::lround(layer.width));
             const std::int32_t bh = static_cast<std::int32_t>(std::lround(layer.height));
             if (by >= 28 && by + bh <= static_cast<std::int32_t>(fb.height)) {
-                fill_rounded_rect(fb.rgba, fb.width, fb.height, bx, by, bw, bh, 6, 174U, 176U, 184U, 255U);
-                fill_rounded_rect(fb.rgba, fb.width, fb.height, bx + 1, by + 1, bw - 2, bh - 2, 5, 250U, 250U, 252U, 255U);
+                const bool is_tf = layer.label == "NSTextField";
+                fill_rounded_rect(fb.rgba, fb.width, fb.height, bx, by, bw, bh, is_tf ? 4 : 6,
+                                  is_tf ? 160U : 174U, is_tf ? 164U : 176U, is_tf ? 174U : 184U, 255U);
+                fill_rounded_rect(fb.rgba, fb.width, fb.height, bx + 1, by + 1, bw - 2, bh - 2, is_tf ? 3 : 5,
+                                  is_tf ? 255U : 250U, is_tf ? 255U : 250U, is_tf ? 255U : 252U, 255U);
             }
         }
     }

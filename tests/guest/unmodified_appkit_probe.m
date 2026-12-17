@@ -33,6 +33,7 @@ static id g_app = 0;
 static id g_win = 0;
 static id g_banner = 0;
 static id g_btn = 0;
+static id g_tf = 0;
 static int g_clicks = 0;
 static int g_banner_draws = 0;
 static char g_typed[16];
@@ -103,6 +104,9 @@ static void banner_key_down(id self, SEL _cmd, id event) {
         g_keycodes[g_typed_len] = kc;
         g_typed[g_typed_len++] = utf8[0];
         g_typed[g_typed_len] = '\0';
+        if (g_tf) {
+            ((void (*)(id, SEL, id))objc_msgSend)(g_tf, sel_registerName("setStringValue:"), make_str(g_typed));
+        }
     }
 }
 
@@ -170,18 +174,30 @@ int main(void) {
     ((void (*)(id, SEL, SEL))objc_msgSend)(g_btn, sel_registerName("setAction:"), sel_registerName("onButtonClick:"));
     ((void (*)(id, SEL, id))objc_msgSend)(cv, sel_registerName("addSubview:"), g_btn);
 
+    g_tf = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSTextField"), sel_registerName("alloc"));
+    CGRect tfRect = {{120.0, 44.0}, {180.0, 24.0}};
+    g_tf = ((id (*)(id, SEL, CGRect))objc_msgSend)(g_tf, sel_registerName("initWithFrame:"), tfRect);
+    ((void (*)(id, SEL, signed char))objc_msgSend)(g_tf, sel_registerName("setEditable:"), 1);
+    ((void (*)(id, SEL, signed char))objc_msgSend)(g_tf, sel_registerName("setSelectable:"), 1);
+    ((void (*)(id, SEL, id))objc_msgSend)(g_tf, sel_registerName("setStringValue:"), make_str(""));
+    if (font) ((void (*)(id, SEL, id))objc_msgSend)(g_tf, sel_registerName("setFont:"), font);
+    ((void (*)(id, SEL, id))objc_msgSend)(cv, sel_registerName("addSubview:"), g_tf);
+
     ((void (*)(id, SEL, id))objc_msgSend)(g_win, sel_registerName("makeKeyAndOrderFront:"), 0);
     ((signed char (*)(id, SEL, id))objc_msgSend)(g_win, sel_registerName("makeFirstResponder:"), g_banner);
     ((void (*)(id, SEL))objc_msgSend)(g_win, sel_registerName("display"));
     ((void (*)(id, SEL))objc_msgSend)((id)objc_getClass("CATransaction"), sel_registerName("flush"));
 
     // Standard unmodified AppKit event loop: host keyboard, scroll and mouse events
-    // enter via SkyLight _CGSSnarfAndDispatchDatagrams -> HIToolbox -> NSEvent -> NSView/NSButton.
+    // enter via SkyLight _CGSSnarfAndDispatchDatagrams -> HIToolbox -> NSEvent -> NSView/NSTextField/NSButton.
     ((void (*)(id, SEL))objc_msgSend)(g_app, sel_registerName("run"));
 
-    if (g_clicks == 1 && g_banner_draws >= 2 &&
-        g_typed_len == 2 && g_typed[0] == 'h' && g_typed[1] == 'i' &&
-        g_keycodes[0] == 0x04 && g_keycodes[1] == 0x22 &&
+    id tfStr = ((id (*)(id, SEL))objc_msgSend)(g_tf, sel_registerName("stringValue"));
+    const char *tfUtf8 = tfStr ? ((const char *(*)(id, SEL))objc_msgSend)(tfStr, sel_registerName("UTF8String")) : 0;
+    int tf_ok = tfUtf8 && tfUtf8[0] == 'h' && tfUtf8[1] == 'i' && tfUtf8[2] == '\0';
+
+    if (g_clicks == 1 && g_banner_draws >= 2 && tf_ok &&
+        g_typed_len == 2 && g_keycodes[0] == 0x04 && g_keycodes[1] == 0x22 &&
         g_scroll_events >= 1 && g_scroll_dy_sum != 0.0) {
         puts("unmodified appkit ok");
         fflush(0);

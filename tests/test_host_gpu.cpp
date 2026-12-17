@@ -295,6 +295,7 @@ void test_iokit_accelerator_property_and_csrctl() {
 
 #include "test_air_blend_bc.inc"
 #include "test_air_graphics_bc.inc"
+#include "test_air_vec4_bc.inc"
 
 void test_metallib_and_air_bitcode(bool enable_hw) {
     const auto bc_span = std::as_bytes(std::span{kAirBlendBitcode});
@@ -594,6 +595,75 @@ void test_metallib_vertex_fragment_pipeline(bool enable_hw) {
                      : "software reference AIR .metallib PS UV gradient verified");
 }
 
+void test_metallib_vec4_simd(bool enable_hw) {
+    const auto bc_span = std::as_bytes(std::span{kAirVec4Bitcode});
+    MetallibFunctionInfo fn{"air_vec4_mix", GpuShaderStage::compute, {bc_span.begin(), bc_span.end()}};
+    const std::array<MetallibFunctionInfo, 1> funcs{fn};
+    const auto mtlb = build_metallib(funcs);
+
+    GuestAddressSpace vm;
+    HostGpuDevice gpu({}, enable_hw);
+    const auto kid = gpu.compile_metallib_shader(mtlb, "air_vec4_mix");
+    expect(kid != 0U, enable_hw ? "compile SIMD <4 x float> AIR .metallib shader (D3D11)"
+                                : "compile SIMD <4 x float> AIR .metallib shader (software)");
+
+    constexpr std::size_t kCount = 16U;
+    std::uint64_t va_a = 0U, va_b = 0U, va_out = 0U;
+    const auto ba = gpu.create_buffer(vm, kCount * 16U, va_a);
+    const auto bb = gpu.create_buffer(vm, kCount * 16U, va_b);
+    const auto bout = gpu.create_buffer(vm, kCount * 16U, va_out);
+    expect(ba && bb && bout, "create vec4 SIMD buffers");
+
+    std::array<float, kCount * 4U> ha{}, hb{};
+    for (std::size_t i = 0U; i < kCount; ++i) {
+        const float base = static_cast<float>(i + 1U);
+        ha[i * 4U + 0U] = base;
+        ha[i * 4U + 1U] = base + 1.0f;
+        ha[i * 4U + 2U] = base + 2.0f;
+        ha[i * 4U + 3U] = base + 3.0f;
+        hb[i * 4U + 0U] = 2.0f;
+        hb[i * 4U + 1U] = 3.0f;
+        hb[i * 4U + 2U] = 4.0f;
+        hb[i * 4U + 3U] = 5.0f;
+    }
+    expect(static_cast<bool>(vm.write(va_a, std::as_bytes(std::span{ha}))), "write vec4 a");
+    expect(static_cast<bool>(vm.write(va_b, std::as_bytes(std::span{hb}))), "write vec4 b");
+
+    std::vector<std::byte> cmd;
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+    append_u32(cmd, 8U + 48U + 64U);
+    append_u32(cmd, kid);
+    append_u32(cmd, static_cast<std::uint32_t>(kCount));
+    append_u32(cmd, 1U);
+    append_u32(cmd, 1U);
+    append_u32(cmd, ba);
+    append_u32(cmd, bb);
+    append_u32(cmd, bout);
+    for (int i = 3; i < 8; ++i) append_u32(cmd, 0U);
+    for (int i = 0; i < 16; ++i) append_u32(cmd, 0U);
+    expect(gpu.submit_command_stream(vm, cmd) == 0U, "submit SIMD <4 x float> compute dispatch");
+
+    std::array<float, kCount * 4U> hout{};
+    expect(static_cast<bool>(vm.read(va_out, std::as_writable_bytes(std::span{hout}))), "read vec4 out");
+    bool ok = true;
+    for (std::size_t i = 0U; i < kCount; ++i) {
+        const float z0 = ha[i * 4U + 0U] * hb[i * 4U + 0U] + 0.5f;
+        const float z1 = ha[i * 4U + 1U] * hb[i * 4U + 1U] + 1.0f;
+        const float z2 = ha[i * 4U + 2U] * hb[i * 4U + 2U] + 1.5f;
+        const float z3 = ha[i * 4U + 3U] * hb[i * 4U + 3U] + 2.0f;
+        // Swizzled {z.w, z.z, z.y, z.x}:
+        if (std::fabs(hout[i * 4U + 0U] - z3) > 0.002f ||
+            std::fabs(hout[i * 4U + 1U] - z2) > 0.002f ||
+            std::fabs(hout[i * 4U + 2U] - z1) > 0.002f ||
+            std::fabs(hout[i * 4U + 3U] - z0) > 0.002f) {
+            ok = false;
+            break;
+        }
+    }
+    expect(ok, enable_hw ? "hardware D3D11 <4 x float> fmuladd + shufflevector exact results"
+                         : "software IR <4 x float> fmuladd + shufflevector exact results");
+}
+
 } // namespace
 
 int main() {
@@ -605,6 +675,8 @@ int main() {
     test_textured_indexed_blended_render(true);   // Hardware D3D11 custom VS+PS textured/indexed/blended
     test_metallib_vertex_fragment_pipeline(false);// Portable software reference AIR .metallib VS+PS
     test_metallib_vertex_fragment_pipeline(true); // Hardware D3D11 AIR .metallib VS+PS DXBC
+    test_metallib_vec4_simd(false);               // Portable software reference AIR <4 x float> SIMD
+    test_metallib_vec4_simd(true);                // Hardware D3D11 AIR <4 x float> SIMD DXBC
     test_iokit_accelerator_property_and_csrctl();
     if (g_failures != 0) return 1;
     std::cout << "host gpu translation tests passed\n";
