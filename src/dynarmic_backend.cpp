@@ -542,9 +542,18 @@ struct DynarmicBackend::Impl final : Dynarmic::A64::UserCallbacks {
                 record_memory_fault(result ? VmError::protection : result.error, pc);
                 return;
             }
-            // The pinned A64 translator reports YIELD through its exception
-            // callback even though this is an architectural scheduling hint.
-            record_stop({exception == Dynarmic::A64::Exception::Yield ? StopReason::yielded : StopReason::exception,
+            // The pinned A64 translator reports ARMv8 scheduling/event hints
+            // (YIELD, WFE, WFI, SEV, SEVL) through its exception callback.
+            // Treat all five as cooperative yields so multi-threaded Darwin
+            // waiters (e.g. libdispatch _dispatch_wait_for_enqueuer ldxr+wfe)
+            // cleanly hand off to runnable peer threads instead of faulting.
+            const bool scheduling_hint =
+                exception == Dynarmic::A64::Exception::Yield ||
+                exception == Dynarmic::A64::Exception::WaitForEvent ||
+                exception == Dynarmic::A64::Exception::WaitForInterrupt ||
+                exception == Dynarmic::A64::Exception::SendEvent ||
+                exception == Dynarmic::A64::Exception::SendEventLocal;
+            record_stop({scheduling_hint ? StopReason::yielded : StopReason::exception,
                          0, 0, VmError::none});
         }
     }

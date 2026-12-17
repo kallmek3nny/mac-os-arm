@@ -1268,6 +1268,7 @@ def main():
                     "--save-png", str(multiwin_png),
                     "--inject-click", "220,382",   # Window A button (screen x=60+160=220, y=172+210=382)
                     "--inject-click", "600,382",   # Window B button (screen x=440+160=600, y=172+210=382)
+                    "--inject-text", "ok",         # Direct NSTextField typing via unmodified NSTextInputContext/TSM!
                     "--inject-cmd-key", "1",       # Genuine NSMenu Cmd+1 shortcut via HIToolbox UCKeyTranslate!
                     "--inject-close",              # Genuine NSMenu Cmd+Q shortcut -> menuQuit: -> exits [NSApp run]!
                 ])

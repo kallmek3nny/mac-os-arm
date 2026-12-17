@@ -81,6 +81,13 @@ int main() {
     load({0xd4200000U}); // BRK
     state = {}; state.pc = code;
     expect(backend.run(state, memory, 1).reason == StopReason::exception, "real breakpoints remain exceptions");
+    for (const std::uint32_t hint : {0xd503205fU, 0xd503207fU, 0xd503209fU, 0xd50320bfU}) { // WFE, WFI, SEV, SEVL
+        load({hint, 0xd503201fU});
+        state = {}; state.pc = code; state.sp = stack + memory.kPageSize;
+        const auto hr = backend.run(state, memory, 4);
+        expect(hr.reason == StopReason::yielded && hr.instructions_executed == 1 && state.pc == code + 4,
+               "WFE/WFI/SEV/SEVL hints yield cooperatively and advance PC");
+    }
     expect(stop_reason_name(StopReason::yielded) == "yielded" && process_stop_reason_name(ProcessStopReason::yielded) == "yielded",
            "yield stops have stable diagnostic names");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -1332,7 +1332,10 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
     const bool mq = packed && call_type == message_queue_call;
     const auto sync_options = mq && wants_receive ? sync_wait | kMachMsgStrictReply : 0U;
     // The serialized scheduler has no competing CPU priority to override.
-    const auto send_options = mq && wants_send
+    // XNU allows MACH_SEND_* hint flags in MACH64_MSG_OPTION_USER even on
+    // receive-only mach_msg2 retries (e.g. libxpc's MACH_RCV_TOO_LARGE retry
+    // mask 0x03b10202 retains MACH_SEND_FILTER_NONFATAL / MACH_SEND_SYNC_OVERRIDE).
+    const auto send_options = mq
         ? kMachSendOverride | kMachSendSyncOverride | kMachMsgStrictReply |
               send_filter_nonfatal | send_noimportance | send_propagate_qos | send_sync_bootstrap_checkin
         : 0U;

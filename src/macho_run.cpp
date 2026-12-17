@@ -1463,6 +1463,247 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
         for (char c : kPlist) out.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
         return std::make_shared<const std::vector<std::byte>>(std::move(out));
     }
+
+    // Minimal clean-room fallback for /usr/share/langid/langid.inv (version 1, 1 language "en",
+    // empty "eirt" trie header) so liblangid.dylib does not abort on minimal sysroots when
+    // AppKit NSTextField/NSTextView initializes spell/language identification.
+    static std::shared_ptr<const std::vector<std::byte>> build_synthetic_langid_inv() {
+        auto put32 = [](std::vector<std::byte>& b, std::size_t off, std::uint32_t v) {
+            b[off] = static_cast<std::byte>(v & 0xffU);
+            b[off + 1U] = static_cast<std::byte>((v >> 8) & 0xffU);
+            b[off + 2U] = static_cast<std::byte>((v >> 16) & 0xffU);
+            b[off + 3U] = static_cast<std::byte>((v >> 24) & 0xffU);
+        };
+        std::vector<std::byte> out(64U, std::byte{0});
+        put32(out, 0x04U, 1U);           // fileVersion == 1
+        put32(out, 0x10U, 0x28U);        // trieOffset
+        put32(out, 0x14U, 0x10U);        // trieSize (16-byte header, 0 nodes)
+        put32(out, 0x20U, 1U);           // numLanguages == 1 (< kMaxVectorWidth)
+        out[0x24U] = static_cast<std::byte>('e');
+        out[0x25U] = static_cast<std::byte>('n');
+        put32(out, 0x28U, 0x74726965U);  // 'trie' big-endian / 0x74726965 LE magic
+        return std::make_shared<const std::vector<std::byte>>(std::move(out));
+    }
+
+    // Minimal clean-room fallback for /usr/share/icu/icudt78l.dat (ICU CmnD archive
+    // containing brkitr/root.res in ResB v1.0 and brkitr/{char,line,sent,title,word}.brk
+    // in RBBI v6.0 + UCPTrie FAST/8-bit) so CoreNLP/AppKit break iterators work on
+    // minimal sysroots without shipping ICU data files.
+    static std::shared_ptr<const std::vector<std::byte>> build_synthetic_icudt78l_dat() {
+        auto push16 = [](std::vector<std::byte>& b, std::uint16_t v) {
+            b.push_back(static_cast<std::byte>(v & 0xffU));
+            b.push_back(static_cast<std::byte>((v >> 8) & 0xffU));
+        };
+        auto push32 = [](std::vector<std::byte>& b, std::uint32_t v) {
+            b.push_back(static_cast<std::byte>(v & 0xffU));
+            b.push_back(static_cast<std::byte>((v >> 8) & 0xffU));
+            b.push_back(static_cast<std::byte>((v >> 16) & 0xffU));
+            b.push_back(static_cast<std::byte>((v >> 24) & 0xffU));
+        };
+        auto put32 = [](std::vector<std::byte>& b, std::size_t off, std::uint32_t v) {
+            b[off] = static_cast<std::byte>(v & 0xffU);
+            b[off + 1U] = static_cast<std::byte>((v >> 8) & 0xffU);
+            b[off + 2U] = static_cast<std::byte>((v >> 16) & 0xffU);
+            b[off + 3U] = static_cast<std::byte>((v >> 24) & 0xffU);
+        };
+        auto align_to = [](std::vector<std::byte>& b, std::size_t align) {
+            while ((b.size() % align) != 0U) b.push_back(std::byte{0});
+        };
+        auto write_udata_hdr = [&](std::vector<std::byte>& b, const char fmt[4],
+                                   std::array<std::uint8_t, 4> fver,
+                                   std::array<std::uint8_t, 4> dver) {
+            push16(b, 32U);                        // headerSize
+            b.push_back(std::byte{0xda});          // magic1
+            b.push_back(std::byte{0x27});          // magic2
+            push16(b, 20U);                        // UDataInfo.size
+            push16(b, 0U);                         // reservedWord
+            b.push_back(std::byte{0});             // isBigEndian = 0 (LE)
+            b.push_back(std::byte{0});             // charsetFamily = 0 (ASCII)
+            b.push_back(std::byte{2});             // sizeofUChar = 2
+            b.push_back(std::byte{0});             // reservedByte
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<std::byte>(fmt[i]));
+            for (auto v : fver) b.push_back(static_cast<std::byte>(v));
+            for (auto v : dver) b.push_back(static_cast<std::byte>(v));
+            align_to(b, 32U);
+        };
+
+        auto build_root_res = [&]() {
+            std::vector<std::byte> res;
+            write_udata_hdr(res, "ResB", {1, 0, 0, 0}, {1, 4, 0, 0});
+            const std::size_t body = res.size();
+            push32(res, 0U); // root resource placeholder
+            auto add_key = [&](std::string_view k) -> std::uint16_t {
+                const auto off = static_cast<std::uint16_t>(res.size() - body);
+                for (char c : k) res.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+                res.push_back(std::byte{0});
+                return off;
+            };
+            const std::uint16_t k_boundaries = add_key("boundaries");
+            const std::uint16_t k_grapheme = add_key("grapheme");
+            const std::uint16_t k_line = add_key("line");
+            const std::uint16_t k_sentence = add_key("sentence");
+            const std::uint16_t k_title = add_key("title");
+            const std::uint16_t k_word = add_key("word");
+            align_to(res, 4U);
+            auto add_str = [&](std::string_view s) -> std::uint32_t {
+                align_to(res, 4U);
+                const auto word_off = static_cast<std::uint32_t>((res.size() - body) / 4U);
+                push32(res, static_cast<std::uint32_t>(s.size()));
+                for (char c : s) push16(res, static_cast<std::uint16_t>(static_cast<unsigned char>(c)));
+                push16(res, 0U);
+                align_to(res, 4U);
+                return word_off; // URES_STRING == 0
+            };
+            const std::uint32_t r_char = add_str("char.brk");
+            const std::uint32_t r_line = add_str("line.brk");
+            const std::uint32_t r_sent = add_str("sent.brk");
+            const std::uint32_t r_title = add_str("title.brk");
+            const std::uint32_t r_word = add_str("word.brk");
+            // Sub-table: boundaries (keys strictly ASCII-sorted)
+            align_to(res, 4U);
+            const std::uint32_t r_boundaries = (2U << 28) | static_cast<std::uint32_t>((res.size() - body) / 4U);
+            push16(res, 5U);
+            push16(res, k_grapheme);
+            push16(res, k_line);
+            push16(res, k_sentence);
+            push16(res, k_title);
+            push16(res, k_word);
+            align_to(res, 4U);
+            push32(res, r_char);
+            push32(res, r_line);
+            push32(res, r_sent);
+            push32(res, r_title);
+            push32(res, r_word);
+            // Root table
+            align_to(res, 4U);
+            const std::uint32_t r_root = (2U << 28) | static_cast<std::uint32_t>((res.size() - body) / 4U);
+            push16(res, 1U);
+            push16(res, k_boundaries);
+            align_to(res, 4U);
+            push32(res, r_boundaries);
+            put32(res, body, r_root);
+            return res;
+        };
+
+        auto build_brk = [&](bool word_mode) {
+            std::vector<std::byte> brk;
+            write_udata_hdr(brk, "Brk ", {6, 0, 0, 0}, {17, 0, 0, 0});
+            const std::size_t body = brk.size();
+            constexpr std::uint32_t kHdrLen = 0x50U;
+            constexpr std::uint32_t kTableLen = 48U;
+            constexpr std::uint32_t kTrieLen = 16U + 1024U * 2U + 256U; // 2320 (0x910)
+            constexpr std::uint32_t kFTableOff = kHdrLen;
+            constexpr std::uint32_t kRTableOff = kFTableOff + kTableLen;
+            constexpr std::uint32_t kTrieOff = kRTableOff + kTableLen;
+            constexpr std::uint32_t kRuleOff = kTrieOff + kTrieLen;
+            constexpr std::uint32_t kStatusOff = kRuleOff + 8U;
+            constexpr std::uint32_t kTotalBody = kStatusOff + 8U;
+            // RBBIDataHeader (80 bytes)
+            push32(brk, 0x0000b1a0U);      // fMagic
+            brk.push_back(std::byte{6});   // fFormatVersion = {6, 0, 0, 0}
+            brk.push_back(std::byte{0});
+            brk.push_back(std::byte{0});
+            brk.push_back(std::byte{0});
+            push32(brk, kTotalBody);       // fLength
+            push32(brk, 3U);               // fCatCount (0=EOF, 1=non-word, 2=word)
+            push32(brk, kFTableOff);       // fFTable
+            push32(brk, kTableLen);        // fFTableLen
+            push32(brk, kRTableOff);       // fRTable
+            push32(brk, kTableLen);        // fRTableLen
+            push32(brk, kTrieOff);         // fTrie
+            push32(brk, kTrieLen);         // fTrieLen
+            push32(brk, kRuleOff);         // fRuleSource
+            push32(brk, 0U);               // fRuleSourceLen
+            push32(brk, kStatusOff);       // fStatusTable
+            push32(brk, 8U);               // fStatusTableLen
+            while (brk.size() - body < kHdrLen) brk.push_back(std::byte{0});
+            auto emit_table = [&](bool is_forward) {
+                push32(brk, 4U);                       // fNumStates
+                push32(brk, 6U);                       // fRowLen (3 + 3 categories, 8-bit)
+                push32(brk, is_forward ? 3U : 0U);     // fDictCategoriesStart
+                push32(brk, 0U);                       // fLookAheadResultsSize
+                push32(brk, 4U);                       // fFlags = RBBI_8BITS_ROWS
+                const std::uint8_t acc = is_forward ? 1U : 0U;
+                const std::uint8_t wnext = word_mode ? 3U : 0U;
+                const std::array<std::uint8_t, 24> rows = {
+                    0, 0, 0,   0, 0, 0,     // state 0: stop
+                    0, 0, 0,   0, 2, 3,     // state 1: start
+                    acc, 0, 0, 0, 0, 0,     // state 2: single non-word
+                    acc, 0, 0, 0, 0, wnext, // state 3: word run (or single char)
+                };
+                for (auto b : rows) brk.push_back(static_cast<std::byte>(b));
+                for (int i = 0; i < 4; ++i) brk.push_back(std::byte{0}); // pad to 48
+            };
+            emit_table(true);
+            emit_table(false);
+            // UCPTrie (FAST, VALUE_BITS_8)
+            push32(brk, 0x54726933U);      // "Tri3"
+            push16(brk, 0x0002U);          // FAST | VALUE_BITS_8
+            push16(brk, 1024U);            // indexLength
+            push16(brk, 256U);             // dataLength
+            push16(brk, 0U);               // index3NullOffset
+            push16(brk, 128U);             // dataNullOffset
+            push16(brk, 0x0080U);          // shiftedHighStart (0x10000 >> 9)
+            push16(brk, 0U);               // index[0] -> ASCII 0..63
+            push16(brk, 64U);              // index[1] -> ASCII 64..127
+            for (int i = 2; i < 1024; ++i) push16(brk, 128U);
+            for (int cp = 0; cp < 128; ++cp) {
+                const bool is_word = (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') ||
+                                     (cp >= 'a' && cp <= 'z') || cp == '_';
+                brk.push_back(static_cast<std::byte>((word_mode && is_word) ? 2U : 1U));
+            }
+            for (int i = 128; i < 256; ++i) {
+                brk.push_back(static_cast<std::byte>(word_mode ? 2U : 1U));
+            }
+            // Empty rule source (8 bytes) + empty status table (8 bytes)
+            for (int i = 0; i < 16; ++i) brk.push_back(std::byte{0});
+            return brk;
+        };
+
+        const auto char_brk = build_brk(false);
+        const auto word_brk = build_brk(true);
+        const auto root_res = build_root_res();
+        struct Entry {
+            std::string_view name;
+            const std::vector<std::byte>* bytes;
+        };
+        // Strictly ASCII-sorted with ICU's "icudt78l/" package prefix for binary-search TOC lookup!
+        const std::array<Entry, 6> entries = {{
+            {"icudt78l/brkitr/char.brk", &char_brk},
+            {"icudt78l/brkitr/line.brk", &word_brk},
+            {"icudt78l/brkitr/root.res", &root_res},
+            {"icudt78l/brkitr/sent.brk", &word_brk},
+            {"icudt78l/brkitr/title.brk", &word_brk},
+            {"icudt78l/brkitr/word.brk", &word_brk},
+        }};
+
+        std::vector<std::byte> out;
+        write_udata_hdr(out, "CmnD", {1, 0, 0, 0}, {0, 0, 0, 0});
+        const std::size_t toc_base = out.size();
+        push32(out, static_cast<std::uint32_t>(entries.size()));
+        const std::size_t toc_entries_off = out.size();
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            push32(out, 0U); // nameOffset placeholder
+            push32(out, 0U); // dataOffset placeholder
+        }
+        std::array<std::uint32_t, 6> name_offs{};
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            name_offs[i] = static_cast<std::uint32_t>(out.size() - toc_base);
+            for (char c : entries[i].name) {
+                out.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+            }
+            out.push_back(std::byte{0});
+        }
+        align_to(out, 16U);
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            align_to(out, 16U);
+            const auto data_off = static_cast<std::uint32_t>(out.size() - toc_base);
+            put32(out, toc_entries_off + i * 8U, name_offs[i]);
+            put32(out, toc_entries_off + i * 8U + 4U, data_off);
+            out.insert(out.end(), entries[i].bytes->begin(), entries[i].bytes->end());
+        }
+        return std::make_shared<const std::vector<std::byte>>(std::move(out));
+    }
     std::unordered_set<std::string> virtual_cache_images_;
     std::string controlling_tty_;
 
@@ -1477,8 +1718,28 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
 
     [[nodiscard]] std::string normalize_virtual_dir(std::string_view path) const {
         if (path.empty() || path.front() != '/') return {};
-        while (path.size() > 1U && path.back() == '/') path.remove_suffix(1U);
-        return std::string(path);
+        std::vector<std::string_view> parts;
+        std::size_t pos = 0U;
+        while (pos < path.size()) {
+            while (pos < path.size() && path[pos] == '/') ++pos;
+            if (pos >= path.size()) break;
+            std::size_t next = path.find('/', pos);
+            if (next == std::string_view::npos) next = path.size();
+            const std::string_view seg = path.substr(pos, next - pos);
+            if (seg == "..") {
+                if (!parts.empty()) parts.pop_back();
+            } else if (seg != ".") {
+                parts.push_back(seg);
+            }
+            pos = next;
+        }
+        if (parts.empty()) return "/";
+        std::string out;
+        for (const auto seg : parts) {
+            out.push_back('/');
+            out.append(seg);
+        }
+        return out;
     }
 
     [[nodiscard]] std::string expand_virtual_framework_symlinks(std::string_view path, bool follow_leaf) const {
@@ -1930,6 +2191,30 @@ public:
                 if (!ver.empty() && !child.empty()) {
                     virtual_framework_symlinks_.emplace(fw_root + "/Versions/Current", ver);
                     virtual_framework_symlinks_.emplace(fw_root + "/" + child, "Versions/" + ver + "/" + child);
+                    virtual_framework_symlinks_.emplace(fw_root + "/Resources", "Versions/" + ver + "/Resources");
+                    const std::string res_dir = fw_root + "/Versions/" + ver + "/Resources";
+                    virtual_framework_dirs_.insert(res_dir);
+                    const std::string info_plist_path = res_dir + "/Info.plist";
+                    if (!virtual_files_.contains(info_plist_path)) {
+                        const std::size_t fw_slash = fw_root.rfind('/');
+                        const std::string fw_base = (fw_slash != std::string::npos && fw_root.size() > fw_slash + 11U)
+                            ? fw_root.substr(fw_slash + 1U, fw_root.size() - fw_slash - 11U)
+                            : child;
+                        std::string plist =
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                            "<plist version=\"1.0\"><dict>\n"
+                            "<key>CFBundleIdentifier</key><string>com.apple." + fw_base + "</string>\n"
+                            "<key>CFBundleName</key><string>" + fw_base + "</string>\n"
+                            "<key>CFBundleExecutable</key><string>" + fw_base + "</string>\n"
+                            "<key>CFBundlePackageType</key><string>FMWK</string>\n"
+                            "<key>CFBundleVersion</key><string>1</string>\n"
+                            "</dict></plist>\n";
+                        std::vector<std::byte> pbytes;
+                        pbytes.reserve(plist.size());
+                        for (char c : plist) pbytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+                        virtual_files_.emplace(info_plist_path, std::make_shared<const std::vector<std::byte>>(std::move(pbytes)));
+                    }
                 }
                 search = ver_end + 1U;
             }
@@ -1947,6 +2232,13 @@ public:
         virtual_files_.emplace(
             "/System/Library/Keyboard Layouts/AppleKeyboardLayouts.bundle/Contents/Resources/AppleKeyboardLayouts-L.dat",
             build_synthetic_us_keyboard_layouts_dat());
+        virtual_framework_dirs_.insert("/usr/share");
+        virtual_framework_dirs_.insert("/usr/share/langid");
+        auto langid_inv = build_synthetic_langid_inv();
+        virtual_files_.emplace("/usr/share/langid/langid.inv", langid_inv);
+        virtual_files_.emplace("/usr/share/langid/langid_base.inv", std::move(langid_inv));
+        virtual_framework_dirs_.insert("/usr/share/icu");
+        virtual_files_.emplace("/usr/share/icu/icudt78l.dat", build_synthetic_icudt78l_dat());
     }
 
     macosarm::HostFilesystemResult root_filesystem() const {

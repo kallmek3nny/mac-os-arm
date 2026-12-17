@@ -189,6 +189,17 @@ int main() {
                    received[24] == std::byte{'p'} && get_u32(received, 32) == 0 && get_u32(received, 36) == 8,
                "packed header fields override memory, the payload survives, and receive includes a minimum trailer");
 
+        // libxpc retries mach_msg2 after MACH_RCV_TOO_LARGE as receive-only while masking
+        // options with 0x03b10202, which retains MACH_SEND_FILTER_NONFATAL / MACH_SEND_SYNC_OVERRIDE.
+        constexpr std::uint64_t libxpc_retry_opts = mq | kMachRcvMsg | 0x00110000ULL;
+        expect(vm.write(buffer_base, message) &&
+                   call(mq | kMachSendMsg | kMachRcvMsg | kMachRcvLarge, 19, 32, *receive_port, 0, 456, 0, 32) == kMachRcvTooLarge &&
+                   context.queued_message_count(*receive_port) == 1 &&
+                   call(libxpc_retry_opts, 0, 0, 0, 0, 0, 0, 64) == 0 &&
+                   vm.read(buffer_base, received) && get_u32(received, 20) == 456 &&
+                   received[24] == std::byte{'p'},
+               "receive-only MQ mach_msg2 retry retains MACH_SEND_* hint bits like libxpc");
+
         std::array<std::byte, 36> request{};
         put_u32(request, 28, 1);
         put_u32(request, 32, *receive_port);

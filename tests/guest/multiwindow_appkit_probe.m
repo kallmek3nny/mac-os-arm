@@ -33,6 +33,7 @@ static id g_win_a = 0;
 static id g_win_b = 0;
 static id g_banner_a = 0;
 static id g_banner_b = 0;
+static id g_tf_b = 0;
 static id g_ping_item = 0;
 static id g_font = 0;
 static int g_clicks_a = 0;
@@ -214,8 +215,18 @@ int main(void) {
     g_win_a = make_window(frame_a, "Window A", redCls, ctrl, sel_registerName("clickA:"), "Action A", &g_banner_a);
     g_win_b = make_window(frame_b, "Window B", blueCls, ctrl, sel_registerName("clickB:"), "Action B", &g_banner_b);
 
+    id cv_b = ((id (*)(id, SEL))objc_msgSend)(g_win_b, sel_registerName("contentView"));
+    g_tf_b = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSTextField"), sel_registerName("alloc"));
+    CGRect tf_rect = {{16.0, 56.0}, {160.0, 22.0}};
+    g_tf_b = ((id (*)(id, SEL, CGRect))objc_msgSend)(g_tf_b, sel_registerName("initWithFrame:"), tf_rect);
+    ((void (*)(id, SEL, signed char))objc_msgSend)(g_tf_b, sel_registerName("setEditable:"), 1);
+    ((void (*)(id, SEL, signed char))objc_msgSend)(g_tf_b, sel_registerName("setSelectable:"), 1);
+    if (g_font) ((void (*)(id, SEL, id))objc_msgSend)(g_tf_b, sel_registerName("setFont:"), g_font);
+    ((void (*)(id, SEL, id))objc_msgSend)(cv_b, sel_registerName("addSubview:"), g_tf_b);
+
     ((void (*)(id, SEL, id))objc_msgSend)(g_win_a, sel_registerName("makeKeyAndOrderFront:"), 0);
     ((void (*)(id, SEL, id))objc_msgSend)(g_win_b, sel_registerName("makeKeyAndOrderFront:"), 0);
+    ((signed char (*)(id, SEL, id))objc_msgSend)(g_win_b, sel_registerName("makeFirstResponder:"), g_tf_b);
     ((void (*)(id, SEL))objc_msgSend)(g_win_a, sel_registerName("display"));
     ((void (*)(id, SEL))objc_msgSend)(g_win_b, sel_registerName("display"));
     ((void (*)(id, SEL))objc_msgSend)((id)objc_getClass("CATransaction"), sel_registerName("flush"));
@@ -229,10 +240,14 @@ int main(void) {
 
     ((void (*)(id, SEL))objc_msgSend)(g_app, sel_registerName("run"));
 
-    if (g_clicks_a < 1 || g_clicks_b < 1 || g_menu_pings < 1 || g_menu_quits < 1 || g_timer_ticks < 1) {
+    id tf_str = g_tf_b ? ((id (*)(id, SEL))objc_msgSend)(g_tf_b, sel_registerName("stringValue")) : 0;
+    const char *tf_c = tf_str ? ((const char *(*)(id, SEL))objc_msgSend)(tf_str, sel_registerName("UTF8String")) : "";
+    int tf_ok = tf_c && tf_c[0] == 'o' && tf_c[1] == 'k' && tf_c[2] == '\0';
+
+    if (g_clicks_a < 1 || g_clicks_b < 1 || g_menu_pings < 1 || g_menu_quits < 1 || g_timer_ticks < 1 || !tf_ok) {
         char dbg[160];
-        snprintf(dbg, sizeof(dbg), "multiwindow fail: a=%d b=%d menu=%d quit=%d timer=%d",
-                 g_clicks_a, g_clicks_b, g_menu_pings, g_menu_quits, g_timer_ticks);
+        snprintf(dbg, sizeof(dbg), "multiwindow fail: a=%d b=%d menu=%d quit=%d timer=%d tf='%s'",
+                 g_clicks_a, g_clicks_b, g_menu_pings, g_menu_quits, g_timer_ticks, tf_c ? tf_c : "");
         puts(dbg);
         objc_autoreleasePoolPop(pool);
         return 10;
