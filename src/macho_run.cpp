@@ -938,6 +938,7 @@ struct GuestFile {
     bool no_sigpipe{};
     std::uint32_t status_flags{};
     bool directory{};
+    bool virtual_dev_dir{};
     bool unlinked{};
 #if defined(_WIN32)
     bool identity_handle{};
@@ -1259,8 +1260,8 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     // limit, so every descriptor an int can name is in range and dup2(2) may
     // name one far above the rest. Keeping the table sparse means that costs
     // a single entry, never a slot for every descriptor below it.
-    std::map<std::int32_t, GuestDescriptor> descriptors_;
     std::shared_ptr<macosarm::GuestIoEngine> io_engine_;
+    std::map<std::int32_t, GuestDescriptor> descriptors_;
     std::optional<SpawnEnvironment> spawn_env_;
     std::vector<ChildExitRecord> children_;
     // Includes descriptions retained solely by a live shared mapping.
@@ -1292,6 +1293,16 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     // Virtual read-only .framework directories synthesized from the loaded dyld shared cache
     // so Foundation NSSoftLinking / NSFileManager locate cache-resident frameworks on disk.
     std::unordered_set<std::string> virtual_framework_dirs_;
+    std::string controlling_tty_;
+
+    [[nodiscard]] bool is_virtual_char_device(std::string_view path) const {
+        if (path == "/dev/null" || path == "/dev/zero" || path == "/dev/urandom" ||
+            path == "/dev/random" || path == "/dev/ptmx") {
+            return true;
+        }
+        if (path == "/dev/tty") return !controlling_tty_.empty() && io_engine_->has_pty_slave(controlling_tty_);
+        return path.starts_with("/dev/ttys") && io_engine_->has_pty_slave(path);
+    }
 
     [[nodiscard]] std::string normalize_virtual_dir(std::string_view path) const {
         if (path.empty() || path.front() != '/') return {};
@@ -1664,8 +1675,8 @@ public:
                          bool writable_files = false, std::uint64_t wait_budget_nanoseconds = 5000000000ULL,
                          bool allow_external_network = false,
                          std::shared_ptr<macosarm::GuestIoEngine> shared_io = nullptr)
-        : descriptors_{{0, {0, false}}, {1, {1, false}}, {2, {2, false}}},
-          io_engine_(shared_io ? std::move(shared_io) : std::make_shared<macosarm::GuestIoEngine>(allow_external_network)),
+        : io_engine_(shared_io ? std::move(shared_io) : std::make_shared<macosarm::GuestIoEngine>(allow_external_network)),
+          descriptors_{{0, {0, false}}, {1, {1, false}}, {2, {2, false}}},
           stack_size_(stack_size), wait_budget_remaining_(wait_budget_nanoseconds),
           file_root_(std::move(file_root)), writable_files_(writable_files) {}
 
@@ -1741,6 +1752,10 @@ public:
         const auto location = resolve_path(path, nofollow ? LeafMode::no_follow : LeafMode::follow,
                                            (flags & macosarm::kDarwinAtSymlinkNofollowAny) != 0);
         if (location.error != 0) {
+            if (is_virtual_char_device(path)) {
+                if ((mode & macosarm::kDarwinAccessExtendedMask) != 0) return {macosarm::kDarwinErrnoEnotsup};
+                return {0};
+            }
             if (location.error == macosarm::kDarwinErrnoEnoent && is_virtual_framework_dir(path)) {
                 if ((mode & macosarm::kDarwinAccessExtendedMask) != 0) return {macosarm::kDarwinErrnoEnotsup};
                 if ((mode & macosarm::kDarwinAccessWrite) != 0) return {macosarm::kDarwinErrnoEacces};
@@ -1819,6 +1834,40 @@ public:
     }
 
     macosarm::HostOpenResult open_file(std::string_view path, std::uint32_t flags, std::uint32_t mode) override {
+        const bool nb = (flags & macosarm::kDarwinOpenNonblock) != 0U;
+        const bool cloexec = (flags & macosarm::kDarwinOpenCloseOnExec) != 0U;
+        const auto finish_virtual_io = [&](macosarm::GuestIoEngine::SocketObjectResult res) -> macosarm::HostOpenResult {
+            if (res.error != 0U) return {0, res.error};
+            const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, cloexec, {}, std::move(res.object)});
+            if (fd < 0) return {0, kGuestErrnoEmfile};
+            return {fd, 0};
+        };
+        if (path == "/dev/null") return finish_virtual_io(io_engine_->open_char_device(macosarm::CharDeviceKind::dev_null, nb));
+        if (path == "/dev/zero") return finish_virtual_io(io_engine_->open_char_device(macosarm::CharDeviceKind::dev_zero, nb));
+        if (path == "/dev/urandom" || path == "/dev/random") {
+            return finish_virtual_io(io_engine_->open_char_device(macosarm::CharDeviceKind::dev_random, nb));
+        }
+        if (path == "/dev/ptmx") return finish_virtual_io(io_engine_->open_pty_master(nb));
+        if (path == "/dev/tty") {
+            if (controlling_tty_.empty() || !io_engine_->has_pty_slave(controlling_tty_)) {
+                return {0, 6U}; // ENXIO
+            }
+            return finish_virtual_io(io_engine_->open_pty_slave(controlling_tty_, nb));
+        }
+        if (path.starts_with("/dev/ttys") && io_engine_->has_pty_slave(path)) {
+            return finish_virtual_io(io_engine_->open_pty_slave(path, nb));
+        }
+        if (path == "/dev" || path == "/dev/") {
+            auto file = std::make_shared<GuestFile>();
+            file->status_flags = (flags & macosarm::kDarwinOpenAccessMode) | (nb ? macosarm::kDarwinOpenNonblock : 0U);
+            file->directory = true;
+            file->virtual_dev_dir = true;
+            file->guest_path = "/dev";
+            file->identity = identity_for("/dev");
+            const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, cloexec, std::move(file)});
+            if (fd < 0) return {0, kGuestErrnoEmfile};
+            return {fd, 0};
+        }
         if (!file_root_) return {0, macosarm::kDarwinErrnoEnosys};
         if (path.empty()) return {0, macosarm::kDarwinErrnoEnoent};
         if ((flags & macosarm::kDarwinOpenAccessMode) == macosarm::kDarwinOpenAccessMode) {
@@ -1830,7 +1879,7 @@ public:
         }
         const std::uint32_t allowed = macosarm::kDarwinOpenCloseOnExec | macosarm::kDarwinOpenDirectory |
             macosarm::kDarwinOpenNonblock | macosarm::kDarwinOpenNoFollow |
-            macosarm::kDarwinOpenNoFollowAny | (writable_files_
+            macosarm::kDarwinOpenNoFollowAny | macosarm::kDarwinOpenNoctty | (writable_files_
             ? macosarm::kDarwinOpenAccessMode | macosarm::kDarwinOpenCreate | macosarm::kDarwinOpenTruncate |
                   macosarm::kDarwinOpenExclusive | macosarm::kDarwinOpenAppend : 0U);
         if ((flags & ~allowed) != 0 ||
@@ -2373,6 +2422,10 @@ public:
     }
 
     macosarm::HostDescriptorPathResult descriptor_path(std::int32_t fd) override {
+        if (const auto* io = io_of(fd)) {
+            const auto dev_path = io_engine_->virtual_device_path(*io);
+            if (!dev_path.empty()) return {dev_path, 0};
+        }
         const auto* file = file_of(fd);
         if (file == nullptr) return {{}, is_open(fd) ? macosarm::kDarwinErrnoEnotsup : macosarm::kDarwinErrnoEbadf};
         if (file->unlinked) return {{}, macosarm::kDarwinErrnoEnoent};
@@ -2381,6 +2434,16 @@ public:
     }
 
     macosarm::HostStatResult path_status(std::string_view path) override {
+        if (path == "/dev" || path == "/dev/") {
+            return {status_for(true, 0, identity_for("/dev")), 0};
+        }
+        if (is_virtual_char_device(path)) {
+            auto status = status_for(false, 0, identity_for(std::string(path)));
+            status.mode = static_cast<std::uint16_t>(0020000U | 0666U); // S_IFCHR | 0666
+            const std::string_view rdev_path = (path == "/dev/tty") ? std::string_view(controlling_tty_) : path;
+            status.special_device = io_engine_->virtual_device_rdev(rdev_path);
+            return {status, 0};
+        }
         const auto resolved = resolve_path(path);
         if (resolved.error != 0) {
             if (resolved.error == macosarm::kDarwinErrnoEnoent && is_virtual_framework_dir(path)) {
@@ -2425,6 +2488,16 @@ public:
     }
 
     macosarm::HostStatResult link_status(std::string_view path) override {
+        if (path == "/dev" || path == "/dev/") {
+            return {status_for(true, 0, identity_for("/dev")), 0};
+        }
+        if (is_virtual_char_device(path)) {
+            auto status = status_for(false, 0, identity_for(std::string(path)));
+            status.mode = static_cast<std::uint16_t>(0020000U | 0666U); // S_IFCHR | 0666
+            const std::string_view rdev_path = (path == "/dev/tty") ? std::string_view(controlling_tty_) : path;
+            status.special_device = io_engine_->virtual_device_rdev(rdev_path);
+            return {status, 0};
+        }
         const auto location = resolve_path(path, LeafMode::no_follow);
         if (location.error != 0) {
             if (location.error == macosarm::kDarwinErrnoEnoent && is_virtual_framework_dir(path)) {
@@ -2466,6 +2539,25 @@ public:
         if (!file->directory) return {{}, 0, false, macosarm::kDarwinErrnoEinval};
         if (file->unlinked) return {{}, 0, false, macosarm::kDarwinErrnoEnoent};
         if (!file->directory_loaded) {
+            if (file->virtual_dev_dir) {
+                std::vector<macosarm::HostDirectoryEntry> entries{
+                    {file->identity, 0, 4, "."}, {identity_for("/"), 0, 4, ".."},
+                    {identity_for("/dev/null"), 0, 2, "null"},
+                    {identity_for("/dev/ptmx"), 0, 2, "ptmx"},
+                    {identity_for("/dev/random"), 0, 2, "random"},
+                    {identity_for("/dev/urandom"), 0, 2, "urandom"},
+                    {identity_for("/dev/zero"), 0, 2, "zero"}};
+                if (!controlling_tty_.empty() && io_engine_->has_pty_slave(controlling_tty_)) {
+                    entries.push_back({identity_for("/dev/tty"), 0, 2, "tty"});
+                }
+                for (const auto& name : io_engine_->list_pty_slave_names()) {
+                    entries.push_back({identity_for("/dev/" + name), 0, 2, name});
+                }
+                std::sort(entries.begin() + 2, entries.end(), [](const auto& l, const auto& r) { return l.name < r.name; });
+                for (std::size_t index = 0; index < entries.size(); ++index) entries[index].seek_offset = index + 1;
+                file->directory_snapshot = std::move(entries);
+                file->directory_loaded = true;
+            } else {
             const auto location = resolve_path(file->guest_path);
             if (location.error != 0) return {{}, 0, false, location.error};
             std::string parent = file->guest_path.substr(0, file->guest_path.find_last_of('/'));
@@ -2507,6 +2599,7 @@ public:
             for (std::size_t index = 0; index < entries.size(); ++index) entries[index].seek_offset = index + 1;
             file->directory_snapshot = std::move(entries);
             file->directory_loaded = true;
+            }
         }
         macosarm::HostDirectoryReadResult result;
         result.base_offset = static_cast<std::int64_t>(file->directory_position);
@@ -2756,11 +2849,15 @@ public:
             status.link_count = 1;
             status.user_id = macosarm::kDarwinSyntheticUserId;
             status.group_id = macosarm::kDarwinSyntheticGroupId;
+            status.special_device = io->darwin_rdev();
             status.block_size = kGuestBlockSize;
             return {status, 0};
         }
         if (auto* file = file_of(fd)) {
             if (file->directory) {
+                if (file->virtual_dev_dir) {
+                    return {status_for(true, 0, file->identity), 0};
+                }
                 if (!file->unlinked) {
                     const auto location = resolve_path(file->guest_path);
                     if (location.error != 0) return {{}, location.error};
@@ -2841,7 +2938,13 @@ public:
     // reach the guest. A redirected or piped stream reports ENOTTY, as
     // isatty(3) expects.
     macosarm::HostTerminalResult terminal_status(std::int32_t fd) override {
-        if (file_of(fd) || io_of(fd)) return {0, 0, 0, 0, kGuestErrnoEnotty};
+        if (const auto* io = io_of(fd)) {
+            if (io->kind() == macosarm::GuestIoKind::pty_master || io->kind() == macosarm::GuestIoKind::pty_slave) {
+                return {24, 80, 0, 0, 0};
+            }
+            return {0, 0, 0, 0, kGuestErrnoEnotty};
+        }
+        if (file_of(fd)) return {0, 0, 0, 0, kGuestErrnoEnotty};
         const std::int32_t stream = stream_of(fd);
         if (stream < 0) {
             return {0, 0, 0, 0, kGuestErrnoEbadf};
@@ -3472,6 +3575,24 @@ public:
         return 0;
     }
 
+    std::uint32_t descriptor_pty_ioctl(
+        std::int32_t fd,
+        std::uint32_t command,
+        std::span<std::byte> arg_bytes,
+        std::uint32_t caller_pid) override {
+        auto* io = io_of(fd);
+        if (!io) return is_open(fd) ? kGuestErrnoEnotty : kGuestErrnoEbadf;
+        const std::uint32_t err = io_engine_->pty_ioctl(*io, command, arg_bytes, caller_pid);
+        if (err == 0U) {
+            if (command == macosarm::kDarwinIoctlTiocsctty) {
+                controlling_tty_ = io_engine_->pty_slave_path(*io);
+            } else if (command == macosarm::kDarwinIoctlTiocnotty) {
+                controlling_tty_.clear();
+            }
+        }
+        return err;
+    }
+
     std::uint32_t descriptor_bytes_available(std::int32_t fd, std::uint32_t& bytes) override {
         bytes = 0;
         if (auto* io = io_of(fd)) return io_engine_->bytes_available(*io, bytes);
@@ -3706,6 +3827,8 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
         io_engine_->allow_external_network(), io_engine_);
     child_host.current_directory_ = current_directory_;
+    child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
+    child_host.controlling_tty_ = controlling_tty_;
     SpawnEnvironment child_env = *spawn_env_;
     ++child_env.spawn_depth;
     child_host.set_spawn_environment(child_env);
@@ -3859,6 +3982,8 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
         io_engine_->allow_external_network(), io_engine_);
     child_host.current_directory_ = current_directory_;
+    child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
+    child_host.controlling_tty_ = controlling_tty_;
     child_host.descriptors_ = descriptors_; // fork preserves all descriptors including O_CLOEXEC
     SpawnEnvironment child_env = *spawn_env_;
     ++child_env.spawn_depth;
@@ -3923,6 +4048,8 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
         io_engine_->allow_external_network(), io_engine_);
     exec_host.current_directory_ = current_directory_;
+    exec_host.virtual_framework_dirs_ = virtual_framework_dirs_;
+    exec_host.controlling_tty_ = controlling_tty_;
     exec_host.descriptors_.clear();
     for (auto it = descriptors_.begin(); it != descriptors_.end();) {
         if (it->second.close_on_exec) {
@@ -4075,7 +4202,7 @@ int usage() {
     std::cerr << "usage: macho-run [--budget <instructions>] [--wait-budget-ms <milliseconds>] [--trace-syscalls] "
                  "[--sysroot <directory>] [--shared-cache <cache-file>] [--native-dyld] [--writable-files] "
                  "[--allow-network] [--host-bootstrap] [--host-windowserver] [--host-gpu] [--save-png <file>] [--present] [--present-ms <ms>] "
-                 "[--inject-click X,Y]... [--inject-close] [--env NAME=VALUE]... [--] <arm64-mach-o> [guest-args...]\n";
+                 "[--inject-click X,Y]... [--inject-text STR]... [--inject-scroll X,Y,DY]... [--inject-close] [--env NAME=VALUE]... [--] <arm64-mach-o> [guest-args...]\n";
     return 2;
 }
 
@@ -4166,6 +4293,58 @@ int run_cli(int argc, char** argv) {
             }
             injected_events.push_back({macosarm::HostInputEvent::kMouseDown, cx, cy, 0U, 0U, 0U});
             injected_events.push_back({macosarm::HostInputEvent::kMouseUp, cx, cy, 0U, 0U, 0U});
+            host_bootstrap = true;
+            index += 2;
+        } else if (option == "--inject-text") {
+            if (index + 1 >= argc) return usage();
+            const std::string_view text(argv[index + 1]);
+            const auto ascii_to_macos_vk = [](unsigned char ch, std::uint32_t& mods) noexcept -> std::uint32_t {
+                mods = 0U;
+                if (ch >= 'A' && ch <= 'Z') {
+                    mods = 1U << 17U; // NSEventModifierFlagShift
+                    ch = static_cast<unsigned char>(ch - 'A' + 'a');
+                }
+                switch (ch) {
+                case 'a': return 0x00U; case 's': return 0x01U; case 'd': return 0x02U; case 'f': return 0x03U;
+                case 'h': return 0x04U; case 'g': return 0x05U; case 'z': return 0x06U; case 'x': return 0x07U;
+                case 'c': return 0x08U; case 'v': return 0x09U; case 'b': return 0x0bU; case 'q': return 0x0cU;
+                case 'w': return 0x0dU; case 'e': return 0x0eU; case 'r': return 0x0fU; case 'y': return 0x10U;
+                case 't': return 0x11U; case '1': return 0x12U; case '2': return 0x13U; case '3': return 0x14U;
+                case '4': return 0x15U; case '6': return 0x16U; case '5': return 0x17U; case '=': return 0x18U;
+                case '9': return 0x19U; case '7': return 0x1aU; case '-': return 0x1bU; case '8': return 0x1cU;
+                case '0': return 0x1dU; case ']': return 0x1eU; case 'o': return 0x1fU; case 'u': return 0x20U;
+                case '[': return 0x21U; case 'i': return 0x22U; case 'p': return 0x23U; case '\r': case '\n': return 0x24U;
+                case 'l': return 0x25U; case 'j': return 0x26U; case '\'': return 0x27U; case 'k': return 0x28U;
+                case ';': return 0x29U; case '\\': return 0x2aU; case ',': return 0x2bU; case '/': return 0x2cU;
+                case 'n': return 0x2dU; case 'm': return 0x2eU; case '.': return 0x2fU; case '\t': return 0x30U;
+                case ' ': return 0x31U; case '`': return 0x32U; case 0x7fU: case '\b': return 0x33U;
+                default: return 0x00U;
+                }
+            };
+            for (char c : text) {
+                std::uint32_t mods = 0U;
+                const auto uc = static_cast<unsigned char>(c);
+                const std::uint32_t vk = ascii_to_macos_vk(uc, mods);
+                injected_events.push_back({macosarm::HostInputEvent::kKeyDown, 0, 0, vk, mods, uc});
+                injected_events.push_back({macosarm::HostInputEvent::kKeyUp, 0, 0, vk, mods, uc});
+            }
+            host_bootstrap = true;
+            index += 2;
+        } else if (option == "--inject-scroll") {
+            if (index + 1 >= argc) return usage();
+            const std::string_view text(argv[index + 1]);
+            const auto c1 = text.find(',');
+            const auto c2 = c1 == std::string_view::npos ? std::string_view::npos : text.find(',', c1 + 1U);
+            std::int32_t sx = 0, sy = 0, dy = 0;
+            if (c1 == std::string_view::npos || c2 == std::string_view::npos ||
+                std::from_chars(text.data(), text.data() + c1, sx).ec != std::errc{} ||
+                std::from_chars(text.data() + c1 + 1U, text.data() + c2, sy).ec != std::errc{} ||
+                std::from_chars(text.data() + c2 + 1U, text.data() + text.size(), dy).ec != std::errc{}) {
+                std::cerr << "error: --inject-scroll requires X,Y,DY\n";
+                return 2;
+            }
+            injected_events.push_back({
+                macosarm::HostInputEvent::kScroll, sx, sy, static_cast<std::uint32_t>(dy), 0U, 0U});
             host_bootstrap = true;
             index += 2;
         } else if (option == "--inject-close") {

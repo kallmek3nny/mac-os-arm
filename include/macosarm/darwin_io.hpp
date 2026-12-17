@@ -20,6 +20,15 @@ enum class GuestIoKind {
     unix_socket,
     inet_socket,
     kqueue,
+    pty_master,
+    pty_slave,
+    char_device,
+};
+
+enum class CharDeviceKind {
+    dev_null,
+    dev_zero,
+    dev_random,
 };
 
 struct GuestIoObject {
@@ -31,6 +40,7 @@ struct GuestIoObject {
     virtual void set_no_sigpipe(bool value) noexcept = 0;
     [[nodiscard]] virtual std::uint32_t status_flags() const noexcept = 0;
     [[nodiscard]] virtual std::uint16_t darwin_mode() const noexcept = 0;
+    [[nodiscard]] virtual std::int32_t darwin_rdev() const noexcept { return 0; }
 };
 
 struct GuestIoDescriptorBridge {
@@ -76,6 +86,19 @@ public:
     [[nodiscard]] SocketObjectResult create_socket(std::int32_t domain, std::int32_t type, std::int32_t protocol);
     [[nodiscard]] SocketPairObjectsResult create_socketpair(std::int32_t domain, std::int32_t type, std::int32_t protocol);
     [[nodiscard]] SocketObjectResult create_kqueue(bool guarded, std::uint64_t guard, std::uint32_t guard_flags);
+    [[nodiscard]] SocketObjectResult open_pty_master(bool nonblocking);
+    [[nodiscard]] SocketObjectResult open_pty_slave(std::string_view slave_path, bool nonblocking);
+    [[nodiscard]] SocketObjectResult open_char_device(CharDeviceKind device, bool nonblocking);
+    [[nodiscard]] bool has_pty_slave(std::string_view slave_path) const;
+    [[nodiscard]] std::string pty_slave_path(const GuestIoObject& object) const;
+    [[nodiscard]] std::string virtual_device_path(const GuestIoObject& object) const;
+    [[nodiscard]] std::int32_t virtual_device_rdev(std::string_view path) const;
+    [[nodiscard]] std::vector<std::string> list_pty_slave_names() const;
+    [[nodiscard]] std::uint32_t pty_ioctl(
+        GuestIoObject& object,
+        std::uint32_t command,
+        std::span<std::byte> arg_bytes,
+        std::uint32_t caller_pid);
 
     [[nodiscard]] HostReadResult read(GuestIoObject& object, std::span<std::byte> out);
     [[nodiscard]] HostWriteResult write(GuestIoObject& object, std::span<const std::byte> data);
@@ -121,10 +144,14 @@ public:
         const GuestIoDescriptorBridge& bridge);
 
     void unregister_unix_path(const std::string& path, const GuestIoObject* owner) noexcept;
+    void unregister_pty(const std::string& slave_path) noexcept;
 
 private:
     bool allow_external_network_{};
+    std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
     std::unordered_map<std::string, std::weak_ptr<GuestIoObject>> unix_bound_;
+    std::unordered_map<std::string, std::weak_ptr<void>> ptys_;
+    std::uint32_t next_pty_unit_{0U};
 };
 
 } // namespace macosarm

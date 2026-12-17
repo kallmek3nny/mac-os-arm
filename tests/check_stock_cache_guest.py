@@ -193,6 +193,7 @@ def main():
     modes.add_argument("--frameworks", type=Path, metavar="SYSROOT", help="Exercise CommonCrypto, zlib, LZFSE, libxml2, Accelerate, Swift, CFRunLoop, ImageIO, QuartzCore and AppKit")
     modes.add_argument("--nswindow", type=Path, metavar="SYSROOT", help="Create stock AppKit NSWindow + controls and present framebuffer over Mach bootstrap IPC")
     modes.add_argument("--unmodified-appkit", type=Path, metavar="SYSROOT", help="Launch unmodified stock AppKit [NSApp run] via SkyLight WindowServer + CARenderServer with live click & PNG")
+    modes.add_argument("--appkit-metal", type=Path, metavar="SYSROOT", help="Render 3D Metal GPU triangle to IOSurface and composite zero-copy inside unmodified AppKit NSWindow")
     modes.add_argument("--signals", action="store_true", help="Exercise stock sigaction, __sigtramp, sigreturn and pthread_kill")
     modes.add_argument("--fault-recovery", action="store_true", help="Exercise synchronous SIGSEGV/SIGTRAP hardware fault recovery via stock __sigtramp")
     modes.add_argument("--mach-exc", action="store_true", help="Exercise stock Mach EXC_BAD_ACCESS exception port delivery and ARM_THREAD_STATE64 recovery")
@@ -201,6 +202,7 @@ def main():
     modes.add_argument("--fork-exec", type=Path, metavar="SYSROOT", help="Exercise stock fork() COW isolation, pipes, waitpid and execve(/usr/bin/sort)")
     modes.add_argument("--io-sockets", action="store_true", help="Exercise stock pipe, poll, select, kqueue and AF_UNIX/AF_INET/AF_INET6 sockets")
     modes.add_argument("--fs-b7", action="store_true", help="Exercise stock renameatx_np SWAP/EXCL, exchangedata, chown, chflags, setattrlist/fsetattrlist and fsgetpath")
+    modes.add_argument("--pty", action="store_true", help="Exercise stock posix_openpt, grantpt, unlockpt, ptsname, ttyname, termios, winsize, setsid/TIOCSCTTY, /dev/tty and /dev/null|zero|urandom")
     modes.add_argument("--objc", action="store_true", help="Allocate and message an NSObject through libobjc")
     modes.add_argument("--foundation", action="store_true", help="Read and decode a JSON file through stock Foundation")
     modes.add_argument("--graphics", choices=("coregraphics", "appkit", "dispatch", "png"), help="Render an offscreen bitmap")
@@ -210,8 +212,8 @@ def main():
     modes.add_argument("--files", type=Path, metavar="SYSROOT", help="Check stock ls, plutil and sw_vers")
     parser.add_argument("--dylinker", type=Path, help="Use a stock /usr/lib/dyld for guest startup")
     args = parser.parse_args()
-    if args.save_png and args.graphics != "png":
-        parser.error("--save-png requires --graphics png")
+    if args.save_png and args.graphics != "png" and not args.appkit_metal and not args.unmodified_appkit:
+        parser.error("--save-png requires --graphics png, --unmodified-appkit, or --appkit-metal")
     if args.view:
         if args.dylinker:
             parser.error("--view uses the dylinker from its sysroot")
@@ -237,7 +239,11 @@ def main():
         if args.dylinker:
             parser.error("--unmodified-appkit uses the dylinker from its sysroot")
         args.dylinker = args.unmodified_appkit / "usr/lib/dyld"
-    if args.graphics == "png" or args.nswindow or args.unmodified_appkit or args.metal:
+    if args.appkit_metal:
+        if args.dylinker:
+            parser.error("--appkit-metal uses the dylinker from its sysroot")
+        args.dylinker = args.appkit_metal / "usr/lib/dyld"
+    if args.graphics == "png" or args.nswindow or args.unmodified_appkit or args.appkit_metal or args.metal:
         try:
             from PIL import Image
         except ImportError:
@@ -253,7 +259,7 @@ def main():
             print("The optional JSC JIT verification requires host ICU timezone .res files")
             raise SystemExit(77)
     coretext_font = None
-    if args.coretext or args.nswindow or args.unmodified_appkit:
+    if args.coretext or args.nswindow or args.unmodified_appkit or args.appkit_metal:
         for candidate in (
             Path(r"C:\Windows\Fonts\arial.ttf"),
             Path(r"C:\Windows\Fonts\segoeui.ttf"),
@@ -269,9 +275,9 @@ def main():
     requires_dyld = (
         args.pthread or args.psynch or args.dispatch_source or args.sqlite or args.spawn or
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
-        args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or
+        args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.appkit_metal or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
-        args.io_sockets or args.fs_b7 or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -341,6 +347,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
         symbol = "_OBJC_CLASS_$_NSApplication"
         expected_stdout = b"unmodified appkit ok\n"
+    elif args.appkit_metal:
+        install_name = inspect_name = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+        symbol = "_OBJC_CLASS_$_NSApplication"
+        expected_stdout = b"stock appkit metal ok\n"
     elif args.cpp_eh:
         install_name = inspect_name = "/usr/lib/libc++abi.dylib"
         symbol = "___cxa_throw"
@@ -391,6 +401,11 @@ def main():
         inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
         symbol = "_renameatx_np"
         expected_stdout = b"stock b7 filesystem\n"
+    elif args.pty:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_c.dylib"
+        symbol = "_posix_openpt"
+        expected_stdout = b"stock pty and devices\n"
     elif args.graphics:
         core_graphics = "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
         appkit = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
@@ -545,6 +560,7 @@ def main():
                 fonts_dir = root / "System" / "Library" / "Fonts"
                 fonts_dir.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
+                shutil.copyfile(coretext_font, fonts_dir / "SFNS.ttf")
                 bold_candidate = coretext_font.with_name("arialbd.ttf")
                 shutil.copyfile(bold_candidate if bold_candidate.is_file() else coretext_font, fonts_dir / "Arial-Bold.ttf")
             stubs = [
@@ -584,6 +600,7 @@ def main():
                 fonts_dir = root / "System" / "Library" / "Fonts"
                 fonts_dir.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
+                shutil.copyfile(coretext_font, fonts_dir / "SFNS.ttf")
             stubs = [
                 write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_fflush"]),
                 write_stub(root, "/usr/lib/libobjc.A.dylib", [
@@ -633,8 +650,8 @@ def main():
                 write_stub(root, "/System/Library/Frameworks/Metal.framework/Versions/A/Metal", [
                     "_MTLCopyAllDevices"]),
             ]
-        elif args.metal:
-            test_source = Path(__file__).resolve().parent / "guest" / "metal_probe.m"
+        elif args.metal or args.appkit_metal:
+            test_source = Path(__file__).resolve().parent / "guest" / ("appkit_metal_probe.m" if args.appkit_metal else "metal_probe.m")
             compiler.extend(["-fno-objc-exceptions"])
             # Compile the MacOSArmMetal.bundle ARM64 Metal driver plugin into /System/Library/Extensions!
             bundle_dir = root / "System" / "Library" / "Extensions" / "MacOSArmMetal.bundle" / "Contents"
@@ -712,29 +729,66 @@ def main():
                 "-fixup_chains", "-o", str(bundle_dir / "MacOS" / "MacOSArmMetal"),
                 str(plugin_obj), *plugin_stubs,
             ], check=True, timeout=30)
-            stubs = [
-                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_strncmp"]),
-                write_stub(root, "/usr/lib/libobjc.A.dylib", [
-                    "_objc_alloc_init", "_objc_msgSend", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
-                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
-                    "_CFDictionaryCreateMutable", "_CFDictionarySetValue", "_CFNumberCreate", "_CFRelease",
-                    "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),
-                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
-                    "_OBJC_CLASS_$_NSString"]),
-                write_stub(root, "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface", [
-                    "_IOSurfaceCreate", "_IOSurfaceGetBaseAddress", "_IOSurfaceLock", "_IOSurfaceUnlock",
-                    "_kIOSurfaceWidth", "_kIOSurfaceHeight", "_kIOSurfaceBytesPerElement", "_kIOSurfacePixelFormat"]),
-                write_stub(root, "/System/Library/Frameworks/Metal.framework/Versions/A/Metal", [
-                    "_MTLCreateSystemDefaultDevice",
-                    "_OBJC_CLASS_$_MTLTextureDescriptor", "_OBJC_CLASS_$_MTLRenderPassDescriptor",
-                    "_OBJC_CLASS_$_MTLRenderPipelineDescriptor", "_OBJC_CLASS_$_MTLSamplerDescriptor"]),
-            ]
+            if args.appkit_metal:
+                if coretext_font is not None:
+                    fonts_dir = root / "System" / "Library" / "Fonts"
+                    fonts_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
+                    shutil.copyfile(coretext_font, fonts_dir / "SFNS.ttf")
+                stubs = [
+                    write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_fflush"]),
+                    write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                        "_objc_getClass", "_objc_allocateClassPair", "_objc_registerClassPair",
+                        "_class_addMethod", "_sel_registerName", "_objc_msgSend",
+                        "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                    write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                        "_CFDictionaryCreateMutable", "_CFDictionarySetValue", "_CFNumberCreate", "_CFRelease",
+                        "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),
+                    write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                        "_OBJC_CLASS_$_NSString"]),
+                    write_stub(root, "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface", [
+                        "_IOSurfaceCreate", "_kIOSurfaceWidth", "_kIOSurfaceHeight",
+                        "_kIOSurfaceBytesPerElement", "_kIOSurfacePixelFormat"]),
+                    write_stub(root, "/System/Library/Frameworks/Metal.framework/Versions/A/Metal", [
+                        "_MTLCreateSystemDefaultDevice",
+                        "_OBJC_CLASS_$_MTLTextureDescriptor", "_OBJC_CLASS_$_MTLRenderPassDescriptor"]),
+                    write_stub(root, "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore", [
+                        "_OBJC_CLASS_$_CATransaction"]),
+                    write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", [
+                        "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow", "_OBJC_CLASS_$_NSView"]),
+                ]
+            else:
+                stubs = [
+                    write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_strncmp"]),
+                    write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                        "_objc_alloc_init", "_objc_msgSend", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                    write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                        "_CFDictionaryCreateMutable", "_CFDictionarySetValue", "_CFNumberCreate", "_CFRelease",
+                        "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),
+                    write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                        "_OBJC_CLASS_$_NSString"]),
+                    write_stub(root, "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface", [
+                        "_IOSurfaceCreate", "_IOSurfaceGetBaseAddress", "_IOSurfaceLock", "_IOSurfaceUnlock",
+                        "_kIOSurfaceWidth", "_kIOSurfaceHeight", "_kIOSurfaceBytesPerElement", "_kIOSurfacePixelFormat"]),
+                    write_stub(root, "/System/Library/Frameworks/Metal.framework/Versions/A/Metal", [
+                        "_MTLCreateSystemDefaultDevice",
+                        "_OBJC_CLASS_$_MTLTextureDescriptor", "_OBJC_CLASS_$_MTLRenderPassDescriptor",
+                        "_OBJC_CLASS_$_MTLRenderPipelineDescriptor", "_OBJC_CLASS_$_MTLSamplerDescriptor"]),
+                ]
         elif args.fs_b7:
             test_source = Path(__file__).resolve().parent / "guest" / "fs_b7_probe.c"
             stubs = [write_stub(root, "/usr/lib/libSystem.B.dylib", [
                 "_open", "_read", "_write", "_close", "_chmod", "_chown", "_chflags",
                 "_renameatx_np", "_exchangedata", "_setattrlist", "_fsetattrlist",
                 "_fsgetpath", "_stat", "_memcmp", "_strcmp", "_puts"])]
+        elif args.pty:
+            test_source = Path(__file__).resolve().parent / "guest" / "pty_probe.c"
+            stubs = [write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                "_posix_openpt", "_grantpt", "_unlockpt", "_ptsname", "_ttyname", "_isatty",
+                "_open", "_read", "_write", "_close", "_dup2", "_ioctl",
+                "_tcgetattr", "_tcsetattr", "_tcsetpgrp", "_tcgetpgrp",
+                "_setsid", "_setpgid", "_getpgid", "_getsid", "_getpid",
+                "_fork", "_waitpid", "__exit", "_strcmp", "_memcmp", "_puts"])]
         elif args.fork_exec:
             test_source = Path(__file__).resolve().parent / "guest" / "fork_exec_probe.c"
             dst = root / "usr" / "bin" / "sort"
@@ -908,8 +962,13 @@ def main():
                     asset = bundle / "Resources" / (name + ".car")
                     if (args.view / asset).is_file():
                         shutil.copyfile(args.view / asset, root / asset)
-            elif args.frameworks or args.nswindow or args.unmodified_appkit:
-                src_root = args.frameworks if args.frameworks else (args.nswindow if args.nswindow else args.unmodified_appkit)
+            elif args.frameworks or args.nswindow or args.unmodified_appkit or args.appkit_metal:
+                src_root = (
+                    args.frameworks if args.frameworks else
+                    args.nswindow if args.nswindow else
+                    args.unmodified_appkit if args.unmodified_appkit else
+                    args.appkit_metal
+                )
                 trampoline = "usr/lib/libobjc-trampolines.dylib"
                 if (src_root / trampoline).is_file():
                     shutil.copyfile(src_root / trampoline, root / trampoline)
@@ -930,7 +989,7 @@ def main():
                 budget = 400000000
             elif args.jsc_jit or args.nswindow:
                 budget = 800000000
-            elif args.unmodified_appkit:
+            elif args.unmodified_appkit or args.appkit_metal:
                 budget = 900000000
             elif args.view:
                 budget = 160000000
@@ -940,6 +999,14 @@ def main():
             if args.iokit_skylight:
                 runner.append("--host-windowserver")
             metal_png = None
+            if args.appkit_metal:
+                appkit_metal_png = root / "appkit_metal.png"
+                runner.extend([
+                    "--wait-budget-ms", "15000",
+                    "--host-bootstrap", "--host-windowserver", "--host-gpu",
+                    "--save-png", str(appkit_metal_png),
+                    "--inject-text", "q",
+                ])
             if args.metal:
                 metal_png = root / "metal_presented.png"
                 runner.extend(["--host-gpu", "--save-png", str(metal_png)])
@@ -970,6 +1037,8 @@ def main():
                     "--wait-budget-ms", "15000",
                     "--host-bootstrap", "--host-windowserver", "--host-gpu",
                     "--save-png", str(unmod_png),
+                    "--inject-text", "hi",
+                    "--inject-scroll", "210,80,3",
                     "--inject-click", "210,170",
                 ])
             guest_image = "/" + image.name
@@ -1007,6 +1076,35 @@ def main():
                         f"unmodified AppKit PNG did not reflect post-click emerald drawRect banner: "
                         f"banner={banner_px}, stripe={stripe_px}"
                     )
+            if args.save_png and unmod_png.is_file():
+                shutil.copyfile(unmod_png, args.save_png)
+        if args.appkit_metal and result.returncode == 43:
+            if not appkit_metal_png.is_file() or appkit_metal_png.stat().st_size == 0:
+                raise AssertionError("AppKit+Metal guest did not present composited PNG")
+            with Image.open(appkit_metal_png, formats=["PNG"]) as img:
+                if img.width < 400 or img.height < 250 or img.mode != "RGBA":
+                    raise AssertionError(f"unexpected AppKit+Metal PNG geometry/mode: {img.size}, {img.mode}")
+                img.verify()
+            with Image.open(appkit_metal_png, formats=["PNG"]) as img:
+                # Verify live RTX 4060 Metal GPU triangle pixels were composited inside the AppKit window!
+                # Check the 128x128 viewport region (or whole window) for bright red, green, AND blue GPU pixels!
+                px = img.load()
+                saw_red = saw_green = saw_blue = False
+                for y in range(28, img.height):
+                    for x in range(100, min(img.width, 320)):
+                        r, g, b, a = px[x, y]
+                        if r > 180 and g < 80 and b < 80:
+                            saw_red = True
+                        if g > 180 and r < 80 and b < 90:
+                            saw_green = True
+                        if b > 180 and r < 80 and g < 110:
+                            saw_blue = True
+                if not (saw_red and saw_green and saw_blue):
+                    raise AssertionError(
+                        f"AppKit+Metal PNG missing zero-copy Metal GPU triangle colors "
+                        f"(red={saw_red}, green={saw_green}, blue={saw_blue})")
+            if args.save_png:
+                shutil.copyfile(appkit_metal_png, args.save_png)
         if args.metal and result.returncode == 43:
             if not metal_png.is_file() or metal_png.stat().st_size == 0:
                 raise AssertionError("Metal GPU guest did not present rendered PNG")

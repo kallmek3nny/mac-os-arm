@@ -3546,6 +3546,7 @@ void deliver_mach_event(MachContext& context, GuestAddressSpace& memory, const M
     CpuState& state,
     GuestAddressSpace& address_space,
     DarwinHostServices& host,
+    MachContext& context,
     std::uint64_t syscall_number) {
 
     const auto finish = [&]() {
@@ -3671,14 +3672,21 @@ void deliver_mach_event(MachContext& context, GuestAddressSpace& memory, const M
         set_error(state, kDarwinErrnoEnosys);
         return finish();
     case kDarwinIoctlTiocgeta: {
+        std::array<std::byte, kDarwinTermiosSize> record{};
+        const auto pty_err = host.descriptor_pty_ioctl(
+            fd, static_cast<std::uint32_t>(command), record, context.process_id());
+        if (pty_err == 0U) return copy_out(record);
         if (!terminal) {
             set_error(state, terminal.error);
             return finish();
         }
-        const std::array<std::byte, kDarwinTermiosSize> record = synthetic_termios();
-        return copy_out(record);
+        return copy_out(synthetic_termios());
     }
     case kDarwinIoctlTiocgwinsz: {
+        std::array<std::byte, kDarwinWinsizeSize> record{};
+        const auto pty_err = host.descriptor_pty_ioctl(
+            fd, static_cast<std::uint32_t>(command), record, context.process_id());
+        if (pty_err == 0U) return copy_out(record);
         if (!terminal) {
             set_error(state, terminal.error);
             return finish();
@@ -3686,12 +3694,53 @@ void deliver_mach_event(MachContext& context, GuestAddressSpace& memory, const M
         static_assert(kDarwinWinsizeSize == 8U, "struct winsize is four unsigned shorts");
         const std::array<std::uint16_t, 4> fields{
             terminal.rows, terminal.columns, terminal.x_pixels, terminal.y_pixels};
-        std::array<std::byte, kDarwinWinsizeSize> record{};
         for (std::size_t i = 0; i < fields.size(); ++i) {
             record[2U * i] = static_cast<std::byte>(fields[i] & 0xffU);
             record[2U * i + 1U] = static_cast<std::byte>(fields[i] >> 8U);
         }
         return copy_out(record);
+    }
+    case kDarwinIoctlTiocseta:
+    case kDarwinIoctlTiocsetaw:
+    case kDarwinIoctlTiocsetaf:
+    case kDarwinIoctlTiocswinsz:
+    case kDarwinIoctlTiocspgrp:
+    case kDarwinIoctlTiocflush: {
+        const auto pty_err = host.descriptor_pty_ioctl(
+            fd, static_cast<std::uint32_t>(command),
+            std::span<std::byte>(argument.data(), size), context.process_id());
+        if (pty_err != 0U) set_error(state, pty_err);
+        else set_success(state, 0U);
+        return finish();
+    }
+    case kDarwinIoctlTiocptygrant:
+    case kDarwinIoctlTiocptyunlk:
+    case kDarwinIoctlTiocsctty:
+    case kDarwinIoctlTiocnotty: {
+        const auto pty_err = host.descriptor_pty_ioctl(
+            fd, static_cast<std::uint32_t>(command), {}, context.process_id());
+        if (pty_err != 0U) set_error(state, pty_err);
+        else set_success(state, 0U);
+        return finish();
+    }
+    case kDarwinIoctlTiocptygname:
+    case kDarwinIoctlTiocgpgrp:
+    case kDarwinIoctlTiocoutq:
+    case kDarwinIoctlFiodtype: {
+        const std::size_t out_sz = (command == kDarwinIoctlTiocptygname) ? kDarwinPtyNameSize : 4U;
+        std::array<std::byte, kDarwinPtyNameSize> out_buf{};
+        const auto pty_err = host.descriptor_pty_ioctl(
+            fd, static_cast<std::uint32_t>(command),
+            std::span<std::byte>(out_buf.data(), out_sz), context.process_id());
+        if (pty_err != 0U) {
+            if (command == kDarwinIoctlFiodtype && terminal) {
+                out_buf[0] = std::byte{3}; // D_TTY from bsd/sys/conf.h
+                return copy_out(std::span<const std::byte>(out_buf.data(), 4U));
+            }
+            set_error(state, pty_err);
+            return finish();
+        }
+        return copy_out(std::span<const std::byte>(out_buf.data(), out_sz));
     }
     default:
         set_error(state, terminal ? kDarwinErrnoEnotty : terminal.error);
@@ -3859,7 +3908,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
         // libSystem's isatty(3) and stdio's line-buffering probe issue
         // TIOCGETA; terminal state comes only from the host's view of the
         // guest descriptor and the dispatcher encodes every record itself.
-        return dispatch_ioctl(state, address_space, host, syscall_number);
+        return dispatch_ioctl(state, address_space, host, context, syscall_number);
     case kDarwinSysFcntl:
     case kDarwinSysFcntlNocancel:
         // XNU syscalls.master #92 fcntl / #406 fcntl_nocancel: int fcntl(int
@@ -4346,12 +4395,34 @@ SyscallDispatchResult dispatch_darwin_syscall(
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
     case kDarwinSysGetpgrp:
-        set_success(state, context.process_id());
+        set_success(state, context.process_group_id());
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-    case kDarwinSysGetpgid:
+    case kDarwinSysSetpgid: {
+        const auto pid = static_cast<std::uint32_t>(state.x[0]);
+        const auto pgid = static_cast<std::uint32_t>(state.x[1]);
+        if (pid != 0U && pid != context.process_id()) {
+            set_error(state, kDarwinErrnoEsrch);
+        } else {
+            context.set_process_group_id(pgid == 0U ? context.process_id() : pgid);
+            set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysSetsid: {
+        context.set_session_id(context.process_id());
+        context.set_process_group_id(context.process_id());
+        set_success(state, context.session_id());
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysGetpgid: {
+        const auto pid = static_cast<std::uint32_t>(state.x[0]);
+        if (pid == 0U || pid == context.process_id()) set_success(state, context.process_group_id());
+        else set_error(state, kDarwinErrnoEsrch);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysGetsid: {
         const auto pid = static_cast<std::uint32_t>(state.x[0]);
-        if (pid == 0U || pid == context.process_id()) set_success(state, context.process_id());
+        if (pid == 0U || pid == context.process_id()) set_success(state, context.session_id());
         else set_error(state, kDarwinErrnoEsrch);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }

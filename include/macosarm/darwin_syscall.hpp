@@ -210,10 +210,24 @@ constexpr std::uint64_t kDarwinIocParmMask = 0x1fff;
 // 8-byte tcflag_t, c_cc[NCCS], 4 padding bytes, then two 8-byte speed_t.
 // struct winsize is four unsigned shorts: rows, columns, x and y pixels.
 constexpr std::uint64_t kDarwinIoctlTiocgeta = 0x40487413;
+constexpr std::uint64_t kDarwinIoctlTiocseta = 0x80487414;
+constexpr std::uint64_t kDarwinIoctlTiocsetaw = 0x80487415;
+constexpr std::uint64_t kDarwinIoctlTiocsetaf = 0x80487416;
+constexpr std::uint64_t kDarwinIoctlTiocflush = 0x80047410;
+constexpr std::uint64_t kDarwinIoctlTiocptyunlk = 0x20007452;
+constexpr std::uint64_t kDarwinIoctlTiocptygname = 0x40807453;
+constexpr std::uint64_t kDarwinIoctlTiocptygrant = 0x20007454;
+constexpr std::uint64_t kDarwinIoctlTiocsctty = 0x20007461;
+constexpr std::uint64_t kDarwinIoctlTiocswinsz = 0x80087467;
 constexpr std::uint64_t kDarwinIoctlTiocgwinsz = 0x40087468;
+constexpr std::uint64_t kDarwinIoctlTiocnotty = 0x20007471;
+constexpr std::uint64_t kDarwinIoctlTiocoutq = 0x40047473;
+constexpr std::uint64_t kDarwinIoctlTiocspgrp = 0x80047476;
+constexpr std::uint64_t kDarwinIoctlTiocgpgrp = 0x40047477;
 constexpr std::size_t kDarwinTermiosSize = 72;
 constexpr std::size_t kDarwinTermiosControlCharCount = 20; // NCCS
 constexpr std::size_t kDarwinWinsizeSize = 8;
+constexpr std::size_t kDarwinPtyNameSize = 128;
 // XNU bsd/sys/filio.h requests that sys_generic.c's ioctl handles itself on
 // the file table entry instead of forwarding to the device. FIOCLEX and
 // FIONCLEX set and clear the descriptor's own close-on-exec flag, as fcntl(2)
@@ -224,6 +238,7 @@ constexpr std::size_t kDarwinWinsizeSize = 8;
 // FIOGETOWN are never acknowledged.
 constexpr std::uint64_t kDarwinIoctlFioclex = 0x20006601;   // _IO('f', 1)
 constexpr std::uint64_t kDarwinIoctlFionclex = 0x20006602;  // _IO('f', 2)
+constexpr std::uint64_t kDarwinIoctlFiodtype = 0x4004667a;  // _IOR('f', 122, int)
 constexpr std::uint64_t kDarwinIoctlFiogetown = 0x4004667b; // _IOR('f', 123, int)
 constexpr std::uint64_t kDarwinIoctlFiosetown = 0x8004667c; // _IOW('f', 124, int)
 constexpr std::uint64_t kDarwinIoctlFioasync = 0x8004667d;  // _IOW('f', 125, int)
@@ -412,6 +427,8 @@ constexpr std::uint32_t kDarwinOpenNoFollow = 0x0100;   // O_NOFOLLOW
 constexpr std::uint32_t kDarwinOpenCreate = 0x0200;     // O_CREAT
 constexpr std::uint32_t kDarwinOpenTruncate = 0x0400;   // O_TRUNC
 constexpr std::uint32_t kDarwinOpenExclusive = 0x0800;  // O_EXCL
+constexpr std::uint32_t kDarwinOpenEvtOnly = 0x00008000; // O_EVTONLY
+constexpr std::uint32_t kDarwinOpenNoctty = 0x00020000; // O_NOCTTY
 constexpr std::uint32_t kDarwinOpenDirectory = 0x00100000; // O_DIRECTORY
 constexpr std::uint32_t kDarwinOpenNoFollowAny = 0x20000000; // O_NOFOLLOW_ANY
 constexpr std::uint32_t kDarwinOpenCloseOnExec = 0x01000000; // O_CLOEXEC
@@ -495,12 +512,14 @@ constexpr std::uint64_t kDarwinSysChflags = 34;
 constexpr std::uint64_t kDarwinSysFchflags = 35;
 constexpr std::uint64_t kDarwinSysUmask = 60;
 constexpr std::uint64_t kDarwinSysGetpgrp = 81;
+constexpr std::uint64_t kDarwinSysSetpgid = 82;
 constexpr std::uint64_t kDarwinSysSetpriority = 96;
 constexpr std::uint64_t kDarwinSysGetpriority = 100;
 constexpr std::uint64_t kDarwinSysGetrusage = 117;
 constexpr std::uint64_t kDarwinSysFchown = 123;
 constexpr std::uint64_t kDarwinSysFchmod = 124;
 constexpr std::uint64_t kDarwinSysFlock = 131;
+constexpr std::uint64_t kDarwinSysSetsid = 147;
 constexpr std::uint64_t kDarwinSysGetpgid = 151;
 constexpr std::uint64_t kDarwinSysCsops = 169;
 constexpr std::uint64_t kDarwinSysCsopsAudittoken = 170;
@@ -1675,6 +1694,20 @@ public:
     [[nodiscard]] virtual HostTerminalResult terminal_status(std::int32_t fd) {
         static_cast<void>(fd);
         return {0, 0, 0, 0, kDarwinErrnoEbadf};
+    }
+
+    // Handle PTY / termios / winsize / pgrp ioctls on a pseudo-terminal descriptor.
+    // Non-PTY descriptors return ENOTTY so callers fall back to terminal_status().
+    [[nodiscard]] virtual std::uint32_t descriptor_pty_ioctl(
+        std::int32_t fd,
+        std::uint32_t command,
+        std::span<std::byte> arg_bytes,
+        std::uint32_t caller_pid) {
+        static_cast<void>(fd);
+        static_cast<void>(command);
+        static_cast<void>(arg_bytes);
+        static_cast<void>(caller_pid);
+        return kDarwinErrnoEnotty;
     }
 
     // Describe the seek state of guest descriptor fd for lseek(2): the open

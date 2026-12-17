@@ -35,6 +35,11 @@ static id g_banner = 0;
 static id g_btn = 0;
 static int g_clicks = 0;
 static int g_banner_draws = 0;
+static char g_typed[16];
+static int g_typed_len = 0;
+static unsigned short g_keycodes[16];
+static int g_scroll_events = 0;
+static double g_scroll_dy_sum = 0.0;
 
 static id make_str(const char *s) {
     return ((id (*)(id, SEL, const char *))objc_msgSend)(
@@ -81,6 +86,35 @@ static void banner_draw_rect(id self, SEL _cmd, CGRect dirty) {
     }
 }
 
+static signed char banner_accepts_first_responder(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return 1;
+}
+
+static void banner_key_down(id self, SEL _cmd, id event) {
+    (void)self;
+    (void)_cmd;
+    if (!event) return;
+    unsigned short kc = ((unsigned short (*)(id, SEL))objc_msgSend)(event, sel_registerName("keyCode"));
+    id chars = ((id (*)(id, SEL))objc_msgSend)(event, sel_registerName("characters"));
+    const char *utf8 = chars ? ((const char *(*)(id, SEL))objc_msgSend)(chars, sel_registerName("UTF8String")) : 0;
+    if (utf8 && utf8[0] && g_typed_len < 15) {
+        g_keycodes[g_typed_len] = kc;
+        g_typed[g_typed_len++] = utf8[0];
+        g_typed[g_typed_len] = '\0';
+    }
+}
+
+static void banner_scroll_wheel(id self, SEL _cmd, id event) {
+    (void)self;
+    (void)_cmd;
+    if (!event) return;
+    double dy = ((double (*)(id, SEL))objc_msgSend)(event, sel_registerName("scrollingDeltaY"));
+    g_scroll_dy_sum += dy;
+    ++g_scroll_events;
+}
+
 static void on_button_click(id self, SEL _cmd, id sender) {
     (void)self;
     (void)_cmd;
@@ -98,6 +132,9 @@ int main(void) {
 
     Class bannerCls = objc_allocateClassPair(objc_getClass("NSView"), "ProbeStatusBannerView", 0);
     class_addMethod(bannerCls, sel_registerName("drawRect:"), (IMP)banner_draw_rect, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
+    class_addMethod(bannerCls, sel_registerName("acceptsFirstResponder"), (IMP)banner_accepts_first_responder, "c@:");
+    class_addMethod(bannerCls, sel_registerName("keyDown:"), (IMP)banner_key_down, "v@:@");
+    class_addMethod(bannerCls, sel_registerName("scrollWheel:"), (IMP)banner_scroll_wheel, "v@:@");
     objc_registerClassPair(bannerCls);
 
     Class targetCls = objc_allocateClassPair(objc_getClass("NSObject"), "ProbeButtonTarget", 0);
@@ -134,14 +171,18 @@ int main(void) {
     ((void (*)(id, SEL, id))objc_msgSend)(cv, sel_registerName("addSubview:"), g_btn);
 
     ((void (*)(id, SEL, id))objc_msgSend)(g_win, sel_registerName("makeKeyAndOrderFront:"), 0);
+    ((signed char (*)(id, SEL, id))objc_msgSend)(g_win, sel_registerName("makeFirstResponder:"), g_banner);
     ((void (*)(id, SEL))objc_msgSend)(g_win, sel_registerName("display"));
     ((void (*)(id, SEL))objc_msgSend)((id)objc_getClass("CATransaction"), sel_registerName("flush"));
 
-    // Standard unmodified AppKit event loop: host click enters via SkyLight
-    // _CGSSnarfAndDispatchDatagrams -> HIToolbox -> NSEvent -> NSButton -> onButtonClick:.
+    // Standard unmodified AppKit event loop: host keyboard, scroll and mouse events
+    // enter via SkyLight _CGSSnarfAndDispatchDatagrams -> HIToolbox -> NSEvent -> NSView/NSButton.
     ((void (*)(id, SEL))objc_msgSend)(g_app, sel_registerName("run"));
 
-    if (g_clicks == 1 && g_banner_draws >= 2) {
+    if (g_clicks == 1 && g_banner_draws >= 2 &&
+        g_typed_len == 2 && g_typed[0] == 'h' && g_typed[1] == 'i' &&
+        g_keycodes[0] == 0x04 && g_keycodes[1] == 0x22 &&
+        g_scroll_events >= 1 && g_scroll_dy_sum != 0.0) {
         puts("unmodified appkit ok");
         fflush(0);
         objc_autoreleasePoolPop(pool);

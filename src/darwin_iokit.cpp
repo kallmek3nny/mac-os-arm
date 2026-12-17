@@ -663,6 +663,12 @@ void handle_iosurface_connect_method(
         s.ref_count = 1U;
 
         const auto lock_res = state->build_surface_lock_result(s);
+        ctx.register_guest_iosurface({
+            s.surface_id, s.guest_address,
+            static_cast<std::uint32_t>(s.width),
+            static_cast<std::uint32_t>(s.height),
+            static_cast<std::uint32_t>(s.bytes_per_row),
+            s.pixel_format});
         state->surfaces[s.surface_id] = std::move(s);
 
         if (inband_out_cap >= lock_res.size()) {
@@ -768,6 +774,7 @@ void handle_iosurface_connect_method(
             return;
         }
         state->surface_mach_ports[port] = sid;
+        ctx.register_guest_iosurface_port(port, sid);
         std::array<std::uint64_t, 1> out_scalar{port};
         const auto out_span = scalar_out_cap >= 1U ? std::span<const std::uint64_t>{out_scalar}
                                                    : std::span<const std::uint64_t>{};
@@ -1567,6 +1574,15 @@ std::uint32_t install_host_iokit(MachContext& context) {
             if (cit == state->connect_ports.end()) return kIoReturnBadArgument;
             const auto& svc = state->services[cit->second.service_index];
             if (svc.class_name != "IOSurfaceRoot") return kIoReturnUnsupported;
+            if (index == 0U || index == 1U) {
+                // IOSurfaceRootUserClient traps 0/1: Increment/DecrementUseCountForCategory(sid, category).
+                const auto sid = static_cast<std::uint32_t>(args[0]);
+                const auto sit = state->surfaces.find(sid);
+                if (sit == state->surfaces.end()) return kIoReturnNotFound;
+                if (index == 0U) ++sit->second.use_count;
+                else if (sit->second.use_count > 0U) --sit->second.use_count;
+                return kIoReturnSuccess;
+            }
             if (index == kIoSurfaceMethodLock || index == kIoSurfaceMethodUnlock) {
                 const auto sid = static_cast<std::uint32_t>(args[0]);
                 const auto options = static_cast<std::uint32_t>(args[1]);

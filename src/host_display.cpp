@@ -113,6 +113,31 @@ void rgba_to_bgra(const HostFramebuffer& fb, std::vector<std::uint8_t>& bgra) {
     return m;
 }
 
+[[nodiscard]] std::uint32_t win32_vk_to_macos_keycode(WPARAM vk) noexcept {
+    switch (vk) {
+    case 'A': return 0x00U; case 'S': return 0x01U; case 'D': return 0x02U; case 'F': return 0x03U;
+    case 'H': return 0x04U; case 'G': return 0x05U; case 'Z': return 0x06U; case 'X': return 0x07U;
+    case 'C': return 0x08U; case 'V': return 0x09U; case 'B': return 0x0bU; case 'Q': return 0x0cU;
+    case 'W': return 0x0dU; case 'E': return 0x0eU; case 'R': return 0x0fU; case 'Y': return 0x10U;
+    case 'T': return 0x11U; case '1': return 0x12U; case '2': return 0x13U; case '3': return 0x14U;
+    case '4': return 0x15U; case '6': return 0x16U; case '5': return 0x17U; case VK_OEM_PLUS: return 0x18U;
+    case '9': return 0x19U; case '7': return 0x1aU; case VK_OEM_MINUS: return 0x1bU; case '8': return 0x1cU;
+    case '0': return 0x1dU; case VK_OEM_6: return 0x1eU; case 'O': return 0x1fU; case 'U': return 0x20U;
+    case VK_OEM_4: return 0x21U; case 'I': return 0x22U; case 'P': return 0x23U; case VK_RETURN: return 0x24U;
+    case 'L': return 0x25U; case 'J': return 0x26U; case VK_OEM_7: return 0x27U; case 'K': return 0x28U;
+    case VK_OEM_1: return 0x29U; case VK_OEM_5: return 0x2aU; case VK_OEM_COMMA: return 0x2bU; case VK_OEM_2: return 0x2cU;
+    case 'N': return 0x2dU; case 'M': return 0x2eU; case VK_OEM_PERIOD: return 0x2fU; case VK_TAB: return 0x30U;
+    case VK_SPACE: return 0x31U; case VK_OEM_3: return 0x32U; case VK_BACK: return 0x33U; case VK_ESCAPE: return 0x35U;
+    case VK_DELETE: return 0x75U; case VK_HOME: return 0x73U; case VK_END: return 0x77U;
+    case VK_PRIOR: return 0x74U; case VK_NEXT: return 0x79U;
+    case VK_LEFT: return 0x7bU; case VK_RIGHT: return 0x7cU; case VK_DOWN: return 0x7dU; case VK_UP: return 0x7eU;
+    case VK_F1: return 0x7aU; case VK_F2: return 0x78U; case VK_F3: return 0x63U; case VK_F4: return 0x76U;
+    case VK_F5: return 0x60U; case VK_F6: return 0x61U; case VK_F7: return 0x62U; case VK_F8: return 0x64U;
+    case VK_F9: return 0x65U; case VK_F10: return 0x6dU; case VK_F11: return 0x67U; case VK_F12: return 0x6fU;
+    default: return static_cast<std::uint32_t>(vk & 0x7fU);
+    }
+}
+
 LRESULT CALLBACK present_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_NCCREATE) {
         const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lparam);
@@ -155,18 +180,30 @@ LRESULT CALLBACK present_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
             state->events->push_back({kind, x, y, btn, win32_modifiers(), 0U});
         }
         return 0;
-    case WM_KEYDOWN:
-        if (wparam == VK_ESCAPE) {
-            DestroyWindow(hwnd);
-            return 0;
-        }
+    case WM_MOUSEWHEEL:
         if (state && state->events) {
-            state->events->push_back({HostInputEvent::kKeyDown, 0, 0, static_cast<std::uint32_t>(wparam), win32_modifiers(), 0U});
+            POINT pt{static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
+            ScreenToClient(hwnd, &pt);
+            const std::int32_t delta = static_cast<std::int32_t>(GET_WHEEL_DELTA_WPARAM(wparam)) / 40;
+            state->events->push_back({
+                HostInputEvent::kScroll, pt.x, pt.y,
+                static_cast<std::uint32_t>(delta != 0 ? delta : (GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? 1 : -1)),
+                win32_modifiers(), 0U});
+        }
+        return 0;
+    case WM_KEYDOWN:
+        if (state && state->events) {
+            const std::uint32_t keycode = win32_vk_to_macos_keycode(wparam);
+            const std::uint32_t ch = (wparam == VK_ESCAPE) ? 0x1bU :
+                                     (wparam == VK_RETURN) ? '\r' :
+                                     (wparam == VK_BACK) ? 0x7fU :
+                                     (wparam == VK_TAB) ? '\t' : 0U;
+            state->events->push_back({HostInputEvent::kKeyDown, 0, 0, keycode, win32_modifiers(), ch});
         }
         return 0;
     case WM_KEYUP:
         if (state && state->events) {
-            state->events->push_back({HostInputEvent::kKeyUp, 0, 0, static_cast<std::uint32_t>(wparam), win32_modifiers(), 0U});
+            state->events->push_back({HostInputEvent::kKeyUp, 0, 0, win32_vk_to_macos_keycode(wparam), win32_modifiers(), 0U});
         }
         return 0;
     case WM_CHAR:

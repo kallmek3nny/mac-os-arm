@@ -556,8 +556,14 @@ public:
     [[nodiscard]] std::uint32_t process_id() const noexcept { return process_id_; }
     [[nodiscard]] std::uint32_t parent_process_id() const noexcept { return parent_process_id_; }
     void set_parent_process_id(std::uint32_t ppid) noexcept { parent_process_id_ = ppid; }
+    [[nodiscard]] std::uint32_t process_group_id() const noexcept { return pgid_ != 0U ? pgid_ : process_id_; }
+    [[nodiscard]] std::uint32_t session_id() const noexcept { return sid_ != 0U ? sid_ : process_id_; }
+    void set_process_group_id(std::uint32_t pgid) noexcept { pgid_ = pgid; }
+    void set_session_id(std::uint32_t sid) noexcept { sid_ = sid; }
     void copy_fork_state_from(const MachContext& parent) {
         parent_process_id_ = parent.process_id_;
+        pgid_ = parent.process_group_id();
+        sid_ = parent.session_id();
         executable_uuid_ = parent.executable_uuid_;
         executable_path_ = parent.executable_path_;
         umask_ = parent.umask_;
@@ -748,10 +754,36 @@ public:
         std::uint64_t address{};
         std::uint64_t size{};
     };
+    struct GuestIoSurfaceEntry {
+        std::uint32_t surface_id{};
+        std::uint64_t guest_address{};
+        std::uint32_t width{};
+        std::uint32_t height{};
+        std::uint32_t bytes_per_row{};
+        std::uint32_t pixel_format{};
+    };
     [[nodiscard]] std::uint32_t register_host_memory_entry(std::vector<std::byte> bytes);
     [[nodiscard]] const std::vector<std::byte>* host_memory_entry(std::uint32_t port) const noexcept;
     [[nodiscard]] std::uint32_t register_guest_memory_entry(std::uint64_t guest_address, std::uint64_t size);
     [[nodiscard]] std::optional<GuestMemoryEntry> guest_memory_entry(std::uint32_t port) const noexcept;
+    void register_guest_iosurface(GuestIoSurfaceEntry entry) {
+        guest_iosurfaces_[entry.surface_id] = entry;
+    }
+    void register_guest_iosurface_port(std::uint32_t port, std::uint32_t surface_id) {
+        guest_iosurface_ports_[port] = surface_id;
+    }
+    [[nodiscard]] std::optional<GuestIoSurfaceEntry> guest_iosurface(std::uint32_t surface_id) const noexcept {
+        if (const auto it = guest_iosurfaces_.find(surface_id); it != guest_iosurfaces_.end()) {
+            return it->second;
+        }
+        return std::nullopt;
+    }
+    [[nodiscard]] std::optional<GuestIoSurfaceEntry> guest_iosurface_for_port(std::uint32_t port) const noexcept {
+        if (const auto pit = guest_iosurface_ports_.find(port); pit != guest_iosurface_ports_.end()) {
+            return guest_iosurface(pit->second);
+        }
+        return std::nullopt;
+    }
     [[nodiscard]] bool enqueue_host_reply(std::uint32_t reply_port, std::vector<std::byte> reply,
         std::optional<std::uint32_t> host_sender_pid = std::nullopt);
 
@@ -830,6 +862,8 @@ private:
     GuestPsynchState psynch_{};
     std::uint32_t process_id_{};
     std::uint32_t parent_process_id_{1U};
+    std::uint32_t pgid_{};
+    std::uint32_t sid_{};
     std::array<std::uint8_t, 16> executable_uuid_{};
     std::string executable_path_{};
     std::uint32_t umask_{0022U};
@@ -853,6 +887,8 @@ private:
     std::unordered_map<std::string, std::uint32_t> host_service_names_;
     std::unordered_map<std::uint32_t, std::vector<std::byte>> host_memory_entries_;
     std::unordered_map<std::uint32_t, GuestMemoryEntry> guest_memory_entries_;
+    std::unordered_map<std::uint32_t, GuestIoSurfaceEntry> guest_iosurfaces_;
+    std::unordered_map<std::uint32_t, std::uint32_t> guest_iosurface_ports_;
     std::uint32_t next_host_service_port_{kFirstHostServicePort};
     std::array<GuestExceptionHandler, 16> task_exception_handlers_{};
     std::unordered_map<std::uint32_t, std::array<GuestExceptionHandler, 16>> thread_exception_handlers_;

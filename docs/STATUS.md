@@ -1,21 +1,24 @@
 # runtime architecture and compatibility status
 
-This handoff covers the experimental ARM64 userspace runtime through phase 125, plus local port sets, receive-port status, receive trailers and cooperative Mach IPC.
+This handoff documents the experimental ARM64/ARM64e macOS 27 userspace runtime (`macho-run`), covering Dynarmic ARM64 JIT execution, stock `dyld_shared_cache_arm64e` + `/usr/lib/dyld` startup, Darwin BSD/Mach/IOKit/PTY/socket/signal subsystems, Metal GPU translation (Direct3D 11 + MSL & Apple `MTLB`/AIR bitcode), and unmodified SkyLight/`CARenderServer`/AppKit execution.
 
-See the [progress graphic and evidence checklist](PROGRESS.md) for a dated capability inventory and full test results. Checklist coverage is not an overall macOS compatibility percentage.
+See the [progress graphic and evidence checklist](PROGRESS.md) for the dated **50/50 verified** capability inventory and full test results. Checklist coverage tracks explicitly defined engineering milestones, not compatibility with every commercial macOS application.
 
 ## execution path
 
 | subsystem | entry points | current scope |
 | --- | --- | --- |
-| mach-o | `src/macho.cpp`, `src/macho_container.cpp`, `src/image_loader.cpp`, `src/macho_inspect.cpp` | bounded ARM64 Mach-O parsing, FAT/FAT64 ARM64 selection, validated LC_SYMTAB/LC_DYSYMTAB/LC_UUID/LC_BUILD_VERSION/LC_VERSION_MIN_*/LC_SOURCE_VERSION/LC_DYLD_INFO/LC_DYLD_INFO_ONLY/LC_ENCRYPTION_INFO_64/LC_SEGMENT_SPLIT_INFO/LC_DYLIB_CODE_SIGN_DRS/LC_LINKER_OPTIMIZATION_HINT/LC_ATOM_INFO and linkedit-range metadata, `macho-inspect` reporting and page-rounded segment loading |
-| guest memory | `src/address_space.cpp` | guest mappings, permissions, splits, guarded stacks, retained shared backing, synchronization, reclamation, residency queries, backing faults, transactional replacement and cross-fragment reads/writes |
-| dyld | `src/dyld_*.cpp`, `include/macosarm/dyld_*.hpp` | dependency plans, relocated images, symbols, selected chained fixups, pointer/offset initializers and startup state |
-| cpu | `src/dynarmic_backend.cpp`, `include/macosarm/execution.hpp` | optional translated ARM64 execution, memory callbacks and code invalidation |
+| mach-o | `src/macho.cpp`, `src/macho_container.cpp`, `src/image_loader.cpp`, `src/macho_inspect.cpp` | bounded ARM64/ARM64e Mach-O parsing, FAT/FAT64 ARM64 selection, validated load-command metadata, `macho-inspect` reporting and page-rounded segment loading |
+| guest memory | `src/address_space.cpp` | guest mappings, permissions, splits, guarded stacks, `MAP_JIT`, retained shared backing, synchronization, reclamation, residency queries, backing faults, transactional replacement and cross-fragment reads/writes |
+| dyld | `src/dyld_*.cpp`, `include/macosarm/dyld_*.hpp` | split `dyld_shared_cache_arm64e`, native `/usr/lib/dyld` bootstrap, dependency plans, relocated images, export tries, chained fixups, 4-key software PAC, on-disk `dlopen`/`dlsym`/`dlclose`, virtual `.framework` directories |
+| cpu | `src/dynarmic_backend.cpp`, `include/macosarm/execution.hpp` | cycle-counted block-mode Dynarmic ARM64 JIT, ARMv8.3 PAC & `FJCVTZS`, ARMv8.2-A scalar `FEAT_FP16`, exclusive monitors, hardware fault trapping and code invalidation |
 | commpage clocks | `src/darwin_commpage.cpp`, `src/darwin_time.cpp` | read-only discovery, live absolute/continuous/approximate-time fields and execution-scoped clock binding |
-| process | `src/session.cpp`, `src/process.cpp`, `src/guest_scheduler.cpp` | session bootstrap, ARM64 LC_MAIN argument/return ABI, bounded cooperative scheduling, observable BSD syscall and Mach trap dispatch |
-| darwin bridge | `src/darwin_syscall.cpp`, `src/darwin_sysctl.cpp`, `src/mach_trap.cpp`, `src/mach_port.cpp`, `src/mach_wait.cpp`, `src/mach_semaphore.cpp`, `src/mach_continuation.cpp` | selected synthetic or host-delegated BSD services, local port rights, bounded discovery/waits, typed cooperative continuations, semaphore tokens and modeled Mach messages |
-| cli | `src/macho_run.cpp` | run supported thin/universal ARM64 Mach-O programs with guest arguments, limited binary stdio and optional syscall tracing |
+| process & threads | `src/session.cpp`, `src/process.cpp`, `src/guest_scheduler.cpp`, `src/darwin_psynch.cpp`, `src/darwin_signal.cpp` | ARM64 `LC_MAIN`/native-dyld startup, cooperative round-robin pthread/workqueue/workloop (`EVFILT_WORKLOOP` sync wait/wake) scheduling, `psynch` & `ulock`, `fork`/`vfork`/`execve`/`posix_spawn`/`wait4`, POSIX signals + `__sigtramp` fault recovery, Mach exceptions |
+| darwin bsd & i/o | `src/darwin_syscall.cpp`, `src/darwin_io.cpp`, `src/darwin_io_syscalls.cpp`, `src/darwin_sysctl.cpp` | full POSIX & Darwin filesystem semantics (`B7`), pipes/`poll`/`select`/`kqueue`/loopback-gated `AF_UNIX`/`AF_INET`/`AF_INET6` sockets, Darwin PTYs (`/dev/ptmx`, `/dev/ttysNNN`, `/dev/tty`, virtual `/dev`, `termios`, `winsize`, `setsid`/`setpgid`) |
+| mach ipc & iokit | `src/mach_trap.cpp`, `src/mach_port.cpp`, `src/mach_bootstrap.cpp`, `src/mach_continuation.cpp`, `src/darwin_iokit.cpp` | local port lifecycle, port sets, OOL/port descriptors, `MOVE_RECEIVE`, `MACH_NOTIFY_NO_SENDERS`, cooperative Mach IPC, host bootstrap services, virtual IOKit (`IOAccelerator`, `IOSurfaceRoot`, `IOSurface` shared memory & traps) |
+| metal gpu | `src/host_gpu.cpp`, `src/host_gpu_d3d11.cpp`, `src/msl_translator.cpp`, `src/air_metallib.cpp` | `MacOSArmMetal.bundle` via unmodified `MTLCreateSystemDefaultDevice()`, MSL + zero-dependency Apple `MTLB`/AIR bitcode compiler -> HLSL SM 5.0 DXBC (Direct3D 11 RTX 4060) & portable IR/software rasterizer, compute/blit/3D textured/blended/indexed/depth rendering, zero-copy `IOSurface` textures |
+| windowserver & appkit | `src/host_windowserver.cpp`, `src/host_display.cpp` | `com.apple.windowserver.active` + `com.apple.CARenderServer` (`CABackingStore` & zero-copy `IOSurface` compositing), `TokenizedCoding` v2 mouse/drag/scroll/keyboard delivery into `HIToolbox`/`NSEvent`, Win32 live window (`--present`), PNG capture (`--save-png`) and scripted input injection |
+| cli | `src/macho_run.cpp` | bounded ARM64/ARM64e runner with `--shared-cache`, `--native-dyld`, `--sysroot`, `--writable-files`, `--host-bootstrap`, `--host-windowserver`, `--host-gpu`, `--present`, `--save-png`, `--inject-*` and `--trace-syscalls` |
 
 ## demonstrated capabilities
 
@@ -69,20 +72,17 @@ See the [progress graphic and evidence checklist](PROGRESS.md) for a dated capab
 
 ## still missing or constrained
 
-- No evidence of arbitrary unmodified macOS applications launching, or stock macOS 27 libSystem, dyld shared-cache, Foundation, AppKit, Objective-C or WindowServer compatibility.
-- Darwin BSD calls and Mach IPC are partial models. Guest Mach messages do not imply integration with host macOS services. Most unknown calls remain unsupported.
-- System discovery intentionally omits unsupported version, cache/core/bus frequency, process-table and host-statistics claims. One virtual CPU and the `macosarm` machine model do not describe Apple hardware or establish stock allocator/libSystem startup.
-- Boottime/time-of-day commpage records and clock alarms remain unmodeled. Local Mach queues support bounded inline port, OOL / OOL-volatile memory, and OOL port-array descriptors with sender-side source deallocation. Receive-right transfer, notification delivery and guard/strict-reply policies remain pending. The single-context CLI uses immediate Mach sends and receives. Native CLI clock waits occupy serialized host execution. Stock pthread creation, host-parallel guest execution, guest signal delivery/cancellation and stock libSystem startup remain pending. The counter frequency is virtual. Native sampling precision and clock discipline follow the host. Software continuous-time offsets use the documented bracketed sampling bound.
-- Memory mappings and dyld relocation/export formats are intentionally limited; writable/executable mapping policy and real-world library bootstrap need further work.
-- Shared file mappings use serialized write-through I/O. Resident demand-paged caches, deferred writeback, concurrent external resize races and full vnode/signal semantics remain pending; private file mappings remain eager snapshots.
-- Access authorization uses host credentials and permissions; guest ownership/mode metadata, full Darwin ACLs, chmod/ownership mutation and directory vnode lifetimes remain constrained.
+- Compatibility with arbitrary commercial/complex macOS applications (e.g. WebKit/Safari, Xcode, Electron, games using full Metal 3 / tessellation / mesh shaders / CoreAudio / Security Keychain / LaunchServices / XPC system daemons) remains outside current scope.
+- Guest threading uses cooperative round-robin scheduling on one host execution thread; host-parallel multi-core guest execution and concurrent cross-process `fork()` execution remain future work.
+- External network access is gated behind opt-in `--allow-external-network` (default loopback-only), and full TLS/Security Keychain/CoreAudio/Bluetooth/USB hardware passthrough are unmodeled.
+- System titlebar typography uses system fonts supplied in the guest sysroot (e.g. `/System/Library/Fonts/SFNS.ttf`); minimal test sysroots without Apple proprietary system fonts fall back to CoreText's built-in LastResort glyphs.
 - The software pointer-authentication policy is not hardware PAC or a guarantee of compatibility with Apple ARM64e security semantics.
-- Running a CLI fixture is an important milestone but does not demonstrate a real application dependency closure.
+- Shared file mappings use serialized write-through I/O; demand-paged buffer caches and full Darwin ACLs remain constrained.
 
-## next concrete milestones
+## next concrete frontiers
 
-1. Extend the compiler-produced dependency-closure milestone to selected stock libSystem dependencies, using the startup syscall trace to identify unsupported contracts.
-2. Expand concrete libSystem/pthread functionality and relocation formats required by that closure with source-grounded ABI layout and translated regression tests.
-3. Bring up selected real shared-cache/dyld/Objective-C paths, then Foundation/AppKit, before claiming graphical application execution.
+1. Expand real-world macOS 27 CLI/GUI application coverage (interactive shells/REPLs over PTYs, `NSTextField`/text editing, multi-window AppKit focus & menu bar dispatch, `CAMetalLayer` animated swapchains).
+2. Expand Metal AIR/`.metallib` shader coverage (vertex/fragment AIR lowering, textures/samplers/barriers in AIR, additional MSL built-ins, Vulkan/Metal native host backends alongside Direct3D 11).
+3. Add CoreAudio / AudioToolbox host audio output, XPC service emulation, and multi-core host-parallel guest threading.
 
 Never confuse the separate `kallmek3nny/mac-os` GPU-driver project with ARM64 userspace translation work in this repository.

@@ -92,6 +92,7 @@ struct HostInputEvent {
     static constexpr std::uint32_t kKeyDown = 4U;
     static constexpr std::uint32_t kKeyUp = 5U;
     static constexpr std::uint32_t kClose = 6U;
+    static constexpr std::uint32_t kScroll = 7U;
 
     std::uint32_t kind{kNone};
     std::int32_t x{};

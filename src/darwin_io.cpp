@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <limits>
 #include <new>
+#include <random>
 #include <utility>
 
 #if defined(_WIN32)
@@ -350,11 +352,11 @@ struct UnixDgramPacket {
 
 class UnixSocketObject final : public GuestIoObject, public std::enable_shared_from_this<UnixSocketObject> {
 public:
-    UnixSocketObject(GuestIoEngine* engine, std::int32_t type) noexcept
-        : engine_(engine), sock_type_(type) {}
+    UnixSocketObject(GuestIoEngine* engine, std::shared_ptr<bool> engine_alive, std::int32_t type) noexcept
+        : engine_(engine), engine_alive_(std::move(engine_alive)), sock_type_(type) {}
 
     ~UnixSocketObject() override {
-        if (!bound_path_.empty() && engine_ != nullptr) {
+        if (!bound_path_.empty() && engine_ != nullptr && engine_alive_ && *engine_alive_) {
             engine_->unregister_unix_path(bound_path_, this);
         }
         if (stream_link_) {
@@ -383,6 +385,7 @@ public:
     }
 
     GuestIoEngine* engine_{};
+    std::shared_ptr<bool> engine_alive_;
     std::int32_t sock_type_{kDarwinSockStream};
     bool nonblocking_{};
     bool no_sigpipe_{};
@@ -485,6 +488,144 @@ public:
     std::vector<KqueueFilter> filters_;
 };
 
+struct PtyPair {
+    GuestIoEngine* engine{};
+    std::shared_ptr<bool> engine_alive;
+    std::uint32_t unit{};
+    std::string slave_path;
+    bool granted{};
+    bool unlocked{};
+    bool slave_opened{};
+    std::uint32_t master_refs{1U};
+    std::uint32_t slave_refs{0U};
+    std::array<std::byte, kDarwinTermiosSize> termios{};
+    std::array<std::uint16_t, 4> winsize{24U, 80U, 0U, 0U};
+    std::uint32_t pgrp{};
+    std::deque<std::byte> m2s_line;
+    std::deque<std::byte> m2s_ready;
+    std::deque<std::byte> s2m_ready;
+
+    PtyPair(GuestIoEngine* eng, std::shared_ptr<bool> alive, std::uint32_t u)
+        : engine(eng), engine_alive(std::move(alive)), unit(u) {
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), "/dev/ttys%03u", u);
+        slave_path = buf;
+        // Authentic Darwin LP64 default termios (bsd/sys/termios.h):
+        // c_iflag=ICRNL|IXON (0x300), c_oflag=OPOST|ONLCR (0x3),
+        // c_cflag=CS8|CREAD|HUPCL (0x4b00), c_lflag=ICANON|ISIG|ECHO|ECHOE|ECHOK|IEXTEN (0x5cb).
+        const auto put_u64 = [&](std::size_t off, std::uint64_t v) {
+            for (std::size_t i = 0U; i < 8U; ++i) {
+                termios[off + i] = static_cast<std::byte>((v >> (i * 8U)) & 0xffU);
+            }
+        };
+        put_u64(0U, 0x00000300ULL);  // c_iflag: ICRNL | IXON
+        put_u64(8U, 0x00000003ULL);  // c_oflag: OPOST | ONLCR
+        put_u64(16U, 0x00004b00ULL); // c_cflag: CS8 | CREAD | HUPCL
+        put_u64(24U, 0x000005cbULL); // c_lflag: ECHOE|ECHO|ICANON|ISIG|IEXTEN
+        termios[32U + 0U] = std::byte{0x04};  // VEOF (^D)
+        termios[32U + 1U] = std::byte{0xff};  // VEOL
+        termios[32U + 2U] = std::byte{0xff};  // VEOL2
+        termios[32U + 3U] = std::byte{0x7f};  // VERASE (DEL)
+        termios[32U + 4U] = std::byte{0x17};  // VWERASE (^W)
+        termios[32U + 5U] = std::byte{0x15};  // VKILL (^U)
+        termios[32U + 8U] = std::byte{0x03};  // VINTR (^C)
+        termios[32U + 9U] = std::byte{0x1c};  // VQUIT (^\)
+        termios[32U + 10U] = std::byte{0x1a}; // VSUSP (^Z)
+        termios[32U + 16U] = std::byte{1};    // VMIN
+        termios[32U + 17U] = std::byte{0};    // VTIME
+        put_u64(56U, 38400ULL); // c_ispeed
+        put_u64(64U, 38400ULL); // c_ospeed
+    }
+
+    [[nodiscard]] std::uint64_t termios_u64(std::size_t off) const noexcept {
+        std::uint64_t v = 0U;
+        for (std::size_t i = 0U; i < 8U; ++i) {
+            v |= static_cast<std::uint64_t>(std::to_integer<unsigned char>(termios[off + i])) << (i * 8U);
+        }
+        return v;
+    }
+
+    ~PtyPair() {
+        if (engine != nullptr && engine_alive && *engine_alive) engine->unregister_pty(slave_path);
+    }
+};
+
+class PtyEndpointObject final : public GuestIoObject {
+public:
+    PtyEndpointObject(std::shared_ptr<PtyPair> pair, bool is_master, bool nonblocking) noexcept
+        : pair_(std::move(pair)), is_master_(is_master), nonblocking_(nonblocking) {}
+
+    ~PtyEndpointObject() override {
+        if (pair_) {
+            if (is_master_) {
+                if (pair_->master_refs > 0U) --pair_->master_refs;
+            } else {
+                if (pair_->slave_refs > 0U) --pair_->slave_refs;
+            }
+        }
+    }
+
+    GuestIoKind kind() const noexcept override {
+        return is_master_ ? GuestIoKind::pty_master : GuestIoKind::pty_slave;
+    }
+    bool nonblocking() const noexcept override { return nonblocking_; }
+    void set_nonblocking(bool value) noexcept override { nonblocking_ = value; }
+    bool no_sigpipe() const noexcept override { return no_sigpipe_; }
+    void set_no_sigpipe(bool value) noexcept override { no_sigpipe_ = value; }
+    std::uint32_t status_flags() const noexcept override {
+        return kDarwinOpenReadWrite | (nonblocking_ ? kDarwinOpenNonblock : 0U);
+    }
+    std::uint16_t darwin_mode() const noexcept override {
+        return static_cast<std::uint16_t>(0020000U | 0620U); // S_IFCHR | 0620
+    }
+    std::int32_t darwin_rdev() const noexcept override {
+        const std::uint32_t major = is_master_ ? 15U : 16U;
+        return static_cast<std::int32_t>((major << 24U) | (pair_->unit & 0x00ffffffU));
+    }
+
+    PtyPair& pair() noexcept { return *pair_; }
+    const PtyPair& pair() const noexcept { return *pair_; }
+
+private:
+    std::shared_ptr<PtyPair> pair_;
+    bool is_master_{};
+    bool nonblocking_{};
+    bool no_sigpipe_{};
+};
+
+class CharDeviceObject final : public GuestIoObject {
+public:
+    CharDeviceObject(CharDeviceKind dev, bool nonblocking) noexcept
+        : device_(dev), nonblocking_(nonblocking) {}
+
+    GuestIoKind kind() const noexcept override { return GuestIoKind::char_device; }
+    bool nonblocking() const noexcept override { return nonblocking_; }
+    void set_nonblocking(bool value) noexcept override { nonblocking_ = value; }
+    bool no_sigpipe() const noexcept override { return no_sigpipe_; }
+    void set_no_sigpipe(bool value) noexcept override { no_sigpipe_ = value; }
+    std::uint32_t status_flags() const noexcept override {
+        return kDarwinOpenReadWrite | (nonblocking_ ? kDarwinOpenNonblock : 0U);
+    }
+    std::uint16_t darwin_mode() const noexcept override {
+        return static_cast<std::uint16_t>(0020000U | 0666U); // S_IFCHR | 0666
+    }
+    std::int32_t darwin_rdev() const noexcept override {
+        switch (device_) {
+        case CharDeviceKind::dev_null: return static_cast<std::int32_t>((3U << 24U) | 2U);
+        case CharDeviceKind::dev_zero: return static_cast<std::int32_t>((3U << 24U) | 3U);
+        case CharDeviceKind::dev_random: return static_cast<std::int32_t>((14U << 24U) | 1U);
+        }
+        return 0;
+    }
+
+    [[nodiscard]] CharDeviceKind device() const noexcept { return device_; }
+
+private:
+    CharDeviceKind device_{CharDeviceKind::dev_null};
+    bool nonblocking_{};
+    bool no_sigpipe_{};
+};
+
 [[nodiscard]] std::uint64_t timer_duration_ns(std::uint32_t fflags, std::int64_t data) noexcept {
     if (data <= 0) return 0;
     const auto count = static_cast<std::uint64_t>(data);
@@ -506,7 +647,9 @@ public:
 GuestIoEngine::GuestIoEngine(bool allow_external_network) noexcept
     : allow_external_network_(allow_external_network) {}
 
-GuestIoEngine::~GuestIoEngine() = default;
+GuestIoEngine::~GuestIoEngine() {
+    if (alive_) *alive_ = false;
+}
 
 void GuestIoEngine::unregister_unix_path(const std::string& path, const GuestIoObject* owner) noexcept {
     const auto it = unix_bound_.find(path);
@@ -514,6 +657,216 @@ void GuestIoEngine::unregister_unix_path(const std::string& path, const GuestIoO
     const auto locked = it->second.lock();
     if (!locked || locked.get() == owner) {
         unix_bound_.erase(it);
+    }
+}
+
+void GuestIoEngine::unregister_pty(const std::string& slave_path) noexcept {
+    const auto it = ptys_.find(slave_path);
+    if (it != ptys_.end() && it->second.expired()) {
+        ptys_.erase(it);
+    }
+}
+
+GuestIoEngine::SocketObjectResult GuestIoEngine::open_pty_master(bool nonblocking) {
+    try {
+        auto pair = std::make_shared<PtyPair>(this, alive_, next_pty_unit_++);
+        ptys_[pair->slave_path] = pair;
+        auto obj = std::make_shared<PtyEndpointObject>(std::move(pair), true, nonblocking);
+        return {std::move(obj), 0U};
+    } catch (const std::bad_alloc&) {
+        return {{}, kDarwinErrnoEnomem};
+    }
+}
+
+GuestIoEngine::SocketObjectResult GuestIoEngine::open_pty_slave(std::string_view slave_path, bool nonblocking) {
+    const auto it = ptys_.find(std::string(slave_path));
+    if (it == ptys_.end()) return {{}, kDarwinErrnoEnoent};
+    auto base = it->second.lock();
+    if (!base) {
+        ptys_.erase(it);
+        return {{}, kDarwinErrnoEnoent};
+    }
+    auto pair = std::static_pointer_cast<PtyPair>(std::move(base));
+    if (pair->master_refs == 0U) return {{}, kDarwinErrnoEio};
+    if (!pair->unlocked) return {{}, kDarwinErrnoEacces};
+    try {
+        ++pair->slave_refs;
+        pair->slave_opened = true;
+        auto obj = std::make_shared<PtyEndpointObject>(std::move(pair), false, nonblocking);
+        return {std::move(obj), 0U};
+    } catch (const std::bad_alloc&) {
+        --pair->slave_refs;
+        return {{}, kDarwinErrnoEnomem};
+    }
+}
+
+bool GuestIoEngine::has_pty_slave(std::string_view slave_path) const {
+    const auto it = ptys_.find(std::string(slave_path));
+    return it != ptys_.end() && !it->second.expired();
+}
+
+std::string GuestIoEngine::pty_slave_path(const GuestIoObject& object) const {
+    if (object.kind() != GuestIoKind::pty_master && object.kind() != GuestIoKind::pty_slave) return {};
+    return static_cast<const PtyEndpointObject&>(object).pair().slave_path;
+}
+
+GuestIoEngine::SocketObjectResult GuestIoEngine::open_char_device(CharDeviceKind device, bool nonblocking) {
+    try {
+        return {std::make_shared<CharDeviceObject>(device, nonblocking), 0U};
+    } catch (const std::bad_alloc&) {
+        return {{}, kDarwinErrnoEnomem};
+    }
+}
+
+std::string GuestIoEngine::virtual_device_path(const GuestIoObject& object) const {
+    if (object.kind() == GuestIoKind::pty_master || object.kind() == GuestIoKind::pty_slave) {
+        return static_cast<const PtyEndpointObject&>(object).pair().slave_path;
+    }
+    if (object.kind() == GuestIoKind::char_device) {
+        switch (static_cast<const CharDeviceObject&>(object).device()) {
+        case CharDeviceKind::dev_null: return "/dev/null";
+        case CharDeviceKind::dev_zero: return "/dev/zero";
+        case CharDeviceKind::dev_random: return "/dev/urandom";
+        }
+    }
+    return {};
+}
+
+std::int32_t GuestIoEngine::virtual_device_rdev(std::string_view path) const {
+    if (path == "/dev/null") return static_cast<std::int32_t>((3U << 24U) | 2U);
+    if (path == "/dev/zero") return static_cast<std::int32_t>((3U << 24U) | 3U);
+    if (path == "/dev/urandom" || path == "/dev/random") return static_cast<std::int32_t>((14U << 24U) | 1U);
+    if (path == "/dev/ptmx") return static_cast<std::int32_t>((15U << 24U) | 0U);
+    const auto it = ptys_.find(std::string(path));
+    if (it != ptys_.end()) {
+        if (auto base = it->second.lock()) {
+            const auto pair = std::static_pointer_cast<PtyPair>(std::move(base));
+            return static_cast<std::int32_t>((16U << 24U) | (pair->unit & 0x00ffffffU));
+        }
+    }
+    return 0;
+}
+
+std::vector<std::string> GuestIoEngine::list_pty_slave_names() const {
+    std::vector<std::string> names;
+    for (const auto& [full_path, weak] : ptys_) {
+        if (weak.expired()) continue;
+        if (full_path.starts_with("/dev/")) {
+            names.push_back(full_path.substr(5U));
+        }
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+std::uint32_t GuestIoEngine::pty_ioctl(
+    GuestIoObject& object,
+    std::uint32_t command,
+    std::span<std::byte> arg_bytes,
+    std::uint32_t caller_pid) {
+    if (object.kind() != GuestIoKind::pty_master && object.kind() != GuestIoKind::pty_slave) {
+        return kDarwinErrnoEnotty;
+    }
+    const bool is_master = object.kind() == GuestIoKind::pty_master;
+    auto& p = static_cast<PtyEndpointObject&>(object).pair();
+    switch (command) {
+    case kDarwinIoctlTiocptygrant:
+        if (!is_master) return kDarwinErrnoEnotty;
+        p.granted = true;
+        return 0U;
+    case kDarwinIoctlTiocptyunlk:
+        if (!is_master) return kDarwinErrnoEnotty;
+        p.unlocked = true;
+        return 0U;
+    case kDarwinIoctlTiocptygname:
+        if (!is_master) return kDarwinErrnoEnotty;
+        if (arg_bytes.size() < kDarwinPtyNameSize) return kDarwinErrnoEinval;
+        std::fill(arg_bytes.begin(), arg_bytes.end(), std::byte{0});
+        for (std::size_t i = 0U; i < p.slave_path.size() && i + 1U < arg_bytes.size(); ++i) {
+            arg_bytes[i] = static_cast<std::byte>(static_cast<unsigned char>(p.slave_path[i]));
+        }
+        return 0U;
+    case kDarwinIoctlTiocgeta:
+        if (arg_bytes.size() < kDarwinTermiosSize) return kDarwinErrnoEinval;
+        std::copy(p.termios.begin(), p.termios.end(), arg_bytes.begin());
+        return 0U;
+    case kDarwinIoctlTiocseta:
+    case kDarwinIoctlTiocsetaw:
+    case kDarwinIoctlTiocsetaf:
+        if (arg_bytes.size() < kDarwinTermiosSize) return kDarwinErrnoEinval;
+        std::copy_n(arg_bytes.begin(), kDarwinTermiosSize, p.termios.begin());
+        if (command == kDarwinIoctlTiocsetaf) {
+            p.m2s_line.clear();
+            p.m2s_ready.clear();
+        }
+        return 0U;
+    case kDarwinIoctlTiocgwinsz:
+        if (arg_bytes.size() < kDarwinWinsizeSize) return kDarwinErrnoEinval;
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            arg_bytes[i * 2U] = static_cast<std::byte>(p.winsize[i] & 0xffU);
+            arg_bytes[i * 2U + 1U] = static_cast<std::byte>(p.winsize[i] >> 8U);
+        }
+        return 0U;
+    case kDarwinIoctlTiocswinsz:
+        if (arg_bytes.size() < kDarwinWinsizeSize) return kDarwinErrnoEinval;
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            p.winsize[i] = static_cast<std::uint16_t>(
+                static_cast<std::uint16_t>(std::to_integer<unsigned char>(arg_bytes[i * 2U])) |
+                (static_cast<std::uint16_t>(std::to_integer<unsigned char>(arg_bytes[i * 2U + 1U])) << 8U));
+        }
+        return 0U;
+    case kDarwinIoctlTiocgpgrp: {
+        if (arg_bytes.size() < 4U) return kDarwinErrnoEinval;
+        const std::uint32_t pg = p.pgrp != 0U ? p.pgrp : caller_pid;
+        for (std::size_t i = 0U; i < 4U; ++i) arg_bytes[i] = static_cast<std::byte>((pg >> (i * 8U)) & 0xffU);
+        return 0U;
+    }
+    case kDarwinIoctlTiocspgrp: {
+        if (arg_bytes.size() < 4U) return kDarwinErrnoEinval;
+        std::uint32_t pg = 0U;
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            pg |= static_cast<std::uint32_t>(std::to_integer<unsigned char>(arg_bytes[i])) << (i * 8U);
+        }
+        if (pg == 0U) return kDarwinErrnoEinval;
+        p.pgrp = pg;
+        return 0U;
+    }
+    case kDarwinIoctlTiocsctty:
+        p.pgrp = caller_pid;
+        return 0U;
+    case kDarwinIoctlTiocnotty:
+        if (p.pgrp == caller_pid) p.pgrp = 0U;
+        return 0U;
+    case kDarwinIoctlTiocflush: {
+        std::uint32_t what = 0U;
+        if (arg_bytes.size() >= 4U) {
+            for (std::size_t i = 0U; i < 4U; ++i) {
+                what |= static_cast<std::uint32_t>(std::to_integer<unsigned char>(arg_bytes[i])) << (i * 8U);
+            }
+        }
+        if (what == 0U || (what & 1U) != 0U) {
+            p.m2s_line.clear();
+            p.m2s_ready.clear();
+        }
+        if (what == 0U || (what & 2U) != 0U) {
+            p.s2m_ready.clear();
+        }
+        return 0U;
+    }
+    case kDarwinIoctlTiocoutq: {
+        if (arg_bytes.size() < 4U) return kDarwinErrnoEinval;
+        const auto sz = static_cast<std::uint32_t>(is_master ? p.m2s_ready.size() : p.s2m_ready.size());
+        for (std::size_t i = 0U; i < 4U; ++i) arg_bytes[i] = static_cast<std::byte>((sz >> (i * 8U)) & 0xffU);
+        return 0U;
+    }
+    case kDarwinIoctlFiodtype: {
+        if (arg_bytes.size() < 4U) return kDarwinErrnoEinval;
+        constexpr std::uint32_t kDarwinDTty = 3U; // D_TTY from bsd/sys/conf.h
+        for (std::size_t i = 0U; i < 4U; ++i) arg_bytes[i] = static_cast<std::byte>((kDarwinDTty >> (i * 8U)) & 0xffU);
+        return 0U;
+    }
+    default:
+        return kDarwinErrnoEnotty;
     }
 }
 
@@ -536,7 +889,7 @@ GuestIoEngine::SocketObjectResult GuestIoEngine::create_socket(
     if (domain == kDarwinAfUnix) {
         if (protocol != 0) return {nullptr, kDarwinErrnoEprotonosupport};
         try {
-            return {std::make_shared<UnixSocketObject>(this, type), 0};
+            return {std::make_shared<UnixSocketObject>(this, alive_, type), 0};
         } catch (const std::bad_alloc&) {
             return {nullptr, kDarwinErrnoEnomem};
         }
@@ -581,8 +934,8 @@ GuestIoEngine::SocketPairObjectsResult GuestIoEngine::create_socketpair(
     }
     if (protocol != 0) return {nullptr, nullptr, kDarwinErrnoEprotonosupport};
     try {
-        auto first = std::make_shared<UnixSocketObject>(this, type);
-        auto second = std::make_shared<UnixSocketObject>(this, type);
+        auto first = std::make_shared<UnixSocketObject>(this, alive_, type);
+        auto second = std::make_shared<UnixSocketObject>(this, alive_, type);
         if (type == kDarwinSockStream) {
             auto link = std::make_shared<UnixStreamLink>();
             first->stream_link_ = link;
@@ -641,6 +994,42 @@ HostReadResult GuestIoEngine::read(GuestIoObject& object, std::span<std::byte> o
         const auto res = recv(object, out, 0, false, false, empty_bridge);
         return {res.bytes, res.error};
     }
+    case GuestIoKind::pty_master:
+    case GuestIoKind::pty_slave: {
+        auto& p = static_cast<PtyEndpointObject&>(object).pair();
+        const bool is_master = object.kind() == GuestIoKind::pty_master;
+        auto& q = is_master ? p.s2m_ready : p.m2s_ready;
+        if (out.empty()) return {0, 0};
+        if (!q.empty()) {
+            const std::size_t count = std::min(out.size(), q.size());
+            for (std::size_t i = 0U; i < count; ++i) {
+                out[i] = q.front();
+                q.pop_front();
+            }
+            return {count, 0};
+        }
+        if ((is_master && p.slave_opened && p.slave_refs == 0U) || (!is_master && p.master_refs == 0U)) {
+            return {0, 0}; // EOF
+        }
+        return {0, kDarwinErrnoEagain};
+    }
+    case GuestIoKind::char_device: {
+        const auto dev = static_cast<const CharDeviceObject&>(object).device();
+        if (dev == CharDeviceKind::dev_null) return {0, 0};
+        if (dev == CharDeviceKind::dev_zero) {
+            std::fill(out.begin(), out.end(), std::byte{0});
+            return {out.size(), 0};
+        }
+        std::random_device rd;
+        std::size_t i = 0U;
+        while (i < out.size()) {
+            const std::uint32_t v = rd();
+            for (std::size_t b = 0U; b < 4U && i < out.size(); ++b, ++i) {
+                out[i] = static_cast<std::byte>((v >> (b * 8U)) & 0xffU);
+            }
+        }
+        return {out.size(), 0};
+    }
     }
     return {0, kDarwinErrnoEbadf};
 }
@@ -671,6 +1060,71 @@ HostWriteResult GuestIoEngine::write(GuestIoObject& object, std::span<const std:
         const auto res = send(object, data, 0, {}, {}, empty_bridge);
         return {res.bytes, res.error};
     }
+    case GuestIoKind::pty_master: {
+        auto& p = static_cast<PtyEndpointObject&>(object).pair();
+        const std::uint64_t iflag = p.termios_u64(0U);
+        const std::uint64_t oflag = p.termios_u64(8U);
+        const std::uint64_t lflag = p.termios_u64(24U);
+        const bool icrnl = (iflag & 0x100ULL) != 0U;
+        const bool onlcr = (oflag & 0x3ULL) == 0x3ULL;
+        const bool icanon = (lflag & 0x100ULL) != 0U;
+        const bool echo = (lflag & 0x8ULL) != 0U;
+        const bool echoe = (lflag & 0x2ULL) != 0U;
+        const unsigned char veof = std::to_integer<unsigned char>(p.termios[32U + 0U]);
+        const unsigned char verase = std::to_integer<unsigned char>(p.termios[32U + 3U]);
+        const auto push_echo = [&](unsigned char c) {
+            if (onlcr && c == '\n') {
+                p.s2m_ready.push_back(std::byte{'\r'});
+            }
+            p.s2m_ready.push_back(static_cast<std::byte>(c));
+        };
+        for (std::byte raw : data) {
+            unsigned char c = std::to_integer<unsigned char>(raw);
+            if (icrnl && c == '\r') c = '\n';
+            if (icanon) {
+                if (c == verase || c == 0x08U) {
+                    if (!p.m2s_line.empty()) {
+                        p.m2s_line.pop_back();
+                        if (echo && echoe) {
+                            p.s2m_ready.push_back(std::byte{'\b'});
+                            p.s2m_ready.push_back(std::byte{' '});
+                            p.s2m_ready.push_back(std::byte{'\b'});
+                        }
+                    }
+                } else if (c == veof) {
+                    p.m2s_ready.insert(p.m2s_ready.end(), p.m2s_line.begin(), p.m2s_line.end());
+                    p.m2s_line.clear();
+                } else {
+                    p.m2s_line.push_back(static_cast<std::byte>(c));
+                    if (echo) push_echo(c);
+                    if (c == '\n') {
+                        p.m2s_ready.insert(p.m2s_ready.end(), p.m2s_line.begin(), p.m2s_line.end());
+                        p.m2s_line.clear();
+                    }
+                }
+            } else {
+                p.m2s_ready.push_back(static_cast<std::byte>(c));
+                if (echo) push_echo(c);
+            }
+        }
+        return {data.size(), 0};
+    }
+    case GuestIoKind::pty_slave: {
+        auto& p = static_cast<PtyEndpointObject&>(object).pair();
+        if (p.master_refs == 0U) return {0, kDarwinErrnoEio};
+        const std::uint64_t oflag = p.termios_u64(8U);
+        const bool onlcr = (oflag & 0x3ULL) == 0x3ULL;
+        for (std::byte raw : data) {
+            const unsigned char c = std::to_integer<unsigned char>(raw);
+            if (onlcr && c == '\n') {
+                p.s2m_ready.push_back(std::byte{'\r'});
+            }
+            p.s2m_ready.push_back(raw);
+        }
+        return {data.size(), 0};
+    }
+    case GuestIoKind::char_device:
+        return {data.size(), 0};
     }
     return {0, kDarwinErrnoEbadf};
 }
@@ -717,6 +1171,23 @@ std::uint32_t GuestIoEngine::bytes_available(GuestIoObject& object, std::uint32_
     }
     case GuestIoKind::kqueue:
         return kDarwinErrnoEnotty;
+    case GuestIoKind::pty_master: {
+        auto& p = static_cast<PtyEndpointObject&>(object).pair();
+        bytes = static_cast<std::uint32_t>(std::min<std::size_t>(
+            p.s2m_ready.size(), std::numeric_limits<std::uint32_t>::max()));
+        return 0;
+    }
+    case GuestIoKind::pty_slave: {
+        auto& p = static_cast<PtyEndpointObject&>(object).pair();
+        bytes = static_cast<std::uint32_t>(std::min<std::size_t>(
+            p.m2s_ready.size(), std::numeric_limits<std::uint32_t>::max()));
+        return 0;
+    }
+    case GuestIoKind::char_device: {
+        const auto dev = static_cast<const CharDeviceObject&>(object).device();
+        bytes = (dev == CharDeviceKind::dev_null) ? 0U : 4096U;
+        return 0;
+    }
     }
     return kDarwinErrnoEnotty;
 }
@@ -870,6 +1341,35 @@ void GuestIoEngine::query_object_readiness(GuestIoObject& object, DarwinHostServ
     }
     case GuestIoKind::kqueue:
         return;
+    case GuestIoKind::pty_master:
+    case GuestIoKind::pty_slave: {
+        auto& p = static_cast<PtyEndpointObject&>(object).pair();
+        const bool is_master = object.kind() == GuestIoKind::pty_master;
+        const auto& rq = is_master ? p.s2m_ready : p.m2s_ready;
+        const bool peer_closed = is_master ? (p.slave_opened && p.slave_refs == 0U) : (p.master_refs == 0U);
+        query.read_bytes = static_cast<std::int64_t>(rq.size());
+        query.eof = peer_closed;
+        if (!rq.empty()) {
+            query.revents |= static_cast<std::int16_t>(query.events & (kDarwinPollIn | kDarwinPollRdnorm));
+        }
+        if (peer_closed) {
+            query.revents |= kDarwinPollHup;
+            if (rq.empty()) {
+                query.revents |= static_cast<std::int16_t>(query.events & (kDarwinPollIn | kDarwinPollRdnorm));
+            }
+        } else {
+            query.write_bytes = static_cast<std::int64_t>(kPipeCapacity);
+            query.revents |= static_cast<std::int16_t>(query.events & kDarwinPollOut);
+        }
+        return;
+    }
+    case GuestIoKind::char_device: {
+        const auto dev = static_cast<const CharDeviceObject&>(object).device();
+        query.read_bytes = (dev == CharDeviceKind::dev_null) ? 0 : 4096;
+        query.write_bytes = static_cast<std::int64_t>(kPipeCapacity);
+        query.revents |= static_cast<std::int16_t>(query.events & (kDarwinPollIn | kDarwinPollRdnorm | kDarwinPollOut));
+        return;
+    }
     }
 }
 
@@ -1000,7 +1500,7 @@ std::uint32_t GuestIoEngine::connect(
         if (target.pending_accepts_.size() >= target.backlog_) return kDarwinErrnoEconnrefused;
         try {
             auto link = std::make_shared<UnixStreamLink>();
-            auto server_side = std::make_shared<UnixSocketObject>(this, kDarwinSockStream);
+            auto server_side = std::make_shared<UnixSocketObject>(this, alive_, kDarwinSockStream);
             server_side->stream_link_ = link;
             server_side->is_side_a_ = false;
             server_side->peer_path_ = sock.bound_path_;

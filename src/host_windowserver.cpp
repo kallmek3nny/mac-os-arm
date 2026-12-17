@@ -271,8 +271,8 @@ void send_simple_reply(
     tok_u32(0x00014007U, 0U);
     tok_u32(0x00014000U, 0U);
     tok_u32(0x00014001U, 1U); // clickState = 1
-    tok_u32(0x00014002U, event_type == 1U ? 0xffU : 0U); // pressure
-    tok_u32(0x00014003U, 0U); // buttonNumber = left
+    tok_u32(0x00014002U, (event_type == 1U || event_type == 3U || event_type == 6U) ? 0xffU : 0U); // pressure
+    tok_u32(0x00014003U, (event_type == 3U || event_type == 4U) ? 1U : 0U); // buttonNumber
     tok_u32(0x00014004U, 0U);
     tok_u32(0x00014005U, 0U);
     tok_u32(0x00014006U, 0U);
@@ -280,7 +280,7 @@ void send_simple_reply(
     tok_u32(0x0001405aU, 0U);
     tok_u32(0x0001405bU, window_id);  // windowUnderMousePointer
     tok_u32(0x0001405cU, window_id);  // windowUnderMousePointerThatCanHandleThisEvent
-    tok_u32(0x0001406cU, event_type == 1U ? 1U : 0U); // buttonMask
+    tok_u32(0x0001406cU, (event_type == 1U || event_type == 6U) ? 1U : ((event_type == 3U) ? 2U : 0U)); // buttonMask
     tok_u32(0x0001403cU, 0U);
     append_u32_be(out, 0x0001003dU);
     append_u64_be(out, 0U);
@@ -337,6 +337,49 @@ void send_simple_reply(
     } else {
         append_u32_be(out, 0x00004052U);
     }
+    return out;
+}
+
+[[nodiscard]] std::vector<std::byte> encode_sls_scroll_event(
+    float screen_x,
+    float screen_y,
+    float win_x,
+    float win_y,
+    std::int32_t delta_y,
+    std::uint32_t window_id,
+    std::uint64_t timestamp_ns,
+    std::uint32_t modifiers) {
+    std::vector<std::byte> out;
+    out.reserve(208U);
+    append_u32_be(out, 2U); // TokenizedCoding version 2 (big-endian)
+    const auto tok_u32 = [&](std::uint32_t token, std::uint32_t val) {
+        append_u32_be(out, token);
+        append_u32_be(out, val);
+    };
+    tok_u32(0x00014035U, 0U);
+    tok_u32(0x00014036U, 0U);
+    tok_u32(0x00014037U, 22U); // kCGEventScrollWheel
+    append_u32_be(out, 0x0002c038U);
+    append_f32_be(out, screen_x);
+    append_f32_be(out, screen_y);
+    append_u32_be(out, 0x0002c039U);
+    append_f32_be(out, win_x);
+    append_f32_be(out, win_y);
+    append_u32_be(out, 0x0001003aU);
+    append_u64_be(out, timestamp_ns);
+    tok_u32(0x0001403bU, modifiers);
+    tok_u32(0x00014033U, window_id); // SLSEventRecord.window
+    tok_u32(0x00014034U, 0U);
+    tok_u32(0x0001400bU, static_cast<std::uint32_t>(delta_y));          // DeltaAxis1
+    tok_u32(0x0001400cU, 0U);                                           // DeltaAxis2
+    tok_u32(0x0001400dU, 0U);                                           // DeltaAxis3
+    tok_u32(0x00014058U, 1U);                                           // IsContinuous
+    tok_u32(0x0001405dU, static_cast<std::uint32_t>(delta_y * 65536));  // FixedPtDeltaAxis1 (16.16)
+    tok_u32(0x0001405eU, 0U);                                           // FixedPtDeltaAxis2
+    tok_u32(0x00014060U, static_cast<std::uint32_t>(delta_y * 10));     // PointDeltaAxis1 (px)
+    tok_u32(0x00014061U, 0U);                                           // PointDeltaAxis2
+    tok_u32(0x0001405bU, window_id);
+    tok_u32(0x0001405cU, window_id);
     return out;
 }
 
@@ -446,6 +489,7 @@ struct WindowServerState {
     std::uint32_t client_event_port{};
     std::unordered_map<std::uint32_t, WindowRecord> windows;
     std::uint32_t primary_wid{0U};
+    bool left_button_down{false};
     std::deque<std::vector<std::byte>> pending_datagrams;
     std::vector<ParsedCaLayer> retained_layers;
     std::vector<ParsedCaImage> retained_images;
@@ -477,8 +521,20 @@ struct WindowServerState {
             const HostInputEvent ev = on_poll_event(0U);
             if (ev.kind == HostInputEvent::kNone) break;
             const std::uint64_t ts = (++event_seq) * 1000000ULL;
-            if (ev.kind == HostInputEvent::kMouseDown || ev.kind == HostInputEvent::kMouseUp) {
-                const std::uint32_t et = ev.kind == HostInputEvent::kMouseDown ? 1U : 2U;
+            if (ev.kind == HostInputEvent::kMouseDown || ev.kind == HostInputEvent::kMouseUp ||
+                ev.kind == HostInputEvent::kMouseMove) {
+                std::uint32_t et = 5U; // MouseMoved
+                if (ev.kind == HostInputEvent::kMouseDown) {
+                    const bool right = ev.button_or_key == 1U;
+                    et = right ? 3U : 1U;
+                    if (!right) left_button_down = true;
+                } else if (ev.kind == HostInputEvent::kMouseUp) {
+                    const bool right = ev.button_or_key == 1U;
+                    et = right ? 4U : 2U;
+                    if (!right) left_button_down = false;
+                } else if (left_button_down) {
+                    et = 6U; // LeftMouseDragged
+                }
                 const float lx = static_cast<float>(ev.x);
                 const float ly = static_cast<float>(ev.y);
                 const float sx = wx0 + lx;
@@ -486,6 +542,12 @@ struct WindowServerState {
                 // SLSEventRecord.windowLocation (token 0x39) uses top-left window coordinates;
                 // NSEvent flips it to Cocoa bottom-left via (windowHeight - windowLocation.y).
                 pending_datagrams.push_back(encode_sls_mouse_event(et, sx, sy, lx, ly, wid, ts, ev.modifiers));
+                queued_any = true;
+            } else if (ev.kind == HostInputEvent::kScroll) {
+                const float lx = static_cast<float>(ev.x);
+                const float ly = static_cast<float>(ev.y);
+                const auto dy = static_cast<std::int32_t>(ev.button_or_key);
+                pending_datagrams.push_back(encode_sls_scroll_event(wx0 + lx, wy0 + ly, lx, ly, dy, wid, ts, ev.modifiers));
                 queued_any = true;
             } else if (ev.kind == HostInputEvent::kKeyDown || ev.kind == HostInputEvent::kKeyUp) {
                 const std::uint32_t et = ev.kind == HostInputEvent::kKeyDown ? 10U : 11U;
@@ -632,6 +694,9 @@ void composite_ca_commit(
         std::vector<std::byte> px_data;
         const std::size_t need = static_cast<std::size_t>(rb) * ih;
         if ((sh_flags & 3U) != 0U) {
+            while (port_cursor < attached_ports.size() && !ctx.guest_memory_entry(attached_ports[port_cursor])) {
+                ++port_cursor;
+            }
             if (port_cursor < attached_ports.size() && req.address_space != nullptr) {
                 const auto mem_port = attached_ports[port_cursor++];
                 if (const auto entry = ctx.guest_memory_entry(mem_port)) {
@@ -691,6 +756,61 @@ void composite_ca_commit(
             state.retained_images.push_back(std::move(img));
             if (state.retained_images.size() > 32U) {
                 state.retained_images.erase(state.retained_images.begin());
+            }
+        }
+    }
+
+    // 1c. Third pass: resolve zero-copy IOSurface Mach ports attached to CARenderServer
+    //     commits (e.g. CALayer.contents = (id)ioSurface / Metal-rendered IOSurface textures).
+    if (req.address_space != nullptr) {
+        for (const std::uint32_t port : attached_ports) {
+            const auto surf = ctx.guest_iosurface_for_port(port);
+            if (!surf || surf->guest_address == 0U || surf->width == 0U || surf->height == 0U ||
+                surf->bytes_per_row < surf->width * 4U) {
+                continue;
+            }
+            const std::size_t need = static_cast<std::size_t>(surf->bytes_per_row) * surf->height;
+            if (need == 0U || need > 16U * 1024U * 1024U) continue;
+            std::vector<std::byte> px_data(need);
+            if (!req.address_space->read(surf->guest_address, px_data)) continue;
+
+            ParsedCaImage img{};
+            img.width = surf->width;
+            img.height = surf->height;
+            img.format = (surf->pixel_format == 0x52474241U /* 'RGBA' */) ? 16U : 2U /* BGRA */;
+            img.rowbytes = surf->bytes_per_row;
+            img.dst_x = -1;
+            img.dst_y = -1;
+            // Match against a CALayer of identical dimensions (preferring named views, then any layer).
+            for (int pass = 0; pass < 2 && img.dst_x < 0; ++pass) {
+                for (const auto& rl : state.retained_layers) {
+                    if (pass == 0 && rl.label.empty()) continue;
+                    if (static_cast<std::uint32_t>(std::lround(rl.width)) == surf->width &&
+                        static_cast<std::uint32_t>(std::lround(rl.height)) == surf->height) {
+                        img.dst_x = static_cast<std::int32_t>(std::lround(rl.pos_x));
+                        img.dst_y = static_cast<std::int32_t>(win_h) -
+                            static_cast<std::int32_t>(std::lround(rl.pos_y + rl.height));
+                        break;
+                    }
+                }
+            }
+            img.pixels = std::move(px_data);
+            bool replaced = false;
+            for (auto& existing : state.retained_images) {
+                if (existing.dst_x == img.dst_x && existing.dst_y == img.dst_y &&
+                    existing.width == img.width && existing.height == img.height) {
+                    existing.format = img.format;
+                    existing.rowbytes = img.rowbytes;
+                    existing.pixels = std::move(img.pixels);
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                state.retained_images.push_back(std::move(img));
+                if (state.retained_images.size() > 32U) {
+                    state.retained_images.erase(state.retained_images.begin());
+                }
             }
         }
     }

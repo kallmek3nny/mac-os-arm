@@ -70,8 +70,33 @@ public:
         st.link_count = 1;
         return {st, 0};
     }
+    HostOpenResult open_file(std::string_view path, std::uint32_t flags, std::uint32_t) override {
+        const bool nb = (flags & kDarwinOpenNonblock) != 0U;
+        if (path == "/dev/ptmx") {
+            auto r = io_engine_.open_pty_master(nb);
+            if (r.error != 0U) return {0, r.error};
+            return {alloc_fd(std::move(r.object)), 0};
+        }
+        if (path.starts_with("/dev/ttys")) {
+            auto r = io_engine_.open_pty_slave(path, nb);
+            if (r.error != 0U) return {0, r.error};
+            return {alloc_fd(std::move(r.object)), 0};
+        }
+        return {0, kDarwinErrnoEnoent};
+    }
+    std::uint32_t descriptor_pty_ioctl(
+        std::int32_t fd, std::uint32_t command, std::span<std::byte> arg_bytes, std::uint32_t caller_pid) override {
+        const auto it = fds_.find(fd);
+        if (it == fds_.end()) return kDarwinErrnoEbadf;
+        return io_engine_.pty_ioctl(*it->second.io, command, arg_bytes, caller_pid);
+    }
     HostTerminalResult terminal_status(std::int32_t fd) override {
-        return {0, 0, 0, 0, fds_.contains(fd) ? kDarwinErrnoEnotty : kDarwinErrnoEbadf};
+        const auto it = fds_.find(fd);
+        if (it == fds_.end()) return {0, 0, 0, 0, kDarwinErrnoEbadf};
+        if (it->second.io->kind() == GuestIoKind::pty_master || it->second.io->kind() == GuestIoKind::pty_slave) {
+            return {24, 80, 0, 0, 0};
+        }
+        return {0, 0, 0, 0, kDarwinErrnoEnotty};
     }
     HostDescriptorFlagsResult descriptor_flags(std::int32_t fd) override {
         const auto it = fds_.find(fd);
@@ -562,10 +587,142 @@ int test_unix_and_inet_sockets() {
     return 0;
 }
 
+int test_pty_termios_and_job_control() {
+    GuestAddressSpace vm;
+    CHECK(vm.map(0x100000, GuestAddressSpace::kPageSize, Protection::read | Protection::write));
+    TestIoHost host;
+    MachContext mach;
+    CpuState s{};
+
+    // 1. Open /dev/ptmx (posix_openpt).
+    const char ptmx[] = "/dev/ptmx";
+    CHECK(vm.write(0x100000, std::as_bytes(std::span{ptmx})));
+    s.x[0] = 0x100000;
+    s.x[1] = kDarwinOpenReadWrite | kDarwinOpenNonblock;
+    s.x[2] = 0;
+    CHECK(call(s, vm, host, mach, kDarwinSysOpen));
+    CHECK((s.pstate & kA64PstateCarry) == 0);
+    const auto master = static_cast<std::int32_t>(s.x[0]);
+
+    // 2. TIOCPTYGNAME returns "/dev/ttys000"; opening before TIOCPTYUNLK returns EACCES.
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(master);
+    s.x[1] = kDarwinIoctlTiocptygname;
+    s.x[2] = 0x100100;
+    CHECK(call(s, vm, host, mach, kDarwinSysIoctl));
+    CHECK((s.pstate & kA64PstateCarry) == 0);
+    std::array<std::byte, 16> name_buf{};
+    CHECK(vm.read(0x100100, name_buf));
+    CHECK(std::string(reinterpret_cast<const char*>(name_buf.data())) == "/dev/ttys000");
+
+    s = {};
+    s.x[0] = 0x100100;
+    s.x[1] = kDarwinOpenReadWrite | kDarwinOpenNonblock;
+    CHECK(call(s, vm, host, mach, kDarwinSysOpen));
+    CHECK((s.pstate & kA64PstateCarry) != 0 && s.x[0] == kDarwinErrnoEacces);
+
+    // 3. TIOCPTYGRANT + TIOCPTYUNLK allow opening slave /dev/ttys000.
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(master);
+    s.x[1] = kDarwinIoctlTiocptygrant;
+    CHECK(call(s, vm, host, mach, kDarwinSysIoctl) && (s.pstate & kA64PstateCarry) == 0);
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(master);
+    s.x[1] = kDarwinIoctlTiocptyunlk;
+    CHECK(call(s, vm, host, mach, kDarwinSysIoctl) && (s.pstate & kA64PstateCarry) == 0);
+
+    s = {};
+    s.x[0] = 0x100100;
+    s.x[1] = kDarwinOpenReadWrite | kDarwinOpenNonblock;
+    CHECK(call(s, vm, host, mach, kDarwinSysOpen));
+    CHECK((s.pstate & kA64PstateCarry) == 0);
+    const auto slave = static_cast<std::int32_t>(s.x[0]);
+
+    // 4. Canonical line editing: write "ab\x7fc\n" on master -> slave reads "ac\n", master reads echo!
+    const std::array<std::byte, 5> in_line{
+        std::byte{'a'}, std::byte{'b'}, std::byte{0x7f}, std::byte{'c'}, std::byte{'\n'}};
+    CHECK(vm.write(0x100200, in_line));
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(master);
+    s.x[1] = 0x100200;
+    s.x[2] = in_line.size();
+    CHECK(call(s, vm, host, mach, kDarwinSysWrite) && (s.pstate & kA64PstateCarry) == 0 && s.x[0] == 5);
+
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(slave);
+    s.x[1] = 0x100240;
+    s.x[2] = 16;
+    CHECK(call(s, vm, host, mach, kDarwinSysRead) && (s.pstate & kA64PstateCarry) == 0 && s.x[0] == 3);
+    std::array<std::byte, 3> slave_got{};
+    CHECK(vm.read(0x100240, slave_got));
+    CHECK(slave_got[0] == std::byte{'a'} && slave_got[1] == std::byte{'c'} && slave_got[2] == std::byte{'\n'});
+
+    // 5. Slave write "ok\n" expands NL -> CRLF on master (OPOST|ONLCR).
+    // Drain echo first.
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(master);
+    s.x[1] = 0x100280;
+    s.x[2] = 64;
+    CHECK(call(s, vm, host, mach, kDarwinSysRead) && (s.pstate & kA64PstateCarry) == 0 && s.x[0] >= 5);
+
+    const std::array<std::byte, 3> ok_nl{std::byte{'o'}, std::byte{'k'}, std::byte{'\n'}};
+    CHECK(vm.write(0x100300, ok_nl));
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(slave);
+    s.x[1] = 0x100300;
+    s.x[2] = 3;
+    CHECK(call(s, vm, host, mach, kDarwinSysWrite) && (s.pstate & kA64PstateCarry) == 0 && s.x[0] == 3);
+
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(master);
+    s.x[1] = 0x100340;
+    s.x[2] = 16;
+    CHECK(call(s, vm, host, mach, kDarwinSysRead) && (s.pstate & kA64PstateCarry) == 0 && s.x[0] == 4);
+    std::array<std::byte, 4> crlf{};
+    CHECK(vm.read(0x100340, crlf));
+    CHECK(crlf[0] == std::byte{'o'} && crlf[1] == std::byte{'k'} &&
+          crlf[2] == std::byte{'\r'} && crlf[3] == std::byte{'\n'});
+
+    // 6. TIOCSWINSZ / TIOCGWINSZ + TIOCGETA / TIOCSETA raw mode + setpgid / setsid / TIOCSPGRP / TIOCGPGRP.
+    const std::array<std::uint16_t, 4> ws_in{42U, 132U, 800U, 600U};
+    CHECK(vm.write(0x100400, std::as_bytes(std::span{ws_in})));
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(slave);
+    s.x[1] = kDarwinIoctlTiocswinsz;
+    s.x[2] = 0x100400;
+    CHECK(call(s, vm, host, mach, kDarwinSysIoctl) && (s.pstate & kA64PstateCarry) == 0);
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(master);
+    s.x[1] = kDarwinIoctlTiocgwinsz;
+    s.x[2] = 0x100420;
+    CHECK(call(s, vm, host, mach, kDarwinSysIoctl) && (s.pstate & kA64PstateCarry) == 0);
+    std::array<std::uint16_t, 4> ws_out{};
+    CHECK(vm.read(0x100420, std::as_writable_bytes(std::span{ws_out})));
+    CHECK(ws_out == ws_in);
+
+    s = {};
+    CHECK(call(s, vm, host, mach, kDarwinSysSetsid) && (s.pstate & kA64PstateCarry) == 0 && s.x[0] == mach.process_id());
+    put_u32(vm, 0x100440, mach.process_id());
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(slave);
+    s.x[1] = kDarwinIoctlTiocspgrp;
+    s.x[2] = 0x100440;
+    CHECK(call(s, vm, host, mach, kDarwinSysIoctl) && (s.pstate & kA64PstateCarry) == 0);
+    s = {};
+    s.x[0] = static_cast<std::uint64_t>(slave);
+    s.x[1] = kDarwinIoctlTiocgpgrp;
+    s.x[2] = 0x100444;
+    CHECK(call(s, vm, host, mach, kDarwinSysIoctl) && (s.pstate & kA64PstateCarry) == 0);
+    CHECK(get_u32(vm, 0x100444) == mach.process_id());
+
+    return 0;
+}
+
 } // namespace
 
 int main() {
     if (test_pipe_poll_select_kqueue() != 0) return 1;
     if (test_unix_and_inet_sockets() != 0) return 1;
+    if (test_pty_termios_and_job_control() != 0) return 1;
     return 0;
 }
