@@ -298,6 +298,7 @@ void test_iokit_accelerator_property_and_csrctl() {
 #include "test_air_graphics_bc.inc"
 #include "test_air_vec4_bc.inc"
 #include "test_air_textured_bc.inc"
+#include "test_air_cfg_bc.inc"
 
 void test_metallib_and_air_bitcode(bool enable_hw) {
     const auto bc_span = std::as_bytes(std::span{kAirBlendBitcode});
@@ -834,6 +835,142 @@ void test_metallib_textured_and_math(bool enable_hw) {
                               : "software IR AIR dot/clamp/fract/rsqrt exact");
 }
 
+void test_metallib_control_flow_loops(bool enable_hw) {
+    const auto g_bc = std::as_bytes(std::span{kAirGraphicsBitcode});
+    const auto c_bc = std::as_bytes(std::span{kAirCfgBitcode});
+    std::vector<MetallibFunctionInfo> funcs{
+        {"air_vs", GpuShaderStage::vertex, {g_bc.begin(), g_bc.end()}},
+        {"air_loop_sum", GpuShaderStage::compute, {c_bc.begin(), c_bc.end()}},
+        {"air_mandel_frag", GpuShaderStage::fragment, {c_bc.begin(), c_bc.end()}},
+    };
+    const auto mtlb = build_metallib(funcs);
+
+    GuestAddressSpace vm;
+    HostGpuDevice gpu(nullptr, enable_hw);
+    const auto vs_id = gpu.compile_metallib_shader(mtlb, "air_vs");
+    const auto cs_id = gpu.compile_metallib_shader(mtlb, "air_loop_sum");
+    const auto fs_id = gpu.compile_metallib_shader(mtlb, "air_mandel_frag");
+    expect(vs_id != 0U && cs_id != 0U && fs_id != 0U,
+           enable_hw ? "compile multi-block AIR CFG loop CS + Mandelbrot PS from MTLB (D3D11)"
+                     : "compile multi-block AIR CFG loop CS + Mandelbrot PS from MTLB (software)");
+
+    // 1. air_loop_sum compute kernel (3 blocks, forward-referenced loop exit, PHI, fcmp, select, icmp, br).
+    constexpr std::size_t kN = 8U;
+    std::uint64_t in_va = 0U, out_va = 0U;
+    const auto in_buf = gpu.create_buffer(vm, kN * 4U, in_va);
+    const auto out_buf = gpu.create_buffer(vm, kN * 4U, out_va);
+    const std::array<float, kN> h_in = {0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f};
+    expect(static_cast<bool>(vm.write(in_va, std::as_bytes(std::span{h_in}))), "write CFG loop inputs");
+
+    std::vector<std::byte> cmd;
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+    append_u32(cmd, 8U + 48U + 64U);
+    append_u32(cmd, cs_id);
+    append_u32(cmd, static_cast<std::uint32_t>(kN));
+    append_u32(cmd, 1U);
+    append_u32(cmd, 1U);
+    append_u32(cmd, in_buf);
+    append_u32(cmd, out_buf);
+    for (int i = 2; i < 8; ++i) append_u32(cmd, 0U);
+    for (int i = 0; i < 16; ++i) append_u32(cmd, 0U);
+    expect(gpu.submit_command_stream(vm, cmd) == 0U, "submit AIR CFG loop compute dispatch");
+
+    std::array<float, kN> h_out{};
+    expect(static_cast<bool>(vm.read(out_va, std::as_writable_bytes(std::span{h_out}))), "read CFG loop outputs");
+    bool loop_ok = true;
+    for (std::size_t t = 0U; t < kN; ++t) {
+        float acc = 0.0f;
+        for (int i = 0; i < 6; ++i) {
+            if (acc < 3.0f) acc = acc + h_in[t] + static_cast<float>(i) * 0.25f;
+            else acc = acc * 0.5f + 1.0f;
+        }
+        if (std::fabs(h_out[t] - acc) > 0.002f) {
+            loop_ok = false;
+            break;
+        }
+    }
+    expect(loop_ok, enable_hw ? "hardware D3D11 AIR multi-block loop+PHI+branch compute exact"
+                              : "software IR AIR multi-block loop+PHI+branch compute exact");
+
+    // 2. air_mandel_frag Mandelbrot fractal fragment shader (4 blocks, 4 PHIs, early break, 16-iter loop).
+    const auto pipe_id = gpu.create_render_pipeline(vs_id, fs_id, 0U);
+    expect(pipe_id != 0U, "create Mandelbrot AIR CFG render pipeline");
+
+    constexpr std::uint32_t kW = 32U, kH = 32U;
+    std::uint64_t target_va = 0U;
+    std::uint32_t target_bpr = 0U;
+    const auto target_tid = gpu.create_texture(
+        vm, kW, kH, GpuPixelFormat::rgba8_unorm, 0U, 0U, 0U, 0U, target_va, target_bpr);
+    expect(target_tid != 0U, "create Mandelbrot target texture");
+
+    struct Vertex { float pos[4]; float col[4]; float uv[2]; };
+    const Vertex quad[6] = {
+        {{-1.0f,  1.0f, 0.0f, 1.0f}, {1.0f, 0.8f, 1.0f, 1.0f}, {0.0f, 0.0f}},
+        {{ 1.0f,  1.0f, 0.0f, 1.0f}, {1.0f, 0.8f, 1.0f, 1.0f}, {1.0f, 0.0f}},
+        {{-1.0f, -1.0f, 0.0f, 1.0f}, {1.0f, 0.8f, 1.0f, 1.0f}, {0.0f, 1.0f}},
+        {{ 1.0f,  1.0f, 0.0f, 1.0f}, {1.0f, 0.8f, 1.0f, 1.0f}, {1.0f, 0.0f}},
+        {{ 1.0f, -1.0f, 0.0f, 1.0f}, {1.0f, 0.8f, 1.0f, 1.0f}, {1.0f, 1.0f}},
+        {{-1.0f, -1.0f, 0.0f, 1.0f}, {1.0f, 0.8f, 1.0f, 1.0f}, {0.0f, 1.0f}},
+    };
+    const float mvp[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    std::uint64_t vb_va = 0U, ub_va = 0U;
+    const auto vb = gpu.create_buffer(vm, sizeof(quad), vb_va);
+    const auto ub = gpu.create_buffer(vm, sizeof(mvp), ub_va);
+    expect(static_cast<bool>(vm.write(vb_va, std::as_bytes(std::span{quad}))), "write Mandelbrot quad");
+    expect(static_cast<bool>(vm.write(ub_va, std::as_bytes(std::span{mvp}))), "write Mandelbrot MVP");
+
+    cmd.clear();
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_begin_pass));
+    append_u32(cmd, 8U + 32U);
+    append_u32(cmd, target_tid);
+    append_u32(cmd, static_cast<std::uint32_t>(GpuLoadAction::clear));
+    append_f32(cmd, 0.0f); append_f32(cmd, 0.0f); append_f32(cmd, 0.0f); append_f32(cmd, 1.0f);
+    append_u32(cmd, 0U);
+    append_f32(cmd, 1.0f);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_set_fragment_state));
+    append_u32(cmd, 8U + 28U);
+    append_u32(cmd, pipe_id);
+    append_u32(cmd, 0U);
+    append_u32(cmd, 0U);
+    append_f32(cmd, 1.0f); append_f32(cmd, 1.0f); append_f32(cmd, 1.0f); append_f32(cmd, 1.0f);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_draw_primitives));
+    append_u32(cmd, 8U + 28U);
+    append_u32(cmd, static_cast<std::uint32_t>(GpuPrimitiveType::triangle));
+    append_u32(cmd, vb);
+    append_u32(cmd, static_cast<std::uint32_t>(sizeof(Vertex)));
+    append_u32(cmd, 0U);
+    append_u32(cmd, 6U);
+    append_u32(cmd, ub);
+    append_u32(cmd, 0U);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_end_pass));
+    append_u32(cmd, 8U);
+    expect(gpu.submit_command_stream(vm, cmd) == 0U, "submit Mandelbrot AIR CFG render pass");
+
+    std::vector<std::byte> out(static_cast<std::size_t>(target_bpr) * kH);
+    expect(static_cast<bool>(vm.read(target_va, out)), "read Mandelbrot target");
+    const auto px_at = [&](std::uint32_t x, std::uint32_t y) -> std::array<unsigned, 4> {
+        const std::size_t off = static_cast<std::size_t>(y) * target_bpr + static_cast<std::size_t>(x) * 4U;
+        return {std::to_integer<unsigned>(out[off + 0U]), std::to_integer<unsigned>(out[off + 1U]),
+                std::to_integer<unsigned>(out[off + 2U]), std::to_integer<unsigned>(out[off + 3U])};
+    };
+    // Center (16, 16) -> uv ~ (0.5, 0.5) -> c ~ (-0.5, 0.0): INSIDE Mandelbrot set (iter=16 -> R=255, B=0).
+    // Corner (1, 1) -> uv ~ (0.04, 0.04) -> c ~ (-1.88, -1.10): OUTSIDE Mandelbrot set (iter<=1 -> R<=20, B>=230).
+    const auto inside = px_at(16U, 16U);
+    const auto outside = px_at(1U, 1U);
+    expect(inside[0] >= 245U && inside[1] >= 195U && inside[2] <= 10U &&
+               outside[0] <= 25U && outside[2] >= 225U,
+           enable_hw ? "hardware D3D11 AIR Mandelbrot 16-iter CFG fragment shader exact"
+                     : "software IR AIR Mandelbrot 16-iter CFG fragment shader exact");
+}
+
 } // namespace
 
 int main() {
@@ -849,6 +986,8 @@ int main() {
     test_metallib_vec4_simd(true);                // Hardware D3D11 AIR <4 x float> SIMD DXBC
     test_metallib_textured_and_math(false);       // Portable software reference AIR 2D texture + math intrinsics
     test_metallib_textured_and_math(true);        // Hardware D3D11 AIR 2D texture + math intrinsics DXBC
+    test_metallib_control_flow_loops(false);      // Portable software reference AIR multi-block CFG/loops/PHIs
+    test_metallib_control_flow_loops(true);       // Hardware D3D11 AIR multi-block CFG/loops/PHIs DXBC
     test_iokit_accelerator_property_and_csrctl();
     if (g_failures != 0) return 1;
     std::cout << "host gpu translation tests passed\n";

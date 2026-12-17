@@ -24,7 +24,7 @@ constexpr std::uint32_t kGpuErrNotFound = 0xe00002f0U;
 constexpr std::uint64_t kMaxGpuAllocBytes = 256ULL * 1024ULL * 1024ULL;
 constexpr std::uint32_t kMaxTextureDim = 8192U;
 constexpr std::uint32_t kMaxComputeThreads = 1024U * 1024U;
-constexpr std::uint32_t kMaxComputeSteps = 4096U;
+constexpr std::uint32_t kMaxComputeSteps = 65536U;
 
 [[nodiscard]] std::uint32_t read_u32(std::span<const std::byte> b, std::size_t off) noexcept {
     if (off + 4U > b.size()) return 0U;
@@ -128,8 +128,10 @@ void run_portable_float_ir(
     std::array<std::uint32_t, 128> r{};
     std::array<float, 128> f{};
     std::uint32_t steps = 0U;
-    for (std::size_t pc = 0U; pc < instructions.size() && steps < kMaxComputeSteps; ++pc, ++steps) {
-        const auto& ins = instructions[pc];
+    std::size_t pc = 0U;
+    while (pc < instructions.size() && steps < kMaxComputeSteps) {
+        const auto& ins = instructions[pc++];
+        ++steps;
         const std::uint8_t d = ins.dst & 127U;
         const std::uint8_t s1 = ins.src1 & 127U;
         const std::uint8_t s2 = ins.src2 & 127U;
@@ -223,6 +225,44 @@ void run_portable_float_ir(
         case GpuIrOp::pow_f32: f[d] = std::pow(f[s1], f[s2]); break;
         case GpuIrOp::fract_f32: f[d] = f[s1] - std::floor(f[s1]); break;
         case GpuIrOp::rsqrt_f32: f[d] = f[s1] > 0.0f ? (1.0f / std::sqrt(f[s1])) : 0.0f; break;
+        case GpuIrOp::mov_u32: r[d] = r[s1]; break;
+        case GpuIrOp::mov_f32: f[d] = f[s1]; break;
+        case GpuIrOp::cmp_u32: {
+            const std::uint32_t a = r[s1], b = r[s2];
+            bool res = false;
+            switch (ins.imm) {
+            case 0U: res = (a == b); break;
+            case 1U: res = (a != b); break;
+            case 2U: res = (a < b); break;
+            case 3U: res = (a <= b); break;
+            case 4U: res = (a > b); break;
+            case 5U: res = (a >= b); break;
+            default: break;
+            }
+            r[d] = res ? 1U : 0U;
+            break;
+        }
+        case GpuIrOp::cmp_i32: {
+            const auto a = static_cast<std::int32_t>(r[s1]);
+            const auto b = static_cast<std::int32_t>(r[s2]);
+            bool res = false;
+            switch (ins.imm) {
+            case 0U: res = (a == b); break;
+            case 1U: res = (a != b); break;
+            case 2U: res = (a < b); break;
+            case 3U: res = (a <= b); break;
+            case 4U: res = (a > b); break;
+            case 5U: res = (a >= b); break;
+            default: break;
+            }
+            r[d] = res ? 1U : 0U;
+            break;
+        }
+        case GpuIrOp::select_u32: r[d] = (r[ins.imm & 127U] != 0U) ? r[s1] : r[s2]; break;
+        case GpuIrOp::jmp: pc = ins.imm; break;
+        case GpuIrOp::jmp_if_nz:
+            if (r[s1] != 0U) pc = ins.imm;
+            break;
         }
     }
 }
@@ -452,8 +492,10 @@ std::uint32_t HostGpuDevice::execute_compute(
                 std::array<std::uint32_t, 128> r{};
                 std::array<float, 128> f{};
                 std::uint32_t steps = 0U;
-                for (std::size_t pc = 0U; pc < kernel.instructions.size() && steps < kMaxComputeSteps; ++pc, ++steps) {
-                    const auto& ins = kernel.instructions[pc];
+                std::size_t pc = 0U;
+                while (pc < kernel.instructions.size() && steps < kMaxComputeSteps) {
+                    const auto& ins = kernel.instructions[pc++];
+                    ++steps;
                     const std::uint8_t d = ins.dst & 127U;
                     const std::uint8_t s1 = ins.src1 & 127U;
                     const std::uint8_t s2 = ins.src2 & 127U;
@@ -549,6 +591,44 @@ std::uint32_t HostGpuDevice::execute_compute(
                     case GpuIrOp::pow_f32: f[d] = std::pow(f[s1], f[s2]); break;
                     case GpuIrOp::fract_f32: f[d] = f[s1] - std::floor(f[s1]); break;
                     case GpuIrOp::rsqrt_f32: f[d] = f[s1] > 0.0f ? (1.0f / std::sqrt(f[s1])) : 0.0f; break;
+                    case GpuIrOp::mov_u32: r[d] = r[s1]; break;
+                    case GpuIrOp::mov_f32: f[d] = f[s1]; break;
+                    case GpuIrOp::cmp_u32: {
+                        const std::uint32_t a = r[s1], b = r[s2];
+                        bool res = false;
+                        switch (ins.imm) {
+                        case 0U: res = (a == b); break;
+                        case 1U: res = (a != b); break;
+                        case 2U: res = (a < b); break;
+                        case 3U: res = (a <= b); break;
+                        case 4U: res = (a > b); break;
+                        case 5U: res = (a >= b); break;
+                        default: break;
+                        }
+                        r[d] = res ? 1U : 0U;
+                        break;
+                    }
+                    case GpuIrOp::cmp_i32: {
+                        const auto a = static_cast<std::int32_t>(r[s1]);
+                        const auto b = static_cast<std::int32_t>(r[s2]);
+                        bool res = false;
+                        switch (ins.imm) {
+                        case 0U: res = (a == b); break;
+                        case 1U: res = (a != b); break;
+                        case 2U: res = (a < b); break;
+                        case 3U: res = (a <= b); break;
+                        case 4U: res = (a > b); break;
+                        case 5U: res = (a >= b); break;
+                        default: break;
+                        }
+                        r[d] = res ? 1U : 0U;
+                        break;
+                    }
+                    case GpuIrOp::select_u32: r[d] = (r[ins.imm & 127U] != 0U) ? r[s1] : r[s2]; break;
+                    case GpuIrOp::jmp: pc = ins.imm; break;
+                    case GpuIrOp::jmp_if_nz:
+                        if (r[s1] != 0U) pc = ins.imm;
+                        break;
                     }
                 }
             }

@@ -88,6 +88,13 @@ enum class GpuIrOp : std::uint8_t {
     pow_f32 = 42,      // f[dst] = powf(f[src1], f[src2])
     fract_f32 = 43,    // f[dst] = f[src1] - floorf(f[src1])
     rsqrt_f32 = 44,    // f[dst] = 1.0f / sqrtf(f[src1])
+    mov_u32 = 45,      // r[dst] = r[src1]
+    mov_f32 = 46,      // f[dst] = f[src1]
+    cmp_u32 = 47,      // r[dst] = cmp_u32(r[src1], r[src2], pred=imm) ? 1 : 0
+    cmp_i32 = 48,      // r[dst] = cmp_i32(int32(r[src1]), int32(r[src2]), pred=imm) ? 1 : 0
+    select_u32 = 49,   // r[dst] = r[imm & 127] ? r[src1] : r[src2]
+    jmp = 50,          // pc = imm
+    jmp_if_nz = 51,    // if (r[src1] != 0) pc = imm
 };
 
 struct GpuIrInstruction {
