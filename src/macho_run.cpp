@@ -5053,7 +5053,7 @@ int usage() {
     std::cerr << "usage: macho-run [--budget <instructions>] [--wait-budget-ms <milliseconds>] [--trace-syscalls] "
                  "[--sysroot <directory>] [--shared-cache <cache-file>] [--native-dyld] [--writable-files] "
                  "[--allow-network] [--host-bootstrap] [--host-windowserver] [--host-gpu] [--save-png <file>] [--save-wav <file>] [--play-audio] [--present] [--present-ms <ms>] "
-                 "[--inject-click X,Y]... [--inject-text STR]... [--inject-cmd-key CHAR]... [--inject-scroll X,Y,DY]... [--inject-close] [--env NAME=VALUE]... [--] <arm64-mach-o> [guest-args...]\n";
+                 "[--inject-click X,Y]... [--inject-drag X1,Y1,X2,Y2]... [--inject-text STR]... [--inject-cmd-key CHAR]... [--inject-scroll X,Y,DY]... [--inject-close] [--env NAME=VALUE]... [--] <arm64-mach-o> [guest-args...]\n";
     return 2;
 }
 
@@ -5155,6 +5155,30 @@ int run_cli(int argc, char** argv) {
             }
             injected_events.push_back({macosarm::HostInputEvent::kMouseDown, cx, cy, 0U, 0U, 0U});
             injected_events.push_back({macosarm::HostInputEvent::kMouseUp, cx, cy, 0U, 0U, 0U});
+            host_bootstrap = true;
+            index += 2;
+        } else if (option == "--inject-drag") {
+            if (index + 1 >= argc) return usage();
+            const std::string_view text(argv[index + 1]);
+            const auto c1 = text.find(',');
+            const auto c2 = c1 == std::string_view::npos ? std::string_view::npos : text.find(',', c1 + 1U);
+            const auto c3 = c2 == std::string_view::npos ? std::string_view::npos : text.find(',', c2 + 1U);
+            std::int32_t x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+            if (c1 == std::string_view::npos || c2 == std::string_view::npos || c3 == std::string_view::npos ||
+                std::from_chars(text.data(), text.data() + c1, x1).ec != std::errc{} ||
+                std::from_chars(text.data() + c1 + 1U, text.data() + c2, y1).ec != std::errc{} ||
+                std::from_chars(text.data() + c2 + 1U, text.data() + c3, x2).ec != std::errc{} ||
+                std::from_chars(text.data() + c3 + 1U, text.data() + text.size(), y2).ec != std::errc{}) {
+                std::cerr << "error: --inject-drag requires X1,Y1,X2,Y2\n";
+                return 2;
+            }
+            injected_events.push_back({macosarm::HostInputEvent::kMouseDown, x1, y1, 0U, 0U, 0U});
+            for (int step = 1; step <= 4; ++step) {
+                const std::int32_t mx = x1 + ((x2 - x1) * step) / 4;
+                const std::int32_t my = y1 + ((y2 - y1) * step) / 4;
+                injected_events.push_back({macosarm::HostInputEvent::kMouseMove, mx, my, 0U, 0U, 0U});
+            }
+            injected_events.push_back({macosarm::HostInputEvent::kMouseUp, x2, y2, 0U, 0U, 0U});
             host_bootstrap = true;
             index += 2;
         } else if (option == "--inject-text") {

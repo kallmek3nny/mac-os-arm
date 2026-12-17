@@ -136,6 +136,27 @@ constexpr std::uint32_t kAutibsp = 0xd50323ffU;
     return false;
 }
 
+[[nodiscard]] bool is_advsimd_fp16(std::uint32_t insn) noexcept {
+    // 1. AdvSIMD FP16 indexed element (vector & scalar): FMLA/FMLS/FMUL/FMULX .4h/.8h/h, .h[idx]
+    if ((insn & 0x9fc00400U) == 0x0f000000U || (insn & 0xdfc00400U) == 0x5f000000U) {
+        const std::uint32_t u = (insn >> 29U) & 1U;
+        const std::uint32_t opc = (insn >> 12U) & 0xfU;
+        if ((u == 0U && (opc == 1U || opc == 5U || opc == 9U)) || (u == 1U && opc == 9U)) return true;
+    }
+    // 2. AdvSIMD FP16 modified immediate: FMOV Vd.4h/.8h, #imm8
+    if ((insn & 0xbff8fc00U) == 0x0f00fc00U) return true;
+    // 3. AdvSIMD FP16 three-same (vector & scalar)
+    if ((insn & 0x9f60c400U) == 0x0e400400U || (insn & 0xdf60c400U) == 0x5e400400U) return true;
+    // 4. AdvSIMD FP16 two-reg misc (vector & scalar)
+    if ((insn & 0x9f7e0c00U) == 0x0e780800U || (insn & 0xdf7e0c00U) == 0x5e780800U) return true;
+    // 5. AdvSIMD FP16 across-lanes: FMAXV/FMINV/FMAXNMV/FMINNMV .4h/.8h
+    if ((insn & 0xbf7fcc00U) == 0x0e30c800U) {
+        const std::uint32_t opc = (insn >> 12U) & 0xfU;
+        if (opc == 0xcU || opc == 0xfU) return true;
+    }
+    return false;
+}
+
 [[nodiscard]] float fp16_to_f32(std::uint16_t h) noexcept {
     const std::uint32_t sign = (static_cast<std::uint32_t>(h) & 0x8000U) << 16U;
     const std::uint32_t exp = (static_cast<std::uint32_t>(h) >> 10U) & 0x1fU;
@@ -243,7 +264,8 @@ struct DynarmicBackend::Impl final : Dynarmic::A64::UserCallbacks {
                (instruction & 0xfffffc00U) == 0x1e7e0000U ||           // FJCVTZS
                is_scalar_lse(instruction) ||                           // LDADD/CAS/SWP/LDCLR/...
                (instruction & 0xbfa07c00U) == 0x08207c00U ||           // CASP
-               is_scalar_fp16(instruction);                            // ARMv8.2-A FEAT_FP16
+               is_scalar_fp16(instruction) ||                          // ARMv8.2-A FEAT_FP16 scalar
+               is_advsimd_fp16(instruction);                           // ARMv8.2-A FEAT_FP16 AdvSIMD
     }
 
     void emulate_custom_at(std::uint64_t pc, std::uint32_t instruction) {
@@ -286,6 +308,8 @@ struct DynarmicBackend::Impl final : Dynarmic::A64::UserCallbacks {
             emulate_casp(instruction);
         } else if (is_scalar_fp16(instruction)) {
             emulate_scalar_fp16(instruction);
+        } else if (is_advsimd_fp16(instruction)) {
+            emulate_advsimd_fp16(instruction);
         } else {
             record_stop({StopReason::backend_error, 0, 0, VmError::none});
         }
@@ -925,6 +949,218 @@ private:
             record_stop({StopReason::exception, 0, 0, VmError::none});
             return;
         }
+        jit->SetPC(instruction_pc + 4U);
+    }
+
+    void emulate_advsimd_fp16(std::uint32_t insn) {
+        if (instruction_pc > std::numeric_limits<std::uint64_t>::max() - 4U) {
+            record_stop({StopReason::backend_error, 0, 0, VmError::none});
+            return;
+        }
+        auto vecs = jit->GetVectors();
+        const auto get_lane_raw = [&](std::uint32_t reg, std::uint32_t lane) noexcept -> std::uint16_t {
+            return static_cast<std::uint16_t>((vecs[reg][lane >> 2U] >> ((lane & 3U) * 16U)) & 0xffffULL);
+        };
+        const auto get_lane = [&](std::uint32_t reg, std::uint32_t lane) noexcept -> float {
+            return fp16_to_f32(get_lane_raw(reg, lane));
+        };
+        const auto fp_max = [](float a, float b) noexcept -> float {
+            if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<float>::quiet_NaN();
+            if (a == 0.0f && b == 0.0f) return (!std::signbit(a) || !std::signbit(b)) ? 0.0f : -0.0f;
+            return a > b ? a : b;
+        };
+        const auto fp_min = [](float a, float b) noexcept -> float {
+            if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<float>::quiet_NaN();
+            if (a == 0.0f && b == 0.0f) return (std::signbit(a) || std::signbit(b)) ? -0.0f : 0.0f;
+            return a < b ? a : b;
+        };
+        const auto fp_mulx = [](float a, float b) noexcept -> float {
+            if ((a == 0.0f && std::isinf(b)) || (std::isinf(a) && b == 0.0f)) {
+                return (std::signbit(a) != std::signbit(b)) ? -2.0f : 2.0f;
+            }
+            return a * b;
+        };
+
+        const std::uint32_t rd = insn & 31U;
+        const std::uint32_t rn = (insn >> 5U) & 31U;
+        std::array<std::uint64_t, 2> out{0ULL, 0ULL};
+        const auto put_lane = [&](std::uint32_t lane, std::uint16_t raw) noexcept {
+            out[lane >> 2U] |= static_cast<std::uint64_t>(raw) << ((lane & 3U) * 16U);
+        };
+
+        if ((insn & 0x9fc00400U) == 0x0f000000U || (insn & 0xdfc00400U) == 0x5f000000U) {
+            // 1. Indexed element (vector & scalar): FMLA/FMLS/FMUL/FMULX
+            const bool is_scalar = ((insn & 0x10000000U) != 0U);
+            const std::uint32_t lanes = is_scalar ? 1U : (((insn >> 30U) & 1U) ? 8U : 4U);
+            const std::uint32_t u = (insn >> 29U) & 1U;
+            const std::uint32_t opc = (insn >> 12U) & 0xfU;
+            const std::uint32_t rm = (insn >> 16U) & 0xfU;
+            const std::uint32_t idx =
+                (((insn >> 11U) & 1U) << 2U) | (((insn >> 21U) & 1U) << 1U) | ((insn >> 20U) & 1U);
+            const float elem = get_lane(rm, idx);
+            for (std::uint32_t i = 0U; i < lanes; ++i) {
+                const float a = get_lane(rn, i);
+                float res = 0.0f;
+                if (u == 0U && opc == 1U) res = std::fma(a, elem, get_lane(rd, i));       // FMLA
+                else if (u == 0U && opc == 5U) res = std::fma(-a, elem, get_lane(rd, i)); // FMLS
+                else if (u == 0U && opc == 9U) res = a * elem;                            // FMUL
+                else if (u == 1U && opc == 9U) res = fp_mulx(a, elem);                    // FMULX
+                else { record_stop({StopReason::exception, 0, 0, VmError::none}); return; }
+                put_lane(i, f32_to_fp16(res));
+            }
+        } else if ((insn & 0xbff8fc00U) == 0x0f00fc00U) {
+            // 2. Modified immediate: FMOV Vd.4h/.8h, #imm8
+            const std::uint32_t lanes = ((insn >> 30U) & 1U) ? 8U : 4U;
+            const std::uint32_t imm8 = (((insn >> 16U) & 7U) << 5U) | ((insn >> 5U) & 0x1fU);
+            const std::uint16_t sign = static_cast<std::uint16_t>((imm8 & 0x80U) << 8U);
+            const std::uint16_t b6 = static_cast<std::uint16_t>((imm8 >> 6U) & 1U);
+            const std::uint16_t exp = static_cast<std::uint16_t>(((b6 ^ 1U) << 4U) | (b6 ? 0x0cU : 0x00U) | ((imm8 >> 4U) & 3U));
+            const std::uint16_t frac = static_cast<std::uint16_t>((imm8 & 0xfU) << 6U);
+            const std::uint16_t h = static_cast<std::uint16_t>(sign | (exp << 10U) | frac);
+            for (std::uint32_t i = 0U; i < lanes; ++i) put_lane(i, h);
+        } else if ((insn & 0x9f60c400U) == 0x0e400400U || (insn & 0xdf60c400U) == 0x5e400400U) {
+            // 3. Three-same FP16 (vector & scalar)
+            const bool is_scalar = ((insn & 0x10000000U) != 0U);
+            const std::uint32_t lanes = is_scalar ? 1U : (((insn >> 30U) & 1U) ? 8U : 4U);
+            const std::uint32_t u = (insn >> 29U) & 1U;
+            const std::uint32_t a_bit = (insn >> 23U) & 1U;
+            const std::uint32_t rm = (insn >> 16U) & 31U;
+            const std::uint32_t opc = (insn >> 11U) & 7U;
+            const std::uint32_t key = (u << 4U) | (a_bit << 3U) | opc;
+
+            const auto pair_elem = [&](std::uint32_t p) noexcept -> float {
+                return (p < lanes) ? get_lane(rn, p) : get_lane(rm, p - lanes);
+            };
+            for (std::uint32_t i = 0U; i < lanes; ++i) {
+                const float x = get_lane(rn, i);
+                const float y = get_lane(rm, i);
+                std::uint16_t raw = 0U;
+                switch (key) {
+                case 0x00U: raw = f32_to_fp16(std::fmax(x, y)); break;                                  // FMAXNM
+                case 0x01U: raw = f32_to_fp16(std::fma(x, y, get_lane(rd, i))); break;                  // FMLA
+                case 0x02U: raw = f32_to_fp16(x + y); break;                                            // FADD
+                case 0x03U: raw = f32_to_fp16(fp_mulx(x, y)); break;                                    // FMULX
+                case 0x04U: raw = (x == y) ? 0xffffU : 0U; break;                                       // FCMEQ
+                case 0x06U: raw = f32_to_fp16(fp_max(x, y)); break;                                     // FMAX
+                case 0x07U: {                                                                           // FRECPS
+                    const float p = ((x == 0.0f && std::isinf(y)) || (std::isinf(x) && y == 0.0f)) ? 0.0f : (x * y);
+                    raw = f32_to_fp16(2.0f - p);
+                    break;
+                }
+                case 0x08U: raw = f32_to_fp16(std::fmin(x, y)); break;                                  // FMINNM
+                case 0x09U: raw = f32_to_fp16(std::fma(-x, y, get_lane(rd, i))); break;                 // FMLS
+                case 0x0aU: raw = f32_to_fp16(x - y); break;                                            // FSUB
+                case 0x0eU: raw = f32_to_fp16(fp_min(x, y)); break;                                     // FMIN
+                case 0x0fU: {                                                                           // FRSQRTS
+                    const float p = ((x == 0.0f && std::isinf(y)) || (std::isinf(x) && y == 0.0f)) ? 0.0f : (x * y);
+                    raw = f32_to_fp16((3.0f - p) * 0.5f);
+                    break;
+                }
+                case 0x10U: raw = f32_to_fp16(std::fmax(pair_elem(2U * i), pair_elem(2U * i + 1U))); break; // FMAXNMP
+                case 0x12U: raw = f32_to_fp16(pair_elem(2U * i) + pair_elem(2U * i + 1U)); break;       // FADDP
+                case 0x13U: raw = f32_to_fp16(x * y); break;                                            // FMUL
+                case 0x14U: raw = (x >= y) ? 0xffffU : 0U; break;                                       // FCMGE
+                case 0x15U: raw = (std::fabs(x) >= std::fabs(y)) ? 0xffffU : 0U; break;                 // FACGE
+                case 0x16U: raw = f32_to_fp16(fp_max(pair_elem(2U * i), pair_elem(2U * i + 1U))); break;// FMAXP
+                case 0x17U: raw = f32_to_fp16(x / y); break;                                            // FDIV
+                case 0x18U: raw = f32_to_fp16(std::fmin(pair_elem(2U * i), pair_elem(2U * i + 1U))); break; // FMINNMP
+                case 0x1aU: raw = f32_to_fp16(std::fabs(x - y)); break;                                 // FABD
+                case 0x1cU: raw = (x > y) ? 0xffffU : 0U; break;                                        // FCMGT
+                case 0x1dU: raw = (std::fabs(x) > std::fabs(y)) ? 0xffffU : 0U; break;                  // FACGT
+                case 0x1eU: raw = f32_to_fp16(fp_min(pair_elem(2U * i), pair_elem(2U * i + 1U))); break;// FMINP
+                default: record_stop({StopReason::exception, 0, 0, VmError::none}); return;
+                }
+                put_lane(i, raw);
+            }
+        } else if ((insn & 0x9f7e0c00U) == 0x0e780800U || (insn & 0xdf7e0c00U) == 0x5e780800U) {
+            // 4. Two-reg misc FP16 (vector & scalar)
+            const bool is_scalar = ((insn & 0x10000000U) != 0U);
+            const std::uint32_t lanes = is_scalar ? 1U : (((insn >> 30U) & 1U) ? 8U : 4U);
+            const std::uint32_t u = (insn >> 29U) & 1U;
+            const std::uint32_t a_bit = (insn >> 23U) & 1U;
+            const std::uint32_t opc = (insn >> 12U) & 0x1fU;
+            const std::uint32_t key = (u << 6U) | (a_bit << 5U) | opc;
+
+            const auto cvt_f_to_i16 = [](float fv, bool is_unsigned) noexcept -> std::uint16_t {
+                if (std::isnan(fv)) return 0U;
+                if (is_unsigned) {
+                    if (fv <= 0.0f) return 0U;
+                    if (fv >= 65535.0f) return 65535U;
+                    return static_cast<std::uint16_t>(fv);
+                }
+                if (fv >= 32767.0f) return static_cast<std::uint16_t>(32767);
+                if (fv <= -32768.0f) return static_cast<std::uint16_t>(static_cast<std::int16_t>(-32768));
+                return static_cast<std::uint16_t>(static_cast<std::int16_t>(fv));
+            };
+
+            for (std::uint32_t i = 0U; i < lanes; ++i) {
+                const std::uint16_t r_in = get_lane_raw(rn, i);
+                const float x = fp16_to_f32(r_in);
+                std::uint16_t raw = 0U;
+                switch (key) {
+                case 0x18U: raw = f32_to_fp16(std::nearbyint(x)); break;                                // FRINTN
+                case 0x19U: raw = f32_to_fp16(std::floor(x)); break;                                    // FRINTM
+                case 0x1aU: raw = cvt_f_to_i16(std::nearbyint(x), false); break;                        // FCVTNS
+                case 0x1bU: raw = cvt_f_to_i16(std::floor(x), false); break;                            // FCVTMS
+                case 0x1cU: raw = cvt_f_to_i16(std::round(x), false); break;                            // FCVTAS
+                case 0x1dU: raw = f32_to_fp16(static_cast<float>(static_cast<std::int16_t>(r_in))); break; // SCVTF
+                case 0x2cU: raw = (x > 0.0f) ? 0xffffU : 0U; break;                                     // FCMGT #0
+                case 0x2dU: raw = (x == 0.0f) ? 0xffffU : 0U; break;                                    // FCMEQ #0
+                case 0x2eU: raw = (x < 0.0f) ? 0xffffU : 0U; break;                                     // FCMLT #0
+                case 0x2fU: raw = static_cast<std::uint16_t>(r_in & 0x7fffU); break;                    // FABS
+                case 0x38U: raw = f32_to_fp16(std::ceil(x)); break;                                     // FRINTP
+                case 0x39U: raw = f32_to_fp16(std::trunc(x)); break;                                    // FRINTZ
+                case 0x3aU: raw = cvt_f_to_i16(std::ceil(x), false); break;                             // FCVTPS
+                case 0x3bU: raw = cvt_f_to_i16(std::trunc(x), false); break;                            // FCVTZS
+                case 0x3dU: raw = f32_to_fp16(1.0f / x); break;                                         // FRECPE
+                case 0x3fU: {                                                                           // FRECPX (scalar)
+                    if (std::isnan(x) || std::isinf(x) || x == 0.0f) {
+                        raw = r_in;
+                    } else {
+                        const std::uint16_t sign = static_cast<std::uint16_t>(r_in & 0x8000U);
+                        const std::uint16_t exp = static_cast<std::uint16_t>((r_in >> 10U) & 0x1fU);
+                        const std::uint16_t inv_exp = static_cast<std::uint16_t>(exp > 30U ? 0U : (30U - exp));
+                        raw = static_cast<std::uint16_t>(sign | (inv_exp << 10U));
+                    }
+                    break;
+                }
+                case 0x58U: raw = f32_to_fp16(std::round(x)); break;                                    // FRINTA
+                case 0x59U: raw = f32_to_fp16(std::nearbyint(x)); break;                                // FRINTX
+                case 0x5aU: raw = cvt_f_to_i16(std::nearbyint(x), true); break;                         // FCVTNU
+                case 0x5bU: raw = cvt_f_to_i16(std::floor(x), true); break;                             // FCVTMU
+                case 0x5cU: raw = cvt_f_to_i16(std::round(x), true); break;                             // FCVTAU
+                case 0x5dU: raw = f32_to_fp16(static_cast<float>(r_in)); break;                         // UCVTF
+                case 0x6cU: raw = (x >= 0.0f) ? 0xffffU : 0U; break;                                    // FCMGE #0
+                case 0x6dU: raw = (x <= 0.0f) ? 0xffffU : 0U; break;                                    // FCMLE #0
+                case 0x6fU: raw = static_cast<std::uint16_t>(r_in ^ 0x8000U); break;                    // FNEG
+                case 0x79U: raw = f32_to_fp16(std::nearbyint(x)); break;                                // FRINTI
+                case 0x7aU: raw = cvt_f_to_i16(std::ceil(x), true); break;                              // FCVTPU
+                case 0x7bU: raw = cvt_f_to_i16(std::trunc(x), true); break;                             // FCVTZU
+                case 0x7dU: raw = f32_to_fp16(x < 0.0f ? std::numeric_limits<float>::quiet_NaN() : (1.0f / std::sqrt(x))); break; // FRSQRTE
+                case 0x7fU: raw = f32_to_fp16(std::sqrt(x)); break;                                     // FSQRT
+                default: record_stop({StopReason::exception, 0, 0, VmError::none}); return;
+                }
+                put_lane(i, raw);
+            }
+        } else if ((insn & 0xbf7fcc00U) == 0x0e30c800U) {
+            // 5. Across-lanes FP16: FMAXNMV/FMINNMV/FMAXV/FMINV
+            const std::uint32_t lanes = ((insn >> 30U) & 1U) ? 8U : 4U;
+            const bool is_min = ((insn >> 23U) & 1U) != 0U;
+            const bool is_nm = (((insn >> 12U) & 0xfU) == 0xcU);
+            float acc = get_lane(rn, 0U);
+            for (std::uint32_t i = 1U; i < lanes; ++i) {
+                const float v = get_lane(rn, i);
+                if (is_nm) acc = is_min ? std::fmin(acc, v) : std::fmax(acc, v);
+                else acc = is_min ? fp_min(acc, v) : fp_max(acc, v);
+            }
+            put_lane(0U, f32_to_fp16(acc));
+        } else {
+            record_stop({StopReason::exception, 0, 0, VmError::none});
+            return;
+        }
+
+        vecs[rd] = out;
+        jit->SetVectors(vecs);
         jit->SetPC(instruction_pc + 4U);
     }
 
