@@ -78,7 +78,6 @@ constexpr std::uint32_t kPthRwTypeWrite = 0x04U;
 constexpr std::uint32_t kPthRwTypeMask = 0xffU;
 constexpr std::uint32_t kPthRwShftTypeRead = 0x0100U;
 constexpr std::uint32_t kPthRwShftTypeWrite = 0x0400U;
-constexpr std::uint32_t kPthRwShftTypeMask = 0xff00U;
 
 constexpr std::uint32_t kKwUnlockPrepost = 0x01U;
 constexpr std::uint32_t kKwUnlockPrepostReadlock = 0x08U;

@@ -11,7 +11,6 @@
 namespace macosarm {
 namespace {
 
-constexpr std::uint32_t kMachMsgHeaderSize = 24U;
 constexpr std::uint32_t kMachMsgBitsComplex = 0x80000000U;
 constexpr std::uint8_t kMachMsgTypeMoveSend = 17U;
 constexpr std::uint8_t kMachMsgTypeMoveSendOnce = 18U;
