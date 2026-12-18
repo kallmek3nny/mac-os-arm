@@ -200,5 +200,15 @@ int main() {
            "descriptor attribute queries consume the low fd word and preflight full result copyout");
     host.attributes.status.access_time.nanoseconds = 1000000000;
     expect(get().error == SyscallDispatchError::host_contract_violation, "malformed native timestamps cannot enter packed records");
+    host.attributes.status.access_time.nanoseconds = 0;
+    host.attributes.full_path = "/System/Library/Fonts/SFNS.ttf";
+    expect(attributes(kDarwinAttrCmnFullpath | kDarwinAttrCmnObjtag | kDarwinAttrCmnUseraccess | kDarwinAttrCmnFndrinfo) &&
+               get() && ok() && read() && word(0) > 52 && word(4) == 16U && word(40) == 6U &&
+               word(44) == 8U && word(48) == host.attributes.full_path->size() + 1U &&
+               bytes[52] == std::byte{'/'},
+           "getattrlist supports ATTR_CMN_FULLPATH, OBJTAG, FNDRINFO, and USERACCESS");
+    expect(attributes(0, kDarwinAttrVolInfo | kDarwinAttrVolCapabilities | kDarwinAttrVolUuid | kDarwinAttrVolAttributes) &&
+               get() && ok() && read() && word(0) == 4 + 32 + 16 + 40 && word(4) != 0 && word(36) == 0x4d41434fU,
+           "getattrlist supports ATTR_VOL_CAPABILITIES, ATTR_VOL_UUID, and ATTR_VOL_ATTRIBUTES");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

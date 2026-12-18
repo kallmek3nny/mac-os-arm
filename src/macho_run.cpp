@@ -5,6 +5,7 @@
 #include "macosarm/host_audio.hpp"
 #include "macosarm/host_display.hpp"
 #include "macosarm/host_dns.hpp"
+#include "macosarm/host_fonts.hpp"
 #include "macosarm/mach_bootstrap.hpp"
 #include "macosarm/macho_container.hpp"
 #include "macosarm/session.hpp"
@@ -1319,11 +1320,15 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     std::unordered_set<std::string> virtual_framework_dirs_;
     std::unordered_map<std::string, std::string> virtual_framework_symlinks_;
     std::unordered_map<std::string, std::shared_ptr<const std::vector<std::byte>>> virtual_files_;
+    std::shared_ptr<macosarm::HostFontBridge> host_font_bridge_;
 
     [[nodiscard]] std::shared_ptr<const std::vector<std::byte>> find_virtual_file(std::string_view path) const {
-        if (virtual_files_.empty()) return nullptr;
+        if (virtual_files_.empty() && !host_font_bridge_) return nullptr;
         const std::string norm = expand_virtual_framework_symlinks(path, true);
         if (const auto it = virtual_files_.find(norm); it != virtual_files_.end()) return it->second;
+        if (host_font_bridge_ && host_font_bridge_->has_virtual_font(norm)) {
+            return host_font_bridge_->get_virtual_font_bytes(norm);
+        }
         return nullptr;
     }
 
@@ -2460,6 +2465,13 @@ public:
         virtual_files_.emplace(
             "/System/Library/Frameworks/AppKit.framework/NSTextViewContextMenu.nib",
             std::move(empty_nib));
+        if (!host_font_bridge_) {
+            host_font_bridge_ = std::make_shared<macosarm::HostFontBridge>();
+        }
+        if (!host_font_bridge_->virtual_font_paths().empty()) {
+            virtual_framework_dirs_.insert("/System/Library/Fonts");
+            virtual_framework_dirs_.insert("/System/Library/Fonts/Supplemental");
+        }
     }
 
     macosarm::HostFilesystemResult root_filesystem() const {
@@ -2508,14 +2520,15 @@ public:
                 auto vres = (nofollow || nofollow_any) ? link_status(path) : path_status(path);
                 if (vres) {
                     const std::string norm = expand_virtual_framework_symlinks(path, !(nofollow || nofollow_any));
-                    return {vres.status, attribute_name(norm.empty() ? path : std::string_view(norm)), {1, 0}, 0};
+                    const std::string full = norm.empty() ? std::string(path) : norm;
+                    return {vres.status, attribute_name(full), {1, 0}, 0, full};
                 }
             }
             return {{}, {}, {}, location.error};
         }
         auto result = nofollow || nofollow_any ? link_status(location.guest) : path_status(location.guest);
         if (!result) return {{}, {}, {}, result.error};
-        return {result.status, attribute_name(location.guest), {1, 0}, 0};
+        return {result.status, attribute_name(location.guest), {1, 0}, 0, location.guest};
     }
 
     macosarm::HostAttributesResult attributes_fd(std::int32_t fd) override {
@@ -2523,9 +2536,10 @@ public:
         if (!file) return {{}, {}, {}, is_open(fd) ? macosarm::kDarwinErrnoEinval : macosarm::kDarwinErrnoEbadf};
         const auto result = file_status(fd);
         if (!result) return {{}, {}, {}, result.error};
-        // A basename can outlive the removed namespace entry; this is not
-        // F_GETPATH and does not claim that the old absolute path still exists.
-        return {result.status, attribute_name(file->guest_path), {1, 0}, 0};
+        // A basename can outlive the removed namespace entry; only advertise full_path while still linked.
+        std::optional<std::string> full;
+        if (!file->unlinked && !file->guest_path.empty()) full = file->guest_path;
+        return {result.status, attribute_name(file->guest_path), {1, 0}, 0, std::move(full)};
     }
 
     macosarm::HostPathOperationResult check_access(
@@ -3414,6 +3428,9 @@ public:
                 for (const auto& d : virtual_framework_dirs_) add_child(d, 4U);
                 for (const auto& [lnk, _] : virtual_framework_symlinks_) add_child(lnk, 10U);
                 for (const auto& [vf, _] : virtual_files_) add_child(vf, 8U);
+                if (host_font_bridge_) {
+                    for (const auto& vfont : host_font_bridge_->virtual_font_paths()) add_child(vfont, 8U);
+                }
                 std::sort(entries.begin() + 2, entries.end(), [](const auto& l, const auto& r) { return l.name < r.name; });
                 for (std::size_t index = 0; index < entries.size(); ++index) entries[index].seek_offset = index + 1;
                 file->directory_snapshot = std::move(entries);
@@ -3454,6 +3471,23 @@ public:
                 entries.push_back({identity, 0, type, name});
             }
             if (error) return {{}, 0, false, guest_file_error(error)};
+            if (host_font_bridge_ &&
+                (file->guest_path == "/System/Library/Fonts" ||
+                 file->guest_path == "/System/Library/Fonts/Supplemental")) {
+                std::unordered_set<std::string> seen;
+                for (const auto& entry : entries) seen.insert(entry.name);
+                const std::string prefix = file->guest_path + "/";
+                const auto add_virtual_child = [&](const std::string& full, std::uint8_t dtype) {
+                    if (!full.starts_with(prefix)) return;
+                    const std::string_view rest(full.data() + prefix.size(), full.size() - prefix.size());
+                    if (rest.empty() || rest.find('/') != std::string_view::npos) return;
+                    if (seen.insert(std::string(rest)).second) {
+                        entries.push_back({identity_for(full), 0, dtype, std::string(rest)});
+                    }
+                };
+                for (const auto& d : virtual_framework_dirs_) add_virtual_child(d, 4U);
+                for (const auto& vfont : host_font_bridge_->virtual_font_paths()) add_virtual_child(vfont, 8U);
+            }
             std::sort(entries.begin() + 2, entries.end(), [](const auto& left, const auto& right) {
                 return left.name < right.name;
             });
@@ -4722,6 +4756,7 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
     child_host.virtual_files_ = virtual_files_;
+    child_host.host_font_bridge_ = host_font_bridge_;
     child_host.virtual_cache_images_ = virtual_cache_images_;
     child_host.controlling_tty_ = controlling_tty_;
     SpawnEnvironment child_env = *spawn_env_;
@@ -4880,6 +4915,7 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
     child_host.virtual_files_ = virtual_files_;
+    child_host.host_font_bridge_ = host_font_bridge_;
     child_host.virtual_cache_images_ = virtual_cache_images_;
     child_host.controlling_tty_ = controlling_tty_;
     child_host.descriptors_ = descriptors_; // fork preserves all descriptors including O_CLOEXEC
@@ -4949,6 +4985,7 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     exec_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     exec_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
     exec_host.virtual_files_ = virtual_files_;
+    exec_host.host_font_bridge_ = host_font_bridge_;
     exec_host.virtual_cache_images_ = virtual_cache_images_;
     exec_host.controlling_tty_ = controlling_tty_;
     exec_host.descriptors_.clear();

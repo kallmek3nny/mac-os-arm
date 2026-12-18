@@ -279,12 +279,16 @@ struct AttributeWriter {
 }
 
 constexpr auto common_mask = kDarwinAttrCmnName | kDarwinAttrCmnDevid | kDarwinAttrCmnFsid | kDarwinAttrCmnObjtype |
-    kDarwinAttrCmnObjid | kDarwinAttrCmnCrtime | kDarwinAttrCmnModtime | kDarwinAttrCmnChgtime | kDarwinAttrCmnAcctime |
+    kDarwinAttrCmnObjtag | kDarwinAttrCmnObjid | kDarwinAttrCmnObjpermanentid | kDarwinAttrCmnScript |
+    kDarwinAttrCmnCrtime | kDarwinAttrCmnModtime | kDarwinAttrCmnChgtime | kDarwinAttrCmnAcctime |
+    kDarwinAttrCmnBkuptime | kDarwinAttrCmnFndrinfo |
     kDarwinAttrCmnOwnerid | kDarwinAttrCmnGrpid | kDarwinAttrCmnAccessmask | kDarwinAttrCmnFlags |
-    kDarwinAttrCmnFileid | kDarwinAttrCmnError | kDarwinAttrCmnReturned;
+    kDarwinAttrCmnUseraccess | kDarwinAttrCmnFileid | kDarwinAttrCmnFullpath |
+    kDarwinAttrCmnError | kDarwinAttrCmnReturned;
 constexpr auto file_mask = kDarwinAttrFileLinkcount | kDarwinAttrFileTotalsize | kDarwinAttrFileAllocsize |
-    kDarwinAttrFileIoblocksize | kDarwinAttrFileDevtype | kDarwinAttrFileDatalength | kDarwinAttrFileDataallocsize;
-constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirIoblocksize;
+    kDarwinAttrFileIoblocksize | kDarwinAttrFileDevtype | kDarwinAttrFileDatalength | kDarwinAttrFileDataallocsize |
+    kDarwinAttrFileRsrclength | kDarwinAttrFileRsrcallocsize;
+constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirEntrycount | kDarwinAttrDirMountstatus | kDarwinAttrDirIoblocksize;
 
 [[nodiscard]] bool valid_attribute_status(const HostFileStatus& status) {
     const auto valid_time = [](const DarwinTimespec& time) { return time.nanoseconds >= 0 && time.nanoseconds < 1000000000; };
@@ -296,25 +300,45 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirIoblocks
 // Attributes after the common name, device and filesystem fields have the
 // same four-byte packed layout in single-object and directory batch requests.
 [[nodiscard]] std::uint32_t pack_vnode_fields(AttributeWriter& packed, const HostFileStatus& status,
-    std::uint32_t common, std::uint32_t directory, std::uint32_t file) {
-    if ((common & kDarwinAttrCmnObjid) && status.inode > UINT32_MAX) return kDarwinErrnoEoverflow;
+    std::uint32_t common, std::uint32_t directory, std::uint32_t file,
+    std::optional<std::string_view> full_path = std::nullopt) {
+    if ((common & (kDarwinAttrCmnObjid | kDarwinAttrCmnObjpermanentid)) && status.inode > UINT32_MAX) {
+        return kDarwinErrnoEoverflow;
+    }
     std::uint64_t allocated = 0;
     if (file & (kDarwinAttrFileAllocsize | kDarwinAttrFileDataallocsize)) {
         if (status.blocks > INT64_MAX / 512) return kDarwinErrnoEoverflow;
         allocated = static_cast<std::uint64_t>(status.blocks) * 512;
     }
     if (common & kDarwinAttrCmnObjtype) packed.number(attribute_vtype(status.mode));
+    if (common & kDarwinAttrCmnObjtag) packed.number(16U); // VT_HFS / APFS-compatible tag
     if (common & kDarwinAttrCmnObjid) { packed.number(status.inode); packed.number(0); }
+    if (common & kDarwinAttrCmnObjpermanentid) { packed.number(status.inode); packed.number(0); }
+    if (common & kDarwinAttrCmnScript) packed.number(0U);
     if (common & kDarwinAttrCmnCrtime) packed.time(status.birth_time);
     if (common & kDarwinAttrCmnModtime) packed.time(status.modification_time);
     if (common & kDarwinAttrCmnChgtime) packed.time(status.change_time);
     if (common & kDarwinAttrCmnAcctime) packed.time(status.access_time);
+    if (common & kDarwinAttrCmnBkuptime) packed.time({0, 0});
+    if (common & kDarwinAttrCmnFndrinfo) {
+        for (int z = 0; z < 8; ++z) packed.number(0U);
+    }
     if (common & kDarwinAttrCmnOwnerid) packed.number(status.user_id);
     if (common & kDarwinAttrCmnGrpid) packed.number(status.group_id);
     if (common & kDarwinAttrCmnAccessmask) packed.number(status.mode);
     if (common & kDarwinAttrCmnFlags) packed.number(status.flags);
+    if (common & kDarwinAttrCmnUseraccess) {
+        std::uint32_t acc = 0U;
+        if ((status.mode & 0444U) != 0U) acc |= 4U; // R_OK
+        if ((status.mode & 0222U) != 0U) acc |= 2U; // W_OK
+        if ((status.mode & 0111U) != 0U) acc |= 1U; // X_OK
+        packed.number(acc);
+    }
     if (common & kDarwinAttrCmnFileid) packed.number(status.inode, 8);
+    if (common & kDarwinAttrCmnFullpath) packed.text(full_path);
     if (directory & kDarwinAttrDirLinkcount) packed.number(status.link_count);
+    if (directory & kDarwinAttrDirEntrycount) packed.number(0U);
+    if (directory & kDarwinAttrDirMountstatus) packed.number(full_path && *full_path == "/" ? 1U : 0U);
     if (directory & kDarwinAttrDirIoblocksize) packed.number(static_cast<std::uint32_t>(status.block_size));
     if (file & kDarwinAttrFileLinkcount) packed.number(status.link_count);
     if (file & kDarwinAttrFileTotalsize) packed.number(static_cast<std::uint64_t>(status.size), 8);
@@ -323,6 +347,8 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirIoblocks
     if (file & kDarwinAttrFileDevtype) packed.number(static_cast<std::uint32_t>(status.special_device));
     if (file & kDarwinAttrFileDatalength) packed.number(static_cast<std::uint64_t>(status.size), 8);
     if (file & kDarwinAttrFileDataallocsize) packed.number(allocated, 8);
+    if (file & kDarwinAttrFileRsrclength) packed.number(0ULL, 8);
+    if (file & kDarwinAttrFileRsrcallocsize) packed.number(0ULL, 8);
     return 0;
 }
 
@@ -407,8 +433,9 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirIoblocks
     };
     constexpr auto volume_mask = kDarwinAttrVolFstype | kDarwinAttrVolSize | kDarwinAttrVolSpacefree | kDarwinAttrVolSpaceavail |
         kDarwinAttrVolMinallocation | kDarwinAttrVolAllocationclump | kDarwinAttrVolIoblocksize | kDarwinAttrVolMountpoint |
-        kDarwinAttrVolName | kDarwinAttrVolMountflags | kDarwinAttrVolMounteddevice | kDarwinAttrVolFstypename |
-        kDarwinAttrVolFssubtype | kDarwinAttrVolOwner | kDarwinAttrVolSpaceused | kDarwinAttrVolInfo;
+        kDarwinAttrVolName | kDarwinAttrVolMountflags | kDarwinAttrVolMounteddevice | kDarwinAttrVolCapabilities |
+        kDarwinAttrVolUuid | kDarwinAttrVolFstypename | kDarwinAttrVolFssubtype | kDarwinAttrVolOwner | kDarwinAttrVolSpaceused |
+        kDarwinAttrVolAttributes | kDarwinAttrVolInfo;
     constexpr auto volume_common_mask = kDarwinAttrCmnName | kDarwinAttrCmnDevid | kDarwinAttrCmnFsid |
         kDarwinAttrCmnError | kDarwinAttrCmnReturned;
     const bool bulk = number == kDarwinSysGetattrlistbulk;
@@ -481,11 +508,19 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirIoblocks
         std::optional<std::string_view> name;
         if (volume != 0) name = filesystem.status.volume_name;
         else if (info.name) name = *info.name;
+        std::optional<std::string_view> full_path;
+        if (info.full_path) full_path = *info.full_path;
+        else if (!by_fd && !path.empty() && path.front() == '/') full_path = path;
         auto actual_common = common;
         if ((common & kDarwinAttrCmnName) != 0 && !name) {
             if (!returned) return finish(kDarwinErrnoEinval);
             actual_common &= ~kDarwinAttrCmnName;
             if (!pack_invalid) common &= ~kDarwinAttrCmnName;
+        }
+        if ((common & kDarwinAttrCmnFullpath) != 0 && !full_path) {
+            if (!returned) return finish(kDarwinErrnoEinval);
+            actual_common &= ~kDarwinAttrCmnFullpath;
+            if (!pack_invalid) common &= ~kDarwinAttrCmnFullpath;
         }
         AttributeWriter packed(returned);
         if ((common & kDarwinAttrCmnError) != 0) packed.number(0);
@@ -495,7 +530,7 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirIoblocks
             const auto id = volume != 0 ? filesystem.status.id : info.filesystem_id;
             packed.number(static_cast<std::uint32_t>(id[0])); packed.number(static_cast<std::uint32_t>(id[1]));
         }
-        if (const auto error = pack_vnode_fields(packed, status, common, active_dir, active_file)) return finish(error);
+        if (const auto error = pack_vnode_fields(packed, status, common, active_dir, active_file, full_path)) return finish(error);
         if (volume != 0) {
             const auto& fs = filesystem.status;
             const auto capacity_field = [&](std::uint32_t bit, std::uint64_t blocks) {
@@ -518,9 +553,36 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirIoblocks
             if ((volume & kDarwinAttrVolName) != 0) packed.text(fs.volume_name);
             if ((volume & kDarwinAttrVolMountflags) != 0) packed.number(fs.flags);
             if ((volume & kDarwinAttrVolMounteddevice) != 0) packed.text(fs.source);
+            if ((volume & kDarwinAttrVolCapabilities) != 0) {
+                // vol_capabilities_attr_t: capabilities[4] + valid[4]
+                constexpr std::uint32_t kFormatCaps = 0x00000001U /* PERSISTENTOBJECTIDS */ |
+                    0x00000002U /* SYMBOLICLINKS */ | 0x00000004U /* HARDLINKS */ |
+                    0x00000080U /* CASE_PRESERVING */ | 0x00000100U /* FAST_STATFS */ |
+                    0x00000200U /* 2TB_FILESIZE */;
+                constexpr std::uint32_t kIntCaps = 0x00000002U /* ATTRLIST */ | 0x00000020U /* READDIRATTR */;
+                packed.number(kFormatCaps); packed.number(kIntCaps); packed.number(0U); packed.number(0U);
+                packed.number(kFormatCaps); packed.number(kIntCaps); packed.number(0U); packed.number(0U);
+            }
+            if ((volume & kDarwinAttrVolUuid) != 0) {
+                // Deterministic 16-byte volume UUID (RFC 4122 v4).
+                packed.number(0x4d41434fU);
+                packed.number(0x40005332U);
+                packed.number(0x80003700U);
+                packed.number(0x00000001U);
+            }
             if ((volume & kDarwinAttrVolFstypename) != 0) packed.text(fs.type_name);
             if ((volume & kDarwinAttrVolFssubtype) != 0) packed.number(fs.subtype);
             if ((volume & kDarwinAttrVolOwner) != 0) packed.number(fs.owner);
+            if ((volume & kDarwinAttrVolAttributes) != 0) {
+                // vol_attributes_attr_t: validattr (20B) + nativeattr (20B)
+                for (int pass = 0; pass < 2; ++pass) {
+                    packed.number(common_mask);
+                    packed.number(volume_mask & ~kDarwinAttrVolInfo);
+                    packed.number(directory_mask);
+                    packed.number(file_mask);
+                    packed.number(0U);
+                }
+            }
         }
         packed.finish();
         if (packed.bytes.size() > kDarwinAttrMaxBuffer) return finish(kDarwinErrnoEnomem);
@@ -1638,8 +1700,9 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirIoblocks
     constexpr std::uint32_t prot_mask = 7U;
     constexpr std::uint32_t kDarwinMapNoreserve = 0x0040U;
     constexpr std::uint32_t valid_flags =
-        kDarwinMapPrivate | kDarwinMapFixed | kDarwinMapNoreserve | kDarwinMapJit |
-        kDarwinMapAnonymous | kDarwinMapUnix03 | kDarwinMapShared;
+        kDarwinMapPrivate | kDarwinMapFixed | kDarwinMapNoreserve | kDarwinMapNoextend |
+        kDarwinMapHassemaphore | kDarwinMapNocache | kDarwinMapJit | kDarwinMapAnonymous |
+        kDarwinMapResilientCodesign | kDarwinMapResilientMedia | kDarwinMapUnix03 | kDarwinMapShared;
 
     const std::uint64_t length = state.x[1];
     const std::uint32_t prot = static_cast<std::uint32_t>(state.x[2]);

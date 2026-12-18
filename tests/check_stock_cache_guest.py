@@ -608,7 +608,6 @@ def main():
                 fonts_dir = root / "System" / "Library" / "Fonts"
                 fonts_dir.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
-                shutil.copyfile(coretext_font, fonts_dir / "SFNS.ttf")
                 bold_candidate = coretext_font.with_name("arialbd.ttf")
                 shutil.copyfile(bold_candidate if bold_candidate.is_file() else coretext_font, fonts_dir / "Arial-Bold.ttf")
             stubs = [
@@ -635,7 +634,6 @@ def main():
                 fonts_dir = root / "System" / "Library" / "Fonts"
                 fonts_dir.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
-                shutil.copyfile(coretext_font, fonts_dir / "SFNS.ttf")
             stubs = [
                 write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_snprintf", "_strstr"]),
                 write_stub(root, "/usr/lib/libobjc.A.dylib", [
@@ -671,7 +669,6 @@ def main():
                 fonts_dir = root / "System" / "Library" / "Fonts"
                 fonts_dir.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
-                shutil.copyfile(coretext_font, fonts_dir / "SFNS.ttf")
                 bold_candidate = coretext_font.with_name("arialbd.ttf")
                 shutil.copyfile(bold_candidate if bold_candidate.is_file() else coretext_font, fonts_dir / "Arial-Bold.ttf")
             stubs = [
@@ -710,7 +707,6 @@ def main():
                 fonts_dir = root / "System" / "Library" / "Fonts"
                 fonts_dir.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
-                shutil.copyfile(coretext_font, fonts_dir / "SFNS.ttf")
             stubs = [
                 write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_fflush"]),
                 write_stub(root, "/usr/lib/libobjc.A.dylib", [
@@ -897,7 +893,6 @@ def main():
                     fonts_dir = root / "System" / "Library" / "Fonts"
                     fonts_dir.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
-                    shutil.copyfile(coretext_font, fonts_dir / "SFNS.ttf")
                 stubs = [
                     write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_fflush"]),
                     write_stub(root, "/usr/lib/libobjc.A.dylib", [
@@ -1196,6 +1191,7 @@ def main():
                 write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts"]),
                 write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
                     "_CFStringCreateWithCString", "_CFDictionaryCreate", "_CFAttributedStringCreate",
+                    "_CFURLCreateFromFileSystemRepresentation", "_CFArrayGetCount",
                     "_CFRelease", "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),
                 write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
                     "_CGDataProviderCreateWithFilename", "_CGDataProviderRelease",
@@ -1205,7 +1201,10 @@ def main():
                     "_CGContextSetRGBFillColor", "_CGContextFillRect", "_CGContextSetTextPosition",
                     "_CGContextSetShouldSmoothFonts", "_CGContextSetAllowsFontSmoothing", "_CGContextRelease"]),
                 write_stub(root, "/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText", [
-                    "_CTFontCreateWithGraphicsFont", "_CTLineCreateWithAttributedString", "_CTLineDraw",
+                    "_CTFontCreateWithGraphicsFont", "_CTFontCreateUIFontForLanguage",
+                    "_CTFontCreateWithName", "_CTFontGetGlyphCount", "_CTFontGetGlyphsForCharacters",
+                    "_CTFontManagerCreateFontDescriptorsFromURL",
+                    "_CTLineCreateWithAttributedString", "_CTLineDraw",
                     "_CTLineGetTypographicBounds", "_kCTFontAttributeName", "_kCTForegroundColorAttributeName"]),
             ]
         elif args.frameworks:

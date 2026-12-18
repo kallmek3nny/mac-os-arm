@@ -293,5 +293,16 @@ int main() {
         expect(vm.mappings().size() == 1 && vm.resident_page_count() == 1 && vm.read(sentinel, byte) && byte == marker,
                "failed file population removes every created mapping and resident page");
     }
+    {
+        // Advisory Darwin mmap flags used by Apple frameworks (e.g. libFontParser MAP_RESILIENT_MEDIA).
+        GuestAddressSpace vm;
+        Host host;
+        host.file.resize(page, std::byte{0x42});
+        CpuState state;
+        constexpr auto resilient = kDarwinMapPrivate | kDarwinMapResilientMedia | kDarwinMapNocache | kDarwinMapUnix03;
+        expect(map_file(vm, host, state, page, 0, 1, resilient) &&
+                   (state.pstate & kA64PstateCarry) == 0 && state.x[0] != 0,
+               "file mmap accepts MAP_RESILIENT_MEDIA and MAP_NOCACHE flags");
+    }
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

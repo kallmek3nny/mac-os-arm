@@ -1,8 +1,8 @@
 {
-  "verified_date": "2026-12-17",
+  "verified_date": "2026-12-18",
   "source_revision": "d390edf8320bc322217fbcd8e2e9b2bc04540fd2",
   "platform": "Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3",
-  "core_test_count": 60,
+  "core_test_count": 61,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
   "tests": [
     "macos-system-boot-control",
@@ -49,6 +49,7 @@
     "mach-bootstrap-services",
     "host-trustd-x509",
     "host-dns",
+    "host-fonts",
     "darwin-iokit",
     "host-gpu-translation",
     "host-audio-output",
