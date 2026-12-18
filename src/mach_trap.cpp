@@ -211,6 +211,85 @@ struct AnonymousMachMapping {
 
 constexpr std::uint32_t kMachVmFlagsPermanent = 0x0080U;
 constexpr std::uint32_t kMachVmFlagsOverwrite = 0x4000U;
+constexpr std::uint32_t kMapMemNamedCreate = 0x020000U;
+
+class SharedMemoryEntryBacking final : public MemoryBacking {
+public:
+    explicit SharedMemoryEntryBacking(std::size_t size) : bytes_(size, std::byte{0}) {}
+
+    [[nodiscard]] VmResult probe(std::uint64_t offset, std::uint64_t size, bool) const noexcept override {
+        if (offset > bytes_.size() || size > bytes_.size() - offset) return {VmError::backing_unavailable};
+        return {};
+    }
+
+    [[nodiscard]] VmResult read(std::uint64_t offset, std::span<std::byte> out) const noexcept override {
+        if (offset > bytes_.size() || out.size() > bytes_.size() - offset) return {VmError::backing_unavailable};
+        std::copy_n(bytes_.data() + offset, out.size(), out.data());
+        return {};
+    }
+
+    [[nodiscard]] VmResult write(std::uint64_t offset, std::span<const std::byte> bytes) noexcept override {
+        if (offset > bytes_.size() || bytes.size() > bytes_.size() - offset) return {VmError::backing_unavailable};
+        std::copy_n(bytes.data(), bytes.size(), bytes_.data() + offset);
+        return {};
+    }
+
+    [[nodiscard]] VmResult sync(std::uint64_t, std::uint64_t, bool, bool) noexcept override {
+        return {};
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return bytes_.size(); }
+
+private:
+    std::vector<std::byte> bytes_;
+};
+
+[[nodiscard]] AnonymousMachMapping map_backed_mach_range(GuestAddressSpace& address_space,
+    std::uint64_t hint, std::uint64_t raw_size, std::uint64_t alignment_mask, std::uint32_t flags,
+    std::uint32_t raw_protection, std::uint32_t maximum,
+    std::shared_ptr<MemoryBacking> backing, std::uint64_t backing_offset) {
+    constexpr auto page_mask = GuestAddressSpace::kPageSize - 1;
+    const auto size = round_up_guest_page(raw_size);
+    const auto mask = alignment_mask | page_mask;
+    const bool overwrite = (flags & kMachVmFlagsOverwrite) != 0;
+    const bool anywhere = (flags & kMachVmFlagsAnywhere) != 0;
+    constexpr std::uint32_t kAllowedMapFlags =
+        kMachVmAliasMask | kMachVmFlagsAnywhere | kMachVmFlagsPurgable | kMachVmFlagsPermanent | kMachVmFlagsOverwrite;
+    if (!size || !backing || (backing_offset & page_mask) != 0 ||
+        mask == UINT64_MAX || (mask & (mask + 1)) != 0 ||
+        (flags & ~kAllowedMapFlags) != 0 || (overwrite && anywhere) ||
+        (maximum & ~kMachVmProtMask) != 0 || (raw_protection & ~maximum) != 0) {
+        return {0, 0, kMachKernInvalidArgument};
+    }
+
+    auto base = hint & ~page_mask;
+    if (anywhere) {
+        const auto candidate = address_space.find_free_range(
+            std::max(base, MachContext::kVmAnywhereBase), *size, mask + 1);
+        if (!candidate) return {0, 0, kMachKernNoSpace};
+        base = *candidate;
+    } else if ((base & mask) != 0) {
+        return {0, 0, kMachKernNoSpace};
+    }
+
+    const auto initial = decode_vm_protection(raw_protection & ~kMachVmProtExecute);
+    const auto max_protection = decode_vm_protection(maximum & ~kMachVmProtExecute);
+    VmResult mapped;
+    if (overwrite) {
+        if (*size > UINT64_MAX - base) return {0, 0, kMachKernNoSpace};
+        GuestAddressSpace prepared;
+        mapped = prepared.map_backed(base, *size, initial, max_protection, std::move(backing), backing_offset);
+        if (mapped) mapped = address_space.install_range(base, *size, std::move(prepared), true);
+    } else {
+        mapped = address_space.map_backed(base, *size, initial, max_protection, std::move(backing), backing_offset);
+    }
+    if (!mapped) {
+        const auto error = mapped.error == VmError::overlap || mapped.error == VmError::address_overflow
+            ? kMachKernNoSpace : kMachKernResourceShortage;
+        return {0, 0, error};
+    }
+    return {base, *size, kMachKernSuccess};
+}
 
 [[nodiscard]] AnonymousMachMapping map_anonymous_mach_range(GuestAddressSpace& address_space,
     std::uint64_t hint, std::uint64_t raw_size, std::uint64_t alignment_mask, std::uint32_t flags,
@@ -731,9 +810,22 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 const auto* host_mem = object_port != 0U ? context.host_memory_entry(object_port) : nullptr;
                 const auto guest_mem = (object_port != 0U && host_mem == nullptr)
                     ? context.guest_memory_entry(object_port) : std::nullopt;
+                const std::uint64_t map_offset = wide(76);
+                const bool shared_guest_backing = guest_mem.has_value() && guest_mem->backing != nullptr && word(84) == 0U;
                 if ((object_port != 0U && host_mem == nullptr && !guest_mem) || word(32) != 0 || (word(36) & 0xff00ffffU) != 0 ||
-                    wide(76) != 0 || word(84) != 0 || word(96) > 2) {
+                    (!shared_guest_backing && map_offset != 0) || word(84) != 0 || word(96) > 2) {
                     mapped.status = kMachKernInvalidArgument;
+                } else if (shared_guest_backing) {
+                    const auto cur_prot = word(88);
+                    const auto max_prot = word(92);
+                    mapped = map_backed_mach_range(
+                        address_space, wide(48), wide(56), wide(64), word(72), cur_prot, max_prot,
+                        guest_mem->backing, map_offset);
+                    if (mapped.status == kMachKernSuccess && (word(72) & kMachVmFlagsPurgable) != 0) {
+                        if (const auto alloc_id = address_space.allocation_id_at(mapped.base)) {
+                            context.register_purgable_allocation(*alloc_id);
+                        }
+                    }
                 } else {
                     const auto cur_prot = word(88);
                     const auto max_prot = word(92);
@@ -792,10 +884,15 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 40)) {
                 const std::uint64_t req_size = wide(48);
                 const std::uint64_t req_offset = wide(56);
+                const std::uint32_t req_perm = word(64);
                 if (req_size > 0U && req_size <= 256ULL * 1024ULL * 1024ULL) {
                     const auto rounded = round_up_guest_page(req_size);
                     if (rounded) {
-                        entry_port = context.register_guest_memory_entry(req_offset, *rounded);
+                        std::shared_ptr<MemoryBacking> backing;
+                        if ((req_perm & kMapMemNamedCreate) != 0U || req_offset == 0U) {
+                            backing = std::make_shared<SharedMemoryEntryBacking>(static_cast<std::size_t>(*rounded));
+                        }
+                        entry_port = context.register_guest_memory_entry(req_offset, *rounded, std::move(backing));
                         if (entry_port != 0U) {
                             out_size = *rounded;
                             ret = kMachKernSuccess;

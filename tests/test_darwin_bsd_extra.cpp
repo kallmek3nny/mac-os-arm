@@ -364,6 +364,77 @@ int test_misc_bsd_and_spawn() {
     CHECK(call_bsd(st, vm, host, mach, kDarwinSysCsops));
     CHECK(!has_carry(st) && (read_u32(vm, 0x200000ULL) & 0x1U) != 0U);
 
+    // csops XML & DER entitlements blobs include allow-jit and allow-vorbis-decode
+    st = {};
+    st.x[0] = mach.process_id();
+    st.x[1] = 7U; // CS_OPS_ENTITLEMENTS_BLOB
+    st.x[2] = 0x201000ULL;
+    st.x[3] = 512U;
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysCsops) && !has_carry(st));
+    {
+        std::array<std::byte, 512> ent{};
+        CHECK(vm.read(0x201000ULL, ent));
+        CHECK(ent[0] == std::byte{0xfa} && ent[1] == std::byte{0xde} && ent[2] == std::byte{0x71} && ent[3] == std::byte{0x71});
+        const std::string xml(reinterpret_cast<const char*>(ent.data() + 8U), 400U);
+        CHECK(xml.find("com.apple.security.cs.allow-jit") != std::string::npos);
+        CHECK(xml.find("com.apple.coreaudio.allow-vorbis-decode") != std::string::npos);
+    }
+    st = {};
+    st.x[0] = mach.process_id();
+    st.x[1] = 16U; // CS_OPS_DER_ENTITLEMENTS_BLOB
+    st.x[2] = 0x201400ULL;
+    st.x[3] = 256U;
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysCsops) && !has_carry(st));
+    {
+        std::array<std::byte, 256> der{};
+        CHECK(vm.read(0x201400ULL, der));
+        CHECK(der[0] == std::byte{0xfa} && der[1] == std::byte{0xde} && der[2] == std::byte{0x71} && der[3] == std::byte{0x72});
+        const std::string raw(reinterpret_cast<const char*>(der.data() + 8U), 120U);
+        CHECK(raw.find("com.apple.coreaudio.allow-vorbis-decode") != std::string::npos);
+        CHECK(raw.find("com.apple.security.cs.allow-jit") != std::string::npos);
+    }
+
+    // gethostuuid (#142)
+    st = {};
+    st.x[0] = 0ULL; // NULL -> EFAULT
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysGethostuuid) && has_carry(st) && st.x[0] == kDarwinErrnoEfault);
+    st = {};
+    st.x[0] = 0x201800ULL;
+    st.x[1] = 0ULL;
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysGethostuuid) && !has_carry(st) && st.x[0] == 0U);
+    std::array<std::byte, 16> uuid1{}, uuid2{};
+    CHECK(vm.read(0x201800ULL, uuid1));
+    CHECK(uuid1[0] != std::byte{0});
+    std::array<std::byte, 16> ts_zero{};
+    CHECK(vm.write(0x201820ULL, ts_zero));
+    st = {};
+    st.x[0] = 0x201840ULL;
+    st.x[1] = 0x201820ULL;
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysGethostuuid) && !has_carry(st));
+    CHECK(vm.read(0x201840ULL, uuid2) && uuid1 == uuid2);
+
+    // __mac_syscall (#381): Sandbox check-policy (2) -> 0, container-path (4) -> ENOENT, unknown -> ENOSYS
+    const char sb_name[] = "Sandbox";
+    const char amfi_name[] = "AMFI";
+    write_bytes(vm, 0x201900ULL, sb_name, sizeof(sb_name));
+    write_bytes(vm, 0x201920ULL, amfi_name, sizeof(amfi_name));
+    st = {};
+    st.x[0] = 0x201900ULL;
+    st.x[1] = 2U;
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysMacSyscall) && !has_carry(st) && st.x[0] == 0U);
+    st = {};
+    st.x[0] = 0x201900ULL;
+    st.x[1] = 4U;
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysMacSyscall) && has_carry(st) && st.x[0] == kDarwinErrnoEnoent);
+    st = {};
+    st.x[0] = 0x201900ULL;
+    st.x[1] = 99U;
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysMacSyscall) && has_carry(st) && st.x[0] == kDarwinErrnoEnosys);
+    st = {};
+    st.x[0] = 0x201920ULL;
+    st.x[1] = 2U;
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysMacSyscall) && has_carry(st) && st.x[0] == kDarwinErrnoEnosys);
+
     // gettid -> ESRCH; csrctl(GET_ACTIVE_CONFIG) -> 0
     st = {};
     CHECK(call_bsd(st, vm, host, mach, kDarwinSysGettid));

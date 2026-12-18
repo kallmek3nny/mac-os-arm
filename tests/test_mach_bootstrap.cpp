@@ -1321,6 +1321,113 @@ void test_skylight_hierarchical_layer_tree() {
     }
 }
 
+void test_shared_memory_entry_forwarding_and_cfprefsd() {
+    Fixture f;
+    install_host_bootstrap(f.ctx);
+    const auto reply = f.mach_trap(kMachTrapReplyPort, {});
+    const auto local_rx = f.mach_trap(kMachTrapReplyPort, {});
+    expect(reply != 0U && local_rx != 0U, "allocate reply and local receive ports");
+    expect(f.ctx.insert_port_right(local_rx, local_rx, kMachMsgTypeMakeSend) == 0U,
+           "insert send right on local_rx");
+
+    // 1. Create a 32 KiB named shared memory entry via MIG 4817 (MAP_MEM_NAMED_CREATE, offset=0).
+    std::array<std::byte, 68> me_req{};
+    put_u32(me_req, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(me_req, 4, 68U);
+    put_u32(me_req, 8, f.ctx.task_self_port());
+    put_u32(me_req, 12, reply);
+    put_u32(me_req, 20, 4817U);
+    put_u32(me_req, 24, 1U); // parent_entry descriptor (null)
+    me_req[44] = std::byte{1}; // NDR little-endian
+    put_u32(me_req, 48, 0x8000U); // size = 32 KiB
+    put_u32(me_req, 56, 0U);      // offset = 0
+    put_u32(me_req, 64, 0x020003U); // MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE
+    expect(static_cast<bool>(f.vm.write(kBufBase, me_req)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 68U, 64U, reply, 0, 0}) == 0U,
+           "MIG 4817 MAP_MEM_NAMED_CREATE succeeds");
+    std::array<std::byte, 64> me_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, me_rep)) && get_u32(me_rep, 20) == 4917U &&
+               get_u32(me_rep, 28) != 0U && get_u32(me_rep, 48) == 0x8000U,
+           "MIG 4817 returns named memory-entry port and rounded size");
+    const std::uint32_t entry_port = get_u32(me_rep, 28);
+
+    // 2. mach_memory_entry_ownership (0x1326) to memory-entry port returns 36-byte MIG success (0x138a).
+    std::array<std::byte, 48> own_req{};
+    put_u32(own_req, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(own_req, 4, 48U);
+    put_u32(own_req, 8, entry_port);
+    put_u32(own_req, 12, reply);
+    put_u32(own_req, 20, 0x1326U);
+    own_req[28] = std::byte{1};
+    expect(static_cast<bool>(f.vm.write(kBufBase, own_req)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 48U, 64U, reply, 0, 0}) == 0U,
+           "mach_memory_entry_ownership RPC on memory-entry port succeeds");
+    std::array<std::byte, 64> own_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, own_rep)) && get_u32(own_rep, 4) == 36U &&
+               get_u32(own_rep, 20) == 0x138aU && get_u32(own_rep, 32) == 0U,
+           "mach_memory_entry_ownership returns 36-byte KERN_SUCCESS MIG reply");
+
+    // 3. Forward entry_port over local Mach IPC (COPY_SEND) and receive it on local_rx.
+    std::array<std::byte, 40> fwd_msg{};
+    put_u32(fwd_msg, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend);
+    put_u32(fwd_msg, 4, 40U);
+    put_u32(fwd_msg, 8, local_rx);
+    put_u32(fwd_msg, 20, 0x4242U);
+    put_u32(fwd_msg, 24, 1U);
+    put_u32(fwd_msg, 28, entry_port);
+    fwd_msg[38] = std::byte{kMachMsgTypeCopySend};
+    expect(static_cast<bool>(f.vm.write(kBufBase, fwd_msg)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg, 40U, 0U, 0U, 0, 0}) == 0U &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase + 0x100U, kMachRcvMsg, 0U, 128U, local_rx, 0, 0}) == 0U,
+           "local Mach IPC forwards memory-entry send right cleanly");
+    std::array<std::byte, 40> fwd_rx{};
+    expect(static_cast<bool>(f.vm.read(kBufBase + 0x100U, fwd_rx)) && get_u32(fwd_rx, 28) == entry_port,
+           "received local Mach IPC message preserves forwarded memory-entry port");
+
+    // 4. Map entry_port twice (va1, va2) + at page offset 0x4000 (va3) via MIG 4811 (mach_vm_map) and verify live sharing!
+    const auto map_entry = [&](std::uint64_t map_size, std::uint64_t map_offset) -> std::uint64_t {
+        std::array<std::byte, 100> req{};
+        put_u32(req, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+        put_u32(req, 4, 100U);
+        put_u32(req, 8, f.ctx.task_self_port());
+        put_u32(req, 12, reply);
+        put_u32(req, 20, 4811U);
+        put_u32(req, 24, 1U);
+        put_u32(req, 28, entry_port);
+        req[38] = std::byte{kMachMsgTypeCopySend};
+        req[44] = std::byte{1}; // NDR little-endian
+        put_u32(req, 56, static_cast<std::uint32_t>(map_size));
+        put_u32(req, 72, 1U); // VM_FLAGS_ANYWHERE
+        put_u32(req, 76, static_cast<std::uint32_t>(map_offset));
+        put_u32(req, 88, 3U); // cur_prot = RW
+        put_u32(req, 92, 3U); // max_prot = RW
+        if (!f.vm.write(kBufBase, req)) return 0ULL;
+        if (f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 100U, 64U, reply, 0, 0}) != 0U) {
+            return 0ULL;
+        }
+        std::array<std::byte, 64> rep{};
+        if (!f.vm.read(kBufBase, rep) || get_u32(rep, 32) != 0U) return 0ULL;
+        return static_cast<std::uint64_t>(get_u32(rep, 36)) | (static_cast<std::uint64_t>(get_u32(rep, 40)) << 32U);
+    };
+    const std::uint64_t va1 = map_entry(0x8000ULL, 0ULL);
+    const std::uint64_t va2 = map_entry(0x8000ULL, 0ULL);
+    const std::uint64_t va3 = map_entry(0x4000ULL, 0x4000ULL);
+    expect(va1 != 0ULL && va2 != 0ULL && va3 != 0ULL && va1 != va2 && va2 != va3,
+           "mach_vm_map creates distinct virtual aliases for shared memory entry");
+    std::array<std::byte, 4> marker{std::byte{0xde}, std::byte{0xad}, std::byte{0xbe}, std::byte{0xef}};
+    std::array<std::byte, 4> read2{}, read3{};
+    expect(static_cast<bool>(f.vm.write(va1 + 0x4004ULL, marker)) &&
+               static_cast<bool>(f.vm.read(va2 + 0x4004ULL, read2)) &&
+               static_cast<bool>(f.vm.read(va3 + 4ULL, read3)) &&
+               read2 == marker && read3 == marker,
+           "writes through one mach_vm_map alias are immediately visible across all aliases and offset views");
+
+    // 5. Generic empty XPC service handler (still used if registered) is cleanly absent for cfprefsd
+    //    so CFPreferences uses fast local in-memory defaults instead of spinning on empty replies.
+    expect(!f.ctx.lookup_host_service("com.apple.cfprefsd.daemon").has_value(),
+           "com.apple.cfprefsd.daemon is not stubbed with invalid empty XPC replies");
+}
+
 } // namespace
 
 int main() {
@@ -1330,6 +1437,7 @@ int main() {
     test_skylight_carenderserver_and_workloop_sync();
     test_skylight_hierarchical_layer_tree();
     test_pasteboard_xpc_service();
+    test_shared_memory_entry_forwarding_and_cfprefsd();
     if (g_failures != 0) return 1;
     std::cout << "mach bootstrap and host display tests passed\n";
     return 0;

@@ -889,7 +889,12 @@ std::uint32_t MachContext::mod_port_refs(std::uint32_t name, std::uint32_t right
 
 void MachContext::consume_local_send(std::uint32_t name) noexcept {
     const auto it = local_ports_.find(name);
-    if (it == local_ports_.end()) return;
+    if (it == local_ports_.end()) {
+        if (const auto svc = host_services_.find(name); svc != host_services_.end() && svc->second.send_refs > 1U) {
+            --svc->second.send_refs;
+        }
+        return;
+    }
     auto& port = it->second;
     if (port.kind == PortKind::send_once) local_ports_.erase(it);
     else if (port.refs != kMachPortUrefsMax && port.refs != 0) {
@@ -982,7 +987,19 @@ std::uint32_t MachContext::dispatch_iokit_trap(
 
 std::uint32_t MachContext::register_host_memory_entry(std::vector<std::byte> bytes) {
     const auto port = register_host_service(
-        {}, [](MachContext&, const HostMachRequest&) { return kMachMsgSuccess; });
+        {}, [](MachContext& ctx, const HostMachRequest& req) -> std::uint32_t {
+            if (req.reply_port != 0U) {
+                std::vector<std::byte> reply(36U, std::byte{0});
+                write32(reply, 0U, kMachMsgTypeMoveSendOnce << 8U);
+                write32(reply, 4U, 36U);
+                write32(reply, 12U, req.reply_port);
+                write32(reply, 20U, req.message_id + 100U);
+                reply[28U] = std::byte{1}; // NDR little-endian
+                write32(reply, 32U, kMachKernSuccess);
+                (void)ctx.enqueue_host_reply(req.reply_port, std::move(reply));
+            }
+            return kMachMsgSuccess;
+        });
     if (port == 0U) return 0U;
     host_memory_entries_[port] = std::move(bytes);
     return port;
@@ -993,11 +1010,24 @@ const std::vector<std::byte>* MachContext::host_memory_entry(std::uint32_t port)
     return it != host_memory_entries_.end() ? &it->second : nullptr;
 }
 
-std::uint32_t MachContext::register_guest_memory_entry(std::uint64_t guest_address, std::uint64_t size) {
+std::uint32_t MachContext::register_guest_memory_entry(
+    std::uint64_t guest_address, std::uint64_t size, std::shared_ptr<MemoryBacking> backing) {
     const auto port = register_host_service(
-        {}, [](MachContext&, const HostMachRequest&) { return kMachMsgSuccess; });
+        {}, [](MachContext& ctx, const HostMachRequest& req) -> std::uint32_t {
+            if (req.reply_port != 0U) {
+                std::vector<std::byte> reply(36U, std::byte{0});
+                write32(reply, 0U, kMachMsgTypeMoveSendOnce << 8U);
+                write32(reply, 4U, 36U);
+                write32(reply, 12U, req.reply_port);
+                write32(reply, 20U, req.message_id + 100U);
+                reply[28U] = std::byte{1}; // NDR little-endian
+                write32(reply, 32U, kMachKernSuccess);
+                (void)ctx.enqueue_host_reply(req.reply_port, std::move(reply));
+            }
+            return kMachMsgSuccess;
+        });
     if (port == 0U) return 0U;
-    guest_memory_entries_[port] = GuestMemoryEntry{guest_address, size};
+    guest_memory_entries_[port] = GuestMemoryEntry{guest_address, size, std::move(backing)};
     return port;
 }
 
@@ -1368,7 +1398,14 @@ std::uint32_t MachContext::send_local_message(MachMessageSend& send, bool nonblo
     const auto resolve = [&](std::uint32_t name, std::uint32_t disposition, bool reply) -> std::optional<std::uint32_t> {
         if (reply && (name == 0 || name == kMachPortDead)) return name;
         const auto it = local_ports_.find(name);
-        if (it == local_ports_.end()) return std::nullopt;
+        if (it == local_ports_.end()) {
+            if (reply && (disposition == kMachMsgTypeCopySend || disposition == kMachMsgTypeMoveSend)) {
+                if (const auto svc = host_services_.find(name); svc != host_services_.end() && svc->second.send_refs != 0U) {
+                    return name;
+                }
+            }
+            return std::nullopt;
+        }
         const auto& port = it->second;
         if (reply && port.kind == PortKind::dead_name && (moves(disposition) || disposition == kMachMsgTypeCopySend)) return kMachPortDead;
         if (disposition == kMachMsgTypeMoveSendOnce) {
@@ -1529,8 +1566,16 @@ std::uint32_t MachContext::send_local_message(MachMessageSend& send, bool nonblo
         auto last = first + 1;
         while (last < moved_names.size() && moved_names[last] == moved_names[first]) ++last;
         const auto source = local_ports_.find(moved_names[first]);
-        if (source == local_ports_.end() ||
-            (source->second.kind == PortKind::send_once && last - first != 1) ||
+        if (source == local_ports_.end()) {
+            const auto svc = host_services_.find(moved_names[first]);
+            if (svc == host_services_.end() ||
+                (svc->second.send_refs != kMachPortUrefsMax && svc->second.send_refs < last - first)) {
+                return kMachSendInvalidRight;
+            }
+            first = last;
+            continue;
+        }
+        if ((source->second.kind == PortKind::send_once && last - first != 1) ||
             ((source->second.kind == PortKind::receive || source->second.kind == PortKind::dead_name) &&
                 source->second.refs != kMachPortUrefsMax &&
                 source->second.refs < last - first)) return kMachSendInvalidRight;
@@ -1836,6 +1881,8 @@ std::uint32_t MachContext::deliver_message(std::uint32_t member, std::uint32_t r
                 const auto target = grant.targets[name_index];
                 if (target == 0) {
                     write32(names, name_index * sizeof(std::uint32_t), 0);
+                } else if (is_host_service_port(target) && grant.disposition == kMachMsgTypeMoveSend) {
+                    write32(names, name_index * sizeof(std::uint32_t), target);
                 } else if (!live_endpoint(target)) {
                     write32(names, name_index * sizeof(std::uint32_t), kMachPortDead);
                 } else if (grant.disposition == kMachMsgTypeMoveSend) {
@@ -1897,6 +1944,8 @@ std::uint32_t MachContext::deliver_message(std::uint32_t member, std::uint32_t r
             const auto& grant = front.port_grants[index];
             if (grant.target == 0) {
                 write32(bytes, grant.offset, 0);
+            } else if (is_host_service_port(grant.target) && grant.type == kMachMsgTypeMoveSend) {
+                write32(bytes, grant.offset, grant.target);
             } else if (!live_endpoint(grant.target)) {
                 write32(bytes, grant.offset, kMachPortDead);
             } else if (grant.type == kMachMsgTypeMoveSend) {
@@ -1965,6 +2014,8 @@ std::uint32_t MachContext::deliver_message(std::uint32_t member, std::uint32_t r
         const auto& grant = front.port_grants[index];
         if (port_once_names[index]) {
             local_ports_.at(*port_once_names[index]).kind = PortKind::send_once;
+        } else if (const auto svc = host_services_.find(grant.target); svc != host_services_.end()) {
+            if (svc->second.send_refs < kMachPortUrefsMax) ++svc->second.send_refs;
         } else if (live_endpoint(grant.target)) {
             auto& refs = local_ports_.at(grant.target).refs;
             if (refs < kMachPortUrefsMax) ++refs;
@@ -1976,6 +2027,8 @@ std::uint32_t MachContext::deliver_message(std::uint32_t member, std::uint32_t r
             const auto target = grant.targets[name_index];
             if (ool_port_once_names[array_index][name_index]) {
                 local_ports_.at(*ool_port_once_names[array_index][name_index]).kind = PortKind::send_once;
+            } else if (const auto svc = host_services_.find(target); svc != host_services_.end()) {
+                if (svc->second.send_refs < kMachPortUrefsMax) ++svc->second.send_refs;
             } else if (live_endpoint(target)) {
                 auto& refs = local_ports_.at(target).refs;
                 if (refs < kMachPortUrefsMax) ++refs;

@@ -3895,7 +3895,7 @@ public:
 
     std::optional<macosarm::macho::VerifiedDylib>* dylib_snapshot(std::int32_t fd) override {
         auto* file = file_of(fd);
-        if (writable_files_ || !file || file->directory || !file->readable() || file->writable()) return nullptr;
+        if (!file || file->directory || !file->readable() || file->writable()) return nullptr;
         return &file->dylib;
     }
 

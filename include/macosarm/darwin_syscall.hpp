@@ -192,6 +192,8 @@ constexpr std::uint64_t kDarwinSysKqueueWorkloopCtl = 530;
 // XNU syscalls.master #116: int gettimeofday(struct timeval *tp,
 // struct timezone *tzp, uint64_t *mach_absolute_time).
 constexpr std::uint64_t kDarwinSysGettimeofday = 116;
+constexpr std::uint64_t kDarwinSysGethostuuid = 142;
+constexpr std::uint64_t kDarwinSysMacSyscall = 381;
 // XNU syscalls.master #6: int close(int fd). #399 close_nocancel shares its
 // argument and error contract; only the pthread cancellation point differs.
 constexpr std::uint64_t kDarwinSysClose = 6;

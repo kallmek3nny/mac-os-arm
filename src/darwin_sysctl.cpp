@@ -56,6 +56,7 @@ constexpr Node nodes[] = {
     {{1, 10}, 2, "kern.hostname", Action::string, 0, "macosarm", "Guest host name"},
     {{1, 18}, 2, "kern.ngroups", Action::integer, 16, "", "Maximum supplementary group IDs"},
     {{1, 29}, 2, "kern.maxfilesperproc", Action::integer, std::numeric_limits<std::int32_t>::max(), "", "Guest descriptor-table integer ceiling"},
+    {{1, 65}, 2, "kern.osversion", Action::string, 0, "26A428", "Guest OS build version"},
     {{1, 1000}, 2, "kern.osproductversion", Action::string, 0, "27.0", "Guest macOS product version"},
     {{1, 1001}, 2, "kern.hv_vmm_present", Action::integer, 0, "", "Guest hypervisor presence flag"},
     {{6}, 1, "hw", Action::branch, 0, "", "Guest machine and backing capacity"},

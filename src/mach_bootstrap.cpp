@@ -371,15 +371,6 @@ void append_xpc_value(
     return kMachMsgSuccess;
 }
 
-[[nodiscard]] std::uint32_t handle_empty_xpc_service(
-    MachContext& context, const HostMachRequest& req) {
-    if (req.reply_port == 0U) return kMachMsgSuccess;
-    XpcDictionary empty{};
-    auto reply = build_xpc_mach_message(req.reply_port, kXpcMessageIdReply, empty);
-    (void)context.enqueue_host_reply(req.reply_port, std::move(reply), 1U);
-    return kMachMsgSuccess;
-}
-
 // Per-MachContext in-memory host pasteboard daemon ("com.apple.pasteboard.1").
 // Implements the CoreFoundation CFPasteboard / AppKit NSPasteboard XPC protocol:
 // create, begin-generation, register-entries, get-counts, refresh-cache,
@@ -787,8 +778,6 @@ void install_host_bootstrap(MachContext& context) {
         MachContext::kDefaultBootstrapPort, "com.apple.system.launchd.bootstrap", handle_bootstrap_request);
     if (port != 0U) {
         context.set_bootstrap_port(port);
-        (void)context.register_host_service("com.apple.cfprefsd.daemon", handle_empty_xpc_service);
-        (void)context.register_host_service("com.apple.cfprefsd.agent", handle_empty_xpc_service);
         auto pboard_state = std::make_shared<HostPasteboardState>();
         (void)context.register_host_service(
             "com.apple.pasteboard.1",

@@ -209,6 +209,8 @@ def main():
     modes.add_argument("--pty", action="store_true", help="Exercise stock posix_openpt, grantpt, unlockpt, ptsname, ttyname, termios, winsize, setsid/TIOCSCTTY, /dev/tty and /dev/null|zero|urandom")
     modes.add_argument("--audio-security", action="store_true", help="Exercise stock Security ECDSA P-256, CoreImage CIFilter/CIContext, AudioToolboxCore AudioConverter and HostAudioSession WAV output")
     modes.add_argument("--coreaudio", action="store_true", help="Exercise unmodified stock CoreAudio.framework HAL daemon (com.apple.audio.audiohald), default output device discovery, real-time HALB_IOThread AudioDeviceIOProc sine playback and WAV capture")
+    modes.add_argument("--audioqueue", action="store_true", help="Exercise stock AudioToolbox.framework AudioFile WAV round-trip, AudioConverter LPCM conversion, and AudioQueue real-time playback through AQMixEngine/AQMEIO_HAL/audiohald to HostAudioSession WAV")
+    modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), CoreData, CoreML MLMultiArray, and SceneKit with writable-files + libobjc-trampolines.dylib")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
     modes.add_argument("--system-stack", action="store_true", help="Exercise stock libcompression (LZ4/LZFSE/ZLIB), CommonCrypto (SHA-256/HMAC/PBKDF2/AES-256-CBC), libxml2 XPath, Foundation ICU regex/NSKeyedArchiver, and Network.framework nw_listener+nw_connection")
     modes.add_argument("--tls-https", action="store_true", help="Exercise stock Security.framework SecTrust/trustd X.509 validation, Network.framework TLS 1.3, NSURLSession HTTPS and libcurl HTTPS")
@@ -269,6 +271,10 @@ def main():
         if args.dylinker:
             parser.error("--pdfkit uses the dylinker from its sysroot")
         args.dylinker = args.pdfkit / "usr/lib/dyld"
+    if args.ml_frameworks:
+        if args.dylinker:
+            parser.error("--ml-frameworks uses the dylinker from its sysroot")
+        args.dylinker = args.ml_frameworks / "usr/lib/dyld"
     if args.graphics == "png" or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or args.metal:
         try:
             from PIL import Image
@@ -303,7 +309,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.ml_frameworks or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -397,6 +403,14 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio"
         symbol = "_AudioDeviceCreateIOProcID"
         expected_stdout = b"stock coreaudio ok\n"
+    elif args.audioqueue:
+        install_name = inspect_name = "/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox"
+        symbol = "_AudioQueueStart"
+        expected_stdout = b"stock audioqueue ok\n"
+    elif args.ml_frameworks:
+        install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
+        symbol = "_OBJC_CLASS_$_MLMultiArray"
+        expected_stdout = b"stock ml frameworks ok\n"
     elif args.cpp_eh:
         install_name = inspect_name = "/usr/lib/libc++abi.dylib"
         symbol = "___cxa_throw"
@@ -805,6 +819,50 @@ def main():
                 write_stub(root, "/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio", [
                     "_AudioObjectGetPropertyData", "_AudioDeviceCreateIOProcID",
                     "_AudioDeviceStart", "_AudioDeviceStop", "_AudioDeviceDestroyIOProcID"]),
+            ]
+        elif args.audioqueue:
+            test_source = Path(__file__).resolve().parent / "guest" / "audioqueue_probe.c"
+            compiler.append("-fblocks")
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_malloc", "_free", "_memset", "_bzero", "_memcpy", "_usleep", "_sinf",
+                    "_dispatch_get_global_queue", "__NSConcreteGlobalBlock"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "_CFURLCreateFromFileSystemRepresentation", "_CFStringCreateWithCString", "_CFRelease"]),
+                write_stub(root, "/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox", [
+                    "_AudioFileCreateWithURL", "_AudioFileWriteBytes", "_AudioFileClose",
+                    "_AudioFileOpenURL", "_AudioFileReadBytes", "_AudioFileGetProperty",
+                    "_AudioConverterNew", "_AudioConverterConvertBuffer", "_AudioConverterDispose",
+                    "_AudioComponentRegister", "_AudioQueueNewOutputWithDispatchQueue",
+                    "_AudioQueueAllocateBuffer", "_AudioQueueEnqueueBuffer",
+                    "_AudioQueuePrime", "_AudioQueueStart", "_AudioQueueStop", "_AudioQueueDispose"]),
+            ]
+        elif args.ml_frameworks:
+            test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
+            compiler.extend(["-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_strcmp", "_memset", "_bzero"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_getClass", "_sel_registerName", "_objc_msgSend",
+                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSString", "_OBJC_CLASS_$_NSArray", "_OBJC_CLASS_$_NSNumber"]),
+                write_stub(root, "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libBLAS.dylib", [
+                    "_cblas_sgemm"]),
+                write_stub(root, "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libLAPACK.dylib", [
+                    "_sgesv_"]),
+                write_stub(root, "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vImage.framework/Versions/A/vImage", [
+                    "_vImageScale_ARGB8888"]),
+                write_stub(root, "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libBNNS.dylib", [
+                    "_BNNSFilterCreateFullyConnectedLayer", "_BNNSFilterApply", "_BNNSFilterDestroy"]),
+                write_stub(root, "/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData", [
+                    "_OBJC_CLASS_$_NSManagedObjectModel", "_OBJC_CLASS_$_NSEntityDescription",
+                    "_OBJC_CLASS_$_NSAttributeDescription", "_OBJC_CLASS_$_NSPersistentStoreCoordinator",
+                    "_OBJC_CLASS_$_NSManagedObjectContext", "_OBJC_CLASS_$_NSFetchRequest"]),
+                write_stub(root, "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML", [
+                    "_OBJC_CLASS_$_MLMultiArray"]),
+                write_stub(root, "/System/Library/Frameworks/SceneKit.framework/Versions/A/SceneKit", [
+                    "_OBJC_CLASS_$_SCNScene", "_OBJC_CLASS_$_SCNBox", "_OBJC_CLASS_$_SCNNode"]),
             ]
         elif args.fault_recovery:
             test_source = Path(__file__).resolve().parent / "guest" / "fault_recovery_probe.c"
@@ -1425,7 +1483,7 @@ def main():
                     asset = bundle / "Resources" / (name + ".car")
                     if (args.view / asset).is_file():
                         shutil.copyfile(args.view / asset, root / asset)
-            elif args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit:
+            elif args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or args.ml_frameworks:
                 src_root = (
                     args.frameworks if args.frameworks else
                     args.nswindow if args.nswindow else
@@ -1434,7 +1492,8 @@ def main():
                     args.appkit_controls if args.appkit_controls else
                     args.appkit_metal if args.appkit_metal else
                     args.webkit if args.webkit else
-                    args.pdfkit
+                    args.pdfkit if args.pdfkit else
+                    args.ml_frameworks
                 )
                 trampoline = "usr/lib/libobjc-trampolines.dylib"
                 if (src_root / trampoline).is_file():
@@ -1454,6 +1513,8 @@ def main():
                 budget = 200000000
             elif args.jsc or args.tls_https or args.dns:
                 budget = 400000000
+            elif args.audioqueue or args.ml_frameworks:
+                budget = 500000000
             elif args.jsc_jit or args.nswindow:
                 budget = 800000000
             elif args.multiwindow_appkit or args.appkit_controls:
@@ -1467,9 +1528,9 @@ def main():
             elif args.view:
                 budget = 160000000
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
-            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security:
+            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks:
                 runner.append("--writable-files")
-            if args.tls_https or args.dns:
+            if args.tls_https or args.dns or args.ml_frameworks:
                 runner.append("--host-bootstrap")
             if args.dns:
                 (root / "etc").mkdir(parents=True, exist_ok=True)
@@ -1487,6 +1548,10 @@ def main():
             if args.coreaudio:
                 coreaudio_wav = root / "coreaudio_output.wav"
                 runner.extend(["--wait-budget-ms", "5000", "--host-bootstrap", "--save-wav", str(coreaudio_wav)])
+            audioqueue_wav = None
+            if args.audioqueue:
+                audioqueue_wav = root / "audioqueue_output.wav"
+                runner.extend(["--wait-budget-ms", "5000", "--host-bootstrap", "--save-wav", str(audioqueue_wav)])
             metal_png = None
             if args.appkit_metal:
                 appkit_metal_png = root / "appkit_metal.png"
@@ -1752,6 +1817,21 @@ def main():
                 smin, smax = min(samples), max(samples)
                 if smax < 8000 or smin > -8000:
                     raise AssertionError(f"CoreAudio WAV sine wave looks silent/flat (min={smin}, max={smax})")
+        if args.audioqueue and result.returncode == 43:
+            import wave
+            if not audioqueue_wav.is_file() or audioqueue_wav.stat().st_size < 44:
+                raise AssertionError("audioqueue guest did not produce output WAV")
+            with wave.open(str(audioqueue_wav), "rb") as wf:
+                nframes = wf.getnframes()
+                if wf.getnchannels() != 2 or wf.getsampwidth() != 2 or wf.getframerate() != 44100 or nframes < 1024:
+                    raise AssertionError(
+                        f"unexpected AudioQueue WAV params: ch={wf.getnchannels()} sw={wf.getsampwidth()} "
+                        f"rate={wf.getframerate()} frames={nframes}")
+                raw_pcm = wf.readframes(nframes)
+                samples = struct.unpack(f"<{nframes * 2}h", raw_pcm)
+                smin, smax = min(samples), max(samples)
+                if smax < 8000 or smin > -8000:
+                    raise AssertionError(f"AudioQueue WAV sine wave looks silent/flat (min={smin}, max={smax})")
         if args.metal and result.returncode == 43:
             if not metal_png.is_file() or metal_png.stat().st_size == 0:
                 raise AssertionError("Metal GPU guest did not present rendered PNG")

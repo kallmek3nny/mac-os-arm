@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -756,6 +757,7 @@ public:
     struct GuestMemoryEntry {
         std::uint64_t address{};
         std::uint64_t size{};
+        std::shared_ptr<MemoryBacking> backing{};
     };
     struct GuestIoSurfaceEntry {
         std::uint32_t surface_id{};
@@ -774,7 +776,8 @@ public:
         const auto it = host_memory_mapped_addresses_.find(port);
         return it != host_memory_mapped_addresses_.end() ? it->second : 0U;
     }
-    [[nodiscard]] std::uint32_t register_guest_memory_entry(std::uint64_t guest_address, std::uint64_t size);
+    [[nodiscard]] std::uint32_t register_guest_memory_entry(
+        std::uint64_t guest_address, std::uint64_t size, std::shared_ptr<MemoryBacking> backing = {});
     [[nodiscard]] std::optional<GuestMemoryEntry> guest_memory_entry(std::uint32_t port) const noexcept;
     void register_guest_iosurface(GuestIoSurfaceEntry entry) {
         guest_iosurfaces_[entry.surface_id] = entry;

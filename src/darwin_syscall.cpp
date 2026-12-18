@@ -4098,6 +4098,59 @@ SyscallDispatchResult dispatch_darwin_syscall(
         // struct timezone *tzp, uint64_t *mach_absolute_time). Time comes
         // only from the host wall clock; the zone is always synthetic UTC.
         return dispatch_gettimeofday(state, address_space, host, syscall_number);
+    case kDarwinSysGethostuuid: {
+        // XNU syscalls.master #142: int gethostuuid(uuid_t id, const struct timespec *wait).
+        const std::uint64_t uuid_addr = state.x[0];
+        const std::uint64_t wait_addr = state.x[1];
+        if (uuid_addr == 0U) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (wait_addr != 0U) {
+            std::array<std::byte, 16> ts{};
+            if (!address_space.read(wait_addr, ts)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
+        // Deterministic RFC 4122 v4 synthetic host UUID for mac-os-arm guests.
+        constexpr std::array<std::byte, 16> kSyntheticHostUuid{
+            std::byte{0x4d}, std::byte{0x61}, std::byte{0x63}, std::byte{0x4f},
+            std::byte{0x53}, std::byte{0x41}, std::byte{0x42}, std::byte{0x4d},
+            std::byte{0x90}, std::byte{0x27}, std::byte{0x61}, std::byte{0x72},
+            std::byte{0x6d}, std::byte{0x36}, std::byte{0x34}, std::byte{0x01},
+        };
+        if (!address_space.write(uuid_addr, kSyntheticHostUuid)) {
+            set_error(state, kDarwinErrnoEfault);
+        } else {
+            set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysMacSyscall: {
+        // XNU syscalls.master #381: int __mac_syscall(const char *policy, int call, void *arg).
+        // Guest processes run unsandboxed: Sandbox check-policy (call=2) returns 0 (permitted /
+        // not sandboxed, leaving caller's zeroed result slot unchanged), and container-path
+        // queries (call=4) return ENOENT (no sandbox container).
+        const auto policy = copy_guest_path(address_space, state.x[0]);
+        if (policy.error != 0U) {
+            set_error(state, policy.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto call = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
+        if (policy.path == "Sandbox") {
+            if (call == 2) {
+                set_success(state, 0U);
+            } else if (call == 4) {
+                set_error(state, kDarwinErrnoEnoent);
+            } else {
+                set_error(state, kDarwinErrnoEnosys);
+            }
+        } else {
+            set_error(state, kDarwinErrnoEnosys);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysGetrlimit:
         // XNU syscalls.master #194: int getrlimit(u_int which, struct rlimit
         // *rlp). libSystem sizes the main-thread stack and descriptor tables
@@ -4750,6 +4803,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
                 "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
                 "<plist version=\"1.0\"><dict>"
+                "<key>com.apple.coreaudio.allow-vorbis-decode</key><true/>"
                 "<key>com.apple.security.cs.allow-jit</key><true/>"
                 "</dict></plist>\n";
             const std::uint32_t total_len = static_cast<std::uint32_t>(8U + kDefaultEntitlementsXml.size());
@@ -4778,28 +4832,48 @@ SyscallDispatchResult dispatch_darwin_syscall(
                 set_error(state, kDarwinErrnoEfault);
             }
         } else if (ops == 16U) { // CS_OPS_DER_ENTITLEMENTS_BLOB (CSMAGIC_EMBEDDED_DER_ENTITLEMENTS = 0xfade7172)
-            constexpr std::string_view kKey = "com.apple.security.cs.allow-jit";
-            // CoreEntitlements v1 DER: APPLICATION[16] { INT 1, CONTEXT[16] { SEQ { UTF8String key, BOOL true } } }
-            const std::uint8_t key_len = static_cast<std::uint8_t>(kKey.size());
-            const std::uint8_t seq_len = static_cast<std::uint8_t>(2U + key_len + 3U);
-            const std::uint8_t dict_len = static_cast<std::uint8_t>(2U + seq_len);
-            const std::uint8_t outer_len = static_cast<std::uint8_t>(3U + 2U + dict_len);
-            const std::uint32_t total_len = static_cast<std::uint32_t>(8U + 2U + outer_len);
+            constexpr std::array<std::string_view, 2> kKeys{
+                "com.apple.coreaudio.allow-vorbis-decode",
+                "com.apple.security.cs.allow-jit",
+            };
+            // CoreEntitlements v1 DER: APPLICATION[16] { INT 1, CONTEXT[16] { SEQ { UTF8String key, BOOL true }... } }
+            std::vector<std::byte> dict_body;
+            const auto push_to = [](std::vector<std::byte>& dst, std::uint8_t b) {
+                dst.push_back(static_cast<std::byte>(b));
+            };
+            for (const auto key : kKeys) {
+                const auto klen = static_cast<std::uint8_t>(key.size());
+                const auto slen = static_cast<std::uint8_t>(2U + klen + 3U);
+                push_to(dict_body, 0x30); push_to(dict_body, slen);
+                push_to(dict_body, 0x0c); push_to(dict_body, klen);
+                for (const char ch : key) push_to(dict_body, static_cast<std::uint8_t>(static_cast<unsigned char>(ch)));
+                push_to(dict_body, 0x01); push_to(dict_body, 0x01); push_to(dict_body, 0xff);
+            }
+            const auto append_der_tlv = [&](std::vector<std::byte>& dst, std::uint8_t tag, std::size_t len) {
+                push_to(dst, tag);
+                if (len < 128U) {
+                    push_to(dst, static_cast<std::uint8_t>(len));
+                } else {
+                    push_to(dst, 0x81);
+                    push_to(dst, static_cast<std::uint8_t>(len));
+                }
+            };
+            std::vector<std::byte> outer_body;
+            push_to(outer_body, 0x02); push_to(outer_body, 0x01); push_to(outer_body, 0x01);
+            append_der_tlv(outer_body, 0xb0, dict_body.size());
+            outer_body.insert(outer_body.end(), dict_body.begin(), dict_body.end());
+            std::vector<std::byte> der;
+            append_der_tlv(der, 0x70, outer_body.size());
+            der.insert(der.end(), outer_body.begin(), outer_body.end());
+            const std::uint32_t total_len = static_cast<std::uint32_t>(8U + der.size());
             std::vector<std::byte> blob;
             blob.reserve(total_len);
-            const auto push = [&](std::uint8_t b) { blob.push_back(static_cast<std::byte>(b)); };
-            push(0xfa); push(0xde); push(0x71); push(0x72);
-            push(static_cast<std::uint8_t>((total_len >> 24U) & 0xffU));
-            push(static_cast<std::uint8_t>((total_len >> 16U) & 0xffU));
-            push(static_cast<std::uint8_t>((total_len >> 8U) & 0xffU));
-            push(static_cast<std::uint8_t>(total_len & 0xffU));
-            push(0x70); push(outer_len);
-            push(0x02); push(0x01); push(0x01);
-            push(0xb0); push(dict_len);
-            push(0x30); push(seq_len);
-            push(0x0c); push(key_len);
-            for (const char ch : kKey) push(static_cast<std::uint8_t>(static_cast<unsigned char>(ch)));
-            push(0x01); push(0x01); push(0xff);
+            push_to(blob, 0xfa); push_to(blob, 0xde); push_to(blob, 0x71); push_to(blob, 0x72);
+            push_to(blob, static_cast<std::uint8_t>((total_len >> 24U) & 0xffU));
+            push_to(blob, static_cast<std::uint8_t>((total_len >> 16U) & 0xffU));
+            push_to(blob, static_cast<std::uint8_t>((total_len >> 8U) & 0xffU));
+            push_to(blob, static_cast<std::uint8_t>(total_len & 0xffU));
+            blob.insert(blob.end(), der.begin(), der.end());
             if (size < 8U) {
                 set_error(state, kDarwinErrnoErange);
             } else if (size < total_len) {
