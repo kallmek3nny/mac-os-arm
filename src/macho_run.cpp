@@ -932,7 +932,7 @@ macosarm::HostFilesystemResult native_filesystem_status(const std::filesystem::p
     result.files_free = native.f_ffree;
     readonly |= (native.f_flag & ST_RDONLY) != 0;
 #endif
-    result.flags = readonly ? macosarm::kDarwinMountReadonly : 0;
+    result.flags = macosarm::kDarwinMountLocal | (readonly ? macosarm::kDarwinMountReadonly : 0U);
     return {std::move(result), 0};
 }
 

@@ -62,6 +62,35 @@ struct ExtraTestHost final : DarwinHostServices {
         it->second.data.append(reinterpret_cast<const char*>(data.data()), data.size());
         return {data.size(), 0U};
     }
+    HostRandomAccessResult random_access_status(std::int32_t fd, bool) override {
+        if (fds.find(fd) == fds.end()) return {false, kDarwinErrnoEbadf};
+        return {false, 0U};
+    }
+    HostReadResult read_at(std::int32_t fd, std::span<std::byte> out, std::int64_t offset) override {
+        auto it = fds.find(fd);
+        if (it == fds.end()) return {0U, kDarwinErrnoEbadf};
+        if (offset < 0) return {0U, kDarwinErrnoEinval};
+        const auto pos = static_cast<std::size_t>(offset);
+        if (pos >= it->second.data.size()) return {0U, 0U};
+        const std::size_t take = std::min(out.size(), it->second.data.size() - pos);
+        for (std::size_t i = 0; i < take; ++i) {
+            out[i] = static_cast<std::byte>(static_cast<unsigned char>(it->second.data[pos + i]));
+        }
+        return {take, 0U};
+    }
+    HostWriteResult write_at(std::int32_t fd, std::span<const std::byte> data, std::int64_t offset) override {
+        auto it = fds.find(fd);
+        if (it == fds.end()) return {0U, kDarwinErrnoEbadf};
+        if (offset < 0) return {0U, kDarwinErrnoEinval};
+        const auto pos = static_cast<std::size_t>(offset);
+        if (pos + data.size() > it->second.data.size()) {
+            it->second.data.resize(pos + data.size(), '\0');
+        }
+        for (std::size_t i = 0; i < data.size(); ++i) {
+            it->second.data[pos + i] = static_cast<char>(std::to_integer<unsigned char>(data[i]));
+        }
+        return {data.size(), 0U};
+    }
     HostOpenResult open_file(std::string_view, std::uint32_t, std::uint32_t mode) override {
         const std::int32_t fd = next_fd++;
         fds[fd] = FdState{0U, 0U, false, {}, mode};
@@ -77,10 +106,13 @@ struct ExtraTestHost final : DarwinHostServices {
         return {0U};
     }
     HostCloseResult check_descriptor_guard(std::int32_t fd, std::uint64_t guard,
-                                           std::uint32_t) override {
+                                           std::uint32_t required_flag) override {
         auto it = fds.find(fd);
         if (it == fds.end()) return {kDarwinErrnoEbadf};
-        if (!it->second.guarded || it->second.guard != guard) return {kDarwinErrnoEperm};
+        if (!it->second.guarded || it->second.guard != guard ||
+            (required_flag != 0U && (it->second.guard_flags & required_flag) == 0U)) {
+            return {kDarwinErrnoEperm};
+        }
         return {0U};
     }
     HostCloseResult close(std::int32_t fd) override {
@@ -281,6 +313,58 @@ int test_guarded_fds_and_locks() {
     st.x[3] = 7U;
     CHECK(call_bsd(st, vm, host, mach, kDarwinSysGuardedWriteNp));
     CHECK(!has_carry(st) && st.x[0] == 7U && host.fds[fd].data == "SQLite!");
+
+    // guarded_pwrite_np succeeds on a guarded fd even without GUARD_WRITE (SQLite WAL -shm uses 0x0f).
+    st = {};
+    st.x[0] = 0x100000ULL;
+    st.x[1] = 0x100100ULL;
+    st.x[2] = 0x0fU; // GUARD_CLOSE | GUARD_DUP | GUARD_SOCKET_IPC | GUARD_FILEPORT (no GUARD_WRITE)
+    st.x[3] = 0x0202U;
+    st.x[4] = 0644U;
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysGuardedOpenNp) && !has_carry(st));
+    const auto wal_fd = static_cast<std::int32_t>(st.x[0]);
+    const char wal_byte[] = "W";
+    write_bytes(vm, 0x100220ULL, wal_byte, 1U);
+    st = {};
+    st.x[0] = static_cast<std::uint64_t>(wal_fd);
+    st.x[1] = 0x100100ULL;
+    st.x[2] = 0x100220ULL;
+    st.x[3] = 1U;
+    st.x[4] = 4U; // offset 4
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysGuardedPwriteNp) && !has_carry(st) && st.x[0] == 1U);
+    CHECK(host.fds[wal_fd].data.size() == 5U && host.fds[wal_fd].data[4] == 'W');
+    st = {};
+    st.x[0] = static_cast<std::uint64_t>(wal_fd);
+    st.x[1] = 0x100100ULL;
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysGuardedCloseNp) && !has_carry(st));
+
+    // pwritev (#541) + preadv (#540) scatter/gather at explicit offset (used by CoreMedia/AVFoundation .mov).
+    const char pv1[] = "ftyp";
+    const char pv2[] = "qt  ";
+    write_bytes(vm, 0x100400ULL, pv1, 4U);
+    write_bytes(vm, 0x100410ULL, pv2, 4U);
+    std::array<std::uint64_t, 4> iov_w{0x100400ULL, 4ULL, 0x100410ULL, 4ULL};
+    write_bytes(vm, 0x100420ULL, iov_w.data(), sizeof(iov_w));
+    st = {};
+    st.x[0] = static_cast<std::uint64_t>(fd);
+    st.x[1] = 0x100420ULL;
+    st.x[2] = 2U;
+    st.x[3] = 4U; // write at offset 4
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysPwritev) && !has_carry(st) && st.x[0] == 8U);
+    CHECK(host.fds[fd].data.substr(4, 8) == "ftypqt  ");
+
+    std::array<std::uint64_t, 4> iov_r{0x100440ULL, 4ULL, 0x100450ULL, 4ULL};
+    write_bytes(vm, 0x100460ULL, iov_r.data(), sizeof(iov_r));
+    st = {};
+    st.x[0] = static_cast<std::uint64_t>(fd);
+    st.x[1] = 0x100460ULL;
+    st.x[2] = 2U;
+    st.x[3] = 4U;
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysPreadv) && !has_carry(st) && st.x[0] == 8U);
+    std::array<std::byte, 4> rd1{}, rd2{};
+    CHECK(vm.read(0x100440ULL, rd1) && vm.read(0x100450ULL, rd2));
+    CHECK(std::string(reinterpret_cast<const char*>(rd1.data()), 4U) == "ftyp");
+    CHECK(std::string(reinterpret_cast<const char*>(rd2.data()), 4U) == "qt  ");
 
     // fcntl POSIX / OFD locks & sync flags
     std::array<std::byte, 24> fl{};

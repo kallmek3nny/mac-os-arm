@@ -1673,6 +1673,242 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirEntrycou
     return finish();
 }
 
+// XNU syscalls.master #540/#542: ssize_t preadv(int fd, const struct iovec *iov, int iovcnt, off_t offset).
+// Scatter-reads from an explicit file offset without moving the descriptor's file offset.
+[[nodiscard]] SyscallDispatchResult dispatch_preadv(
+    CpuState& state,
+    GuestAddressSpace& address_space,
+    DarwinHostServices& host,
+    std::uint64_t syscall_number) {
+
+    static_assert(kDarwinIovecSize == 16U, "LP64 struct iovec is 16 bytes");
+    const auto finish = [&]() {
+        return SyscallDispatchResult{
+            SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    };
+    const auto fail = [&](std::uint32_t error) {
+        set_error(state, error);
+        return finish();
+    };
+    const auto contract_violation = [&]() {
+        return SyscallDispatchResult{
+            SyscallDispatchError::host_contract_violation,
+            SyscallAction::resume, syscall_number, 0};
+    };
+
+    const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+    const std::uint64_t vector_address = state.x[1];
+    const auto count = static_cast<std::uint32_t>(state.x[2]);
+    const auto offset = static_cast<std::int64_t>(state.x[3]);
+    if (count == 0U || count > kDarwinIovMax || offset == -1) {
+        return fail(kDarwinErrnoEinval);
+    }
+
+    std::array<std::byte, kDarwinIovMax * kDarwinIovecSize> vectors{};
+    const std::size_t vector_bytes = static_cast<std::size_t>(count) * kDarwinIovecSize;
+    if (!address_space.read(vector_address, std::span<std::byte>(vectors.data(), vector_bytes))) {
+        return fail(kDarwinErrnoEfault);
+    }
+    const auto field = [&](std::size_t index, std::size_t off) {
+        std::uint64_t value = 0;
+        for (std::size_t i = 0; i < sizeof(std::uint64_t); ++i) {
+            value |= static_cast<std::uint64_t>(std::to_integer<unsigned char>(
+                         vectors[index * kDarwinIovecSize + off + i]))
+                     << (8U * i);
+        }
+        return value;
+    };
+    constexpr auto ssize_max =
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    std::uint64_t total = 0;
+    for (std::size_t index = 0; index < count; ++index) {
+        const std::uint64_t length = field(index, 8U);
+        if (length > ssize_max - total) {
+            return fail(kDarwinErrnoEinval);
+        }
+        total += length;
+    }
+
+    const HostRandomAccessResult descriptor = host.random_access_status(fd, false);
+    if (!descriptor) {
+        return fail(descriptor.error);
+    }
+    if (offset < 0 && !descriptor.character_device) {
+        return fail(kDarwinErrnoEinval);
+    }
+    constexpr std::int64_t kMaxOffset = std::numeric_limits<std::int64_t>::max();
+    std::int64_t position = offset;
+    std::uint64_t total_read = 0;
+    const auto stop = [&](std::uint32_t error) {
+        if (total_read == 0U) set_error(state, error);
+        else set_success(state, total_read);
+        return finish();
+    };
+    std::array<std::byte, kIoChunkSize> chunk{};
+    for (std::size_t index = 0; index < count; ++index) {
+        std::uint64_t guest_address = field(index, 0U);
+        std::uint64_t remaining = field(index, 8U);
+        while (remaining != 0U) {
+            if (position == kMaxOffset) {
+                set_success(state, total_read);
+                return finish();
+            }
+            std::size_t requested = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, chunk.size()));
+            if (position >= 0) {
+                requested = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(requested, static_cast<std::uint64_t>(kMaxOffset - position)));
+            }
+            if (!address_space.probe_write(guest_address, requested)) {
+                return stop(kDarwinErrnoEfault);
+            }
+            const HostReadResult read_res = host.read_at(
+                fd, std::span<std::byte>(chunk.data(), requested), position);
+            if (!read_res) {
+                return stop(read_res.error);
+            }
+            if (read_res.bytes_read > requested) {
+                return contract_violation();
+            }
+            if (read_res.bytes_read == 0U) {
+                set_success(state, total_read);
+                return finish();
+            }
+            if (!address_space.write(guest_address, std::span<const std::byte>(chunk.data(), read_res.bytes_read))) {
+                return stop(kDarwinErrnoEfault);
+            }
+            total_read += read_res.bytes_read;
+            position += static_cast<std::int64_t>(read_res.bytes_read);
+            if (read_res.bytes_read != requested) {
+                set_success(state, total_read);
+                return finish();
+            }
+            remaining -= requested;
+            if (remaining != 0U && guest_address > std::numeric_limits<std::uint64_t>::max() - requested) {
+                return stop(kDarwinErrnoEfault);
+            }
+            guest_address += requested;
+        }
+    }
+    set_success(state, total_read);
+    return finish();
+}
+
+// XNU syscalls.master #541/#543: ssize_t pwritev(int fd, const struct iovec *iov, int iovcnt, off_t offset).
+// Gather-writes at an explicit file offset, ignoring O_APPEND and preserving the descriptor's file offset.
+[[nodiscard]] SyscallDispatchResult dispatch_pwritev(
+    CpuState& state,
+    GuestAddressSpace& address_space,
+    DarwinHostServices& host,
+    std::uint64_t syscall_number) {
+
+    static_assert(kDarwinIovecSize == 16U, "LP64 struct iovec is 16 bytes");
+    const auto finish = [&]() {
+        return SyscallDispatchResult{
+            SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    };
+    const auto fail = [&](std::uint32_t error) {
+        set_error(state, error);
+        return finish();
+    };
+    const auto contract_violation = [&]() {
+        return SyscallDispatchResult{
+            SyscallDispatchError::host_contract_violation,
+            SyscallAction::resume, syscall_number, 0};
+    };
+
+    const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+    const std::uint64_t vector_address = state.x[1];
+    const auto count = static_cast<std::uint32_t>(state.x[2]);
+    const auto offset = static_cast<std::int64_t>(state.x[3]);
+    if (count == 0U || count > kDarwinIovMax || offset == -1) {
+        return fail(kDarwinErrnoEinval);
+    }
+
+    std::array<std::byte, kDarwinIovMax * kDarwinIovecSize> vectors{};
+    const std::size_t vector_bytes = static_cast<std::size_t>(count) * kDarwinIovecSize;
+    if (!address_space.read(vector_address, std::span<std::byte>(vectors.data(), vector_bytes))) {
+        return fail(kDarwinErrnoEfault);
+    }
+    const auto field = [&](std::size_t index, std::size_t off) {
+        std::uint64_t value = 0;
+        for (std::size_t i = 0; i < sizeof(std::uint64_t); ++i) {
+            value |= static_cast<std::uint64_t>(std::to_integer<unsigned char>(
+                         vectors[index * kDarwinIovecSize + off + i]))
+                     << (8U * i);
+        }
+        return value;
+    };
+    constexpr auto ssize_max =
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    std::uint64_t total = 0;
+    for (std::size_t index = 0; index < count; ++index) {
+        const std::uint64_t length = field(index, 8U);
+        if (length > ssize_max - total) {
+            return fail(kDarwinErrnoEinval);
+        }
+        total += length;
+    }
+
+    const HostRandomAccessResult descriptor = host.random_access_status(fd, true);
+    if (!descriptor) {
+        return fail(descriptor.error);
+    }
+    if (offset < 0 && !descriptor.character_device) {
+        return fail(kDarwinErrnoEinval);
+    }
+    constexpr std::int64_t kMaxOffset = std::numeric_limits<std::int64_t>::max();
+    if (offset == kMaxOffset) {
+        return fail(kDarwinErrnoEfbig);
+    }
+
+    std::int64_t position = offset;
+    std::uint64_t total_written = 0;
+    const auto stop = [&](std::uint32_t error) {
+        if (total_written == 0U) set_error(state, error);
+        else set_success(state, total_written);
+        return finish();
+    };
+    std::array<std::byte, kIoChunkSize> chunk{};
+    for (std::size_t index = 0; index < count; ++index) {
+        std::uint64_t guest_address = field(index, 0U);
+        std::uint64_t remaining = field(index, 8U);
+        while (remaining != 0U) {
+            if (position == kMaxOffset) {
+                return stop(kDarwinErrnoEfbig);
+            }
+            std::size_t requested = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, chunk.size()));
+            if (position >= 0) {
+                requested = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(requested, static_cast<std::uint64_t>(kMaxOffset - position)));
+            }
+            if (!address_space.read(guest_address, std::span<std::byte>(chunk.data(), requested))) {
+                return stop(kDarwinErrnoEfault);
+            }
+            const HostWriteResult written = host.write_at(
+                fd, std::span<const std::byte>(chunk.data(), requested), position);
+            if (!written) {
+                return stop(written.error);
+            }
+            if (written.bytes_written > requested) {
+                return contract_violation();
+            }
+            total_written += written.bytes_written;
+            position += static_cast<std::int64_t>(written.bytes_written);
+            if (written.bytes_written != requested) {
+                set_success(state, total_written);
+                return finish();
+            }
+            remaining -= requested;
+            if (remaining != 0U && guest_address > std::numeric_limits<std::uint64_t>::max() - requested) {
+                return stop(kDarwinErrnoEfault);
+            }
+            guest_address += requested;
+        }
+    }
+    set_success(state, total_written);
+    return finish();
+}
+
 // Bounded anonymous mappings, private file snapshots and retained shared data.
 // XNU treats non-fixed addr as a start hint. A prepared address space makes
 // fixed replacement atomic. Shared backing is supplied by the host adapter;
@@ -4029,6 +4265,12 @@ SyscallDispatchResult dispatch_darwin_syscall(
         // moves the descriptor's file offset. Both entry points share one
         // handler.
         return dispatch_pwrite(state, address_space, host, syscall_number);
+    case kDarwinSysPreadv:
+    case kDarwinSysPreadvNocancel:
+        return dispatch_preadv(state, address_space, host, syscall_number);
+    case kDarwinSysPwritev:
+    case kDarwinSysPwritevNocancel:
+        return dispatch_pwritev(state, address_space, host, syscall_number);
     case kDarwinSysLseek:
         // XNU syscalls.master #199: off_t lseek(int fd, off_t offset, int whence).
         // libSystem's lseek(3) traps here, and stdio's fseeko(3), ftello(3) and
@@ -5080,7 +5322,10 @@ SyscallDispatchResult dispatch_darwin_syscall(
             set_error(state, kDarwinErrnoEbadf);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
-        const auto ok = host.check_descriptor_guard(fd, guest_record_u64(gbytes, 0), kDarwinGuardWrite);
+        // XNU fp_guard_lookup only requires that the descriptor's guard ID matches;
+        // descriptors opened without GUARD_WRITE (e.g. SQLite WAL -shm with 0x0f)
+        // are still permitted to use guarded_pwrite_np / guarded_write_np.
+        const auto ok = host.check_descriptor_guard(fd, guest_record_u64(gbytes, 0), 0U);
         if (!ok) {
             set_error(state, ok.error);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};

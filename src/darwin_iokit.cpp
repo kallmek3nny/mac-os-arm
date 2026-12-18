@@ -88,6 +88,7 @@ constexpr std::uint32_t kIoSurfaceMethodSetBulkAttachments = 27U;
 constexpr std::uint32_t kIoSurfaceMethodLookupFromMachPort = 34U;
 constexpr std::uint32_t kIoSurfaceMethodCreateMachPort = 35U;
 constexpr std::uint32_t kIoSurfaceMethodSetClientPrefs = 43U;
+constexpr std::uint32_t kIoSurfaceMethodSetCoreVideoBridgedKeys = 57U;
 constexpr std::uint32_t kIoSurfaceLockReadOnly = 0x1U;
 
 // macOS 27 IOSurfaceLockResult size for a 0-plane (single-buffer) surface.
@@ -844,6 +845,7 @@ void handle_iosurface_connect_method(
         return;
     }
     case kIoSurfaceMethodSetClientPrefs:
+    case kIoSurfaceMethodSetCoreVideoBridgedKeys:
         send_connect_method_reply(ctx, req.reply_port, kIoReturnSuccess, {}, {}, 0U);
         return;
     case kIoSurfaceMethodIncrementUseCount:

@@ -64,7 +64,8 @@ constexpr std::size_t kDarwinMaxSysctlComponents = 12;
 constexpr std::size_t kDarwinMaxSysctlNameLength = 1024;
 constexpr std::size_t kDarwinStatfs64Size = 2168;
 constexpr std::size_t kDarwinMaxFilesystems = 64;
-constexpr std::uint32_t kDarwinMountReadonly = 1;
+constexpr std::uint32_t kDarwinMountReadonly = 0x00000001U;
+constexpr std::uint32_t kDarwinMountLocal = 0x00001000U;
 constexpr std::size_t kDarwinAttrlistSize = 24;
 constexpr std::size_t kDarwinAttrMaxBuffer = 8192;
 constexpr std::uint64_t kDarwinFsoptNofollow = 0x0001;
@@ -189,6 +190,10 @@ constexpr std::uint64_t kDarwinSysWriteNocancel = 397;
 constexpr std::uint64_t kDarwinSysWorkIntervalCtl = 499;
 constexpr std::uint64_t kDarwinSysGetentropy = 500;
 constexpr std::uint64_t kDarwinSysKqueueWorkloopCtl = 530;
+constexpr std::uint64_t kDarwinSysPreadv = 540;
+constexpr std::uint64_t kDarwinSysPwritev = 541;
+constexpr std::uint64_t kDarwinSysPreadvNocancel = 542;
+constexpr std::uint64_t kDarwinSysPwritevNocancel = 543;
 // XNU syscalls.master #116: int gettimeofday(struct timeval *tp,
 // struct timezone *tzp, uint64_t *mach_absolute_time).
 constexpr std::uint64_t kDarwinSysGettimeofday = 116;

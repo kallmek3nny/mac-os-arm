@@ -286,6 +286,18 @@ void test_iokit_and_iosurface_pipeline() {
     const auto lk_rep = f.rpc(lk_req, reply, 4096U);
     expect(get_u32(lk_rep, 32) == 0U && get_u64(lk_rep, 40U) == surf_addr && get_u32(lk_rep, 40U + 0x18U) == surf_id,
            "IOSurfaceLookupFromMachPort resolved same surface and address");
+
+    // 9. kIOSurfaceMethodSetCoreVideoBridgedKeys (selector 57) succeeds cleanly for CoreVideo/AVAssetReader.
+    std::array<std::byte, 84> cv_req{};
+    put_u32(cv_req, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(cv_req, 4, 84U);
+    put_u32(cv_req, 8, conn_port);
+    put_u32(cv_req, 12, reply);
+    put_u32(cv_req, 20, 2865U);
+    cv_req[28] = std::byte{1};
+    put_u32(cv_req, 32, 57U); // SetCoreVideoBridgedKeys
+    const auto cv_rep = f.rpc(cv_req, reply, 256U);
+    expect(get_u32(cv_rep, 32) == 0U, "kIOSurfaceMethodSetCoreVideoBridgedKeys (57) succeeds");
 }
 
 } // namespace

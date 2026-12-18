@@ -210,7 +210,8 @@ def main():
     modes.add_argument("--audio-security", action="store_true", help="Exercise stock Security ECDSA P-256, CoreImage CIFilter/CIContext, AudioToolboxCore AudioConverter and HostAudioSession WAV output")
     modes.add_argument("--coreaudio", action="store_true", help="Exercise unmodified stock CoreAudio.framework HAL daemon (com.apple.audio.audiohald), default output device discovery, real-time HALB_IOThread AudioDeviceIOProc sine playback and WAV capture")
     modes.add_argument("--audioqueue", action="store_true", help="Exercise stock AudioToolbox.framework AudioFile WAV round-trip, AudioConverter LPCM conversion, and AudioQueue real-time playback through AQMixEngine/AQMEIO_HAL/audiohald to HostAudioSession WAV")
-    modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), CoreData, CoreML MLMultiArray, and SceneKit with writable-files + libobjc-trampolines.dylib")
+    modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
+    modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
     modes.add_argument("--system-stack", action="store_true", help="Exercise stock libcompression (LZ4/LZFSE/ZLIB), CommonCrypto (SHA-256/HMAC/PBKDF2/AES-256-CBC), libxml2 XPath, Foundation ICU regex/NSKeyedArchiver, and Network.framework nw_listener+nw_connection")
     modes.add_argument("--tls-https", action="store_true", help="Exercise stock Security.framework SecTrust/trustd X.509 validation, Network.framework TLS 1.3, NSURLSession HTTPS and libcurl HTTPS")
@@ -275,6 +276,10 @@ def main():
         if args.dylinker:
             parser.error("--ml-frameworks uses the dylinker from its sysroot")
         args.dylinker = args.ml_frameworks / "usr/lib/dyld"
+    if args.avfoundation_media:
+        if args.dylinker:
+            parser.error("--avfoundation-media uses the dylinker from its sysroot")
+        args.dylinker = args.avfoundation_media / "usr/lib/dyld"
     if args.graphics == "png" or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or args.metal:
         try:
             from PIL import Image
@@ -309,7 +314,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.ml_frameworks or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -411,6 +416,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
         expected_stdout = b"stock ml frameworks ok\n"
+    elif args.avfoundation_media:
+        install_name = inspect_name = "/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox"
+        symbol = "_VTPixelTransferSessionCreate"
+        expected_stdout = b"stock avfoundation media ok\n"
     elif args.cpp_eh:
         install_name = inspect_name = "/usr/lib/libc++abi.dylib"
         symbol = "___cxa_throw"
@@ -846,7 +855,7 @@ def main():
                     "_objc_getClass", "_sel_registerName", "_objc_msgSend",
                     "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
                 write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
-                    "_OBJC_CLASS_$_NSString", "_OBJC_CLASS_$_NSArray", "_OBJC_CLASS_$_NSNumber"]),
+                    "_OBJC_CLASS_$_NSString", "_OBJC_CLASS_$_NSArray", "_OBJC_CLASS_$_NSNumber", "_OBJC_CLASS_$_NSURL"]),
                 write_stub(root, "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libBLAS.dylib", [
                     "_cblas_sgemm"]),
                 write_stub(root, "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libLAPACK.dylib", [
@@ -863,6 +872,45 @@ def main():
                     "_OBJC_CLASS_$_MLMultiArray"]),
                 write_stub(root, "/System/Library/Frameworks/SceneKit.framework/Versions/A/SceneKit", [
                     "_OBJC_CLASS_$_SCNScene", "_OBJC_CLASS_$_SCNBox", "_OBJC_CLASS_$_SCNNode"]),
+            ]
+        elif args.avfoundation_media:
+            test_source = Path(__file__).resolve().parent / "guest" / "avfoundation_media_probe.m"
+            compiler.extend(["-fblocks", "-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_usleep", "_memset", "_bzero", "__NSConcreteGlobalBlock"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_getClass", "_sel_registerName", "_objc_msgSend",
+                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "_CFDataCreateMutable", "_CFDataGetLength", "_CFStringCreateWithCString", "_CFRelease"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSString", "_OBJC_CLASS_$_NSURL",
+                    "_OBJC_CLASS_$_NSNumber", "_OBJC_CLASS_$_NSDictionary"]),
+                write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
+                    "_CGColorSpaceCreateDeviceRGB", "_CGBitmapContextCreate",
+                    "_CGContextSetRGBFillColor", "_CGContextFillRect",
+                    "_CGBitmapContextCreateImage", "_CGImageGetWidth", "_CGImageGetHeight"]),
+                write_stub(root, "/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO", [
+                    "_CGImageDestinationCreateWithData", "_CGImageDestinationAddImage",
+                    "_CGImageDestinationFinalize", "_CGImageSourceCreateWithData",
+                    "_CGImageSourceCreateImageAtIndex"]),
+                write_stub(root, "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo", [
+                    "_CVPixelBufferCreate", "_CVPixelBufferLockBaseAddress",
+                    "_CVPixelBufferUnlockBaseAddress", "_CVPixelBufferGetBaseAddress",
+                    "_CVPixelBufferGetBytesPerRow"]),
+                write_stub(root, "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia", [
+                    "_CMSampleBufferGetImageBuffer"]),
+                write_stub(root, "/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox", [
+                    "_VTApplyRestrictions", "_VTPixelTransferSessionCreate",
+                    "_VTPixelTransferSessionTransferImage", "_VTPixelTransferSessionInvalidate"]),
+                write_stub(root, "/System/Library/Frameworks/AVFAudio.framework/Versions/A/AVFAudio", [
+                    "_OBJC_CLASS_$_AVAudioFormat", "_OBJC_CLASS_$_AVAudioPCMBuffer", "_OBJC_CLASS_$_AVAudioFile"]),
+                write_stub(root, "/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation", [
+                    "_OBJC_CLASS_$_AVAssetWriter", "_OBJC_CLASS_$_AVAssetWriterInput",
+                    "_OBJC_CLASS_$_AVAssetWriterInputPixelBufferAdaptor",
+                    "_OBJC_CLASS_$_AVURLAsset", "_OBJC_CLASS_$_AVAssetReader",
+                    "_OBJC_CLASS_$_AVAssetReaderTrackOutput"]),
             ]
         elif args.fault_recovery:
             test_source = Path(__file__).resolve().parent / "guest" / "fault_recovery_probe.c"
@@ -1483,7 +1531,7 @@ def main():
                     asset = bundle / "Resources" / (name + ".car")
                     if (args.view / asset).is_file():
                         shutil.copyfile(args.view / asset, root / asset)
-            elif args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or args.ml_frameworks:
+            elif args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or args.ml_frameworks or args.avfoundation_media:
                 src_root = (
                     args.frameworks if args.frameworks else
                     args.nswindow if args.nswindow else
@@ -1493,7 +1541,8 @@ def main():
                     args.appkit_metal if args.appkit_metal else
                     args.webkit if args.webkit else
                     args.pdfkit if args.pdfkit else
-                    args.ml_frameworks
+                    args.ml_frameworks if args.ml_frameworks else
+                    args.avfoundation_media
                 )
                 trampoline = "usr/lib/libobjc-trampolines.dylib"
                 if (src_root / trampoline).is_file():
@@ -1513,8 +1562,8 @@ def main():
                 budget = 200000000
             elif args.jsc or args.tls_https or args.dns:
                 budget = 400000000
-            elif args.audioqueue or args.ml_frameworks:
-                budget = 500000000
+            elif args.audioqueue or args.ml_frameworks or args.avfoundation_media:
+                budget = 600000000
             elif args.jsc_jit or args.nswindow:
                 budget = 800000000
             elif args.multiwindow_appkit or args.appkit_controls:
@@ -1528,10 +1577,12 @@ def main():
             elif args.view:
                 budget = 160000000
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
-            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks:
+            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media:
                 runner.append("--writable-files")
-            if args.tls_https or args.dns or args.ml_frameworks:
+            if args.tls_https or args.dns or args.ml_frameworks or args.avfoundation_media:
                 runner.append("--host-bootstrap")
+            if args.avfoundation_media:
+                runner.extend(["--wait-budget-ms", "5000"])
             if args.dns:
                 (root / "etc").mkdir(parents=True, exist_ok=True)
                 (root / "etc" / "hosts").write_text(
@@ -1817,6 +1868,17 @@ def main():
                 smin, smax = min(samples), max(samples)
                 if smax < 8000 or smin > -8000:
                     raise AssertionError(f"CoreAudio WAV sine wave looks silent/flat (min={smin}, max={smax})")
+        if args.ml_frameworks and result.returncode == 43:
+            db_path = root / "cd_wal_test.sqlite"
+            if not db_path.is_file() or db_path.stat().st_size < 4096:
+                raise AssertionError("CoreData SQLite WAL probe did not persist /cd_wal_test.sqlite")
+        if args.avfoundation_media and result.returncode == 43:
+            mov_path = root / "media_probe.mov"
+            caf_path = root / "av_probe.caf"
+            if not mov_path.is_file() or mov_path.stat().st_size < 1024 or b"moov" not in mov_path.read_bytes():
+                raise AssertionError("AVFoundation probe did not persist valid QuickTime .mov with moov atom")
+            if not caf_path.is_file() or not caf_path.read_bytes().startswith(b"caff"):
+                raise AssertionError("AVFAudio probe did not persist valid CAF audio file")
         if args.audioqueue and result.returncode == 43:
             import wave
             if not audioqueue_wav.is_file() or audioqueue_wav.stat().st_size < 44:

@@ -149,7 +149,7 @@ int main(void) {
 
     void *pool = objc_autoreleasePoolPush();
 
-    // 5. CoreData: NSManagedObjectModel + InMemory NSPersistentStoreCoordinator + insert/save/fetch
+    // 5. CoreData: NSManagedObjectModel + default on-disk SQLite (WAL) NSPersistentStoreCoordinator + insert/save/fetch
     id entity = ((id(*)(id, SEL))objc_msgSend)(
         ((id(*)(id, SEL))objc_msgSend)(objc_getClass("NSEntityDescription"), sel_registerName("alloc")),
         sel_registerName("init"));
@@ -171,10 +171,12 @@ int main(void) {
     id psc = ((id(*)(id, SEL, id))objc_msgSend)(
         ((id(*)(id, SEL))objc_msgSend)(objc_getClass("NSPersistentStoreCoordinator"), sel_registerName("alloc")),
         sel_registerName("initWithManagedObjectModel:"), model);
+    id db_url = ((id(*)(id, SEL, id))objc_msgSend)(
+        objc_getClass("NSURL"), sel_registerName("fileURLWithPath:"), nsstr("/cd_wal_test.sqlite"));
     id err = 0;
     id store = ((id(*)(id, SEL, id, id, id, id, id *))objc_msgSend)(
         psc, sel_registerName("addPersistentStoreWithType:configuration:URL:options:error:"),
-        nsstr("InMemory"), 0, 0, 0, &err);
+        nsstr("SQLite"), 0, db_url, 0, &err);
     if (!store || err) return 20;
 
     id ctx = ((id(*)(id, SEL, unsigned long))objc_msgSend)(
