@@ -1668,21 +1668,107 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
             return brk;
         };
 
+        auto build_zoneinfo64_res = [&]() {
+            // Minimal clean-room ICU zoneinfo64.res providing Etc/GMT, Etc/UTC, and UTC
+            // so ucal_openTimeZoneIDEnumeration / JSC Intl timezone tables succeed without
+            // proprietary ICU data files.
+            std::vector<std::byte> res;
+            write_udata_hdr(res, "ResB", {1, 0, 0, 0}, {1, 4, 0, 0});
+            const std::size_t body = res.size();
+            push32(res, 0U); // root resource placeholder
+            auto add_key = [&](std::string_view k) -> std::uint16_t {
+                const auto off = static_cast<std::uint16_t>(res.size() - body);
+                for (char c : k) res.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+                res.push_back(std::byte{0});
+                return off;
+            };
+            const std::uint16_t k_names = add_key("Names");
+            const std::uint16_t k_regions = add_key("Regions");
+            const std::uint16_t k_rules = add_key("Rules");
+            const std::uint16_t k_tzversion = add_key("TZVersion");
+            const std::uint16_t k_zones = add_key("Zones");
+            const std::uint16_t k_type_offsets = add_key("typeOffsets");
+            align_to(res, 4U);
+            auto add_str = [&](std::string_view s) -> std::uint32_t {
+                align_to(res, 4U);
+                const auto word_off = static_cast<std::uint32_t>((res.size() - body) / 4U);
+                push32(res, static_cast<std::uint32_t>(s.size()));
+                for (char c : s) push16(res, static_cast<std::uint16_t>(static_cast<unsigned char>(c)));
+                push16(res, 0U);
+                align_to(res, 4U);
+                return word_off; // URES_STRING == 0
+            };
+            auto add_array = [&](std::initializer_list<std::uint32_t> items) -> std::uint32_t {
+                align_to(res, 4U);
+                const auto word_off = static_cast<std::uint32_t>((res.size() - body) / 4U);
+                push32(res, static_cast<std::uint32_t>(items.size()));
+                for (std::uint32_t item : items) push32(res, item);
+                return (8U << 28) | word_off; // URES_ARRAY == 8
+            };
+            const std::uint32_t s_etc_gmt = add_str("Etc/GMT");
+            const std::uint32_t s_etc_utc = add_str("Etc/UTC");
+            const std::uint32_t s_utc = add_str("UTC");
+            const std::uint32_t s_world = add_str("001");
+            const std::uint32_t s_ver = add_str("2026a");
+            // URES_INT_VECTOR (type 14): {0, 0} (rawOffset=0, dstOffset=0)
+            align_to(res, 4U);
+            const std::uint32_t r_offsets = (14U << 28) | static_cast<std::uint32_t>((res.size() - body) / 4U);
+            push32(res, 2U);
+            push32(res, 0U);
+            push32(res, 0U);
+            // Zone table for canonical UTC/GMT zone
+            align_to(res, 4U);
+            const std::uint32_t r_zone_utc = (2U << 28) | static_cast<std::uint32_t>((res.size() - body) / 4U);
+            push16(res, 1U);
+            push16(res, k_type_offsets);
+            align_to(res, 4U);
+            push32(res, r_offsets);
+            // Empty Rules table
+            align_to(res, 4U);
+            const std::uint32_t r_rules = (2U << 28) | static_cast<std::uint32_t>((res.size() - body) / 4U);
+            push16(res, 0U);
+            align_to(res, 4U);
+            // Arrays parallel to Names (strictly ASCII-sorted: Etc/GMT, Etc/UTC, UTC)
+            const std::uint32_t r_names = add_array({s_etc_gmt, s_etc_utc, s_utc});
+            const std::uint32_t r_regions = add_array({s_world, s_world, s_world});
+            // Zones[2] ("UTC") links to Zones[1] ("Etc/UTC") via URES_INT (type 7) = 1.
+            const std::uint32_t r_zones = add_array({r_zone_utc, r_zone_utc, (7U << 28) | 1U});
+            // Root table (keys strictly ASCII-sorted: Names, Regions, Rules, TZVersion, Zones)
+            align_to(res, 4U);
+            const std::uint32_t r_root = (2U << 28) | static_cast<std::uint32_t>((res.size() - body) / 4U);
+            push16(res, 5U);
+            push16(res, k_names);
+            push16(res, k_regions);
+            push16(res, k_rules);
+            push16(res, k_tzversion);
+            push16(res, k_zones);
+            align_to(res, 4U);
+            push32(res, r_names);
+            push32(res, r_regions);
+            push32(res, r_rules);
+            push32(res, s_ver);
+            push32(res, r_zones);
+            put32(res, body, r_root);
+            return res;
+        };
+
         const auto char_brk = build_brk(false);
         const auto word_brk = build_brk(true);
         const auto root_res = build_root_res();
+        const auto zoneinfo64_res = build_zoneinfo64_res();
         struct Entry {
             std::string_view name;
             const std::vector<std::byte>* bytes;
         };
         // Strictly ASCII-sorted with ICU's "icudt78l/" package prefix for binary-search TOC lookup!
-        const std::array<Entry, 6> entries = {{
+        const std::array<Entry, 7> entries = {{
             {"icudt78l/brkitr/char.brk", &char_brk},
             {"icudt78l/brkitr/line.brk", &word_brk},
             {"icudt78l/brkitr/root.res", &root_res},
             {"icudt78l/brkitr/sent.brk", &word_brk},
             {"icudt78l/brkitr/title.brk", &word_brk},
             {"icudt78l/brkitr/word.brk", &word_brk},
+            {"icudt78l/zoneinfo64.res", &zoneinfo64_res},
         }};
 
         std::vector<std::byte> out;
@@ -1694,7 +1780,7 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
             push32(out, 0U); // nameOffset placeholder
             push32(out, 0U); // dataOffset placeholder
         }
-        std::array<std::uint32_t, 6> name_offs{};
+        std::array<std::uint32_t, 7> name_offs{};
         for (std::size_t i = 0; i < entries.size(); ++i) {
             name_offs[i] = static_cast<std::uint32_t>(out.size() - toc_base);
             for (char c : entries[i].name) {

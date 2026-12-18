@@ -196,6 +196,7 @@ def main():
     modes.add_argument("--multiwindow-appkit", type=Path, metavar="SYSROOT", help="Launch unmodified multi-window AppKit with 2 NSWindows, NSMenu Cmd+key shortcuts, and NSTimer inside [NSApp run]")
     modes.add_argument("--appkit-controls", type=Path, metavar="SYSROOT", help="Exercise unmodified AppKit NSSlider drag, NSButton checkbox, NSScrollView+NSTextView, NSTableView, and live NSWindow resize")
     modes.add_argument("--appkit-metal", type=Path, metavar="SYSROOT", help="Render 3D Metal GPU triangle to IOSurface and composite zero-copy inside unmodified AppKit NSWindow")
+    modes.add_argument("--webkit", type=Path, metavar="SYSROOT", help="Launch unmodified stock macOS 27 WebKit WebView inside AppKit NSWindow with loopback HTTP, HTML5/CSS3/SVG/Canvas2D, live DOM click, XHR and ICU Intl")
     modes.add_argument("--signals", action="store_true", help="Exercise stock sigaction, __sigtramp, sigreturn and pthread_kill")
     modes.add_argument("--fault-recovery", action="store_true", help="Exercise synchronous SIGSEGV/SIGTRAP hardware fault recovery via stock __sigtramp")
     modes.add_argument("--mach-exc", action="store_true", help="Exercise stock Mach EXC_BAD_ACCESS exception port delivery and ARM_THREAD_STATE64 recovery")
@@ -219,8 +220,8 @@ def main():
     modes.add_argument("--files", type=Path, metavar="SYSROOT", help="Check stock ls, plutil and sw_vers")
     parser.add_argument("--dylinker", type=Path, help="Use a stock /usr/lib/dyld for guest startup")
     args = parser.parse_args()
-    if args.save_png and args.graphics != "png" and not args.appkit_metal and not args.unmodified_appkit and not args.multiwindow_appkit and not args.appkit_controls:
-        parser.error("--save-png requires --graphics png, --unmodified-appkit, --multiwindow-appkit, --appkit-controls, or --appkit-metal")
+    if args.save_png and args.graphics != "png" and not args.appkit_metal and not args.unmodified_appkit and not args.multiwindow_appkit and not args.appkit_controls and not args.webkit:
+        parser.error("--save-png requires --graphics png, --unmodified-appkit, --multiwindow-appkit, --appkit-controls, --appkit-metal, or --webkit")
     if args.view:
         if args.dylinker:
             parser.error("--view uses the dylinker from its sysroot")
@@ -258,7 +259,11 @@ def main():
         if args.dylinker:
             parser.error("--appkit-metal uses the dylinker from its sysroot")
         args.dylinker = args.appkit_metal / "usr/lib/dyld"
-    if args.graphics == "png" or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.metal:
+    if args.webkit:
+        if args.dylinker:
+            parser.error("--webkit uses the dylinker from its sysroot")
+        args.dylinker = args.webkit / "usr/lib/dyld"
+    if args.graphics == "png" or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.metal:
         try:
             from PIL import Image
         except ImportError:
@@ -290,7 +295,7 @@ def main():
     requires_dyld = (
         args.pthread or args.psynch or args.dispatch_source or args.sqlite or args.spawn or
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
-        args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or
+        args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
         args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
@@ -374,6 +379,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
         symbol = "_OBJC_CLASS_$_NSApplication"
         expected_stdout = b"stock appkit metal ok\n"
+    elif args.webkit:
+        install_name = inspect_name = "/System/Library/Frameworks/WebKit.framework/Versions/A/Frameworks/WebKitLegacy.framework/Versions/A/WebKitLegacy"
+        symbol = "_OBJC_CLASS_$_WebView"
+        expected_stdout = b"stock webkit ok\n"
     elif args.cpp_eh:
         install_name = inspect_name = "/usr/lib/libc++abi.dylib"
         symbol = "___cxa_throw"
@@ -723,6 +732,27 @@ def main():
                     "_OBJC_CLASS_$_CATransaction"]),
                 write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", [
                     "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow"]),
+            ]
+        elif args.webkit:
+            test_source = Path(__file__).resolve().parent / "guest" / "webkit_probe.m"
+            compiler.extend(["-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_snprintf", "_fflush", "_strlen", "_strstr", "_bzero", "_memset",
+                    "_socket", "_setsockopt", "_bind", "_listen", "_getsockname", "_accept",
+                    "_read", "_write", "_close", "_pthread_create"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_getClass", "_objc_allocateClassPair", "_objc_registerClassPair", "_class_addMethod",
+                    "_sel_registerName", "_objc_msgSend",
+                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSURL"]),
+                write_stub(root, "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore", [
+                    "_OBJC_CLASS_$_CATransaction"]),
+                write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", [
+                    "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow"]),
+                write_stub(root, "/System/Library/Frameworks/WebKit.framework/Versions/A/Frameworks/WebKitLegacy.framework/Versions/A/WebKitLegacy", [
+                    "_OBJC_CLASS_$_WebView"]),
             ]
         elif args.fault_recovery:
             test_source = Path(__file__).resolve().parent / "guest" / "fault_recovery_probe.c"
@@ -1343,14 +1373,15 @@ def main():
                     asset = bundle / "Resources" / (name + ".car")
                     if (args.view / asset).is_file():
                         shutil.copyfile(args.view / asset, root / asset)
-            elif args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal:
+            elif args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit:
                 src_root = (
                     args.frameworks if args.frameworks else
                     args.nswindow if args.nswindow else
                     args.unmodified_appkit if args.unmodified_appkit else
                     args.multiwindow_appkit if args.multiwindow_appkit else
                     args.appkit_controls if args.appkit_controls else
-                    args.appkit_metal
+                    args.appkit_metal if args.appkit_metal else
+                    args.webkit
                 )
                 trampoline = "usr/lib/libobjc-trampolines.dylib"
                 if (src_root / trampoline).is_file():
@@ -1374,6 +1405,8 @@ def main():
                 budget = 800000000
             elif args.multiwindow_appkit or args.appkit_controls:
                 budget = 1600000000
+            elif args.webkit:
+                budget = 2200000000
             elif args.unmodified_appkit or args.appkit_metal:
                 budget = 900000000
             elif args.view:
@@ -1470,6 +1503,17 @@ def main():
                     "--inject-scroll", "210,80,3",
                     "--inject-click", "210,170",
                 ])
+            webkit_png = None
+            if args.webkit:
+                webkit_png = root / "webkit.png"
+                runner.extend([
+                    "--wait-budget-ms", "15000",
+                    "--host-bootstrap", "--host-windowserver",
+                    "--save-png", str(webkit_png),
+                    "--inject-click", "90,120",   # Activate window into WebHTMLView
+                    "--inject-click", "90,120",   # Click HTML <button id="btn"> -> JS XHR + DOM + Canvas redraw!
+                    "--inject-cmd-key", "q",      # Genuine NSMenu Cmd+Q -> exits [NSApp run] cleanly!
+                ])
             guest_image = "/" + image.name
         result = subprocess.run(
             [*runner, guest_image], capture_output=True, timeout=180, check=False,
@@ -1560,6 +1604,33 @@ def main():
                         f"(red_bottom={saw_red_bottom}, green={saw_green}, blue={saw_blue})")
             if args.save_png:
                 shutil.copyfile(appkit_metal_png, args.save_png)
+        if args.webkit and result.returncode == 43:
+            if not webkit_png.is_file() or webkit_png.stat().st_size == 0:
+                raise AssertionError("WebKit guest did not present rendered PNG")
+            with Image.open(webkit_png, formats=["PNG"]) as img:
+                if img.width < 580 or img.height < 340 or img.mode != "RGBA":
+                    raise AssertionError(f"unexpected WebKit PNG geometry/mode: {img.size}, {img.mode}")
+                img.verify()
+            with Image.open(webkit_png, formats=["PNG"]) as img:
+                px = img.load()
+                saw_navy = saw_cyan = saw_btn_green = saw_canvas_green = False
+                for y in range(28, img.height):
+                    for x in range(0, img.width):
+                        r, g, b, a = px[x, y]
+                        if b > 60 and r < 40 and g < 60:
+                            saw_navy = True
+                        if g > 150 and b > 200 and r < 90:
+                            saw_cyan = True
+                        if 90 <= y <= 160 and g > 140 and r < 90 and b < 130:
+                            saw_btn_green = True
+                        if y >= 180 and g > 140 and r < 90 and b < 150:
+                            saw_canvas_green = True
+                if not (saw_navy and saw_cyan and saw_btn_green and saw_canvas_green):
+                    raise AssertionError(
+                        f"WebKit PNG missing expected post-click rendered colors "
+                        f"(navy={saw_navy}, cyan={saw_cyan}, btn_green={saw_btn_green}, canvas_green={saw_canvas_green})")
+            if args.save_png:
+                shutil.copyfile(webkit_png, args.save_png)
         if args.audio_security and result.returncode == 43:
             import wave
             if not audio_wav.is_file() or audio_wav.stat().st_size < 44:
