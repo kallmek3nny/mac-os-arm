@@ -45,10 +45,24 @@ struct GuestIoObject {
 };
 
 struct GuestIoDescriptorBridge {
-    std::function<std::shared_ptr<void>(std::int32_t)> export_fd;
-    std::function<std::int32_t(std::shared_ptr<void>)> import_fd;
-    std::function<std::uint32_t(std::span<DarwinHostServices::HostPollQuery>)> query_readiness;
+    std::function<std::shared_ptr<void>(std::int32_t)> export_fd{};
+    std::function<std::int32_t(std::shared_ptr<void>)> import_fd{};
+    std::function<std::uint32_t(std::span<DarwinHostServices::HostPollQuery>)> query_readiness{};
+    std::function<std::shared_ptr<GuestIoObject>(std::int32_t)> lookup_io{};
 };
+
+class GuestIoEngine;
+
+struct VirtualUnixConnection {
+    virtual ~VirtualUnixConnection() = default;
+    virtual void on_client_data(
+        std::span<const std::byte> data,
+        std::span<const std::shared_ptr<GuestIoObject>> passed_io,
+        GuestIoEngine& engine,
+        const std::function<void(std::span<const std::byte>)>& write_reply) = 0;
+};
+
+using VirtualUnixServiceFactory = std::function<std::shared_ptr<VirtualUnixConnection>()>;
 
 class GuestIoEngine {
 public:
@@ -151,6 +165,7 @@ public:
         std::uint32_t pending_signals,
         const GuestIoDescriptorBridge& bridge);
 
+    void register_virtual_unix_service(std::string path, VirtualUnixServiceFactory factory);
     void unregister_unix_path(const std::string& path, const GuestIoObject* owner) noexcept;
     void unregister_pty(const std::string& slave_path) noexcept;
 
@@ -158,6 +173,7 @@ private:
     bool allow_external_network_{};
     std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
     std::unordered_map<std::string, std::weak_ptr<GuestIoObject>> unix_bound_;
+    std::unordered_map<std::string, VirtualUnixServiceFactory> virtual_unix_services_;
     std::unordered_map<std::string, std::weak_ptr<void>> ptys_;
     std::uint32_t next_pty_unit_{0U};
 };

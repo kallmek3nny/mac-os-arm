@@ -209,6 +209,7 @@ def main():
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
     modes.add_argument("--system-stack", action="store_true", help="Exercise stock libcompression (LZ4/LZFSE/ZLIB), CommonCrypto (SHA-256/HMAC/PBKDF2/AES-256-CBC), libxml2 XPath, Foundation ICU regex/NSKeyedArchiver, and Network.framework nw_listener+nw_connection")
     modes.add_argument("--tls-https", action="store_true", help="Exercise stock Security.framework SecTrust/trustd X.509 validation, Network.framework TLS 1.3, NSURLSession HTTPS and libcurl HTTPS")
+    modes.add_argument("--dns", action="store_true", help="Exercise stock getaddrinfo, getnameinfo, DNSServiceGetAddrInfo/QueryRecord (/var/run/mDNSResponder), Network.framework & NSURLSession hostname resolution (com.apple.dnssd.service), and libcurl hostname HTTPS")
     modes.add_argument("--objc", action="store_true", help="Allocate and message an NSObject through libobjc")
     modes.add_argument("--foundation", action="store_true", help="Read and decode a JSON file through stock Foundation")
     modes.add_argument("--graphics", choices=("coregraphics", "appkit", "dispatch", "png"), help="Render an offscreen bitmap")
@@ -291,7 +292,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.http_net or args.system_stack or args.tls_https or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -448,6 +449,11 @@ def main():
         inspect_name = install_name
         symbol = "_SecTrustEvaluateWithError"
         expected_stdout = b"stock tls13 trustd https\n"
+    elif args.dns:
+        install_name = "/usr/lib/system/libsystem_dnssd.dylib"
+        inspect_name = install_name
+        symbol = "_DNSServiceGetAddrInfo"
+        expected_stdout = b"stock dns mdns dnssd https\n"
     elif args.graphics:
         core_graphics = "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
         appkit = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
@@ -1111,6 +1117,60 @@ def main():
                     "_curl_global_init", "_curl_easy_init", "_curl_easy_setopt",
                     "_curl_easy_perform", "_curl_easy_getinfo", "_curl_easy_cleanup"]),
             ]
+        elif args.dns:
+            test_source = Path(__file__).resolve().parent / "guest" / "dns_probe.m"
+            compiler.extend(["-fblocks", "-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_getaddrinfo", "_freeaddrinfo", "_getnameinfo",
+                    "_DNSServiceCreateConnection", "_DNSServiceGetAddrInfo",
+                    "_DNSServiceQueryRecord", "_DNSServiceProcessResult", "_DNSServiceRefDeallocate",
+                    "_dispatch_queue_create", "_dispatch_semaphore_create", "_dispatch_semaphore_signal",
+                    "_dispatch_semaphore_wait", "_dispatch_time",
+                    "_dispatch_data_create", "_dispatch_data_create_map",
+                    "__NSConcreteStackBlock", "__NSConcreteGlobalBlock",
+                    "__Block_object_assign", "__Block_object_dispose",
+                    "_open", "_write", "_close", "_snprintf", "_memcmp", "_memcpy", "_strcmp", "_strlen", "_puts"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_getClass", "_objc_allocateClassPair", "_objc_registerClassPair", "_class_addMethod",
+                    "_sel_registerName", "_objc_msgSend",
+                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "_CFDataCreate", "_CFArrayCreate",
+                    "_CFDictionaryCreateMutable", "_CFDictionarySetValue",
+                    "_CFNumberCreate", "_CFRelease",
+                    "_kCFTypeArrayCallBacks", "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks",
+                    "_OBJC_CLASS_$_NSURL"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSString", "_OBJC_CLASS_$_NSObject"]),
+                write_stub(root, "/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork", [
+                    "_OBJC_CLASS_$_NSURLSession", "_OBJC_CLASS_$_NSURLSessionConfiguration",
+                    "_OBJC_CLASS_$_NSURLCredential"]),
+                write_stub(root, "/System/Library/Frameworks/Security.framework/Versions/A/Security", [
+                    "_kSecAttrKeyType", "_kSecAttrKeyTypeECSECPrimeRandom", "_kSecAttrKeyClass",
+                    "_kSecAttrKeyClassPrivate", "_kSecAttrKeySizeInBits",
+                    "_SecCertificateCreateWithData", "_SecKeyCreateWithData", "_SecIdentityCreate",
+                    "_SecTrustSetAnchorCertificates", "_SecTrustSetAnchorCertificatesOnly",
+                    "_SecTrustEvaluateWithError",
+                    "_sec_identity_create_with_certificates", "_sec_trust_copy_ref",
+                    "_sec_protocol_options_set_local_identity",
+                    "_sec_protocol_options_set_min_tls_protocol_version",
+                    "_sec_protocol_options_set_verify_block",
+                    "_sec_protocol_metadata_get_negotiated_tls_protocol_version"]),
+                write_stub(root, "/System/Library/Frameworks/Network.framework/Versions/A/Network", [
+                    "__nw_parameters_configure_protocol_default_configuration",
+                    "__nw_content_context_default_message",
+                    "_nw_parameters_create_secure_tcp", "_nw_tls_copy_sec_protocol_options",
+                    "_nw_listener_create", "_nw_listener_set_queue",
+                    "_nw_listener_set_state_changed_handler", "_nw_listener_set_new_connection_handler",
+                    "_nw_listener_start", "_nw_listener_cancel", "_nw_listener_get_port",
+                    "_nw_endpoint_create_host", "_nw_connection_create", "_nw_connection_set_queue",
+                    "_nw_connection_set_state_changed_handler", "_nw_connection_start",
+                    "_nw_connection_cancel", "_nw_connection_send", "_nw_connection_receive"]),
+                write_stub(root, "/usr/lib/libcurl.4.dylib", [
+                    "_curl_global_init", "_curl_easy_init", "_curl_easy_setopt",
+                    "_curl_easy_perform", "_curl_easy_getinfo", "_curl_easy_cleanup"]),
+            ]
         elif args.fork_exec:
             test_source = Path(__file__).resolve().parent / "guest" / "fork_exec_probe.c"
             dst = root / "usr" / "bin" / "sort"
@@ -1309,7 +1369,7 @@ def main():
                 budget = 100000000
             elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.audio_security or args.http_net or args.system_stack:
                 budget = 200000000
-            elif args.jsc or args.tls_https:
+            elif args.jsc or args.tls_https or args.dns:
                 budget = 400000000
             elif args.jsc_jit or args.nswindow:
                 budget = 800000000
@@ -1320,10 +1380,16 @@ def main():
             elif args.view:
                 budget = 160000000
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
-            if args.sqlite or args.fs_b7 or args.tls_https or args.audio_security:
+            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security:
                 runner.append("--writable-files")
-            if args.tls_https:
+            if args.tls_https or args.dns:
                 runner.append("--host-bootstrap")
+            if args.dns:
+                (root / "etc").mkdir(parents=True, exist_ok=True)
+                (root / "etc" / "hosts").write_text(
+                    "127.0.0.1\tlocalhost api.macosarm.test\n::1\t\tlocalhost api.macosarm.test\n",
+                    encoding="ascii",
+                )
             if args.iokit_skylight:
                 runner.append("--host-windowserver")
             audio_wav = None

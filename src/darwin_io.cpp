@@ -395,6 +395,7 @@ public:
     std::string peer_path_;
     std::shared_ptr<UnixStreamLink> stream_link_;
     bool is_side_a_{true};
+    std::shared_ptr<VirtualUnixConnection> virtual_service_;
     struct PendingClient {
         std::shared_ptr<UnixSocketObject> server_side;
         std::string client_path;
@@ -678,6 +679,14 @@ GuestIoEngine::GuestIoEngine(bool allow_external_network) noexcept
 
 GuestIoEngine::~GuestIoEngine() {
     if (alive_) *alive_ = false;
+}
+
+void GuestIoEngine::register_virtual_unix_service(std::string path, VirtualUnixServiceFactory factory) {
+    if (!factory) {
+        virtual_unix_services_.erase(path);
+        return;
+    }
+    virtual_unix_services_[std::move(path)] = std::move(factory);
 }
 
 void GuestIoEngine::unregister_unix_path(const std::string& path, const GuestIoObject* owner) noexcept {
@@ -1750,6 +1759,23 @@ std::uint32_t GuestIoEngine::connect(
         const auto found = unix_bound_.find(path);
         const auto target_base = found == unix_bound_.end() ? nullptr : found->second.lock();
         if (!target_base || target_base->kind() != GuestIoKind::unix_socket) {
+            if (sock.sock_type_ == kDarwinSockStream) {
+                const auto vfound = virtual_unix_services_.find(path);
+                if (vfound != virtual_unix_services_.end() && vfound->second) {
+                    if (sock.stream_link_) return kDarwinErrnoEisconn;
+                    try {
+                        auto conn = vfound->second();
+                        if (!conn) return kDarwinErrnoEconnrefused;
+                        sock.stream_link_ = std::make_shared<UnixStreamLink>();
+                        sock.is_side_a_ = true;
+                        sock.peer_path_ = path;
+                        sock.virtual_service_ = std::move(conn);
+                        return 0;
+                    } catch (const std::bad_alloc&) {
+                        return kDarwinErrnoEnomem;
+                    }
+                }
+            }
             return kDarwinErrnoEnoent;
         }
         auto& target = static_cast<UnixSocketObject&>(*target_base);
@@ -1822,6 +1848,45 @@ DarwinHostServices::HostSocketTransferResult GuestIoEngine::send(
 
     if (object.kind() == GuestIoKind::unix_socket) {
         auto& sock = static_cast<UnixSocketObject&>(object);
+        if (sock.virtual_service_) {
+            if (!dest_addr.empty()) { result.error = kDarwinErrnoEisconn; return result; }
+            if (!sock.stream_link_) { result.error = kDarwinErrnoEnotconn; return result; }
+            auto& out = sock.outgoing_half();
+            if (out.write_closed || out.read_closed) {
+                result.error = kDarwinErrnoEpipe;
+                return result;
+            }
+            std::vector<std::shared_ptr<GuestIoObject>> passed_io;
+            if (!pass_fds.empty()) {
+                if (!bridge.lookup_io) { result.error = kDarwinErrnoEopnotsupp; return result; }
+                try {
+                    passed_io.reserve(pass_fds.size());
+                    for (const auto fd : pass_fds) {
+                        auto io = bridge.lookup_io(fd);
+                        if (!io) { result.error = kDarwinErrnoEbadf; return result; }
+                        passed_io.push_back(std::move(io));
+                    }
+                } catch (const std::bad_alloc&) {
+                    result.error = kDarwinErrnoEnomem;
+                    return result;
+                }
+            }
+            auto& in = sock.incoming_half();
+            try {
+                sock.virtual_service_->on_client_data(
+                    data,
+                    passed_io,
+                    *this,
+                    [&in](std::span<const std::byte> reply) {
+                        in.bytes.insert(in.bytes.end(), reply.begin(), reply.end());
+                    });
+            } catch (const std::bad_alloc&) {
+                result.error = kDarwinErrnoEnomem;
+                return result;
+            }
+            result.bytes = data.size();
+            return result;
+        }
         std::vector<std::shared_ptr<void>> exported_fds;
         if (!pass_fds.empty()) {
             if (!bridge.export_fd) { result.error = kDarwinErrnoEopnotsupp; return result; }
@@ -2184,6 +2249,7 @@ std::uint32_t GuestIoEngine::set_option(
         case kDarwinSoReuseaddr:
         case kDarwinSoReuseport:
         case kDarwinSoKeepalive:
+        case 0x1100: /* SO_DEFUNCTOK */
             return 0;
         default:
             return kDarwinErrnoEnoprotoopt;

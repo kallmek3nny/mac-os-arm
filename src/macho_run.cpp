@@ -4,6 +4,7 @@
 #include "macosarm/darwin_iokit.hpp"
 #include "macosarm/host_audio.hpp"
 #include "macosarm/host_display.hpp"
+#include "macosarm/host_dns.hpp"
 #include "macosarm/mach_bootstrap.hpp"
 #include "macosarm/macho_container.hpp"
 #include "macosarm/session.hpp"
@@ -16,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <filesystem>
@@ -1280,6 +1282,7 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     // name one far above the rest. Keeping the table sparse means that costs
     // a single entry, never a slot for every descriptor below it.
     std::shared_ptr<macosarm::GuestIoEngine> io_engine_;
+    std::shared_ptr<macosarm::HostDnsConfig> dns_config_;
     std::map<std::int32_t, GuestDescriptor> descriptors_;
     std::optional<SpawnEnvironment> spawn_env_;
     std::vector<ChildExitRecord> children_;
@@ -2002,6 +2005,11 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
             [this](std::span<HostPollQuery> queries) -> std::uint32_t {
                 return query_descriptor_readiness(queries);
             },
+            [this](std::int32_t fd) -> std::shared_ptr<macosarm::GuestIoObject> {
+                const auto found = descriptors_.find(fd);
+                if (found == descriptors_.end()) return nullptr;
+                return found->second.io;
+            },
         };
     }
 
@@ -2308,9 +2316,51 @@ public:
                          bool allow_external_network = false,
                          std::shared_ptr<macosarm::GuestIoEngine> shared_io = nullptr)
         : io_engine_(shared_io ? std::move(shared_io) : std::make_shared<macosarm::GuestIoEngine>(allow_external_network)),
+          dns_config_(std::make_shared<macosarm::HostDnsConfig>()),
           descriptors_{{0, {0, false}}, {1, {1, false}}, {2, {2, false}}},
           stack_size_(stack_size), wait_budget_remaining_(wait_budget_nanoseconds),
-          file_root_(std::move(file_root)), writable_files_(writable_files) {}
+          file_root_(std::move(file_root)), writable_files_(writable_files) {
+        dns_config_->allow_external_network = io_engine_->allow_external_network();
+        if (file_root_) {
+            const std::filesystem::path root = *file_root_;
+            dns_config_->read_etc_hosts = [root]() -> std::string {
+                std::error_code ec;
+                for (const char* rel : {"etc/hosts", "private/etc/hosts"}) {
+                    const auto candidate = root / rel;
+                    if (!std::filesystem::is_regular_file(candidate, ec) || ec) {
+                        ec.clear();
+                        continue;
+                    }
+                    std::ifstream in(candidate, std::ios::binary);
+                    if (!in) continue;
+                    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                }
+                return {};
+            };
+        }
+        macosarm::install_host_mdns_unix_service(*io_engine_, dns_config_);
+
+        // Clean-room virtual fallbacks for /etc/{hosts,services,protocols} when absent from sysroot.
+        auto make_vbytes = [](std::string_view text) {
+            auto buf = std::make_shared<std::vector<std::byte>>(text.size());
+            if (!text.empty()) std::memcpy(buf->data(), text.data(), text.size());
+            return buf;
+        };
+        virtual_framework_dirs_.insert("/etc");
+        virtual_framework_dirs_.insert("/private");
+        virtual_framework_dirs_.insert("/private/etc");
+        auto vhosts = make_vbytes(macosarm::default_virtual_etc_hosts());
+        auto vservices = make_vbytes(macosarm::default_virtual_etc_services());
+        auto vprotocols = make_vbytes(macosarm::default_virtual_etc_protocols());
+        virtual_files_.emplace("/etc/hosts", vhosts);
+        virtual_files_.emplace("/private/etc/hosts", std::move(vhosts));
+        virtual_files_.emplace("/etc/services", vservices);
+        virtual_files_.emplace("/private/etc/services", std::move(vservices));
+        virtual_files_.emplace("/etc/protocols", vprotocols);
+        virtual_files_.emplace("/private/etc/protocols", std::move(vprotocols));
+    }
+
+    [[nodiscard]] const std::shared_ptr<macosarm::HostDnsConfig>& dns_config() const noexcept { return dns_config_; }
 
     void set_spawn_environment(SpawnEnvironment env) noexcept { spawn_env_ = env; }
 
@@ -5458,6 +5508,7 @@ int run_cli(int argc, char** argv) {
     if (host_bootstrap) {
         host_mach_context.emplace();
         macosarm::install_host_bootstrap(*host_mach_context);
+        macosarm::install_host_dnssd(*host_mach_context, host.dns_config());
         if (save_wav_path || play_audio) {
             audio_session.emplace(play_audio);
             (void)macosarm::install_host_audio_service(*host_mach_context, *audio_session);

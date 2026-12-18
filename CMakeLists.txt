@@ -43,6 +43,7 @@ add_library(macosarm_macho
     src/mach_bootstrap.cpp
     src/host_trustd.cpp
     src/host_keychain.cpp
+    src/host_dns.cpp
     src/host_windowserver.cpp
     src/darwin_iokit.cpp
     src/host_gpu.cpp
@@ -368,6 +369,14 @@ if(BUILD_TESTING)
         target_link_options(test_host_trustd PRIVATE -static -static-libstdc++ -static-libgcc)
     endif()
     add_test(NAME host-trustd-x509 COMMAND test_host_trustd)
+
+    add_executable(test_host_dns tests/test_host_dns.cpp)
+    target_link_libraries(test_host_dns PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_host_dns)
+    if(MINGW)
+        target_link_options(test_host_dns PRIVATE -static -static-libstdc++ -static-libgcc)
+    endif()
+    add_test(NAME host-dns COMMAND test_host_dns)
 
     add_executable(test_darwin_iokit tests/test_darwin_iokit.cpp)
     target_link_libraries(test_darwin_iokit PRIVATE macosarm_macho)
