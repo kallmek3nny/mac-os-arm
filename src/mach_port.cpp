@@ -178,7 +178,22 @@ std::optional<std::uint64_t> MachContext::next_timer_deadline() const noexcept {
     for (const auto& [name, port] : local_ports_) {
         if (port.timer_deadline && (!next || *port.timer_deadline < *next)) next = port.timer_deadline;
     }
+    for (const auto& scheduled : scheduled_host_replies_) {
+        if (!next || scheduled.deadline_nanoseconds < *next) next = scheduled.deadline_nanoseconds;
+    }
     return next;
+}
+
+void MachContext::schedule_host_reply(
+    std::uint32_t reply_port, std::uint64_t deadline_nanoseconds, std::vector<std::byte> reply) {
+    if (reply_port == 0U) return;
+    scheduled_host_replies_.push_back(ScheduledHostReply{reply_port, deadline_nanoseconds, std::move(reply)});
+}
+
+void MachContext::cancel_scheduled_host_replies(std::uint32_t reply_port) noexcept {
+    std::erase_if(scheduled_host_replies_, [reply_port](const ScheduledHostReply& item) noexcept {
+        return item.reply_port == reply_port;
+    });
 }
 
 void MachContext::expire_timers(std::uint64_t now) noexcept {
@@ -200,6 +215,24 @@ void MachContext::expire_timers(std::uint64_t now) noexcept {
             offer_receive_message(name, port);
         } catch (const std::bad_alloc&) {
             // An expired one-shot must never make the scheduler spin.
+        }
+    }
+    std::vector<ScheduledHostReply> due;
+    std::size_t keep = 0U;
+    for (std::size_t i = 0U; i < scheduled_host_replies_.size(); ++i) {
+        if (scheduled_host_replies_[i].deadline_nanoseconds <= now) {
+            due.push_back(std::move(scheduled_host_replies_[i]));
+        } else {
+            if (keep != i) scheduled_host_replies_[keep] = std::move(scheduled_host_replies_[i]);
+            ++keep;
+        }
+    }
+    scheduled_host_replies_.resize(keep);
+    for (auto& item : due) {
+        try {
+            (void)enqueue_host_reply(item.reply_port, std::move(item.message));
+        } catch (const std::bad_alloc&) {
+            // Never let a scheduled host reply throw out of expire_timers.
         }
     }
 }

@@ -5632,10 +5632,8 @@ int run_cli(int argc, char** argv) {
         host_mach_context.emplace();
         macosarm::install_host_bootstrap(*host_mach_context);
         macosarm::install_host_dnssd(*host_mach_context, host.dns_config());
-        if (save_wav_path || play_audio) {
-            audio_session.emplace(play_audio);
-            (void)macosarm::install_host_audio_service(*host_mach_context, *audio_session);
-        }
+        audio_session.emplace(play_audio);
+        (void)macosarm::install_host_audio_service(*host_mach_context, *audio_session);
         if (save_png_path || present_display || !injected_events.empty()) {
             display_session.emplace(present_display);
             for (const auto& ev : injected_events) {

@@ -281,7 +281,9 @@ void pthread_tests() {
             if (pc == code + 8) {
                 expect((cpu.pstate & kA64PstateCarry) && cpu.x[0] == kDarwinErrnoEfault,
                        "an incompletely mapped pthread structure fails before publishing a worker");
-                return call(kDarwinSysBsdthreadCreate, {code + 512, 123, self, self, 0x090008ff});
+                // Exercise PTHREAD_START_SETSCHED (0x02000000) and PTHREAD_START_DETACHED (0x04000000)
+                // used by CoreAudio real-time HALB_IOThread and libdispatch pthread root queues.
+                return call(kDarwinSysBsdthreadCreate, {code + 512, 123, self, self, 0x0f0008ff});
             }
             if (pc == code + 12) {
                 expect(!(cpu.pstate & kA64PstateCarry) && cpu.x[0] == self,
@@ -292,7 +294,7 @@ void pthread_tests() {
                 port = static_cast<std::uint32_t>(cpu.x[1]);
                 std::array<std::byte, 32> slots{};
                 expect(cpu.x[0] == self && cpu.x[2] == code + 512 && cpu.x[3] == 123 && cpu.x[4] == self &&
-                           cpu.x[5] == 0x190008ff && cpu.sp == self && cpu.tpidrro_el0 == self + 224 &&
+                           cpu.x[5] == 0x1f0008ff && cpu.sp == self && cpu.tpidrro_el0 == self + 224 &&
                            context.has_thread_port(port) && port != context.thread_self_port() && vm.read(self + 224, slots),
                        "threadstart receives the ARM64 call frame and registered TSD base");
                 std::array<std::byte, 32> expected{};

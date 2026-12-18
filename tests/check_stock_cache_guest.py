@@ -208,6 +208,7 @@ def main():
     modes.add_argument("--fs-b7", action="store_true", help="Exercise stock renameatx_np SWAP/EXCL, exchangedata, chown, chflags, setattrlist/fsetattrlist and fsgetpath")
     modes.add_argument("--pty", action="store_true", help="Exercise stock posix_openpt, grantpt, unlockpt, ptsname, ttyname, termios, winsize, setsid/TIOCSCTTY, /dev/tty and /dev/null|zero|urandom")
     modes.add_argument("--audio-security", action="store_true", help="Exercise stock Security ECDSA P-256, CoreImage CIFilter/CIContext, AudioToolboxCore AudioConverter and HostAudioSession WAV output")
+    modes.add_argument("--coreaudio", action="store_true", help="Exercise unmodified stock CoreAudio.framework HAL daemon (com.apple.audio.audiohald), default output device discovery, real-time HALB_IOThread AudioDeviceIOProc sine playback and WAV capture")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
     modes.add_argument("--system-stack", action="store_true", help="Exercise stock libcompression (LZ4/LZFSE/ZLIB), CommonCrypto (SHA-256/HMAC/PBKDF2/AES-256-CBC), libxml2 XPath, Foundation ICU regex/NSKeyedArchiver, and Network.framework nw_listener+nw_connection")
     modes.add_argument("--tls-https", action="store_true", help="Exercise stock Security.framework SecTrust/trustd X.509 validation, Network.framework TLS 1.3, NSURLSession HTTPS and libcurl HTTPS")
@@ -302,7 +303,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -392,6 +393,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/PDFKit.framework/Versions/A/PDFKit"
         symbol = "_OBJC_CLASS_$_PDFView"
         expected_stdout = b"stock pdfkit ok\n"
+    elif args.coreaudio:
+        install_name = inspect_name = "/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio"
+        symbol = "_AudioDeviceCreateIOProcID"
+        expected_stdout = b"stock coreaudio ok\n"
     elif args.cpp_eh:
         install_name = inspect_name = "/usr/lib/libc++abi.dylib"
         symbol = "___cxa_throw"
@@ -789,6 +794,17 @@ def main():
                     "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow"]),
                 write_stub(root, "/System/Library/Frameworks/PDFKit.framework/Versions/A/PDFKit", [
                     "_OBJC_CLASS_$_PDFDocument", "_OBJC_CLASS_$_PDFView"]),
+            ]
+        elif args.coreaudio:
+            test_source = Path(__file__).resolve().parent / "guest" / "coreaudio_probe.c"
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_usleep", "_sinf", "_strcmp", "_memset", "_bzero"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "_CFStringGetCString", "_CFRelease"]),
+                write_stub(root, "/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio", [
+                    "_AudioObjectGetPropertyData", "_AudioDeviceCreateIOProcID",
+                    "_AudioDeviceStart", "_AudioDeviceStop", "_AudioDeviceDestroyIOProcID"]),
             ]
         elif args.fault_recovery:
             test_source = Path(__file__).resolve().parent / "guest" / "fault_recovery_probe.c"
@@ -1434,7 +1450,7 @@ def main():
             budget = 50000000 if args.graphics else 20000000
             if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc:
                 budget = 100000000
-            elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.audio_security or args.http_net or args.system_stack:
+            elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.audio_security or args.coreaudio or args.http_net or args.system_stack:
                 budget = 200000000
             elif args.jsc or args.tls_https or args.dns:
                 budget = 400000000
@@ -1467,6 +1483,10 @@ def main():
             if args.audio_security:
                 audio_wav = root / "audio_output.wav"
                 runner.extend(["--host-bootstrap", "--save-wav", str(audio_wav)])
+            coreaudio_wav = None
+            if args.coreaudio:
+                coreaudio_wav = root / "coreaudio_output.wav"
+                runner.extend(["--wait-budget-ms", "5000", "--host-bootstrap", "--save-wav", str(coreaudio_wav)])
             metal_png = None
             if args.appkit_metal:
                 appkit_metal_png = root / "appkit_metal.png"
@@ -1717,6 +1737,21 @@ def main():
                 peak = max(abs(s) for s in samples)
                 if peak < 10000:
                     raise AssertionError(f"WAV audio looks silent (peak={peak})")
+        if args.coreaudio and result.returncode == 43:
+            import wave
+            if not coreaudio_wav.is_file() or coreaudio_wav.stat().st_size < 44:
+                raise AssertionError("coreaudio guest did not produce output WAV")
+            with wave.open(str(coreaudio_wav), "rb") as wf:
+                nframes = wf.getnframes()
+                if wf.getnchannels() != 2 or wf.getsampwidth() != 2 or wf.getframerate() != 44100 or nframes < 1024:
+                    raise AssertionError(
+                        f"unexpected CoreAudio WAV params: ch={wf.getnchannels()} sw={wf.getsampwidth()} "
+                        f"rate={wf.getframerate()} frames={nframes}")
+                raw_pcm = wf.readframes(nframes)
+                samples = struct.unpack(f"<{nframes * 2}h", raw_pcm)
+                smin, smax = min(samples), max(samples)
+                if smax < 8000 or smin > -8000:
+                    raise AssertionError(f"CoreAudio WAV sine wave looks silent/flat (min={smin}, max={smax})")
         if args.metal and result.returncode == 43:
             if not metal_png.is_file() or metal_png.stat().st_size == 0:
                 raise AssertionError("Metal GPU guest did not present rendered PNG")

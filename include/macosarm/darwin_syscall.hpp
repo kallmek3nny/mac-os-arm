@@ -186,7 +186,9 @@ constexpr std::uint32_t kDarwinUlockNoErrno = 0x01000000;
 constexpr std::uint64_t kDarwinSysThreadSelfid = 372;
 constexpr std::uint64_t kDarwinSysReadNocancel = 396;
 constexpr std::uint64_t kDarwinSysWriteNocancel = 397;
+constexpr std::uint64_t kDarwinSysWorkIntervalCtl = 499;
 constexpr std::uint64_t kDarwinSysGetentropy = 500;
+constexpr std::uint64_t kDarwinSysKqueueWorkloopCtl = 530;
 // XNU syscalls.master #116: int gettimeofday(struct timeval *tp,
 // struct timezone *tzp, uint64_t *mach_absolute_time).
 constexpr std::uint64_t kDarwinSysGettimeofday = 116;

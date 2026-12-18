@@ -4037,6 +4037,57 @@ SyscallDispatchResult dispatch_darwin_syscall(
         // come only from the host's view of the guest descriptor; the
         // dispatcher applies XNU's whence arithmetic and range checks itself.
         return dispatch_lseek(state, host, syscall_number);
+    case kDarwinSysWorkIntervalCtl: {
+        // XNU syscalls.master #499: int __work_interval_ctl(uint32_t op, uint64_t work_interval_id, void *arg, size_t len).
+        // Used by libdispatch os_workgroup_join_self / os_workgroup_leave and CoreAudio real-time HALB_IOThread.
+        const auto op = static_cast<std::uint32_t>(state.x[0]);
+        const auto arg = state.x[2];
+        const auto len = state.x[3];
+        if (op == 3U && arg != 0U && len >= 16U) { // WORK_INTERVAL_OPERATION_CREATE2
+            std::array<std::byte, 16> out{};
+            out[0] = std::byte{1}; // non-zero synthetic work_interval_id
+            if (!address_space.write(arg, out)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        } else if (op == 6U && arg != 0U && len >= 4U) { // WORK_INTERVAL_OPERATION_GET_FLAGS
+            const std::array<std::byte, 4> zero{};
+            if (!address_space.write(arg, zero)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
+        if (op <= 6U) {
+            set_success(state, 0);
+        } else {
+            set_error(state, kDarwinErrnoEinval);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysKqueueWorkloopCtl: {
+        // XNU syscalls.master #530: int kqueue_workloop_ctl(uintptr_t cmd, uint64_t options, void *addr, size_t sz).
+        // Used by libsystem_pthread __pthread_workloop_create / libdispatch custom-priority workloops.
+        const auto cmd = state.x[0];
+        const auto addr = state.x[2];
+        const auto sz = state.x[3];
+        if (cmd < 1U || cmd > 3U) {
+            set_error(state, kDarwinErrnoEinval);
+        } else if (sz != 0U) {
+            if (sz > 4096U || addr == 0U) {
+                set_error(state, kDarwinErrnoEfault);
+            } else {
+                std::vector<std::byte> probe(static_cast<std::size_t>(sz));
+                if (!address_space.read(addr, probe)) {
+                    set_error(state, kDarwinErrnoEfault);
+                } else {
+                    set_success(state, 0);
+                }
+            }
+        } else {
+            set_success(state, 0);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysGetentropy:
         // XNU syscalls.master #500: int getentropy(void *buffer, size_t size).
         // libSystem seeds arc4random and malloc/stack guards from it; bytes

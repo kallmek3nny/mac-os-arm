@@ -13,6 +13,7 @@
 namespace macosarm {
 
 inline constexpr std::string_view kHostAudioServiceName = "com.apple.macosarm.audio";
+inline constexpr std::string_view kHostCoreAudioHalServiceName = "com.apple.audio.audiohald";
 inline constexpr std::uint32_t kHostAudioConfigureMessageId = 0x41554443U; // "AUDC"
 inline constexpr std::uint32_t kHostAudioSubmitMessageId = 0x41554450U;    // "AUDP"
 

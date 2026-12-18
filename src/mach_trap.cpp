@@ -383,10 +383,12 @@ constexpr std::uint32_t kSemaphoreCreateMessageId = 3418U;
 constexpr std::uint32_t kSemaphoreDestroyMessageId = 3419U;
 constexpr std::uint32_t kTaskPolicySetMessageId = 3420U;
 constexpr std::uint32_t kTaskRegisterHardenedExceptionHandlerMessageId = 3465U;
-constexpr std::uint32_t kThreadPolicySetMessageId = 3606U;
+constexpr std::uint32_t kThreadPolicyLegacyMessageId = 3606U;
 constexpr std::uint32_t kThreadSetExceptionPortsMessageId = 3613U;
 constexpr std::uint32_t kThreadGetExceptionPortsMessageId = 3614U;
 constexpr std::uint32_t kThreadSwapExceptionPortsMessageId = 3615U;
+constexpr std::uint32_t kThreadPolicySetMessageId = 3617U;
+constexpr std::uint32_t kThreadPolicyGetMessageId = 3618U;
 constexpr std::uint32_t kThreadAdoptExceptionHandlerMessageId = 3631U;
 constexpr std::uint32_t kVmMapMessageId = 4811U;
 constexpr std::uint32_t kVmMakeMemoryEntry64MessageId = 4817U; // 0x12d1 -> reply 0x1335
@@ -745,6 +747,7 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                         if (host_mem != nullptr && !host_mem->empty()) {
                             const std::size_t copy_len = std::min<std::size_t>(host_mem->size(), mapped.size);
                             (void)address_space.write(mapped.base, std::span<const std::byte>{*host_mem}.first(copy_len));
+                            context.record_host_memory_mapping(object_port, mapped.base);
                         } else if (guest_mem) {
                             const std::size_t copy_len = static_cast<std::size_t>(std::min<std::uint64_t>(guest_mem->size, mapped.size));
                             std::vector<std::byte> tmp(copy_len);
@@ -1580,7 +1583,7 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
             const auto reply_port = read_u32_le(bytes, 12);
             std::uint32_t ret = kMigBadId;
             bool replied = false;
-            if (message_id == kThreadPolicySetMessageId) {
+            if (message_id == kThreadPolicyLegacyMessageId || message_id == kThreadPolicySetMessageId) {
                 if (complex || bytes.size() < 40 ||
                     !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
                     ret = kMigBadArguments;
@@ -1588,6 +1591,23 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                     const auto count = read_u32_le(bytes, 36);
                     ret = (count <= 16U && bytes.size() == 40U + static_cast<std::size_t>(count) * 4U)
                         ? kMachKernSuccess : kMigBadArguments;
+                }
+            } else if (message_id == kThreadPolicyGetMessageId) {
+                if (complex || bytes.size() != 44 ||
+                    !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                    ret = kMigBadArguments;
+                } else {
+                    const std::uint32_t count = std::min<std::uint32_t>(read_u32_le(bytes, 36), 16U);
+                    std::vector<std::byte> reply(44U + static_cast<std::size_t>(count) * 4U, std::byte{0});
+                    write_service_reply_header(reply, reply_port, message_id);
+                    std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                    write_u32_le(reply, 32, kMachKernSuccess);
+                    write_u32_le(reply, 36, count);
+                    // get_default at offset 40 + count*4 remains 0 (standard / non-realtime)
+                    if (!context.enqueue_message(reply_port, std::move(reply))) {
+                        return guest_mach_return(state, trap_number, kMachSendNoBuffer);
+                    }
+                    replied = true;
                 }
             } else if (message_id == kThreadSetExceptionPortsMessageId ||
                        message_id == kThreadAdoptExceptionHandlerMessageId) {
@@ -1672,6 +1692,7 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
             if (reply_port != 0U && !context.is_receive_port(reply_port)) {
                 return guest_mach_return(state, trap_number, kMachSendInvalidReply);
             }
+            const auto now_sample = host != nullptr ? host->monotonic_time() : HostMonotonicTimeResult{};
             const MachContext::HostMachRequest host_req{
                 destination_port,
                 reply_port,
@@ -1680,6 +1701,7 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 const_message,
                 send.out_of_line_memory,
                 &address_space,
+                now_sample ? now_sample.nanoseconds : 0ULL,
             };
             const auto status = context.dispatch_host_service(host_req);
             if (status != kMachMsgSuccess) {

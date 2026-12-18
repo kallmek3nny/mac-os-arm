@@ -41,13 +41,14 @@ ProcessResult GuestThreadGroup::run_with_workloops(CpuState& state, ExecutionBac
 
 std::uint32_t GuestThreadGroup::create_pthread(const CpuState& args, MachThreadIdentity caller) {
     // libpthread/kern/kern_support.c, _bsdthread_create (LP64 ARM).
-    constexpr std::uint32_t custom = 0x01000000, qos = 0x08000000, tsd_set = 0x10000000;
+    constexpr std::uint32_t custom = 0x01000000, setsched = 0x02000000, detached = 0x04000000,
+                            qos = 0x08000000, tsd_set = 0x10000000;
     const auto flags = static_cast<std::uint32_t>(args.x[4]);
     const auto& registration = mach_.pthread_registration();
     if (!registration || !(flags & custom)) return kDarwinErrnoEinval;
-    // The cooperative scheduler does not support suspended starts or explicit
-    // scheduling policies. Normal priority bits are passed through to the guest.
-    if (flags & ~(custom | qos | 0x00ffffffU)) return kDarwinErrnoEnotsup;
+    // The cooperative scheduler does not support suspended starts (0x20000000).
+    // Detached/scheduling policy bits are passed through to the guest thread startup.
+    if (flags & ~(custom | setsched | detached | qos | 0x00ffffffU)) return kDarwinErrnoEnotsup;
     const auto self = args.x[3];
     const auto offset = registration->mach_thread_self_offset;
     const auto size = registration->pthread_size;

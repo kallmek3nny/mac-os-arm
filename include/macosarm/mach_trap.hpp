@@ -728,6 +728,7 @@ public:
         std::span<const std::byte> bytes{};
         std::span<const MachMessageOolMemory> out_of_line_memory{};
         GuestAddressSpace* address_space{};
+        std::uint64_t now_nanoseconds{};
     };
     using HostMachServiceHandler = std::function<std::uint32_t(MachContext&, const HostMachRequest&)>;
     using HostIokitTrapHandler = std::function<std::uint32_t(
@@ -766,6 +767,13 @@ public:
     };
     [[nodiscard]] std::uint32_t register_host_memory_entry(std::vector<std::byte> bytes);
     [[nodiscard]] const std::vector<std::byte>* host_memory_entry(std::uint32_t port) const noexcept;
+    void record_host_memory_mapping(std::uint32_t port, std::uint64_t guest_address) {
+        if (port != 0U && guest_address != 0U) host_memory_mapped_addresses_[port] = guest_address;
+    }
+    [[nodiscard]] std::uint64_t host_memory_mapped_address(std::uint32_t port) const noexcept {
+        const auto it = host_memory_mapped_addresses_.find(port);
+        return it != host_memory_mapped_addresses_.end() ? it->second : 0U;
+    }
     [[nodiscard]] std::uint32_t register_guest_memory_entry(std::uint64_t guest_address, std::uint64_t size);
     [[nodiscard]] std::optional<GuestMemoryEntry> guest_memory_entry(std::uint32_t port) const noexcept;
     void register_guest_iosurface(GuestIoSurfaceEntry entry) {
@@ -806,6 +814,9 @@ public:
     }
     [[nodiscard]] bool enqueue_host_reply(std::uint32_t reply_port, std::vector<std::byte> reply,
         std::optional<std::uint32_t> host_sender_pid = std::nullopt);
+    void schedule_host_reply(std::uint32_t reply_port, std::uint64_t deadline_nanoseconds,
+        std::vector<std::byte> reply);
+    void cancel_scheduled_host_replies(std::uint32_t reply_port) noexcept;
 
     // Mach exception ports (task-wide and per-thread) and thread-to-thread exception delivery.
     struct ExceptionPortSnapshot {
@@ -906,11 +917,18 @@ private:
     std::unordered_map<std::uint32_t, HostServiceEntry> host_services_;
     std::unordered_map<std::string, std::uint32_t> host_service_names_;
     std::unordered_map<std::uint32_t, std::vector<std::byte>> host_memory_entries_;
+    std::unordered_map<std::uint32_t, std::uint64_t> host_memory_mapped_addresses_;
     std::unordered_map<std::uint32_t, GuestMemoryEntry> guest_memory_entries_;
     std::unordered_map<std::uint32_t, GuestIoSurfaceEntry> guest_iosurfaces_;
     std::unordered_map<std::uint32_t, std::uint32_t> guest_iosurface_ports_;
     std::vector<std::uint32_t> presented_iosurfaces_;
     IoSurfacePresentCallback on_iosurface_presented_;
+    struct ScheduledHostReply {
+        std::uint32_t reply_port{};
+        std::uint64_t deadline_nanoseconds{};
+        std::vector<std::byte> message;
+    };
+    std::vector<ScheduledHostReply> scheduled_host_replies_;
     std::uint32_t next_host_service_port_{kFirstHostServicePort};
     std::array<GuestExceptionHandler, 16> task_exception_handlers_{};
     std::unordered_map<std::uint32_t, std::array<GuestExceptionHandler, 16>> thread_exception_handlers_;
