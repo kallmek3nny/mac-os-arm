@@ -959,6 +959,245 @@ void test_pasteboard_xpc_service() {
            "mach_port_get_attributes trap (-40) writes positive queue limit");
 }
 
+void test_skylight_hierarchical_layer_tree() {
+    Fixture f;
+    std::vector<HostFramebuffer> presented;
+    const auto ws_port = install_host_windowserver(
+        f.ctx,
+        [&](HostFramebuffer fb) { presented.push_back(std::move(fb)); },
+        {});
+    expect(ws_port != 0U, "install_host_windowserver succeeds for hierarchical tree test");
+    const auto ca_port = f.ctx.lookup_host_service("com.apple.CARenderServer");
+    expect(ca_port.has_value() && *ca_port != 0U, "CARenderServer service exists");
+    const auto reply = f.mach_trap(kMachTrapReplyPort, {});
+    expect(reply != 0U, "reply port allocates");
+
+    // Register SkyLight connection + window wid=100 + CARenderServer client ctx=1.
+    std::array<std::byte, 24> req24{};
+    put_u32(req24, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(req24, 4, 24U);
+    put_u32(req24, 8, ws_port);
+    put_u32(req24, 12, reply);
+    put_u32(req24, 20, 0x7d00U);
+    expect(static_cast<bool>(f.vm.write(kBufBase, req24)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 64U, reply, 0, 0}) == 0U,
+           "SkyLight NewConnectionPort succeeds");
+    std::array<std::byte, 84> rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, rep)), "read conn port");
+    const std::uint32_t conn_port = get_u32(rep, 28);
+
+    put_u32(req24, 8, conn_port);
+    put_u32(req24, 20, 0x7637U);
+    expect(static_cast<bool>(f.vm.write(kBufBase, req24)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 80U, reply, 0, 0}) == 0U,
+           "SkyLight NewWindow succeeds");
+
+    put_u32(req24, 8, *ca_port);
+    put_u32(req24, 20, 0x9d0aU);
+    expect(static_cast<bool>(f.vm.write(kBufBase, req24)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 84U, reply, 0, 0}) == 0U,
+           "CARenderServer RegisterClient succeeds");
+    expect(static_cast<bool>(f.vm.read(kBufBase, rep)), "read CA client port");
+    const std::uint32_t ca_client = get_u32(rep, 28);
+
+    // Helper to encode real macOS 27 SET_OBJECT (0x02) + CA::Render::Layer (0x1e) records.
+    auto append_u16 = [](std::vector<std::byte>& s, std::uint16_t v) {
+        s.push_back(static_cast<std::byte>(v & 0xffU));
+        s.push_back(static_cast<std::byte>((v >> 8U) & 0xffU));
+    };
+    auto append_u32 = [](std::vector<std::byte>& s, std::uint32_t v) {
+        for (int b = 0; b < 4; ++b) s.push_back(static_cast<std::byte>((v >> (b * 8)) & 0xffU));
+    };
+    auto append_u64 = [](std::vector<std::byte>& s, std::uint64_t v) {
+        for (int b = 0; b < 8; ++b) s.push_back(static_cast<std::byte>((v >> (b * 8)) & 0xffU));
+    };
+    auto append_f32 = [&](std::vector<std::byte>& s, float v) { append_u32(s, std::bit_cast<std::uint32_t>(v)); };
+    auto append_f64 = [&](std::vector<std::byte>& s, double v) { append_u64(s, std::bit_cast<std::uint64_t>(v)); };
+
+    auto emit_layer = [&](
+        std::vector<std::byte>& s,
+        std::uint64_t id,
+        double px, double py, double bx, double by, double bw, double bh,
+        std::uint64_t lflags,
+        std::uint8_t flags2_b2,
+        std::uint8_t flags2_b3,
+        float bgr, float bgg, float bgb, float bga,
+        const std::vector<std::byte>& contents_bytes,
+        const std::vector<std::uint64_t>& sublayers,
+        std::string_view name,
+        std::uint32_t changed_mask) {
+        s.push_back(std::byte{0x02}); // SET_OBJECT
+        append_u64(s, id);
+        append_u32(s, 1U); // set_flags
+        s.push_back(std::byte{0x1e}); // CA::Render::Layer
+        append_u32(s, 0U); // obj_flags
+        // 88-byte Layer[0x10..0x67] POD:
+        append_f32(s, bgr);
+        append_f32(s, bgg);
+        append_f32(s, bgb);
+        append_f32(s, bga);
+        append_f32(s, 0.0f); // headroom
+        s.push_back(std::byte{255}); // opacity (+0x24)
+        s.push_back(std::byte{0}); s.push_back(std::byte{0}); s.push_back(std::byte{0});
+        append_u64(s, lflags); // +0x28..0x2f
+        s.push_back(std::byte{0}); s.push_back(std::byte{0});
+        s.push_back(static_cast<std::byte>(flags2_b2)); // +0x32 (bit 5 = has backgroundColor)
+        s.push_back(static_cast<std::byte>(flags2_b3)); // +0x33 (bit 2 = anchor (0,0))
+        append_u32(s, 0U); // +0x34..0x37
+        append_f64(s, px);
+        append_f64(s, py);
+        append_f64(s, bx);
+        append_f64(s, by);
+        append_f64(s, bw);
+        append_f64(s, bh);
+        // Contents (+0x68)
+        if (contents_bytes.empty()) {
+            s.push_back(std::byte{0x00});
+        } else {
+            s.insert(s.end(), contents_bytes.begin(), contents_bytes.end());
+        }
+        // Sublayers (+0x70)
+        if (sublayers.empty()) {
+            s.push_back(std::byte{0x00});
+        } else {
+            s.push_back(std::byte{0x01});
+            append_u32(s, 1U); // pointer-ID array flag
+            append_u32(s, static_cast<std::uint32_t>(sublayers.size()));
+            for (std::uint64_t cid : sublayers) append_u64(s, cid);
+        }
+        append_u64(s, 0ULL); // +0x78
+        if (name.empty()) {
+            s.push_back(std::byte{0x00});
+        } else {
+            s.push_back(std::byte{0x37});
+            append_u32(s, static_cast<std::uint32_t>(name.size()));
+            for (char ch : name) s.push_back(static_cast<std::byte>(ch));
+        }
+        s.push_back(std::byte{0x00}); // has_ext = 0
+        append_u32(s, changed_mask);
+    };
+
+    auto commit_stream = [&](const std::vector<std::byte>& s) {
+        constexpr std::uint64_t kStreamAddr = kBufBase + 0x2000U;
+        expect(static_cast<bool>(f.vm.write(kStreamAddr, s)), "write hierarchical CA stream");
+        std::array<std::byte, 48> msg{};
+        put_u32(msg, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend);
+        put_u32(msg, 4, 48U);
+        put_u32(msg, 8, ca_client);
+        put_u32(msg, 20, 0x9c43U);
+        put_u32(msg, 24, 1U);
+        put_u32(msg, 28, static_cast<std::uint32_t>(kStreamAddr));
+        put_u32(msg, 32, static_cast<std::uint32_t>(kStreamAddr >> 32U));
+        msg[38] = std::byte{0};
+        msg[39] = std::byte{1}; // OOL
+        put_u32(msg, 40, static_cast<std::uint32_t>(s.size()));
+        expect(static_cast<bool>(f.vm.write(kBufBase, msg)) &&
+                   f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg, 48U, 0U, 0U, 0, 0}) == 0U,
+               "commit hierarchical CA stream");
+    };
+
+    // Build A8 monochrome image (20x20, all 0xff) with Texture+0x48 orange tint (1.0, 0.5, 0.0, 1.0).
+    std::vector<std::byte> a8_tinted;
+    a8_tinted.push_back(std::byte{0x17});
+    append_u32(a8_tinted, 0x00001000U); // bit 12 = has Texture+0x48 monochrome tint
+    a8_tinted.push_back(std::byte{9});  // fmt=9 (A8)
+    a8_tinted.push_back(std::byte{1});  // mip=1
+    append_u32(a8_tinted, 20U);
+    append_u32(a8_tinted, 20U);
+    append_u64(a8_tinted, 20U);         // rowbytes
+    a8_tinted.push_back(std::byte{0});  // inline data (has_shmem=0)
+    append_u64(a8_tinted, 400U);
+    a8_tinted.resize(a8_tinted.size() + 400U, std::byte{0xff});
+    // Texture tail: cs_tag=0, 12B fields, shape_tag=0, 10B fields, 20B RGBA+headroom tint
+    a8_tinted.push_back(std::byte{0});
+    a8_tinted.resize(a8_tinted.size() + 12U, std::byte{0});
+    append_u32(a8_tinted, 0U);
+    a8_tinted.resize(a8_tinted.size() + 10U, std::byte{0});
+    append_f32(a8_tinted, 1.0f);
+    append_f32(a8_tinted, 0.5f);
+    append_f32(a8_tinted, 0.0f);
+    append_f32(a8_tinted, 1.0f);
+    append_f32(a8_tinted, 1.0f);
+
+    // Build RGBAh (fmt=13, 4x FP16) 10x10 cyan image: (0.0, 1.0, 1.0, 1.0) -> FP16 0x0000, 0x3c00, 0x3c00, 0x3c00.
+    std::vector<std::byte> fp16_img;
+    fp16_img.push_back(std::byte{0x17});
+    append_u32(fp16_img, 0U);
+    fp16_img.push_back(std::byte{13}); // fmt=13 (RGBAh)
+    fp16_img.push_back(std::byte{1});
+    append_u32(fp16_img, 10U);
+    append_u32(fp16_img, 10U);
+    append_u64(fp16_img, 80U);
+    fp16_img.push_back(std::byte{0});
+    append_u64(fp16_img, 800U);
+    for (int k = 0; k < 100; ++k) {
+        append_u16(fp16_img, 0x0000U);
+        append_u16(fp16_img, 0x3c00U);
+        append_u16(fp16_img, 0x3c00U);
+        append_u16(fp16_img, 0x3c00U);
+    }
+    fp16_img.push_back(std::byte{0});
+    fp16_img.resize(fp16_img.size() + 12U, std::byte{0});
+    append_u32(fp16_img, 0U);
+    fp16_img.resize(fp16_img.size() + 10U, std::byte{0});
+
+    // Tree:
+    //   Root (id=0x100): 320x240, Cocoa bottom-up, anchor=(0,0)
+    //     └─ ClipScroll (id=0x200): pos=(40, 40) in Cocoa -> top-left y = 240 - (40 + 100) = 100, size=100x100,
+    //                               masksToBounds=true, geometryFlipped=true, bounds.origin=(0, 10) [scrolled down 10px!]
+    //          ├─ TintedChild (id=0x300): pos=(10, 5) inside flipped scrolled clip -> win=(50, 95), clipped to y>=100 -> [50..70, 100..115)
+    //          └─ Fp16Child   (id=0x400): pos=(60, 50) inside flipped scrolled clip -> win=(100, 140), size 10x10 -> [100..110, 140..150)
+    std::vector<std::byte> s1;
+    emit_layer(s1, 0x300ULL, 10.0, 5.0, 0.0, 0.0, 20.0, 20.0, 0ULL, 0x00U, 0x04U, 0, 0, 0, 0, a8_tinted, {}, "TintedChild", 0xffffffffU);
+    emit_layer(s1, 0x400ULL, 60.0, 50.0, 0.0, 0.0, 10.0, 10.0, 0ULL, 0x00U, 0x04U, 0, 0, 0, 0, fp16_img, {}, "Fp16Child", 0xffffffffU);
+    emit_layer(s1, 0x200ULL, 40.0, 40.0, 0.0, 10.0, 100.0, 100.0, (1ULL << 40U) | (1ULL << 44U), 0x20U, 0x04U,
+               1.0f, 1.0f, 1.0f, 1.0f, {}, {0x300ULL, 0x400ULL}, "ClipScroll", 0xffffffffU);
+    emit_layer(s1, 0x100ULL, 0.0, 0.0, 0.0, 0.0, 320.0, 240.0, 0ULL, 0x00U, 0x04U, 0, 0, 0, 0, {}, {0x200ULL}, "NSThemeFrame", 0xffffffffU);
+    commit_stream(s1);
+
+    expect(presented.size() == 1U && presented[0].width == 320U && presented[0].height == 240U,
+           "hierarchical tree presents 320x240 framebuffer");
+    if (!presented.empty()) {
+        const auto& fb = presented.back();
+        const auto px_at = [&](std::uint32_t x, std::uint32_t y) {
+            const std::size_t idx = (static_cast<std::size_t>(y) * fb.width + x) * 4U;
+            return std::array<std::uint8_t, 3>{fb.rgba[idx], fb.rgba[idx + 1U], fb.rgba[idx + 2U]};
+        };
+        // (55, 97) is ABOVE ClipScroll top edge (y=100) -> must be clipped away (window background #ECECEF)!
+        const auto clipped = px_at(55U, 97U);
+        expect(clipped[0] == 236U && clipped[1] == 236U && clipped[2] == 239U,
+               "masksToBounds clips scrolled child pixels above clip rect");
+        // (55, 105) is inside TintedChild -> must be orange (255, 128, 0) from A8 Texture+0x48 tint!
+        const auto orange = px_at(55U, 105U);
+        expect(orange[0] == 255U && orange[1] >= 127U && orange[1] <= 128U && orange[2] == 0U,
+               "A8 monochrome Texture+0x48 tint composites orange at exact scrolled hierarchical coordinates");
+        // (105, 145) is inside Fp16Child -> must be cyan (0, 255, 255) from RGBAh FP16 decoding!
+        const auto cyan = px_at(105U, 145U);
+        expect(cyan[0] == 0U && cyan[1] == 255U && cyan[2] == 255U,
+               "RGBAh FP16 image decodes cyan at exact scrolled hierarchical coordinates");
+    }
+
+    // Incremental delta commit (changed_mask = 0x0008: position/opacity only, bounds=0, contents=NULL, sublayers=NULL):
+    // Move Fp16Child to pos=(60, 70) -> win=(100, 160), preserving its 10x10 bounds and FP16 cyan contents!
+    std::vector<std::byte> s2;
+    emit_layer(s2, 0x400ULL, 60.0, 70.0, 0.0, 0.0, 0.0, 0.0, 0ULL, 0x00U, 0x04U, 0, 0, 0, 0, {}, {}, "", 0x0008U);
+    commit_stream(s2);
+    expect(presented.size() == 2U, "delta commit presents updated framebuffer");
+    if (presented.size() >= 2U) {
+        const auto& fb = presented.back();
+        const auto px_at = [&](std::uint32_t x, std::uint32_t y) {
+            const std::size_t idx = (static_cast<std::size_t>(y) * fb.width + x) * 4U;
+            return std::array<std::uint8_t, 3>{fb.rgba[idx], fb.rgba[idx + 1U], fb.rgba[idx + 2U]};
+        };
+        const auto old_pos = px_at(105U, 145U);
+        const auto new_pos = px_at(105U, 165U);
+        expect(old_pos[0] == 255U && old_pos[1] == 255U && old_pos[2] == 255U,
+               "old Fp16Child position exposes ClipScroll white backgroundColor after delta move");
+        expect(new_pos[0] == 0U && new_pos[1] == 255U && new_pos[2] == 255U,
+               "changed_mask=0x8 delta preserves Fp16Child bounds & contents at new position");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -966,6 +1205,7 @@ int main() {
     test_host_bootstrap_and_display();
     test_exception_port_and_guard_context();
     test_skylight_carenderserver_and_workloop_sync();
+    test_skylight_hierarchical_layer_tree();
     test_pasteboard_xpc_service();
     if (g_failures != 0) return 1;
     std::cout << "mach bootstrap and host display tests passed\n";
