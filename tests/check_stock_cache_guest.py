@@ -197,6 +197,7 @@ def main():
     modes.add_argument("--appkit-controls", type=Path, metavar="SYSROOT", help="Exercise unmodified AppKit NSSlider drag, NSButton checkbox, NSScrollView+NSTextView, NSTableView, and live NSWindow resize")
     modes.add_argument("--appkit-metal", type=Path, metavar="SYSROOT", help="Render 3D Metal GPU triangle to IOSurface and composite zero-copy inside unmodified AppKit NSWindow")
     modes.add_argument("--webkit", type=Path, metavar="SYSROOT", help="Launch unmodified stock macOS 27 WebKit WebView inside AppKit NSWindow with loopback HTTP, HTML5/CSS3/SVG/Canvas2D, live DOM click, XHR and ICU Intl")
+    modes.add_argument("--pdfkit", type=Path, metavar="SYSROOT", help="Generate a 2-page PDF via CGPDFContext+CoreText, verify PDFDocument text extraction/search, and render via stock PDFView IOSurface tiles in AppKit NSWindow")
     modes.add_argument("--signals", action="store_true", help="Exercise stock sigaction, __sigtramp, sigreturn and pthread_kill")
     modes.add_argument("--fault-recovery", action="store_true", help="Exercise synchronous SIGSEGV/SIGTRAP hardware fault recovery via stock __sigtramp")
     modes.add_argument("--mach-exc", action="store_true", help="Exercise stock Mach EXC_BAD_ACCESS exception port delivery and ARM_THREAD_STATE64 recovery")
@@ -220,8 +221,8 @@ def main():
     modes.add_argument("--files", type=Path, metavar="SYSROOT", help="Check stock ls, plutil and sw_vers")
     parser.add_argument("--dylinker", type=Path, help="Use a stock /usr/lib/dyld for guest startup")
     args = parser.parse_args()
-    if args.save_png and args.graphics != "png" and not args.appkit_metal and not args.unmodified_appkit and not args.multiwindow_appkit and not args.appkit_controls and not args.webkit:
-        parser.error("--save-png requires --graphics png, --unmodified-appkit, --multiwindow-appkit, --appkit-controls, --appkit-metal, or --webkit")
+    if args.save_png and args.graphics != "png" and not args.appkit_metal and not args.unmodified_appkit and not args.multiwindow_appkit and not args.appkit_controls and not args.webkit and not args.pdfkit:
+        parser.error("--save-png requires --graphics png, --unmodified-appkit, --multiwindow-appkit, --appkit-controls, --appkit-metal, --webkit, or --pdfkit")
     if args.view:
         if args.dylinker:
             parser.error("--view uses the dylinker from its sysroot")
@@ -263,7 +264,11 @@ def main():
         if args.dylinker:
             parser.error("--webkit uses the dylinker from its sysroot")
         args.dylinker = args.webkit / "usr/lib/dyld"
-    if args.graphics == "png" or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.metal:
+    if args.pdfkit:
+        if args.dylinker:
+            parser.error("--pdfkit uses the dylinker from its sysroot")
+        args.dylinker = args.pdfkit / "usr/lib/dyld"
+    if args.graphics == "png" or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or args.metal:
         try:
             from PIL import Image
         except ImportError:
@@ -295,7 +300,7 @@ def main():
     requires_dyld = (
         args.pthread or args.psynch or args.dispatch_source or args.sqlite or args.spawn or
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
-        args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or
+        args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
         args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
@@ -383,6 +388,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/WebKit.framework/Versions/A/Frameworks/WebKitLegacy.framework/Versions/A/WebKitLegacy"
         symbol = "_OBJC_CLASS_$_WebView"
         expected_stdout = b"stock webkit ok\n"
+    elif args.pdfkit:
+        install_name = inspect_name = "/System/Library/Frameworks/PDFKit.framework/Versions/A/PDFKit"
+        symbol = "_OBJC_CLASS_$_PDFView"
+        expected_stdout = b"stock pdfkit ok\n"
     elif args.cpp_eh:
         install_name = inspect_name = "/usr/lib/libc++abi.dylib"
         symbol = "___cxa_throw"
@@ -753,6 +762,33 @@ def main():
                     "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow"]),
                 write_stub(root, "/System/Library/Frameworks/WebKit.framework/Versions/A/Frameworks/WebKitLegacy.framework/Versions/A/WebKitLegacy", [
                     "_OBJC_CLASS_$_WebView"]),
+            ]
+        elif args.pdfkit:
+            test_source = Path(__file__).resolve().parent / "guest" / "pdfkit_probe.m"
+            compiler.extend(["-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_fflush", "_strstr"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_getClass", "_sel_registerName", "_objc_msgSend",
+                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "_CFDataCreateMutable", "_CFDataGetLength", "_CFStringCreateWithCString",
+                    "_CFDictionaryCreate", "_CFAttributedStringCreate", "_CFRelease",
+                    "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),
+                write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
+                    "_CGDataConsumerCreateWithCFData", "_CGDataConsumerRelease",
+                    "_CGPDFContextCreate", "_CGPDFContextBeginPage", "_CGPDFContextEndPage",
+                    "_CGPDFContextClose", "_CGContextRelease",
+                    "_CGContextSetRGBFillColor", "_CGContextFillRect", "_CGContextSetTextPosition"]),
+                write_stub(root, "/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText", [
+                    "_CTFontCreateUIFontForLanguage", "_CTLineCreateWithAttributedString",
+                    "_CTLineDraw", "_kCTFontAttributeName"]),
+                write_stub(root, "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore", [
+                    "_OBJC_CLASS_$_CATransaction"]),
+                write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", [
+                    "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow"]),
+                write_stub(root, "/System/Library/Frameworks/PDFKit.framework/Versions/A/PDFKit", [
+                    "_OBJC_CLASS_$_PDFDocument", "_OBJC_CLASS_$_PDFView"]),
             ]
         elif args.fault_recovery:
             test_source = Path(__file__).resolve().parent / "guest" / "fault_recovery_probe.c"
@@ -1373,7 +1409,7 @@ def main():
                     asset = bundle / "Resources" / (name + ".car")
                     if (args.view / asset).is_file():
                         shutil.copyfile(args.view / asset, root / asset)
-            elif args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit:
+            elif args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit:
                 src_root = (
                     args.frameworks if args.frameworks else
                     args.nswindow if args.nswindow else
@@ -1381,7 +1417,8 @@ def main():
                     args.multiwindow_appkit if args.multiwindow_appkit else
                     args.appkit_controls if args.appkit_controls else
                     args.appkit_metal if args.appkit_metal else
-                    args.webkit
+                    args.webkit if args.webkit else
+                    args.pdfkit
                 )
                 trampoline = "usr/lib/libobjc-trampolines.dylib"
                 if (src_root / trampoline).is_file():
@@ -1407,6 +1444,8 @@ def main():
                 budget = 1600000000
             elif args.webkit:
                 budget = 2200000000
+            elif args.pdfkit:
+                budget = 1400000000
             elif args.unmodified_appkit or args.appkit_metal:
                 budget = 900000000
             elif args.view:
@@ -1513,6 +1552,14 @@ def main():
                     "--inject-click", "90,120",   # Activate window into WebHTMLView
                     "--inject-click", "90,120",   # Click HTML <button id="btn"> -> JS XHR + DOM + Canvas redraw!
                     "--inject-cmd-key", "q",      # Genuine NSMenu Cmd+Q -> exits [NSApp run] cleanly!
+                ])
+            pdfkit_png = None
+            if args.pdfkit:
+                pdfkit_png = root / "pdfkit.png"
+                runner.extend([
+                    "--wait-budget-ms", "12000",
+                    "--host-bootstrap", "--host-windowserver",
+                    "--save-png", str(pdfkit_png),
                 ])
             guest_image = "/" + image.name
         result = subprocess.run(
@@ -1631,6 +1678,31 @@ def main():
                         f"(navy={saw_navy}, cyan={saw_cyan}, btn_green={saw_btn_green}, canvas_green={saw_canvas_green})")
             if args.save_png:
                 shutil.copyfile(webkit_png, args.save_png)
+        if args.pdfkit and result.returncode == 43:
+            if not pdfkit_png.is_file() or pdfkit_png.stat().st_size == 0:
+                raise AssertionError("PDFKit guest did not present rendered PNG")
+            with Image.open(pdfkit_png, formats=["PNG"]) as img:
+                if img.width < 440 or img.height < 320 or img.mode != "RGBA":
+                    raise AssertionError(f"unexpected PDFKit PNG geometry/mode: {img.size}, {img.mode}")
+                img.verify()
+            with Image.open(pdfkit_png, formats=["PNG"]) as img:
+                px = img.load()
+                blue_px = green_px = dark_text_px = 0
+                for y in range(40, img.height - 10):
+                    for x in range(15, img.width - 15):
+                        r, g, b, a = px[x, y]
+                        if y < 140 and b > 180 and r < 80 and g < 130:
+                            blue_px += 1
+                        if y > 220 and g > 140 and r < 80 and b < 120:
+                            green_px += 1
+                        if 140 <= y <= 220 and r < 60 and g < 60 and b < 70:
+                            dark_text_px += 1
+                if blue_px < 1000 or green_px < 1000 or dark_text_px < 150:
+                    raise AssertionError(
+                        f"PDFKit PNG missing rendered vector+text IOSurface tile pixels "
+                        f"(blue={blue_px}, green={green_px}, dark_text={dark_text_px})")
+            if args.save_png:
+                shutil.copyfile(pdfkit_png, args.save_png)
         if args.audio_security and result.returncode == 43:
             import wave
             if not audio_wav.is_file() or audio_wav.stat().st_size < 44:

@@ -1025,7 +1025,10 @@ void test_skylight_hierarchical_layer_tree() {
         const std::vector<std::byte>& contents_bytes,
         const std::vector<std::uint64_t>& sublayers,
         std::string_view name,
-        std::uint32_t changed_mask) {
+        std::uint32_t changed_mask,
+        bool has_ext = false,
+        double sx = 1.0, double sy = 1.0,
+        double zpos = 0.0) {
         s.push_back(std::byte{0x02}); // SET_OBJECT
         append_u64(s, id);
         append_u32(s, 1U); // set_flags
@@ -1073,26 +1076,68 @@ void test_skylight_hierarchical_layer_tree() {
             append_u32(s, static_cast<std::uint32_t>(name.size()));
             for (char ch : name) s.push_back(static_cast<std::byte>(ch));
         }
-        s.push_back(std::byte{0x00}); // has_ext = 0
+        if (!has_ext) {
+            s.push_back(std::byte{0x00}); // has_ext = 0
+        } else {
+            s.push_back(std::byte{0x01}); // has_ext = 1
+            for (int slot = 0; slot < 21; ++slot) {
+                if (slot == 2 && (sx != 1.0 || sy != 1.0)) {
+                    s.push_back(std::byte{0x3f}); // CA::Render::Vector[16]
+                    append_u32(s, 16U);
+                    const std::array<double, 16> m{
+                        sx, 0.0, 0.0, 0.0,
+                        0.0, sy, 0.0, 0.0,
+                        0.0, 0.0, 1.0, 0.0,
+                        0.0, 0.0, 0.0, 1.0};
+                    for (double v : m) append_f64(s, v);
+                } else {
+                    s.push_back(std::byte{0x00});
+                }
+            }
+            const std::size_t pod_start = s.size();
+            s.resize(pod_start + 0x70U + 92U, std::byte{0});
+            const auto put_f64 = [&](std::size_t off, double v) {
+                const auto bits = std::bit_cast<std::uint64_t>(v);
+                for (unsigned b = 0U; b < 8U; ++b) {
+                    s[pod_start + off + b] = static_cast<std::byte>((bits >> (b * 8U)) & 0xffU);
+                }
+            };
+            const double anchor = (flags2_b3 & 0x04U) != 0U ? 0.0 : 0.5;
+            put_f64(0x10U, anchor);
+            put_f64(0x18U, anchor);
+            put_f64(0x28U, zpos);
+            s.push_back(std::byte{0x00}); // +0x188
+            s.push_back(std::byte{0x00}); // +0x190
+            s.push_back(std::byte{0x00}); // +0x1a0
+        }
         append_u32(s, changed_mask);
     };
 
-    auto commit_stream = [&](const std::vector<std::byte>& s) {
+    auto commit_stream = [&](const std::vector<std::byte>& s, std::uint32_t attach_port = 0U) {
         constexpr std::uint64_t kStreamAddr = kBufBase + 0x2000U;
         expect(static_cast<bool>(f.vm.write(kStreamAddr, s)), "write hierarchical CA stream");
-        std::array<std::byte, 48> msg{};
+        const std::uint32_t desc_count = attach_port != 0U ? 2U : 1U;
+        const std::uint32_t msg_size = 28U + (attach_port != 0U ? 12U : 0U) + 16U;
+        std::vector<std::byte> msg(msg_size, std::byte{0});
         put_u32(msg, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend);
-        put_u32(msg, 4, 48U);
+        put_u32(msg, 4, msg_size);
         put_u32(msg, 8, ca_client);
         put_u32(msg, 20, 0x9c43U);
-        put_u32(msg, 24, 1U);
-        put_u32(msg, 28, static_cast<std::uint32_t>(kStreamAddr));
-        put_u32(msg, 32, static_cast<std::uint32_t>(kStreamAddr >> 32U));
-        msg[38] = std::byte{0};
-        msg[39] = std::byte{1}; // OOL
-        put_u32(msg, 40, static_cast<std::uint32_t>(s.size()));
+        put_u32(msg, 24, desc_count);
+        std::size_t off = 28U;
+        if (attach_port != 0U) {
+            put_u32(msg, off, attach_port);
+            msg[off + 10U] = std::byte{kMachMsgTypeMakeSend};
+            msg[off + 11U] = std::byte{0}; // MACH_MSG_PORT_DESCRIPTOR
+            off += 12U;
+        }
+        put_u32(msg, off, static_cast<std::uint32_t>(kStreamAddr));
+        put_u32(msg, off + 4U, static_cast<std::uint32_t>(kStreamAddr >> 32U));
+        msg[off + 10U] = std::byte{0};
+        msg[off + 11U] = std::byte{1}; // OOL
+        put_u32(msg, off + 12U, static_cast<std::uint32_t>(s.size()));
         expect(static_cast<bool>(f.vm.write(kBufBase, msg)) &&
-                   f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg, 48U, 0U, 0U, 0, 0}) == 0U,
+                   f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg, msg_size, 0U, 0U, 0, 0}) == 0U,
                "commit hierarchical CA stream");
     };
 
@@ -1195,6 +1240,84 @@ void test_skylight_hierarchical_layer_tree() {
                "old Fp16Child position exposes ClipScroll white backgroundColor after delta move");
         expect(new_pos[0] == 0U && new_pos[1] == 255U && new_pos[2] == 255U,
                "changed_mask=0x8 delta preserves Fp16Child bounds & contents at new position");
+    }
+
+    // Verify zPosition stable sorting, cumulative (sx, sy) transform scaling, exact 7-byte macOS 27
+    // CA::Render::Surface decoding, and live in-place IOSurface pixel refresh across delta commits.
+    constexpr std::uint64_t kSurfAddr = kOolBase;
+    std::vector<std::byte> surf_pixels(16U * 16U * 4U);
+    for (std::size_t k = 0U; k < 16U * 16U; ++k) {
+        surf_pixels[k * 4U + 0U] = std::byte{255}; // B
+        surf_pixels[k * 4U + 1U] = std::byte{0};   // G
+        surf_pixels[k * 4U + 2U] = std::byte{255}; // R (magenta in BGRA)
+        surf_pixels[k * 4U + 3U] = std::byte{255}; // A
+    }
+    expect(static_cast<bool>(f.vm.write(kSurfAddr, surf_pixels)), "write initial magenta IOSurface");
+    f.ctx.register_guest_iosurface({77U, kSurfAddr, 16U, 16U, 64U, 0x42475241U /* BGRA */});
+    const auto surf_port_res = f.ctx.allocate_port(kMachPortRightReceive);
+    expect(static_cast<bool>(surf_port_res), "allocate IOSurface Mach port");
+    const std::uint32_t surf_port = surf_port_res.value;
+    f.ctx.register_guest_iosurface_port(surf_port, 77U);
+
+    // CA::Render::Surface (0x3a): has_backing=0, obj_flags=0, [+0x90]=0, port_tag=1, 7 trailing u8 flags, Texture tail.
+    std::vector<std::byte> surf_obj;
+    surf_obj.push_back(std::byte{0x3a});
+    surf_obj.push_back(std::byte{0}); // has_backing=0
+    append_u32(surf_obj, 0U);         // obj_flags
+    append_u32(surf_obj, 0U);         // [+0x90]
+    surf_obj.push_back(std::byte{1}); // port_tag=1 (IOSurface Mach port)
+    surf_obj.resize(surf_obj.size() + 7U, std::byte{0}); // 7 macOS 27 Surface flags
+    surf_obj.push_back(std::byte{0}); // Texture cs_tag=0
+    surf_obj.resize(surf_obj.size() + 12U, std::byte{0});
+    append_u32(surf_obj, 0U);         // shape_tag=0
+    surf_obj.resize(surf_obj.size() + 10U, std::byte{0});
+
+    // ScaledParent (id=0x500): pos=(160, 40) Cocoa -> top-left y=240-(40+80)=120, bounds=40x40, sx=2.0, sy=2.0 -> 80x80!
+    // Sublayers in array order: [SurfaceChild (z=0.0, 20x20 -> 40x40), NegZBg (z=-100.0, 40x40 -> 80x80 white)].
+    // NegZBg is AFTER SurfaceChild in sublayers[] but has z=-100.0, so SurfaceChild MUST render ON TOP!
+    std::vector<std::byte> s3;
+    emit_layer(s3, 0x501ULL, 5.0, 5.0, 0.0, 0.0, 20.0, 20.0, 0ULL, 0x00U, 0x04U,
+               0, 0, 0, 0, surf_obj, {}, "SurfaceChild", 0xffffffffU, true, 1.0, 1.0, 0.0);
+    emit_layer(s3, 0x502ULL, 0.0, 0.0, 0.0, 0.0, 40.0, 40.0, 0ULL, 0x20U, 0x04U,
+               1.0f, 1.0f, 1.0f, 1.0f, {}, {}, "NegZBg", 0xffffffffU, true, 1.0, 1.0, -100.0);
+    emit_layer(s3, 0x500ULL, 160.0, 40.0, 0.0, 0.0, 40.0, 40.0, (1ULL << 44U), 0x00U, 0x04U,
+               0, 0, 0, 0, {}, {0x501ULL, 0x502ULL}, "ScaledParent", 0xffffffffU, true, 2.0, 2.0, 0.0);
+    emit_layer(s3, 0x100ULL, 0.0, 0.0, 0.0, 0.0, 320.0, 240.0, 0ULL, 0x00U, 0x04U,
+               0, 0, 0, 0, {}, {0x200ULL, 0x500ULL}, "NSThemeFrame", 0x0002U);
+    commit_stream(s3, surf_port);
+    expect(presented.size() == 3U, "zPosition + scale + Surface commit presents");
+    if (presented.size() >= 3U) {
+        const auto& fb = presented.back();
+        const auto px_at = [&](std::uint32_t x, std::uint32_t y) {
+            const std::size_t idx = (static_cast<std::size_t>(y) * fb.width + x) * 4U;
+            return std::array<std::uint8_t, 3>{fb.rgba[idx], fb.rgba[idx + 1U], fb.rgba[idx + 2U]};
+        };
+        // ScaledParent rect: x=160..240, y=120..200. SurfaceChild (local 5..25 scaled 2x -> 10..50): x=170..210, y=130..170.
+        const auto surf_px = px_at(200U, 160U);
+        const auto bg_px = px_at(230U, 190U);
+        expect(surf_px[0] == 255U && surf_px[1] == 0U && surf_px[2] == 255U,
+               "zPosition=0 IOSurface child renders above later zPosition=-100 sibling at 2x parent scale");
+        expect(bg_px[0] == 255U && bg_px[1] == 255U && bg_px[2] == 255U,
+               "zPosition=-100 white sibling renders across full 2x scaled parent bounds");
+    }
+
+    // Mutate IOSurface RAM in-place to green (0, 255, 0) and send a no-port commit: live refresh must pick it up!
+    for (std::size_t k = 0U; k < 16U * 16U; ++k) {
+        surf_pixels[k * 4U + 0U] = std::byte{0};
+        surf_pixels[k * 4U + 1U] = std::byte{255};
+        surf_pixels[k * 4U + 2U] = std::byte{0};
+        surf_pixels[k * 4U + 3U] = std::byte{255};
+    }
+    expect(static_cast<bool>(f.vm.write(kSurfAddr, surf_pixels)), "mutate IOSurface pixels in-place");
+    std::vector<std::byte> s4;
+    emit_layer(s4, 0x501ULL, 5.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0ULL, 0x00U, 0x04U, 0, 0, 0, 0, {}, {}, "", 0x0008U);
+    commit_stream(s4);
+    expect(presented.size() == 4U, "in-place IOSurface refresh commit presents");
+    if (presented.size() >= 4U) {
+        const auto& fb = presented.back();
+        const std::size_t idx = (160U * fb.width + 200U) * 4U;
+        expect(fb.rgba[idx] == 0U && fb.rgba[idx + 1U] == 255U && fb.rgba[idx + 2U] == 0U,
+               "live IOSurface pixel updates composite on subsequent delta commits without re-attaching port");
     }
 }
 

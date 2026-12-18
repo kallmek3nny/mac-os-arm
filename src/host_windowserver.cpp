@@ -610,6 +610,7 @@ struct CaLayerNode {
     double bounds_h{};
     double anchor_x{0.5};
     double anchor_y{0.5};
+    double z_position{0.0};
     float opacity{1.0f};
     bool hidden{false};
     bool masks_to_bounds{false};
@@ -1131,6 +1132,8 @@ void blit_ca_image_clipped(
     double parent_bx,
     double parent_by,
     double parent_h,
+    double parent_sx,
+    double parent_sy,
     bool parent_flipped,
     std::uint32_t target_w,
     std::uint32_t target_h,
@@ -1142,24 +1145,30 @@ void blit_ca_image_clipped(
     const auto it = win.layer_tree.find(layer_id);
     if (it == win.layer_tree.end()) return false;
     const CaLayerNode& node = it->second;
-    const double eff_w = node.bounds_w * std::abs(node.sx);
-    const double eff_h = node.bounds_h * std::abs(node.sy);
+    const double local_w = node.bounds_w * std::abs(node.sx);
+    const double local_h = node.bounds_h * std::abs(node.sy);
+    const double cum_sx = parent_sx * std::abs(node.sx);
+    const double cum_sy = parent_sy * std::abs(node.sy);
+    const double eff_w = node.bounds_w * cum_sx;
+    const double eff_h = node.bounds_h * cum_sy;
     double win_x = origin_x;
     double win_y = origin_y;
     if (depth == 0) {
         win_y = origin_y + parent_h - eff_h;
     } else {
-        const double local_x = node.pos_x + node.tx - node.anchor_x * eff_w - parent_bx;
-        const double local_y = node.pos_y + node.ty - node.anchor_y * eff_h - parent_by;
-        win_x = origin_x + local_x;
-        win_y = parent_flipped ? (origin_y + local_y) : (origin_y + parent_h - (local_y + eff_h));
+        const double local_x = node.pos_x + node.tx - node.anchor_x * local_w - parent_bx;
+        const double local_y = node.pos_y + node.ty - node.anchor_y * local_h - parent_by;
+        win_x = origin_x + local_x * parent_sx;
+        win_y = parent_flipped
+            ? (origin_y + local_y * parent_sy)
+            : (origin_y + parent_h - (local_y * parent_sy + eff_h));
     }
     const bool child_flipped = parent_flipped ^ node.geometry_flipped;
     // Prefer deepest matching descendant (e.g., CAMetalLayer inside NSView container).
     for (const std::uint64_t cid : node.sublayer_ids) {
         if (find_tree_layer_rect_by_size(
                 win, cid, win_x, win_y, node.bounds_x, node.bounds_y, eff_h,
-                child_flipped, target_w, target_h, depth + 1, visited, out_x, out_y)) {
+                cum_sx, cum_sy, child_flipped, target_w, target_h, depth + 1, visited, out_x, out_y)) {
             return true;
         }
     }
@@ -1189,6 +1198,11 @@ void refresh_iosurface_images(
     }
     for (const std::uint32_t sid : ctx.presented_iosurfaces()) {
         if (const auto surf = ctx.guest_iosurface(sid)) add_surface(*surf);
+    }
+    for (const auto& [_, node] : win.layer_tree) {
+        if (node.surface_id != 0U) {
+            if (const auto surf = ctx.guest_iosurface(node.surface_id)) add_surface(*surf);
+        }
     }
     const std::uint64_t root_id = find_ca_root_layer(win);
     for (const auto& surf_val : surfaces_to_composite) {
@@ -1230,7 +1244,7 @@ void refresh_iosurface_images(
             std::unordered_set<std::uint64_t> visited;
             (void)find_tree_layer_rect_by_size(
                 win, root_id, 0.0, 0.0, 0.0, 0.0, static_cast<double>(win.height),
-                false, surf->width, surf->height, 0, visited, img.dst_x, img.dst_y);
+                1.0, 1.0, false, surf->width, surf->height, 0, visited, img.dst_x, img.dst_y);
         }
         for (int pass = 0; pass < 2 && img.dst_x < 0; ++pass) {
             for (const auto& rl : win.retained_layers) {
@@ -1331,6 +1345,8 @@ void render_ca_layer_node(
     double parent_bx,
     double parent_by,
     double parent_h,
+    double parent_sx,
+    double parent_sy,
     bool parent_flipped,
     const ClipRect& parent_clip,
     float parent_alpha,
@@ -1344,8 +1360,12 @@ void render_ca_layer_node(
     if (node.hidden || node.opacity <= 0.001f) return;
 
     const float eff_alpha = parent_alpha * node.opacity;
-    const double eff_w = node.bounds_w * std::abs(node.sx);
-    const double eff_h = node.bounds_h * std::abs(node.sy);
+    const double local_w = node.bounds_w * std::abs(node.sx);
+    const double local_h = node.bounds_h * std::abs(node.sy);
+    const double cum_sx = parent_sx * std::abs(node.sx);
+    const double cum_sy = parent_sy * std::abs(node.sy);
+    const double eff_w = node.bounds_w * cum_sx;
+    const double eff_h = node.bounds_h * cum_sy;
 
     double win_x = origin_x;
     double win_y = origin_y;
@@ -1355,12 +1375,12 @@ void render_ca_layer_node(
         win_x = origin_x;
         win_y = origin_y + parent_h - eff_h;
     } else {
-        const double local_x = node.pos_x + node.tx - node.anchor_x * eff_w - parent_bx;
-        const double local_y = node.pos_y + node.ty - node.anchor_y * eff_h - parent_by;
-        win_x = origin_x + local_x;
+        const double local_x = node.pos_x + node.tx - node.anchor_x * local_w - parent_bx;
+        const double local_y = node.pos_y + node.ty - node.anchor_y * local_h - parent_by;
+        win_x = origin_x + local_x * parent_sx;
         win_y = parent_flipped
-            ? (origin_y + local_y)
-            : (origin_y + parent_h - (local_y + eff_h));
+            ? (origin_y + local_y * parent_sy)
+            : (origin_y + parent_h - (local_y * parent_sy + eff_h));
     }
 
     const auto rx = static_cast<std::int32_t>(std::lround(win_x));
@@ -1403,7 +1423,7 @@ void render_ca_layer_node(
             }
         }
     }
-        if (content_img != nullptr) {
+    if (content_img != nullptr) {
         const std::int32_t draw_w = rw > 0 ? rw : static_cast<std::int32_t>(content_img->width);
         const std::int32_t draw_h = rh > 0 ? rh : static_cast<std::int32_t>(content_img->height);
         blit_ca_image_clipped(
@@ -1424,12 +1444,28 @@ void render_ca_layer_node(
         fill_rounded_rect_clipped(fb.rgba, fb.width, fb.height, parent_clip, rx + rw - bw_px, ry, bw_px, rh, 0, br, bg, bb, ba);
     }
 
-    // 4. Recurse into sublayers in exact CoreAnimation back-to-front order!
+    // 4. Recurse into sublayers sorted stably by CoreAnimation zPosition (back-to-front).
     const bool child_flipped = parent_flipped ^ node.geometry_flipped;
-    for (const std::uint64_t cid : node.sublayer_ids) {
-        render_ca_layer_node(
-            fb, win, cid, win_x, win_y, node.bounds_x, node.bounds_y, eff_h,
-            child_flipped, node_clip, eff_alpha, depth + 1, visited);
+    if (node.sublayer_ids.size() <= 1U) {
+        for (const std::uint64_t cid : node.sublayer_ids) {
+            render_ca_layer_node(
+                fb, win, cid, win_x, win_y, node.bounds_x, node.bounds_y, eff_h,
+                cum_sx, cum_sy, child_flipped, node_clip, eff_alpha, depth + 1, visited);
+        }
+    } else {
+        std::vector<std::uint64_t> ordered = node.sublayer_ids;
+        const auto z_of = [&](std::uint64_t cid) -> double {
+            const auto cit = win.layer_tree.find(cid);
+            return cit != win.layer_tree.end() ? cit->second.z_position : 0.0;
+        };
+        std::stable_sort(ordered.begin(), ordered.end(), [&](std::uint64_t a, std::uint64_t b) {
+            return z_of(a) < z_of(b);
+        });
+        for (const std::uint64_t cid : ordered) {
+            render_ca_layer_node(
+                fb, win, cid, win_x, win_y, node.bounds_x, node.bounds_y, eff_h,
+                cum_sx, cum_sy, child_flipped, node_clip, eff_alpha, depth + 1, visited);
+        }
     }
     visited.erase(layer_id);
 }
@@ -1476,7 +1512,7 @@ void draw_window_into_framebuffer(
             fb, win, root_id,
             static_cast<double>(base_x), static_cast<double>(base_y),
             0.0, 0.0, static_cast<double>(wh),
-            false /* Cocoa bottom-up root */, win_clip, 1.0f, 0, visited);
+            1.0, 1.0, false /* Cocoa bottom-up root */, win_clip, 1.0f, 0, visited);
 
         // Also composite any unattached live IOSurfaces (e.g., presented CAMetalLayer before Surface bind).
         for (const auto& img : win.retained_images) {
@@ -1540,7 +1576,24 @@ void draw_window_into_framebuffer(
 void present_desktop_framebuffer(WindowServerState& state) {
     if (!state.on_present) return;
     if (!state.is_multiwindow()) {
-        const auto it = state.windows.find(state.key_wid());
+        std::uint32_t chosen_wid = 0U;
+        for (auto it = state.z_order.rbegin(); it != state.z_order.rend(); ++it) {
+            if (const auto w = state.windows.find(*it);
+                w != state.windows.end() && w->second.has_commit && WindowServerState::is_user_window(w->second)) {
+                chosen_wid = *it;
+                break;
+            }
+        }
+        if (chosen_wid == 0U) {
+            for (auto it = state.z_order.rbegin(); it != state.z_order.rend(); ++it) {
+                if (const auto w = state.windows.find(*it); w != state.windows.end() && w->second.has_commit) {
+                    chosen_wid = *it;
+                    break;
+                }
+            }
+        }
+        if (chosen_wid == 0U) chosen_wid = state.key_wid();
+        const auto it = state.windows.find(chosen_wid);
         if (it == state.windows.end()) return;
         const auto& win = it->second;
         HostFramebuffer fb{};
@@ -1782,43 +1835,83 @@ struct CaParseContext {
     }
 
     [[nodiscard]] bool parse_surface_object(std::size_t& cursor, std::uint32_t& out_surface_id, bool& cursor_exact) {
+        // CA::Render::Surface::encode (macOS 27 QuartzCore):
+        //   0x3a | u8 has_backing
+        //   if has_backing == 0:
+        //     u32 obj_flags | u32 [+0x90] | u8 port_tag (0=none, 1/3=IOSurface Mach port, 2=24B inline)
+        //   if has_backing == 1:
+        //     u32 obj_flags | encode_object([+0x78] Shmem/Object)
+        //     if (obj_flags & (1<<21)): u8 has_port (1=IOSurface Mach port, 0=none)
+        //   followed by 7 u8 flags ([+0x1b0] bit4, bit5, [+0x1a0], vtbl+0x138/0x140/0x148/0x130)
+        //   + CA::Render::Texture::encode.
         cursor_exact = false;
         out_surface_id = 0U;
         std::size_t p = cursor;
         if (p + 7U > stream.size() || stream[p] != std::byte{0x3a}) return false;
         ++p;
+        const auto consume_iosurface_port = [&]() {
+            while (iosurf_port_cursor < attached_ports.size() &&
+                   !ctx.guest_iosurface_for_port(attached_ports[iosurf_port_cursor])) {
+                ++iosurf_port_cursor;
+            }
+            if (iosurf_port_cursor < attached_ports.size()) {
+                if (const auto surf = ctx.guest_iosurface_for_port(attached_ports[iosurf_port_cursor++])) {
+                    out_surface_id = surf->surface_id;
+                }
+            }
+        };
         const std::uint8_t has_backing = std::to_integer<std::uint8_t>(stream[p++]);
+        std::uint32_t obj_flags = 0U;
         if (has_backing == 0U) {
             if (p + 9U > stream.size()) return false;
-            const std::uint32_t obj_flags = read_u32(stream, p);
+            obj_flags = read_u32(stream, p);
             p += 8U; // obj_flags + u32 [+0x90]
             const std::uint8_t port_tag = std::to_integer<std::uint8_t>(stream[p++]);
             if (port_tag == 1U || port_tag == 3U) {
-                while (iosurf_port_cursor < attached_ports.size() &&
-                       !ctx.guest_iosurface_for_port(attached_ports[iosurf_port_cursor])) {
-                    ++iosurf_port_cursor;
-                }
-                if (iosurf_port_cursor < attached_ports.size()) {
-                    if (const auto surf = ctx.guest_iosurface_for_port(attached_ports[iosurf_port_cursor++])) {
-                        out_surface_id = surf->surface_id;
-                    }
-                }
+                consume_iosurface_port();
             } else if (port_tag == 2U) {
                 if (p + 24U > stream.size()) return false;
                 p += 24U;
             }
-            // Trailing byte [+0x1b0 bit 4] + Texture::encode
-            if (p >= stream.size()) return false;
-            ++p;
-            if (skip_texture_tail(p, obj_flags)) {
-                cursor = p;
-                cursor_exact = true;
+        } else if (has_backing == 1U) {
+            if (p + 5U > stream.size()) return false;
+            obj_flags = read_u32(stream, p);
+            p += 4U;
+            const std::uint8_t btag = std::to_integer<std::uint8_t>(stream[p]);
+            if (btag == 0x00U) {
+                ++p;
+            } else if (btag == 0xffU) {
+                if (p + 13U > stream.size()) return false;
+                p += 13U;
             } else {
-                cursor = p;
+                if (btag == 0xfeU) {
+                    if (p + 13U >= stream.size()) return false;
+                    p += 13U;
+                }
+                if (p + 13U <= stream.size() && stream[p] == std::byte{0x35}) {
+                    p += 13U;
+                } else {
+                    return false;
+                }
             }
-            return true;
+            if ((obj_flags & (1U << 21U)) != 0U) {
+                if (p >= stream.size()) return false;
+                const std::uint8_t has_port = std::to_integer<std::uint8_t>(stream[p++]);
+                if (has_port == 1U) consume_iosurface_port();
+            }
+        } else {
+            return false;
         }
-        return false;
+        // 7 trailing u8 Surface flags + Texture::encode
+        if (p + 7U > stream.size()) return false;
+        p += 7U;
+        if (skip_texture_tail(p, obj_flags)) {
+            cursor = p;
+            cursor_exact = true;
+        } else {
+            cursor = p;
+        }
+        return true;
     }
 
     [[nodiscard]] bool parse_string_object(std::size_t& cursor, std::string& out_str) {
@@ -1964,6 +2057,10 @@ struct CaParseContext {
             std::isfinite(ay) && ay >= -2.0 && ay <= 3.0) {
             node.anchor_x = ax;
             node.anchor_y = ay;
+        }
+        const double zpos = read_f64(stream, p + 0x28U);
+        if (std::isfinite(zpos) && zpos >= -1e9 && zpos <= 1e9) {
+            node.z_position = zpos;
         }
         const std::uint32_t cr_bits = read_u32(stream, p + 0x50U);
         if (cr_bits == 0x7fe00000U) {
@@ -2206,6 +2303,7 @@ void composite_ca_commit(
                         node.geometry_flipped = old.geometry_flipped;
                         node.anchor_x = old.anchor_x;
                         node.anchor_y = old.anchor_y;
+                        node.z_position = old.z_position;
                         node.has_bg_color = old.has_bg_color;
                         node.bg_r = old.bg_r;
                         node.bg_g = old.bg_g;

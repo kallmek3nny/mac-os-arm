@@ -123,8 +123,9 @@ int main() {
     expect(numeric({1, 18}, 4) && ok() && word(length) == 4 && word(output, 4) == 16 &&
                named("kern.ngroups", 8) && ok() && word(length) == 4 && word(output, 4) == 16,
            "sysconf(_SC_NGROUPS_MAX) and kern.ngroups agree on Darwin's group list capacity");
-    expect(numeric({1, 2}, 128) && string_result("26.0.0") && named("kern.osproductversion", 128) && string_result("27.0"),
-           "Darwin release and macOS product version have distinct major numbers");
+    expect(numeric({1, 2}, 128) && string_result("26.0.0") && named("kern.osproductversion", 128) && string_result("27.0") &&
+               named("kern.hv_vmm_present", 8) && ok() && word(length) == 4 && word(output, 4) == 0,
+           "Darwin release, macOS product version, and hv_vmm_present return expected guest metadata");
     expect(numeric({1, 4}, 128) && string_result("Darwin Kernel Version 26.0.0: macosarm/ARM64"),
            "uname can retrieve a NUL-terminated guest kernel description");
     expect(named("hw", 8) && error(kDarwinErrnoEnoent) && numeric({6, 7, 99}, 8) && error(kDarwinErrnoEisdir) &&
