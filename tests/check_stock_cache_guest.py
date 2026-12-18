@@ -953,13 +953,15 @@ def main():
             stubs = [
                 write_stub(root, "/usr/lib/libSystem.B.dylib", [
                     "_bootstrap_port", "_mach_task_self_", "_bootstrap_look_up",
-                    "_mach_port_allocate", "_mach_msg", "_sin", "_puts"]),
+                    "_mach_port_allocate", "_mach_msg", "_sin", "_memcmp", "_strcmp", "_puts"]),
                 write_stub(root, "/usr/lib/libobjc.A.dylib", [
                     "_objc_getClass", "_sel_registerName", "_objc_msgSend",
                     "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
                 write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
-                    "_CFDictionaryCreateMutable", "_CFDictionarySetValue", "_CFNumberCreate",
-                    "_CFDataCreate", "_CFRelease",
+                    "_CFDictionaryCreateMutable", "_CFDictionarySetValue", "_CFDictionaryGetValue",
+                    "_CFNumberCreate", "_CFDataCreate", "_CFDataGetBytePtr", "_CFDataGetLength",
+                    "_CFStringCreateWithCString", "_CFStringGetCString",
+                    "_CFURLCreateWithFileSystemPath", "_CFRelease",
                     "_kCFBooleanTrue", "_kCFBooleanFalse",
                     "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),
                 write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
@@ -970,14 +972,19 @@ def main():
                     "_kSecAttrKeyTypeECSECPrimeRandom", "_kSecAttrKeySizeInBits",
                     "_kSecAttrIsPermanent", "_kSecUseDataProtectionKeychain",
                     "_kSecKeyAlgorithmECDSASignatureMessageX962SHA256",
+                    "_kSecClass", "_kSecClassGenericPassword", "_kSecAttrService",
+                    "_kSecAttrAccount", "_kSecValueData", "_kSecReturnData", "_kSecReturnAttributes",
                     "_SecKeyCreateRandomKey", "_SecKeyCopyPublicKey",
-                    "_SecKeyCreateSignature", "_SecKeyVerifySignature"]),
+                    "_SecKeyCreateSignature", "_SecKeyVerifySignature",
+                    "_SecItemAdd", "_SecItemCopyMatching", "_SecItemUpdate", "_SecItemDelete"]),
                 write_stub(root, "/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage", [
                     "_OBJC_CLASS_$_CIContext", "_OBJC_CLASS_$_CIImage",
                     "_OBJC_CLASS_$_CIFilter", "_OBJC_CLASS_$_CIColor",
                     "_kCIContextUseSoftwareRenderer"]),
                 write_stub(root, "/System/Library/PrivateFrameworks/AudioToolboxCore.framework/Versions/A/AudioToolboxCore", [
-                    "_AudioConverterNew", "_AudioConverterConvertBuffer", "_AudioConverterDispose"]),
+                    "_AudioConverterNew", "_AudioConverterConvertBuffer", "_AudioConverterDispose",
+                    "_AudioFileCreateWithURL", "_AudioFileOpenURL",
+                    "_AudioFileWriteBytes", "_AudioFileReadBytes", "_AudioFileClose"]),
             ]
         elif args.http_net:
             test_source = Path(__file__).resolve().parent / "guest" / "network_http_probe.m"
@@ -1313,7 +1320,7 @@ def main():
             elif args.view:
                 budget = 160000000
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
-            if args.sqlite or args.fs_b7 or args.tls_https:
+            if args.sqlite or args.fs_b7 or args.tls_https or args.audio_security:
                 runner.append("--writable-files")
             if args.tls_https:
                 runner.append("--host-bootstrap")

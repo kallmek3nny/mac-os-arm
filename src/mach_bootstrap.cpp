@@ -1,5 +1,6 @@
 #include "macosarm/mach_bootstrap.hpp"
 #include "macosarm/darwin_iokit.hpp"
+#include "macosarm/host_keychain.hpp"
 #include "macosarm/host_trustd.hpp"
 
 #include <algorithm>
@@ -794,6 +795,7 @@ void install_host_bootstrap(MachContext& context) {
                 return pboard->handle(ctx, req, pboard);
             });
         install_host_trustd(context);
+        install_host_keychain(context);
         (void)install_host_iokit(context);
     }
 }

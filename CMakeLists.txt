@@ -42,6 +42,7 @@ add_library(macosarm_macho
     src/mach_port.cpp
     src/mach_bootstrap.cpp
     src/host_trustd.cpp
+    src/host_keychain.cpp
     src/host_windowserver.cpp
     src/darwin_iokit.cpp
     src/host_gpu.cpp

@@ -36,6 +36,13 @@ extern const void *kSecAttrKeySizeInBits;
 extern const void *kSecAttrIsPermanent;
 extern const void *kSecUseDataProtectionKeychain;
 extern const void *kSecKeyAlgorithmECDSASignatureMessageX962SHA256;
+extern const void *kSecClass;
+extern const void *kSecClassGenericPassword;
+extern const void *kSecAttrService;
+extern const void *kSecAttrAccount;
+extern const void *kSecValueData;
+extern const void *kSecReturnData;
+extern const void *kSecReturnAttributes;
 extern const void *kCFBooleanTrue;
 extern const void *kCFBooleanFalse;
 extern const void *kCIContextUseSoftwareRenderer;
@@ -43,11 +50,21 @@ extern void *SecKeyCreateRandomKey(void *params, void **error);
 extern void *SecKeyCopyPublicKey(void *key);
 extern void *SecKeyCreateSignature(void *key, const void *alg, void *data, void **error);
 extern signed char SecKeyVerifySignature(void *key, const void *alg, void *data, void *sig, void **error);
+extern int32_t SecItemAdd(void *attributes, void **result);
+extern int32_t SecItemCopyMatching(void *query, void **result);
+extern int32_t SecItemUpdate(void *query, void *attributesToUpdate);
+extern int32_t SecItemDelete(void *query);
 
 extern void *CFDictionaryCreateMutable(void *, long, const void *, const void *);
 extern void CFDictionarySetValue(void *, const void *, const void *);
+extern const void *CFDictionaryGetValue(void *, const void *);
 extern void *CFNumberCreate(void *, long, const void *);
 extern void *CFDataCreate(void *, const uint8_t *, long);
+extern const uint8_t *CFDataGetBytePtr(void *);
+extern long CFDataGetLength(void *);
+extern void *CFStringCreateWithCString(void *, const char *, uint32_t);
+extern signed char CFStringGetCString(void *, char *, long, uint32_t);
+extern void *CFURLCreateWithFileSystemPath(void *, void *, long, signed char);
 extern void CFRelease(void *);
 extern const void *kCFTypeDictionaryKeyCallBacks;
 extern const void *kCFTypeDictionaryValueCallBacks;
@@ -63,6 +80,17 @@ extern int32_t AudioConverterNew(const AudioStreamBasicDescription *inFmt,
 extern int32_t AudioConverterConvertBuffer(void *converter, uint32_t inSize, const void *inData,
                                            uint32_t *ioOutSize, void *outData);
 extern int32_t AudioConverterDispose(void *converter);
+extern int32_t AudioFileCreateWithURL(void *url, uint32_t fileType, const AudioStreamBasicDescription *fmt,
+                                      uint32_t flags, void **outAudioFile);
+extern int32_t AudioFileOpenURL(void *url, int8_t perms, uint32_t fileTypeHint, void **outAudioFile);
+extern int32_t AudioFileWriteBytes(void *audioFile, signed char useCache, int64_t startingByte,
+                                   uint32_t *ioNumBytes, const void *buf);
+extern int32_t AudioFileReadBytes(void *audioFile, signed char useCache, int64_t startingByte,
+                                  uint32_t *ioNumBytes, void *outBuf);
+extern int32_t AudioFileClose(void *audioFile);
+
+extern int memcmp(const void *, const void *, size_t);
+extern int strcmp(const char *, const char *);
 
 extern uint32_t bootstrap_port;
 extern uint32_t mach_task_self_;
@@ -212,6 +240,83 @@ int main(void) {
     sub.req.type = 1U;
     sub.req.ool_size = outSize;
     if (mach_msg(&sub, 3U /* SEND|RCV */, 44U, 64U, replyPort, 0U, 0U) != 0) return 17;
+
+    // 5. Stock Security.framework Data Protection Keychain (com.apple.securityd.xpc):
+    //    SecItemAdd -> duplicate (-25299) -> SecItemCopyMatching -> SecItemUpdate -> SecItemDelete -> not-found (-25300)!
+    void *svcStr = CFStringCreateWithCString(0, "com.macosarm.keychain.probe", 0x08000100U);
+    void *acctStr = CFStringCreateWithCString(0, "alice", 0x08000100U);
+    void *sec1 = CFDataCreate(0, (const uint8_t *)"s3cr3t!", 7);
+    void *sec2 = CFDataCreate(0, (const uint8_t *)"r0tat3d!", 8);
+
+    void *addDict = CFDictionaryCreateMutable(0, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(addDict, kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(addDict, kSecUseDataProtectionKeychain, kCFBooleanTrue);
+    CFDictionarySetValue(addDict, kSecAttrService, svcStr);
+    CFDictionarySetValue(addDict, kSecAttrAccount, acctStr);
+    CFDictionarySetValue(addDict, kSecValueData, sec1);
+    if (SecItemAdd(addDict, 0) != 0) return 20;
+    if (SecItemAdd(addDict, 0) != -25299 /* errSecDuplicateItem */) return 21;
+
+    void *qDict = CFDictionaryCreateMutable(0, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(qDict, kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(qDict, kSecUseDataProtectionKeychain, kCFBooleanTrue);
+    CFDictionarySetValue(qDict, kSecAttrService, svcStr);
+    CFDictionarySetValue(qDict, kSecAttrAccount, acctStr);
+    CFDictionarySetValue(qDict, kSecReturnData, kCFBooleanTrue);
+    void *foundData = 0;
+    if (SecItemCopyMatching(qDict, &foundData) != 0 || !foundData) return 22;
+    if (CFDataGetLength(foundData) != 7 || memcmp(CFDataGetBytePtr(foundData), "s3cr3t!", 7) != 0) return 23;
+    CFRelease(foundData);
+
+    void *updQuery = CFDictionaryCreateMutable(0, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(updQuery, kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(updQuery, kSecUseDataProtectionKeychain, kCFBooleanTrue);
+    CFDictionarySetValue(updQuery, kSecAttrService, svcStr);
+    CFDictionarySetValue(updQuery, kSecAttrAccount, acctStr);
+    void *updAttrs = CFDictionaryCreateMutable(0, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(updAttrs, kSecValueData, sec2);
+    if (SecItemUpdate(updQuery, updAttrs) != 0) return 24;
+
+    CFDictionarySetValue(qDict, kSecReturnAttributes, kCFBooleanTrue);
+    void *foundDict = 0;
+    if (SecItemCopyMatching(qDict, &foundDict) != 0 || !foundDict) return 25;
+    void *gotV = (void *)CFDictionaryGetValue(foundDict, kSecValueData);
+    void *gotA = (void *)CFDictionaryGetValue(foundDict, kSecAttrAccount);
+    char abuf[32] = {0};
+    if (!gotV || CFDataGetLength(gotV) != 8 || memcmp(CFDataGetBytePtr(gotV), "r0tat3d!", 8) != 0) return 26;
+    if (!gotA || !CFStringGetCString(gotA, abuf, sizeof(abuf), 0x08000100U) || strcmp(abuf, "alice") != 0) return 27;
+    CFRelease(foundDict);
+
+    if (SecItemDelete(updQuery) != 0) return 28;
+    void *afterDel = 0;
+    if (SecItemCopyMatching(qDict, &afterDel) != -25300 /* errSecItemNotFound */) return 29;
+    CFRelease(updAttrs);
+    CFRelease(updQuery);
+    CFRelease(qDict);
+    CFRelease(addDict);
+    CFRelease(sec2);
+    CFRelease(sec1);
+    CFRelease(acctStr);
+    CFRelease(svcStr);
+
+    // 6. Stock AudioToolboxCore AudioFileCreateWithURL / WriteBytes / OpenURL / ReadBytes WAV round-trip!
+    void *wavPath = CFStringCreateWithCString(0, "/audiofile_probe.wav", 0x08000100U);
+    void *wavUrl = CFURLCreateWithFileSystemPath(0, wavPath, 0 /* kCFURLPOSIXPathStyle */, 0);
+    void *af = 0;
+    if (AudioFileCreateWithURL(wavUrl, 0x57415645U /* 'WAVE' */, &outFmt, 1U /* eraseFile */, &af) != 0 || !af) return 30;
+    uint32_t wb = outSize;
+    if (AudioFileWriteBytes(af, 0, 0, &wb, s16_buf) != 0 || wb != outSize) return 31;
+    if (AudioFileClose(af) != 0) return 32;
+
+    void *afRead = 0;
+    if (AudioFileOpenURL(wavUrl, 1 /* kAudioFileReadPermission */, 0x57415645U, &afRead) != 0 || !afRead) return 33;
+    static int16_t read_back[2048 * 2];
+    uint32_t rb = (uint32_t)sizeof(read_back);
+    if (AudioFileReadBytes(afRead, 0, 0, &rb, read_back) != 0 || rb != outSize) return 34;
+    if (AudioFileClose(afRead) != 0) return 35;
+    if (memcmp(read_back, s16_buf, outSize) != 0) return 36;
+    CFRelease(wavUrl);
+    CFRelease(wavPath);
 
     puts("stock audio coreimage security");
     objc_autoreleasePoolPop(pool);

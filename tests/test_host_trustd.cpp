@@ -1,5 +1,6 @@
 #include "macosarm/address_space.hpp"
 #include "macosarm/darwin_syscall.hpp"
+#include "macosarm/host_keychain.hpp"
 #include "macosarm/host_trustd.hpp"
 #include "macosarm/mach_bootstrap.hpp"
 #include "macosarm/mach_trap.hpp"
@@ -329,6 +330,155 @@ bool test_trustd_xpc_mach_service() {
     return true;
 }
 
+bool test_keychain_xpc_service() {
+    // 1. Verify ASN.1 DER Plist codec round-trip across all supported types.
+    DerPlistValue sample{DerPlistValue::Kind::dictionary};
+    sample.dict_val = std::make_shared<DerPlistDict>();
+    {
+        DerPlistValue s{DerPlistValue::Kind::string}; s.str_val = "genp";
+        sample.dict_val->entries.emplace_back("class", std::move(s));
+        DerPlistValue b{DerPlistValue::Kind::boolean}; b.bool_val = true;
+        sample.dict_val->entries.emplace_back("r_Data", std::move(b));
+        DerPlistValue n{DerPlistValue::Kind::integer}; n.int_val = -25300;
+        sample.dict_val->entries.emplace_back("code", std::move(n));
+        DerPlistValue d{DerPlistValue::Kind::data}; d.data_val = str_bytes("secret-bytes");
+        sample.dict_val->entries.emplace_back("v_Data", std::move(d));
+    }
+    const auto encoded = encode_der_plist(sample);
+    const auto decoded = parse_der_plist(encoded);
+    if (!decoded || !decoded->equals(sample)) return false;
+
+    // 2. End-to-end Mach XPC_W00T + SecItemAdd / Duplicate / CopyMatching / Update / Delete / NotFound.
+    MachContext ctx;
+    install_host_bootstrap(ctx);
+    GuestAddressSpace mem;
+    constexpr std::uint64_t kBufBase = 0x300000ULL;
+    constexpr std::uint64_t kPortOutAddr = 0x303f00ULL;
+    if (!mem.map(kBufBase, 0x4000ULL, Protection::read | Protection::write)) return false;
+
+    const auto mach_trap = [&](std::int64_t number, std::initializer_list<std::uint64_t> args) -> std::uint32_t {
+        CpuState state{};
+        state.x[16] = static_cast<std::uint64_t>(number);
+        std::size_t idx = 0;
+        for (std::uint64_t v : args) state.x[idx++] = v;
+        const auto r = dispatch_mach_trap(
+            state, mem, {StopReason::supervisor_call, 1, kDarwinSvcImmediate, VmError::none}, ctx);
+        return r ? static_cast<std::uint32_t>(state.x[0]) : 0xffffffffU;
+    };
+    const auto alloc_recv = [&]() -> std::uint32_t {
+        if (mach_trap(kMachTrapPortAllocate, {ctx.task_self_port(), 1U, kPortOutAddr}) != 0U) return 0U;
+        std::array<std::byte, 4> raw{};
+        if (!mem.read(kPortOutAddr, raw)) return 0U;
+        return read_u32(raw, 0U);
+    };
+
+    const auto secd_port = ctx.lookup_host_service("com.apple.securityd.xpc");
+    if (!secd_port || *secd_port == 0U) return false;
+
+    const std::uint32_t peer_port = alloc_recv();
+    if (peer_port == 0U) return false;
+    std::vector<std::byte> w00t(40U, std::byte{0});
+    write_u32(w00t, 0U, kMachMsgBitsComplex | kMachMsgTypeCopySend);
+    write_u32(w00t, 4U, 40U);
+    write_u32(w00t, 8U, *secd_port);
+    write_u32(w00t, 20U, kXpcMessageIdW00t);
+    write_u32(w00t, 24U, 1U);
+    write_u32(w00t, 28U, peer_port);
+    w00t[38] = std::byte{kMachMsgTypeMoveReceive};
+    w00t[39] = std::byte{0};
+    if (!mem.write(kBufBase, w00t)) return false;
+    if (mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg, 40U, 0U, 0U, 0U, 0U}) != kMachMsgSuccess) {
+        return false;
+    }
+
+    const auto xpc_rpc = [&](std::uint64_t op, const DerPlistValue& query,
+                             const DerPlistValue* upd = nullptr) -> std::optional<XpcDictionary> {
+        XpcDictionary req{};
+        XpcValue ov{XpcValue::Kind::uint64}; ov.uint64_value = op;
+        req.entries.push_back({"operation", ov});
+        XpcValue qv{XpcValue::Kind::data}; qv.data_value = encode_der_plist(query);
+        req.entries.push_back({"query", std::move(qv)});
+        if (upd) {
+            XpcValue uv{XpcValue::Kind::data}; uv.data_value = encode_der_plist(*upd);
+            req.entries.push_back({"attributesToUpdate", std::move(uv)});
+        }
+        const std::uint32_t reply_port = alloc_recv();
+        if (reply_port == 0U) return std::nullopt;
+        std::vector<std::uint32_t> out_ports;
+        const auto payload = serialize_xpc_dictionary(req, out_ports);
+        std::vector<std::byte> msg(kMachMsgHeaderSize + payload.size(), std::byte{0});
+        write_u32(msg, 0U, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+        write_u32(msg, 4U, static_cast<std::uint32_t>(msg.size()));
+        write_u32(msg, 8U, peer_port);
+        write_u32(msg, 12U, reply_port);
+        write_u32(msg, 20U, kXpcMessageIdRequest);
+        std::memcpy(msg.data() + kMachMsgHeaderSize, payload.data(), payload.size());
+        if (!mem.write(kBufBase, msg)) return std::nullopt;
+        if (mach_trap(kMachTrapMessageOverwrite,
+                      {kBufBase, kMachSendMsg | kMachRcvMsg, msg.size(), 0x3800U, reply_port, 0U, 0U}) != kMachMsgSuccess) {
+            return std::nullopt;
+        }
+        std::vector<std::byte> rbuf(0x3800U, std::byte{0});
+        if (!mem.read(kBufBase, rbuf)) return std::nullopt;
+        const std::uint32_t rsz = read_u32(rbuf, 4U);
+        if (rsz <= kMachMsgHeaderSize || rsz > rbuf.size()) return std::nullopt;
+        return parse_xpc_dictionary(std::span<const std::byte>(rbuf.data() + kMachMsgHeaderSize, rsz - kMachMsgHeaderSize));
+    };
+
+    const auto mk_str = [](std::string s) { DerPlistValue v{DerPlistValue::Kind::string}; v.str_val = std::move(s); return v; };
+    const auto mk_bool = [](bool b) { DerPlistValue v{DerPlistValue::Kind::boolean}; v.bool_val = b; return v; };
+    const auto mk_data = [](std::string_view s) { DerPlistValue v{DerPlistValue::Kind::data}; v.data_val = str_bytes(s); return v; };
+
+    DerPlistValue add_q{DerPlistValue::Kind::dictionary};
+    add_q.dict_val = std::make_shared<DerPlistDict>();
+    add_q.dict_val->entries.emplace_back("class", mk_str("genp"));
+    add_q.dict_val->entries.emplace_back("svce", mk_str("svc.test"));
+    add_q.dict_val->entries.emplace_back("acct", mk_str("alice"));
+    add_q.dict_val->entries.emplace_back("v_Data", mk_data("pass-v1"));
+
+    // Add -> ok
+    auto r = xpc_rpc(kSecXpcOpItemAdd, add_q);
+    if (!r || r->find("error") != nullptr) return false;
+    // Duplicate add -> errSecDuplicateItem (-25299)
+    r = xpc_rpc(kSecXpcOpItemAdd, add_q);
+    if (!r || !r->find("error") || !r->find("error")->dict_value ||
+        r->find("error")->dict_value->get_int64("code") != kErrSecDuplicateItem) {
+        return false;
+    }
+    // CopyMatching -> returns "pass-v1"
+    DerPlistValue find_q{DerPlistValue::Kind::dictionary};
+    find_q.dict_val = std::make_shared<DerPlistDict>();
+    find_q.dict_val->entries.emplace_back("class", mk_str("genp"));
+    find_q.dict_val->entries.emplace_back("svce", mk_str("svc.test"));
+    find_q.dict_val->entries.emplace_back("acct", mk_str("alice"));
+    find_q.dict_val->entries.emplace_back("r_Data", mk_bool(true));
+    r = xpc_rpc(kSecXpcOpItemCopyMatching, find_q);
+    if (!r || r->find("error") != nullptr || !r->get_data("status")) return false;
+    auto st = parse_der_plist(*r->get_data("status"));
+    if (!st || st->kind != DerPlistValue::Kind::data || st->data_val != str_bytes("pass-v1")) return false;
+
+    // Update -> change secret to "pass-v2"
+    DerPlistValue upd_q{DerPlistValue::Kind::dictionary};
+    upd_q.dict_val = std::make_shared<DerPlistDict>();
+    upd_q.dict_val->entries.emplace_back("v_Data", mk_data("pass-v2"));
+    r = xpc_rpc(kSecXpcOpItemUpdate, find_q, &upd_q);
+    if (!r || r->find("error") != nullptr) return false;
+    r = xpc_rpc(kSecXpcOpItemCopyMatching, find_q);
+    if (!r || !r->get_data("status")) return false;
+    st = parse_der_plist(*r->get_data("status"));
+    if (!st || st->kind != DerPlistValue::Kind::data || st->data_val != str_bytes("pass-v2")) return false;
+
+    // Delete -> ok, then CopyMatching -> errSecItemNotFound (-25300)
+    r = xpc_rpc(kSecXpcOpItemDelete, find_q);
+    if (!r || r->find("error") != nullptr) return false;
+    r = xpc_rpc(kSecXpcOpItemCopyMatching, find_q);
+    if (!r || !r->find("error") || !r->find("error")->dict_value ||
+        r->find("error")->dict_value->get_int64("code") != kErrSecItemNotFound) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -348,6 +498,10 @@ int main() {
         std::cerr << "FAIL: test_trustd_xpc_mach_service\n";
         return 4;
     }
-    std::cout << "All host trustd X.509/crypto/XPC tests passed\n";
+    if (!test_keychain_xpc_service()) {
+        std::cerr << "FAIL: test_keychain_xpc_service\n";
+        return 5;
+    }
+    std::cout << "All host trustd + keychain X.509/crypto/XPC tests passed\n";
     return 0;
 }
