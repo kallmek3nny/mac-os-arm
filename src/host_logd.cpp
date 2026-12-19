@@ -555,9 +555,10 @@ std::vector<HostLogImageSections> HostLogdSession::image_sections() const {
 
 std::shared_ptr<HostLogdSession> install_host_logd(
     MachContext& context,
-    HostLogdGuestMemoryReader guest_reader) {
+    HostLogdGuestMemoryReader guest_reader,
+    std::shared_ptr<HostLogdSession> existing_session) {
     auto state = std::make_shared<LogdState>();
-    state->session = std::make_shared<HostLogdSession>();
+    state->session = existing_session ? std::move(existing_session) : std::make_shared<HostLogdSession>();
     state->guest_reader = std::move(guest_reader);
 
     (void)context.register_host_service(

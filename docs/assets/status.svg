@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1112" viewBox="0 0 1200 1112" role="img" aria-labelledby="title description">
 <title id="title">mac-os-arm status</title>
-<desc id="description">50 of 50 curated capability checks verified in bounded fixtures (100.0 percent). 140 of 140 registered JIT-enabled CTest suites passed. This is not an overall macOS compatibility percentage.</desc>
+<desc id="description">50 of 50 curated capability checks verified in bounded fixtures (100.0 percent). 141 of 141 registered JIT-enabled CTest suites passed. This is not an overall macOS compatibility percentage.</desc>
 <defs><linearGradient id="background" x2="0.8" y2="1"><stop stop-color="#111e31"/><stop offset="1" stop-color="#0b121e"/></linearGradient></defs>
 <g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
 <rect x="0.50" y="0.50" width="1199.00" height="1111.00" rx="20" fill="url(#background)" stroke="#29374d"/>
@@ -23,9 +23,9 @@
 <rect x="612.00" y="166.00" width="544.00" height="156.00" rx="14" fill="#142135" stroke="#2b3f5b"/>
 <text x="636.00" y="196.00" font-size="13" fill="#9bbcff" font-weight="600" letter-spacing="1.2">TEST SUITES</text>
 <text x="1132.00" y="196.00" font-size="12" fill="#9eafc6" font-weight="400" text-anchor="end">FULL JIT BUILD</text>
-<text x="636.00" y="274.00" font-size="48" fill="#edf3fc" font-weight="700" letter-spacing="-2">140/140</text>
+<text x="636.00" y="274.00" font-size="48" fill="#edf3fc" font-weight="700" letter-spacing="-2">141/141</text>
 <text x="840.00" y="235.00" font-size="21" fill="#edf3fc" font-weight="600" >All suites passed</text>
-<text x="840.00" y="262.00" font-size="15" fill="#9eafc6" font-weight="400" >67 core / 13 JIT / 60 CLI</text>
+<text x="840.00" y="262.00" font-size="15" fill="#9eafc6" font-weight="400" >68 core / 13 JIT / 60 CLI</text>
 <rect x="636.00" y="299.00" width="496.00" height="7.00" rx="3.5" fill="#65dfad" stroke="none"/>
 <text x="44.00" y="368.00" font-size="23" fill="#edf3fc" font-weight="600" >Capability map</text>
 <text x="44.00" y="392.00" font-size="15" fill="#9eafc6" font-weight="400" >50 explicit checks, grouped by subsystem</text>
@@ -266,7 +266,7 @@
 <rect x="660.00" y="412.00" width="496.00" height="182.00" rx="12" fill="#101b2a" stroke="#243249"/>
 <text x="674.00" y="441.00" font-size="17" fill="#edf3fc" font-weight="600" >Core contracts</text>
 <rect x="1090.00" y="424.00" width="52.00" height="24.00" rx="6" fill="#16352f" stroke="none"/>
-<text x="1116.00" y="441.00" font-size="13" fill="#65dfad" font-weight="600" text-anchor="middle">67/67</text>
+<text x="1116.00" y="441.00" font-size="13" fill="#65dfad" font-weight="600" text-anchor="middle">68/68</text>
 <g id="suite-1"><title>PASS: macos-system-boot-control</title>
 <rect x="674.00" y="460.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="694.70" y="471.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">01</text>
@@ -483,357 +483,361 @@
 <rect x="816.20" y="550.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="836.90" y="561.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">54</text>
 </g>
-<g id="suite-55"><title>PASS: mach-host-discovery</title>
+<g id="suite-55"><title>PASS: multiprocess-shared-daemons</title>
 <rect x="863.60" y="550.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="884.30" y="561.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">55</text>
 </g>
-<g id="suite-56"><title>PASS: mach-clock-services</title>
+<g id="suite-56"><title>PASS: mach-host-discovery</title>
 <rect x="911.00" y="550.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="931.70" y="561.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">56</text>
 </g>
-<g id="suite-57"><title>PASS: mach-deadline-waits</title>
+<g id="suite-57"><title>PASS: mach-clock-services</title>
 <rect x="958.40" y="550.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="979.10" y="561.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">57</text>
 </g>
-<g id="suite-58"><title>PASS: mach-semaphore-services</title>
+<g id="suite-58"><title>PASS: mach-deadline-waits</title>
 <rect x="1005.80" y="550.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="1026.50" y="561.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">58</text>
 </g>
-<g id="suite-59"><title>PASS: darwin-semwait-signal</title>
+<g id="suite-59"><title>PASS: mach-semaphore-services</title>
 <rect x="1053.20" y="550.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="1073.90" y="561.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">59</text>
 </g>
-<g id="suite-60"><title>PASS: cooperative-semaphore-waits</title>
+<g id="suite-60"><title>PASS: darwin-semwait-signal</title>
 <rect x="1100.60" y="550.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="1121.30" y="561.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">60</text>
 </g>
-<g id="suite-61"><title>PASS: guest-thread-scheduler</title>
+<g id="suite-61"><title>PASS: cooperative-semaphore-waits</title>
 <rect x="674.00" y="568.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="694.70" y="579.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">61</text>
 </g>
-<g id="suite-62"><title>PASS: cooperative-clock-waits</title>
+<g id="suite-62"><title>PASS: guest-thread-scheduler</title>
 <rect x="721.40" y="568.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="742.10" y="579.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">62</text>
 </g>
-<g id="suite-63"><title>PASS: continuous-time-services</title>
+<g id="suite-63"><title>PASS: cooperative-clock-waits</title>
 <rect x="768.80" y="568.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="789.50" y="579.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">63</text>
 </g>
-<g id="suite-64"><title>PASS: mach-port-rights</title>
+<g id="suite-64"><title>PASS: continuous-time-services</title>
 <rect x="816.20" y="568.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="836.90" y="579.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">64</text>
 </g>
-<g id="suite-65"><title>PASS: process-runner</title>
+<g id="suite-65"><title>PASS: mach-port-rights</title>
 <rect x="863.60" y="568.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="884.30" y="579.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">65</text>
 </g>
-<g id="suite-66"><title>PASS: macho-session-bootstrap</title>
+<g id="suite-66"><title>PASS: process-runner</title>
 <rect x="911.00" y="568.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="931.70" y="579.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">66</text>
 </g>
-<g id="suite-139"><title>PASS: darwin-commpage-bootstrap</title>
+<g id="suite-67"><title>PASS: macho-session-bootstrap</title>
 <rect x="958.40" y="568.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="979.10" y="579.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">139</text>
+<text x="979.10" y="579.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">67</text>
+</g>
+<g id="suite-140"><title>PASS: darwin-commpage-bootstrap</title>
+<rect x="1005.80" y="568.00" width="41.40" height="12.00" rx="5" fill="#153b32" stroke="#2b6853"/>
+<text x="1026.50" y="579.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">140</text>
 </g>
 <rect x="660.00" y="608.00" width="496.00" height="114.00" rx="12" fill="#101b2a" stroke="#243249"/>
 <text x="674.00" y="637.00" font-size="17" fill="#edf3fc" font-weight="600" >Translated execution / JIT</text>
 <rect x="1090.00" y="620.00" width="52.00" height="24.00" rx="6" fill="#16352f" stroke="none"/>
 <text x="1116.00" y="637.00" font-size="13" fill="#65dfad" font-weight="600" text-anchor="middle">13/13</text>
-<g id="suite-67"><title>PASS: dynarmic-clock-counter</title>
+<g id="suite-68"><title>PASS: dynarmic-clock-counter</title>
 <rect x="674.00" y="656.00" width="46.67" height="23.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="697.33" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">67</text>
+<text x="697.33" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">68</text>
 </g>
-<g id="suite-68"><title>PASS: dynarmic-yield-hint</title>
+<g id="suite-69"><title>PASS: dynarmic-yield-hint</title>
 <rect x="726.67" y="656.00" width="46.67" height="23.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="750.00" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">68</text>
+<text x="750.00" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">69</text>
 </g>
-<g id="suite-69"><title>PASS: dynarmic-arm64-jit</title>
+<g id="suite-70"><title>PASS: dynarmic-arm64-jit</title>
 <rect x="779.33" y="656.00" width="46.67" height="23.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="802.67" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">69</text>
+<text x="802.67" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">70</text>
 </g>
-<g id="suite-70"><title>PASS: raw-macho-dynarmic-session</title>
+<g id="suite-71"><title>PASS: raw-macho-dynarmic-session</title>
 <rect x="832.00" y="656.00" width="46.67" height="23.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="855.33" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">70</text>
+<text x="855.33" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">71</text>
 </g>
-<g id="suite-71"><title>PASS: raw-macho-dynarmic-session-program-vars</title>
+<g id="suite-72"><title>PASS: raw-macho-dynarmic-session-program-vars</title>
 <rect x="884.67" y="656.00" width="46.67" height="23.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="908.00" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">71</text>
+<text x="908.00" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">72</text>
 </g>
-<g id="suite-72"><title>PASS: dynarmic-mach-msg-transport</title>
+<g id="suite-73"><title>PASS: dynarmic-mach-msg-transport</title>
 <rect x="937.33" y="656.00" width="46.67" height="23.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="960.67" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">72</text>
+<text x="960.67" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">73</text>
 </g>
-<g id="suite-107"><title>PASS: dynarmic-compiled-semaphore-threads</title>
+<g id="suite-108"><title>PASS: dynarmic-compiled-semaphore-threads</title>
 <rect x="990.00" y="656.00" width="46.67" height="23.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1013.33" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">107</text>
+<text x="1013.33" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">108</text>
 </g>
-<g id="suite-108"><title>PASS: dynarmic-scheduled-semaphore-threads</title>
+<g id="suite-109"><title>PASS: dynarmic-scheduled-semaphore-threads</title>
 <rect x="1042.67" y="656.00" width="46.67" height="23.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1066.00" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">108</text>
+<text x="1066.00" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">109</text>
 </g>
-<g id="suite-109"><title>PASS: dynarmic-scheduled-clock-threads</title>
+<g id="suite-110"><title>PASS: dynarmic-scheduled-clock-threads</title>
 <rect x="1095.33" y="656.00" width="46.67" height="23.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1118.67" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">109</text>
+<text x="1118.67" y="672.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">110</text>
 </g>
-<g id="suite-110"><title>PASS: dynarmic-interrupted-clock-threads</title>
+<g id="suite-111"><title>PASS: dynarmic-interrupted-clock-threads</title>
 <rect x="674.00" y="685.00" width="46.67" height="23.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="697.33" y="701.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">110</text>
+<text x="697.33" y="701.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">111</text>
 </g>
-<g id="suite-113"><title>PASS: dynarmic-compiled-continuous-clock</title>
+<g id="suite-114"><title>PASS: dynarmic-compiled-continuous-clock</title>
 <rect x="726.67" y="685.00" width="46.67" height="23.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="750.00" y="701.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">113</text>
+<text x="750.00" y="701.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">114</text>
 </g>
-<g id="suite-115"><title>PASS: dynarmic-compiled-mach-port-threads</title>
+<g id="suite-116"><title>PASS: dynarmic-compiled-mach-port-threads</title>
 <rect x="779.33" y="685.00" width="46.67" height="23.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="802.67" y="701.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">115</text>
+<text x="802.67" y="701.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">116</text>
 </g>
-<g id="suite-140"><title>PASS: raw-macho-dynarmic-session-commpage</title>
+<g id="suite-141"><title>PASS: raw-macho-dynarmic-session-commpage</title>
 <rect x="832.00" y="685.00" width="46.67" height="23.00" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="855.33" y="701.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">140</text>
+<text x="855.33" y="701.50" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">141</text>
 </g>
 <rect x="660.00" y="736.00" width="496.00" height="174.00" rx="12" fill="#101b2a" stroke="#243249"/>
 <text x="674.00" y="765.00" font-size="17" fill="#edf3fc" font-weight="600" >CLI fixtures</text>
 <rect x="1090.00" y="748.00" width="52.00" height="24.00" rx="6" fill="#16352f" stroke="none"/>
 <text x="1116.00" y="765.00" font-size="13" fill="#65dfad" font-weight="600" text-anchor="middle">60/60</text>
-<g id="suite-73"><title>PASS: macho-run-compiled-args</title>
+<g id="suite-74"><title>PASS: macho-run-compiled-args</title>
 <rect x="674.00" y="784.00" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="690.75" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">73</text>
+<text x="690.75" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">74</text>
 </g>
-<g id="suite-74"><title>PASS: macho-run-compiled-env</title>
+<g id="suite-75"><title>PASS: macho-run-compiled-env</title>
 <rect x="713.50" y="784.00" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="730.25" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">74</text>
+<text x="730.25" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">75</text>
 </g>
-<g id="suite-75"><title>PASS: macho-run-compiled-echo</title>
+<g id="suite-76"><title>PASS: macho-run-compiled-echo</title>
 <rect x="753.00" y="784.00" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="769.75" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">75</text>
+<text x="769.75" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">76</text>
 </g>
-<g id="suite-76"><title>PASS: macho-run-compiled-enosys</title>
+<g id="suite-77"><title>PASS: macho-run-compiled-enosys</title>
 <rect x="792.50" y="784.00" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="809.25" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">76</text>
+<text x="809.25" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">77</text>
 </g>
-<g id="suite-77"><title>PASS: macho-run-compiled-budget</title>
+<g id="suite-78"><title>PASS: macho-run-compiled-budget</title>
 <rect x="832.00" y="784.00" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="848.75" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">77</text>
+<text x="848.75" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">78</text>
 </g>
-<g id="suite-78"><title>PASS: macho-run-compiled-universal</title>
+<g id="suite-79"><title>PASS: macho-run-compiled-universal</title>
 <rect x="871.50" y="784.00" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="888.25" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">78</text>
+<text x="888.25" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">79</text>
 </g>
-<g id="suite-79"><title>PASS: macho-run-compiled-dylib</title>
+<g id="suite-80"><title>PASS: macho-run-compiled-dylib</title>
 <rect x="911.00" y="784.00" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="927.75" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">79</text>
+<text x="927.75" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">80</text>
 </g>
-<g id="suite-80"><title>PASS: macho-run-compiled-file-read</title>
+<g id="suite-81"><title>PASS: macho-run-compiled-file-read</title>
 <rect x="950.50" y="784.00" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="967.25" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">80</text>
+<text x="967.25" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">81</text>
 </g>
-<g id="suite-81"><title>PASS: macho-run-compiled-file-write</title>
+<g id="suite-82"><title>PASS: macho-run-compiled-file-write</title>
 <rect x="990.00" y="784.00" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1006.75" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">81</text>
+<text x="1006.75" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">82</text>
 </g>
-<g id="suite-82"><title>PASS: macho-run-compiled-cwd</title>
+<g id="suite-83"><title>PASS: macho-run-compiled-cwd</title>
 <rect x="1029.50" y="784.00" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1046.25" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">82</text>
+<text x="1046.25" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">83</text>
 </g>
-<g id="suite-83"><title>PASS: macho-run-compiled-directory</title>
+<g id="suite-84"><title>PASS: macho-run-compiled-directory</title>
 <rect x="1069.00" y="784.00" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1085.75" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">83</text>
+<text x="1085.75" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">84</text>
 </g>
-<g id="suite-84"><title>PASS: macho-run-compiled-namespace</title>
+<g id="suite-85"><title>PASS: macho-run-compiled-namespace</title>
 <rect x="1108.50" y="784.00" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1125.25" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">84</text>
+<text x="1125.25" y="797.80" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">85</text>
 </g>
-<g id="suite-85"><title>PASS: macho-run-compiled-unlink</title>
+<g id="suite-86"><title>PASS: macho-run-compiled-unlink</title>
 <rect x="674.00" y="807.60" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="690.75" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">85</text>
+<text x="690.75" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">86</text>
 </g>
-<g id="suite-86"><title>PASS: macho-run-compiled-rename</title>
+<g id="suite-87"><title>PASS: macho-run-compiled-rename</title>
 <rect x="713.50" y="807.60" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="730.25" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">86</text>
+<text x="730.25" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">87</text>
 </g>
-<g id="suite-87"><title>PASS: macho-run-compiled-symlinks</title>
+<g id="suite-88"><title>PASS: macho-run-compiled-symlinks</title>
 <rect x="753.00" y="807.60" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="769.75" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">87</text>
+<text x="769.75" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">88</text>
 </g>
-<g id="suite-88"><title>PASS: macho-run-compiled-at-filesystem</title>
+<g id="suite-89"><title>PASS: macho-run-compiled-at-filesystem</title>
 <rect x="792.50" y="807.60" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="809.25" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">88</text>
+<text x="809.25" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">89</text>
 </g>
-<g id="suite-89"><title>PASS: macho-run-compiled-resize</title>
+<g id="suite-90"><title>PASS: macho-run-compiled-resize</title>
 <rect x="832.00" y="807.60" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="848.75" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">89</text>
+<text x="848.75" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">90</text>
 </g>
-<g id="suite-90"><title>PASS: macho-run-compiled-hardlinks</title>
+<g id="suite-91"><title>PASS: macho-run-compiled-hardlinks</title>
 <rect x="871.50" y="807.60" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="888.25" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">90</text>
+<text x="888.25" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">91</text>
 </g>
-<g id="suite-91"><title>PASS: macho-run-compiled-symlink-create</title>
+<g id="suite-92"><title>PASS: macho-run-compiled-symlink-create</title>
 <rect x="911.00" y="807.60" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="927.75" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">91</text>
+<text x="927.75" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">92</text>
 </g>
-<g id="suite-92"><title>PASS: macho-run-compiled-file-map</title>
+<g id="suite-93"><title>PASS: macho-run-compiled-file-map</title>
 <rect x="950.50" y="807.60" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="967.25" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">92</text>
+<text x="967.25" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">93</text>
 </g>
-<g id="suite-93"><title>PASS: macho-run-compiled-shared-map</title>
+<g id="suite-94"><title>PASS: macho-run-compiled-shared-map</title>
 <rect x="990.00" y="807.60" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1006.75" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">93</text>
+<text x="1006.75" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">94</text>
 </g>
-<g id="suite-94"><title>PASS: macho-run-compiled-memory-advice</title>
+<g id="suite-95"><title>PASS: macho-run-compiled-memory-advice</title>
 <rect x="1029.50" y="807.60" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1046.25" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">94</text>
+<text x="1046.25" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">95</text>
 </g>
-<g id="suite-95"><title>PASS: macho-run-compiled-file-metadata</title>
+<g id="suite-96"><title>PASS: macho-run-compiled-file-metadata</title>
 <rect x="1069.00" y="807.60" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1085.75" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">95</text>
+<text x="1085.75" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">96</text>
 </g>
-<g id="suite-96"><title>PASS: macho-run-compiled-filesystem-info</title>
+<g id="suite-97"><title>PASS: macho-run-compiled-filesystem-info</title>
 <rect x="1108.50" y="807.60" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1125.25" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">96</text>
+<text x="1125.25" y="821.40" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">97</text>
 </g>
-<g id="suite-97"><title>PASS: macho-run-compiled-sysctl</title>
+<g id="suite-98"><title>PASS: macho-run-compiled-sysctl</title>
 <rect x="674.00" y="831.20" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="690.75" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">97</text>
+<text x="690.75" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">98</text>
 </g>
-<g id="suite-98"><title>PASS: macho-run-compiled-mach-host</title>
+<g id="suite-99"><title>PASS: macho-run-compiled-mach-host</title>
 <rect x="713.50" y="831.20" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="730.25" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">98</text>
+<text x="730.25" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">99</text>
 </g>
-<g id="suite-99"><title>PASS: macho-run-compiled-time</title>
+<g id="suite-100"><title>PASS: macho-run-compiled-time</title>
 <rect x="753.00" y="831.20" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="769.75" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">99</text>
+<text x="769.75" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">100</text>
 </g>
-<g id="suite-100"><title>PASS: macho-run-compiled-mach-clock</title>
+<g id="suite-101"><title>PASS: macho-run-compiled-mach-clock</title>
 <rect x="792.50" y="831.20" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="809.25" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">100</text>
+<text x="809.25" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">101</text>
 </g>
-<g id="suite-101"><title>PASS: macho-run-compiled-wait</title>
+<g id="suite-102"><title>PASS: macho-run-compiled-wait</title>
 <rect x="832.00" y="831.20" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="848.75" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">101</text>
+<text x="848.75" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">102</text>
 </g>
-<g id="suite-102"><title>PASS: macho-run-compiled-sleep</title>
+<g id="suite-103"><title>PASS: macho-run-compiled-sleep</title>
 <rect x="871.50" y="831.20" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="888.25" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">102</text>
+<text x="888.25" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">103</text>
 </g>
-<g id="suite-103"><title>PASS: macho-run-compiled-wait-startup</title>
+<g id="suite-104"><title>PASS: macho-run-compiled-wait-startup</title>
 <rect x="911.00" y="831.20" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="927.75" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">103</text>
+<text x="927.75" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">104</text>
 </g>
-<g id="suite-104"><title>PASS: macho-run-compiled-semaphore</title>
+<g id="suite-105"><title>PASS: macho-run-compiled-semaphore</title>
 <rect x="950.50" y="831.20" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="967.25" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">104</text>
+<text x="967.25" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">105</text>
 </g>
-<g id="suite-105"><title>PASS: macho-run-compiled-semwait</title>
+<g id="suite-106"><title>PASS: macho-run-compiled-semwait</title>
 <rect x="990.00" y="831.20" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1006.75" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">105</text>
+<text x="1006.75" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">106</text>
 </g>
-<g id="suite-106"><title>PASS: macho-run-compiled-semwait-startup</title>
+<g id="suite-107"><title>PASS: macho-run-compiled-semwait-startup</title>
 <rect x="1029.50" y="831.20" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1046.25" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">106</text>
+<text x="1046.25" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">107</text>
 </g>
-<g id="suite-111"><title>PASS: macho-run-compiled-continuous-clock</title>
+<g id="suite-112"><title>PASS: macho-run-compiled-continuous-clock</title>
 <rect x="1069.00" y="831.20" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1085.75" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">111</text>
+<text x="1085.75" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">112</text>
 </g>
-<g id="suite-112"><title>PASS: macho-run-compiled-continuous-clock-startup</title>
+<g id="suite-113"><title>PASS: macho-run-compiled-continuous-clock-startup</title>
 <rect x="1108.50" y="831.20" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1125.25" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">112</text>
+<text x="1125.25" y="845.00" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">113</text>
 </g>
-<g id="suite-114"><title>PASS: macho-run-compiled-mach-ports</title>
+<g id="suite-115"><title>PASS: macho-run-compiled-mach-ports</title>
 <rect x="674.00" y="854.80" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="690.75" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">114</text>
+<text x="690.75" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">115</text>
 </g>
-<g id="suite-116"><title>PASS: macho-run-hello-exit-status</title>
+<g id="suite-117"><title>PASS: macho-run-hello-exit-status</title>
 <rect x="713.50" y="854.80" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="730.25" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">116</text>
+<text x="730.25" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">117</text>
 </g>
-<g id="suite-117"><title>PASS: macho-run-guest-argc</title>
+<g id="suite-118"><title>PASS: macho-run-guest-argc</title>
 <rect x="753.00" y="854.80" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="769.75" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">117</text>
+<text x="769.75" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">118</text>
 </g>
-<g id="suite-118"><title>PASS: macho-run-stdin-echo</title>
+<g id="suite-119"><title>PASS: macho-run-stdin-echo</title>
 <rect x="792.50" y="854.80" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="809.25" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">118</text>
+<text x="809.25" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">119</text>
 </g>
-<g id="suite-119"><title>PASS: macho-run-stdin-eof</title>
+<g id="suite-120"><title>PASS: macho-run-stdin-eof</title>
 <rect x="832.00" y="854.80" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="848.75" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">119</text>
+<text x="848.75" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">120</text>
 </g>
-<g id="suite-120"><title>PASS: macho-run-close-stdout</title>
+<g id="suite-121"><title>PASS: macho-run-close-stdout</title>
 <rect x="871.50" y="854.80" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="888.25" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">120</text>
+<text x="888.25" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">121</text>
 </g>
-<g id="suite-121"><title>PASS: macho-run-fstat-stdin</title>
+<g id="suite-122"><title>PASS: macho-run-fstat-stdin</title>
 <rect x="911.00" y="854.80" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="927.75" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">121</text>
+<text x="927.75" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">122</text>
 </g>
-<g id="suite-122"><title>PASS: macho-run-ioctl-stdin</title>
+<g id="suite-123"><title>PASS: macho-run-ioctl-stdin</title>
 <rect x="950.50" y="854.80" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="967.25" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">122</text>
+<text x="967.25" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">123</text>
 </g>
-<g id="suite-123"><title>PASS: macho-run-writev-stdout</title>
+<g id="suite-124"><title>PASS: macho-run-writev-stdout</title>
 <rect x="990.00" y="854.80" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1006.75" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">123</text>
+<text x="1006.75" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">124</text>
 </g>
-<g id="suite-124"><title>PASS: macho-run-readv-stdin</title>
+<g id="suite-125"><title>PASS: macho-run-readv-stdin</title>
 <rect x="1029.50" y="854.80" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1046.25" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">124</text>
+<text x="1046.25" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">125</text>
 </g>
-<g id="suite-125"><title>PASS: macho-run-lseek-stdin</title>
+<g id="suite-126"><title>PASS: macho-run-lseek-stdin</title>
 <rect x="1069.00" y="854.80" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1085.75" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">125</text>
+<text x="1085.75" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">126</text>
 </g>
-<g id="suite-126"><title>PASS: macho-run-pread-stdin</title>
+<g id="suite-127"><title>PASS: macho-run-pread-stdin</title>
 <rect x="1108.50" y="854.80" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1125.25" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">126</text>
+<text x="1125.25" y="868.60" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">127</text>
 </g>
-<g id="suite-127"><title>PASS: macho-run-fcntl-stdio</title>
+<g id="suite-128"><title>PASS: macho-run-fcntl-stdio</title>
 <rect x="674.00" y="878.40" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="690.75" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">127</text>
+<text x="690.75" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">128</text>
 </g>
-<g id="suite-128"><title>PASS: macho-run-fcntl-setfl-stdio</title>
+<g id="suite-129"><title>PASS: macho-run-fcntl-setfl-stdio</title>
 <rect x="713.50" y="878.40" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="730.25" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">128</text>
+<text x="730.25" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">129</text>
 </g>
-<g id="suite-129"><title>PASS: macho-run-getrlimit-stack</title>
+<g id="suite-130"><title>PASS: macho-run-getrlimit-stack</title>
 <rect x="753.00" y="878.40" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="769.75" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">129</text>
+<text x="769.75" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">130</text>
 </g>
-<g id="suite-130"><title>PASS: macho-run-setrlimit-stack</title>
+<g id="suite-131"><title>PASS: macho-run-setrlimit-stack</title>
 <rect x="792.50" y="878.40" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="809.25" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">130</text>
+<text x="809.25" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">131</text>
 </g>
-<g id="suite-131"><title>PASS: macho-run-getdtablesize</title>
+<g id="suite-132"><title>PASS: macho-run-getdtablesize</title>
 <rect x="832.00" y="878.40" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="848.75" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">131</text>
+<text x="848.75" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">132</text>
 </g>
-<g id="suite-132"><title>PASS: macho-run-dup-stdout</title>
+<g id="suite-133"><title>PASS: macho-run-dup-stdout</title>
 <rect x="871.50" y="878.40" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="888.25" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">132</text>
+<text x="888.25" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">133</text>
 </g>
-<g id="suite-133"><title>PASS: macho-run-dup2-stdout</title>
+<g id="suite-134"><title>PASS: macho-run-dup2-stdout</title>
 <rect x="911.00" y="878.40" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="927.75" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">133</text>
+<text x="927.75" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">134</text>
 </g>
-<g id="suite-134"><title>PASS: macho-run-fcntl-dupfd-stdout</title>
+<g id="suite-135"><title>PASS: macho-run-fcntl-dupfd-stdout</title>
 <rect x="950.50" y="878.40" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="967.25" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">134</text>
+<text x="967.25" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">135</text>
 </g>
-<g id="suite-135"><title>PASS: macho-run-ioctl-fioclex-stdio</title>
+<g id="suite-136"><title>PASS: macho-run-ioctl-fioclex-stdio</title>
 <rect x="990.00" y="878.40" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1006.75" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">135</text>
+<text x="1006.75" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">136</text>
 </g>
-<g id="suite-136"><title>PASS: macho-run-ioctl-fionbio-stdio</title>
+<g id="suite-137"><title>PASS: macho-run-ioctl-fionbio-stdio</title>
 <rect x="1029.50" y="878.40" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1046.25" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">136</text>
+<text x="1046.25" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">137</text>
 </g>
-<g id="suite-137"><title>PASS: macho-run-fcntl-nosigpipe-stdio</title>
+<g id="suite-138"><title>PASS: macho-run-fcntl-nosigpipe-stdio</title>
 <rect x="1069.00" y="878.40" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1085.75" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">137</text>
+<text x="1085.75" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">138</text>
 </g>
-<g id="suite-138"><title>PASS: macho-run-fsync-stdio</title>
+<g id="suite-139"><title>PASS: macho-run-fsync-stdio</title>
 <rect x="1108.50" y="878.40" width="33.50" height="17.60" rx="5" fill="#153b32" stroke="#2b6853"/>
-<text x="1125.25" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">138</text>
+<text x="1125.25" y="892.20" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">139</text>
 </g>
 <rect x="44.00" y="940.00" width="12.00" height="12.00" rx="3" fill="#65dfad" stroke="none"/>
 <text x="66.00" y="952.00" font-size="15" fill="#9eafc6" font-weight="400" >Verified fixture / model</text>

@@ -11,6 +11,7 @@
 #include "macosarm/host_dns.hpp"
 #include "macosarm/host_fonts.hpp"
 #include "macosarm/host_fsevents.hpp"
+#include "macosarm/host_keychain.hpp"
 #include "macosarm/host_logd.hpp"
 #include "macosarm/host_midi.hpp"
 #include "macosarm/host_notifyd.hpp"
@@ -1279,6 +1280,8 @@ public:
     }
 };
 
+class ConsoleHost;
+
 struct SpawnEnvironment {
     bool native_dyld{};
     bool arm64e_cache{};
@@ -1288,6 +1291,7 @@ struct SpawnEnvironment {
     std::uint32_t spawn_depth{};
     const macosarm::PointerAuthenticator* parent_auth{};
     std::uint32_t parent_pid{1U};
+    std::function<void(macosarm::MachContext&, ConsoleHost&)> install_child_daemons{};
 };
 
 // Standard descriptors reach the host's standard streams as raw bytes.
@@ -2441,10 +2445,11 @@ public:
     explicit ConsoleHost(std::uint64_t stack_size, std::optional<std::filesystem::path> file_root = std::nullopt,
                          bool writable_files = false, std::uint64_t wait_budget_nanoseconds = 5000000000ULL,
                          bool allow_external_network = false,
-                         std::shared_ptr<macosarm::GuestIoEngine> shared_io = nullptr)
+                         std::shared_ptr<macosarm::GuestIoEngine> shared_io = nullptr,
+                         std::shared_ptr<macosarm::PosixShmRegistry> shared_shm = nullptr)
         : io_engine_(shared_io ? std::move(shared_io) : std::make_shared<macosarm::GuestIoEngine>(allow_external_network)),
           dns_config_(std::make_shared<macosarm::HostDnsConfig>()),
-          shm_registry_(std::make_shared<macosarm::PosixShmRegistry>()),
+          shm_registry_(shared_shm ? std::move(shared_shm) : std::make_shared<macosarm::PosixShmRegistry>()),
           descriptors_{{0, {0, false}}, {1, {1, false}}, {2, {2, false}}},
           stack_size_(stack_size), wait_budget_remaining_(wait_budget_nanoseconds),
           file_root_(std::move(file_root)), writable_files_(writable_files) {
@@ -4974,10 +4979,10 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     const auto parsed = macosarm::macho::parse(slice.bytes);
     if (!parsed) return {0, macosarm::kDarwinErrnoEnoexec};
 
-    // Build child ConsoleHost sharing our GuestIoEngine (pipes & Unix sockets!).
+    // Build child ConsoleHost sharing our GuestIoEngine (pipes & Unix sockets!) and PosixShmRegistry.
     ConsoleHost child_host(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
-        io_engine_->allow_external_network(), io_engine_);
+        io_engine_->allow_external_network(), io_engine_, shm_registry_);
     child_host.current_directory_ = current_directory_;
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
@@ -5063,6 +5068,9 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     for (const auto& e : request.environment) env_views.emplace_back(e);
 
     macosarm::MachContext child_mach;
+    if (spawn_env_->install_child_daemons) {
+        spawn_env_->install_child_daemons(child_mach, child_host);
+    }
     const std::uint32_t child_pid = child_mach.process_id();
     macosarm::SessionConfig child_cfg{};
     child_cfg.instruction_budget = spawn_env_->instruction_budget;
@@ -5136,7 +5144,7 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
     macosarm::GuestAddressSpace child_vm = parent_address_space.clone();
     ConsoleHost child_host(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
-        io_engine_->allow_external_network(), io_engine_);
+        io_engine_->allow_external_network(), io_engine_, shm_registry_);
     child_host.current_directory_ = current_directory_;
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
@@ -5152,6 +5160,9 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
 
     macosarm::MachContext child_mach;
     child_mach.copy_fork_state_from(parent_mach);
+    if (spawn_env_->install_child_daemons) {
+        spawn_env_->install_child_daemons(child_mach, child_host);
+    }
     const std::uint32_t child_pid = child_mach.process_id();
 
     macosarm::CpuState child_state = parent_state;
@@ -5206,7 +5217,7 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     // Close all FD_CLOEXEC descriptors and transfer surviving descriptors into the new image.
     ConsoleHost exec_host(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
-        io_engine_->allow_external_network(), io_engine_);
+        io_engine_->allow_external_network(), io_engine_, shm_registry_);
     exec_host.current_directory_ = current_directory_;
     exec_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     exec_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
@@ -5236,6 +5247,9 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
 
     macosarm::MachContext exec_mach;
     exec_mach.set_parent_process_id(spawn_env_->parent_pid);
+    if (spawn_env_->install_child_daemons) {
+        spawn_env_->install_child_daemons(exec_mach, exec_host);
+    }
     macosarm::SessionConfig exec_cfg{};
     exec_cfg.instruction_budget = spawn_env_->instruction_budget;
     exec_cfg.startup.arguments = arg_views;
@@ -5754,9 +5768,6 @@ int run_cli(int argc, char** argv) {
     } else {
         backend.emplace();
     }
-    host.set_spawn_environment(SpawnEnvironment{
-        native_dyld, arm64e_cache, budget, &cache_views, config.trace_sink, 0,
-        authenticator ? &*authenticator : nullptr, 1U});
 
 #if defined(_WIN32)
     // Guest I/O is bytes, including CRLF and 0x1a. The CRT's default text
@@ -5772,33 +5783,47 @@ int run_cli(int argc, char** argv) {
     std::optional<macosarm::HostAudioSession> audio_session;
     std::optional<macosarm::HostMidiSession> midi_session;
     std::optional<macosarm::HostDisplaySession> display_session;
+    std::shared_ptr<macosarm::HostNotifydBus> notifyd_bus;
+    std::shared_ptr<macosarm::HostCfprefsdStore> cfprefsd_store;
+    std::shared_ptr<macosarm::HostKeychainStore> keychain_store;
     std::shared_ptr<macosarm::HostLogdSession> logd_session;
     std::optional<macosarm::MachContext> host_mach_context;
+    std::function<void(macosarm::MachContext&, ConsoleHost&)> attach_system_daemons;
     if (host_bootstrap) {
-        host_mach_context.emplace();
-        macosarm::install_host_bootstrap(*host_mach_context);
-        macosarm::install_host_dnssd(*host_mach_context, host.dns_config());
         audio_session.emplace(play_audio);
-        (void)macosarm::install_host_audio_service(*host_mach_context, *audio_session);
         midi_session.emplace();
-        macosarm::install_host_midi_server(*host_mach_context, host.shm_registry(), *midi_session);
-        macosarm::install_host_notifyd(*host_mach_context, host.shm_registry());
-        macosarm::install_host_configd(*host_mach_context);
-        host.set_fsevents_bus(macosarm::install_host_fsevents(*host_mach_context));
-        macosarm::install_host_diskarbitration(*host_mach_context, [&host]() {
-            macosarm::HostDiskCapacity cap{};
-            if (const auto fs = host.root_filesystem(); fs) {
-                cap.block_size_bytes = fs.status.block_size;
-                cap.media_size_bytes = fs.status.blocks * static_cast<std::uint64_t>(fs.status.block_size);
-                cap.writable = (fs.status.flags & macosarm::kDarwinMountReadonly) == 0U;
-            }
-            return cap;
-        });
-        macosarm::install_host_powerd(*host_mach_context);
-        macosarm::install_host_distnoted(*host_mach_context);
-        macosarm::install_host_cfprefsd(*host_mach_context, host.shm_registry());
-        macosarm::install_host_opendirectoryd(*host_mach_context);
-        logd_session = macosarm::install_host_logd(*host_mach_context);
+        notifyd_bus = macosarm::create_host_notifyd_bus(host.shm_registry());
+        cfprefsd_store = macosarm::create_host_cfprefsd_store(host.shm_registry());
+        keychain_store = macosarm::create_host_keychain_store();
+        logd_session = std::make_shared<macosarm::HostLogdSession>();
+
+        attach_system_daemons = [&](macosarm::MachContext& ctx, ConsoleHost& target_host) {
+            macosarm::install_host_bootstrap(ctx);
+            macosarm::install_host_keychain(ctx, keychain_store);
+            macosarm::install_host_dnssd(ctx, target_host.dns_config());
+            (void)macosarm::install_host_audio_service(ctx, *audio_session);
+            macosarm::install_host_midi_server(ctx, target_host.shm_registry(), *midi_session);
+            macosarm::install_host_notifyd(ctx, notifyd_bus);
+            macosarm::install_host_configd(ctx);
+            target_host.set_fsevents_bus(macosarm::install_host_fsevents(ctx));
+            macosarm::install_host_diskarbitration(ctx, [&target_host]() {
+                macosarm::HostDiskCapacity cap{};
+                if (const auto fs = target_host.root_filesystem(); fs) {
+                    cap.block_size_bytes = fs.status.block_size;
+                    cap.media_size_bytes = fs.status.blocks * static_cast<std::uint64_t>(fs.status.block_size);
+                    cap.writable = (fs.status.flags & macosarm::kDarwinMountReadonly) == 0U;
+                }
+                return cap;
+            });
+            macosarm::install_host_powerd(ctx);
+            macosarm::install_host_distnoted(ctx);
+            macosarm::install_host_cfprefsd(ctx, cfprefsd_store);
+            macosarm::install_host_opendirectoryd(ctx);
+            (void)macosarm::install_host_logd(ctx, {}, logd_session);
+        };
+
+        host_mach_context.emplace();
+        attach_system_daemons(*host_mach_context, host);
         if (save_png_path || present_display || !injected_events.empty()) {
             display_session.emplace(present_display);
             for (const auto& ev : injected_events) {
@@ -5838,6 +5863,10 @@ int run_cli(int argc, char** argv) {
         }
         config.mach_context = &*host_mach_context;
     }
+
+    host.set_spawn_environment(SpawnEnvironment{
+        native_dyld, arm64e_cache, budget, &cache_views, config.trace_sink, 0,
+        authenticator ? &*authenticator : nullptr, 1U, attach_system_daemons});
 
     const auto result = macosarm::run_macho_session(input.bytes, *backend, host, config);
     if (!result) {

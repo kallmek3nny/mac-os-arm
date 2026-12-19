@@ -120,6 +120,7 @@ struct NotifyNameEntry {
 };
 
 struct NotifyRegistration {
+    std::uint32_t owner_pid{};
     std::int32_t token{};
     std::uint64_t name_id{};
     std::uint32_t last_checked_gen{0U};
@@ -127,15 +128,19 @@ struct NotifyRegistration {
     bool suspended{false};
 };
 
+[[nodiscard]] std::uint64_t make_reg_key(std::uint32_t pid, std::int32_t token) noexcept {
+    return (static_cast<std::uint64_t>(pid) << 32U) | static_cast<std::uint32_t>(token);
+}
+
 struct NotifydState {
     std::shared_ptr<PosixShmBacking> shm;
     std::mutex mutex;
     std::uint64_t next_name_id{1ULL};
     std::uint32_t next_slot{1U};
-    std::uint32_t common_port{0U};
+    std::unordered_map<std::uint32_t, std::uint32_t> common_ports_by_pid;
     std::unordered_map<std::string, std::uint64_t> name_to_id;
     std::unordered_map<std::uint64_t, NotifyNameEntry> names;
-    std::unordered_map<std::int32_t, NotifyRegistration> registrations;
+    std::unordered_map<std::uint64_t, NotifyRegistration> registrations;
 
     explicit NotifydState(std::shared_ptr<PosixShmBacking> shm_backing) : shm(std::move(shm_backing)) {
         if (shm) {
@@ -171,15 +176,18 @@ struct NotifydState {
         if (entry.slot != 0xffffffffU && shm) {
             shm->store_u32(static_cast<std::size_t>(entry.slot) * 4U, entry.generation);
         }
-        for (const auto& [tok, reg] : registrations) {
+        const std::uint32_t cur_pid = ctx.process_id();
+        for (const auto& [reg_key, reg] : registrations) {
+            (void)reg_key;
             if (reg.name_id != entry.name_id || reg.suspended || reg.mach_port == 0U) continue;
+            if (reg.owner_pid != cur_pid) continue;
             if (!ctx.is_receive_port(reg.mach_port)) continue;
             // libsystem_notify delivers Mach notifications as a 24-byte header with msgh_id == token.
             std::vector<std::byte> note(24U, std::byte{0});
             write_u32_le(note, 0U, 0x13U); // MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0)
             write_u32_le(note, 4U, 24U);
             write_u32_le(note, 12U, reg.mach_port);
-            write_u32_le(note, 20U, static_cast<std::uint32_t>(tok));
+            write_u32_le(note, 20U, static_cast<std::uint32_t>(reg.token));
             (void)ctx.enqueue_host_reply(reg.mach_port, std::move(note));
         }
     }
@@ -187,15 +195,34 @@ struct NotifydState {
 
 } // namespace
 
-void install_host_notifyd(
-    MachContext& context,
+struct HostNotifydBus {
+    std::shared_ptr<NotifydState> state;
+};
+
+std::shared_ptr<HostNotifydBus> create_host_notifyd_bus(
     std::shared_ptr<PosixShmRegistry> shm_registry) {
-    if (context.lookup_host_service(kHostNotifydServiceName)) return;
     if (!shm_registry) {
         shm_registry = std::make_shared<PosixShmRegistry>();
     }
     auto shm = shm_registry->create_or_reset_host(kHostNotifydShmName, kNotifyShmBytes);
-    auto state = std::make_shared<NotifydState>(std::move(shm));
+    auto bus = std::make_shared<HostNotifydBus>();
+    bus->state = std::make_shared<NotifydState>(std::move(shm));
+    return bus;
+}
+
+void install_host_notifyd(
+    MachContext& context,
+    std::shared_ptr<PosixShmRegistry> shm_registry) {
+    if (context.lookup_host_service(kHostNotifydServiceName)) return;
+    install_host_notifyd(context, create_host_notifyd_bus(std::move(shm_registry)));
+}
+
+void install_host_notifyd(
+    MachContext& context,
+    std::shared_ptr<HostNotifydBus> bus) {
+    if (!bus || !bus->state) return;
+    if (context.lookup_host_service(kHostNotifydServiceName)) return;
+    auto state = bus->state;
 
     (void)context.register_host_service(
         std::string(kHostNotifydServiceName),
@@ -211,12 +238,13 @@ void install_host_notifyd(
                 return kMachMsgSuccess;
             }
 
+            const std::uint32_t cur_pid = ctx.process_id();
             std::lock_guard<std::mutex> lock(state->mutex);
             switch (op) {
             case 2U: { // _notify_server_check (0x3ea -> reply 0x44e, 0x2c bytes)
                 const auto token = static_cast<std::int32_t>(read_u32_le(req.bytes, 0x20U));
                 std::array<std::byte, 8> extra{};
-                const auto rit = state->registrations.find(token);
+                const auto rit = state->registrations.find(make_reg_key(cur_pid, token));
                 if (rit == state->registrations.end()) {
                     write_u32_le(extra, 0U, 0U);
                     write_u32_le(extra, 4U, kNotifyStatusInvalidToken);
@@ -235,7 +263,8 @@ void install_host_notifyd(
             case 5U: { // _notify_server_resume (0x3ed)
                 const auto token = static_cast<std::int32_t>(read_u32_le(req.bytes, 0x20U));
                 std::uint32_t status = kNotifyStatusInvalidToken;
-                if (const auto rit = state->registrations.find(token); rit != state->registrations.end()) {
+                if (const auto rit = state->registrations.find(make_reg_key(cur_pid, token));
+                    rit != state->registrations.end()) {
                     rit->second.suspended = (op == 4U);
                     status = kNotifyStatusOk;
                 }
@@ -278,7 +307,8 @@ void install_host_notifyd(
                     name && tok_off + 4U <= req.bytes.size()) {
                     const auto token = static_cast<std::int32_t>(read_u32_le(req.bytes, tok_off));
                     auto& entry = state->get_or_create_name(*name, false);
-                    state->registrations[token] = NotifyRegistration{token, entry.name_id, 0U, 0U, false};
+                    state->registrations[make_reg_key(cur_pid, token)] =
+                        NotifyRegistration{cur_pid, token, entry.name_id, 0U, 0U, false};
                 }
                 return kMachMsgSuccess;
             }
@@ -291,7 +321,8 @@ void install_host_notifyd(
                 }
                 const auto token = static_cast<std::int32_t>(read_u32_le(req.bytes, tok_off));
                 auto& entry = state->get_or_create_name(*name, true);
-                state->registrations[token] = NotifyRegistration{token, entry.name_id, 0U, 0U, false};
+                state->registrations[make_reg_key(cur_pid, token)] =
+                    NotifyRegistration{cur_pid, token, entry.name_id, 0U, 0U, false};
 
                 std::array<std::byte, 20> extra{};
                 write_u32_le(extra, 0U, static_cast<std::uint32_t>(kNotifyShmBytes)); // shm size
@@ -313,13 +344,14 @@ void install_host_notifyd(
                     name && tok_off + 4U <= req.bytes.size()) {
                     const auto token = static_cast<std::int32_t>(read_u32_le(req.bytes, tok_off));
                     auto& entry = state->get_or_create_name(*name, false);
-                    state->registrations[token] = NotifyRegistration{token, entry.name_id, entry.generation, notify_port, false};
+                    state->registrations[make_reg_key(cur_pid, token)] =
+                        NotifyRegistration{cur_pid, token, entry.name_id, entry.generation, notify_port, false};
                 }
                 return kMachMsgSuccess;
             }
             case 16U: { // _notify_server_cancel_2 (0x3f8, simplex)
                 const auto token = static_cast<std::int32_t>(read_u32_le(req.bytes, 0x20U));
-                state->registrations.erase(token);
+                state->registrations.erase(make_reg_key(cur_pid, token));
                 return kMachMsgSuccess;
             }
             case 17U: { // _notify_server_get_state_2 (0x3f9 -> reply 0x45d, 0x38 bytes: state + status)
@@ -338,7 +370,7 @@ void install_host_notifyd(
             case 18U: { // _notify_server_get_state (0x3fa -> reply 0x45e, 0x38 bytes: state + name_id + status)
                 const auto token = static_cast<std::int32_t>(read_u32_le(req.bytes, 0x20U));
                 std::array<std::byte, 20> extra{};
-                const auto rit = state->registrations.find(token);
+                const auto rit = state->registrations.find(make_reg_key(cur_pid, token));
                 if (rit == state->registrations.end()) {
                     write_u32_le(extra, 16U, kNotifyStatusInvalidToken);
                 } else if (const auto nit = state->names.find(rit->second.name_id); nit != state->names.end()) {
@@ -365,7 +397,7 @@ void install_host_notifyd(
                 const auto token = static_cast<std::int32_t>(read_u32_le(req.bytes, 0x20U));
                 const std::uint64_t val = read_u64_le(req.bytes, 0x24U);
                 std::array<std::byte, 12> extra{};
-                const auto rit = state->registrations.find(token);
+                const auto rit = state->registrations.find(make_reg_key(cur_pid, token));
                 if (rit == state->registrations.end()) {
                     write_u32_le(extra, 8U, kNotifyStatusInvalidToken);
                 } else if (const auto nit = state->names.find(rit->second.name_id); nit != state->names.end()) {
@@ -380,7 +412,7 @@ void install_host_notifyd(
             }
             case 21U: { // _notify_server_cancel (0x3fd)
                 const auto token = static_cast<std::int32_t>(read_u32_le(req.bytes, 0x20U));
-                state->registrations.erase(token);
+                state->registrations.erase(make_reg_key(cur_pid, token));
                 if (req.reply_port != 0U) {
                     std::array<std::byte, 4> extra{};
                     write_u32_le(extra, 0U, kNotifyStatusOk);
@@ -405,8 +437,9 @@ void install_host_notifyd(
                 return kMachMsgSuccess;
             }
             case 25U: { // _notify_server_get_common_port (0x401 -> reply 0x465, 0x34 complex receive port)
-                if (state->common_port == 0U || !ctx.is_receive_port(state->common_port)) {
-                    state->common_port = ctx.allocate_reply_port().value_or(0U);
+                std::uint32_t& cport = state->common_ports_by_pid[cur_pid];
+                if (cport == 0U || !ctx.is_receive_port(cport)) {
+                    cport = ctx.allocate_reply_port().value_or(0U);
                 }
                 std::vector<std::byte> reply(0x34U, std::byte{0});
                 write_u32_le(reply, 0U, kMachMsgBitsComplex | (static_cast<std::uint32_t>(kMachMsgTypeMoveSendOnce) << 8U));
@@ -414,11 +447,11 @@ void install_host_notifyd(
                 write_u32_le(reply, 12U, req.reply_port);
                 write_u32_le(reply, 20U, id + 100U);
                 write_u32_le(reply, 24U, 1U); // 1 port descriptor
-                write_u32_le(reply, 0x1cU, state->common_port);
+                write_u32_le(reply, 0x1cU, cport);
                 reply[0x26U] = std::byte{16}; // MACH_MSG_TYPE_PORT_RECEIVE
                 reply[0x27U] = std::byte{0};  // MACH_MSG_PORT_DESCRIPTOR
                 write_ndr(reply, 0x28U);
-                write_u32_le(reply, 0x30U, state->common_port != 0U ? kNotifyStatusOk : kNotifyStatusFailed);
+                write_u32_le(reply, 0x30U, cport != 0U ? kNotifyStatusOk : kNotifyStatusFailed);
                 (void)ctx.enqueue_host_reply(req.reply_port, std::move(reply));
                 return kMachMsgSuccess;
             }
@@ -428,8 +461,9 @@ void install_host_notifyd(
                     name && tok_off + 4U <= req.bytes.size()) {
                     const auto token = static_cast<std::int32_t>(read_u32_le(req.bytes, tok_off));
                     auto& entry = state->get_or_create_name(*name, false);
-                    state->registrations[token] = NotifyRegistration{
-                        token, entry.name_id, entry.generation, state->common_port, false};
+                    const std::uint32_t cport = state->common_ports_by_pid[cur_pid];
+                    state->registrations[make_reg_key(cur_pid, token)] = NotifyRegistration{
+                        cur_pid, token, entry.name_id, entry.generation, cport, false};
                 }
                 return kMachMsgSuccess;
             }
@@ -444,8 +478,8 @@ void install_host_notifyd(
                 const std::uint32_t new_port = ctx.allocate_reply_port().value_or(0U);
                 if (new_port != 0U) {
                     auto& entry = state->get_or_create_name(*name, false);
-                    state->registrations[token] = NotifyRegistration{
-                        token, entry.name_id, entry.generation, new_port, false};
+                    state->registrations[make_reg_key(cur_pid, token)] = NotifyRegistration{
+                        cur_pid, token, entry.name_id, entry.generation, new_port, false};
                 }
                 std::vector<std::byte> reply(0x34U, std::byte{0});
                 write_u32_le(reply, 0U, kMachMsgBitsComplex | (static_cast<std::uint32_t>(kMachMsgTypeMoveSendOnce) << 8U));

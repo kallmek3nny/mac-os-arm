@@ -60,8 +60,14 @@ struct DerPlistDict {
 [[nodiscard]] std::optional<DerPlistValue> parse_der_plist(std::span<const std::byte> bytes);
 [[nodiscard]] std::vector<std::byte> encode_der_plist(const DerPlistValue& value);
 
+// Shared multi-process Data Protection Keychain store attachable to parent and child MachContexts.
+struct HostKeychainStore;
+
+[[nodiscard]] std::shared_ptr<HostKeychainStore> create_host_keychain_store();
+
 // Register host "com.apple.securityd.xpc" and "com.apple.securityd.systemkeychain"
 // XPC Mach services on the given MachContext.
 void install_host_keychain(MachContext& context);
+void install_host_keychain(MachContext& context, std::shared_ptr<HostKeychainStore> store);
 
 } // namespace macosarm

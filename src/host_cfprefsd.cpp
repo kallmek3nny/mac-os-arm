@@ -623,20 +623,41 @@ std::uint32_t handle_cfprefsd_request(
 
 } // namespace
 
-void install_host_cfprefsd(
-    MachContext& context,
+struct HostCfprefsdStore {
+    std::shared_ptr<CfprefsdRoleState> agent;
+    std::shared_ptr<CfprefsdRoleState> daemon;
+};
+
+std::shared_ptr<HostCfprefsdStore> create_host_cfprefsd_store(
     std::shared_ptr<PosixShmRegistry> shm_registry) {
-    const auto install_role = [&](std::string_view service_name, std::string_view shm_name, bool seed_globals) {
-        if (context.lookup_host_service(service_name)) return;
+    const auto make_role = [&](std::string_view shm_name) {
         auto state = std::make_shared<CfprefsdRoleState>();
         state->shm_name = std::string(shm_name);
         if (shm_registry) {
             state->shm_backing = shm_registry->create_or_reset_host(shm_name, kCfprefsShmBytes);
             state->write_shm_slot(0, 1U);
         }
-        if (seed_globals) {
-            state->seed_global_defaults();
-        }
+        state->seed_global_defaults();
+        return state;
+    };
+    auto store = std::make_shared<HostCfprefsdStore>();
+    store->agent = make_role(kHostCfprefsdAgentShmName);
+    store->daemon = make_role(kHostCfprefsdDaemonShmName);
+    return store;
+}
+
+void install_host_cfprefsd(
+    MachContext& context,
+    std::shared_ptr<PosixShmRegistry> shm_registry) {
+    install_host_cfprefsd(context, create_host_cfprefsd_store(std::move(shm_registry)));
+}
+
+void install_host_cfprefsd(
+    MachContext& context,
+    std::shared_ptr<HostCfprefsdStore> store) {
+    if (!store) return;
+    const auto attach_role = [&](std::string_view service_name, std::shared_ptr<CfprefsdRoleState> state) {
+        if (!state || context.lookup_host_service(service_name)) return;
         (void)context.register_host_service(
             std::string(service_name),
             [state](MachContext& ctx, const HostMachRequest& req) -> std::uint32_t {
@@ -644,8 +665,8 @@ void install_host_cfprefsd(
             });
     };
 
-    install_role(kHostCfprefsdAgentServiceName, kHostCfprefsdAgentShmName, true);
-    install_role(kHostCfprefsdDaemonServiceName, kHostCfprefsdDaemonShmName, true);
+    attach_role(kHostCfprefsdAgentServiceName, store->agent);
+    attach_role(kHostCfprefsdDaemonServiceName, store->daemon);
 }
 
 } // namespace macosarm

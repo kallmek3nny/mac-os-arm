@@ -595,13 +595,28 @@ std::vector<std::byte> encode_der_plist(const DerPlistValue& value) {
     return out;
 }
 
-void install_host_keychain(MachContext& context) {
-    auto state = std::make_shared<HostKeychainState>();
+struct HostKeychainStore {
+    std::shared_ptr<HostKeychainState> state;
+};
+
+std::shared_ptr<HostKeychainStore> create_host_keychain_store() {
+    auto store = std::make_shared<HostKeychainStore>();
+    store->state = std::make_shared<HostKeychainState>();
+    return store;
+}
+
+void install_host_keychain(MachContext& context, std::shared_ptr<HostKeychainStore> store) {
+    if (!store || !store->state) return;
+    auto state = store->state;
     auto make_handler = [state](MachContext& ctx, const HostMachRequest& req) {
         return state->handle(ctx, req, state);
     };
     (void)context.register_host_service("com.apple.securityd.xpc", make_handler);
     (void)context.register_host_service("com.apple.securityd.systemkeychain", make_handler);
+}
+
+void install_host_keychain(MachContext& context) {
+    install_host_keychain(context, create_host_keychain_store());
 }
 
 } // namespace macosarm

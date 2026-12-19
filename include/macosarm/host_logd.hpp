@@ -95,6 +95,7 @@ private:
 //     (operation=3) and Mach-O __os_trace section tables (operation=4).
 [[nodiscard]] std::shared_ptr<HostLogdSession> install_host_logd(
     MachContext& context,
-    HostLogdGuestMemoryReader guest_reader = {});
+    HostLogdGuestMemoryReader guest_reader = {},
+    std::shared_ptr<HostLogdSession> existing_session = {});
 
 } // namespace macosarm
