@@ -11,8 +11,10 @@
 #include "macosarm/host_dns.hpp"
 #include "macosarm/host_fonts.hpp"
 #include "macosarm/host_fsevents.hpp"
+#include "macosarm/host_logd.hpp"
 #include "macosarm/host_midi.hpp"
 #include "macosarm/host_notifyd.hpp"
+#include "macosarm/host_opendirectoryd.hpp"
 #include "macosarm/host_powerd.hpp"
 #include "macosarm/mach_bootstrap.hpp"
 #include "macosarm/macho_container.hpp"
@@ -5361,7 +5363,7 @@ private:
 };
 
 int usage() {
-    std::cerr << "usage: macho-run [--budget <instructions>] [--wait-budget-ms <milliseconds>] [--trace-syscalls] "
+    std::cerr << "usage: macho-run [--budget <instructions>] [--wait-budget-ms <milliseconds>] [--trace-syscalls] [--trace-oslog] "
                  "[--sysroot <directory>] [--shared-cache <cache-file>] [--native-dyld] [--writable-files] "
                  "[--allow-network] [--host-bootstrap] [--host-windowserver] [--host-gpu] [--save-png <file>] [--save-wav <file>] [--play-audio] [--present] [--present-ms <ms>] "
                  "[--inject-click X,Y]... [--inject-drag X1,Y1,X2,Y2]... [--inject-text STR]... [--inject-cmd-key CHAR]... [--inject-scroll X,Y,DY]... [--inject-close] [--env NAME=VALUE]... [--] <arm64-mach-o> [guest-args...]\n";
@@ -5377,6 +5379,7 @@ std::filesystem::path utf8_host_path(std::string_view text) {
 int run_cli(int argc, char** argv) {
     std::uint64_t budget = macosarm::SessionConfig{}.instruction_budget;
     bool trace_syscalls = false;
+    bool trace_oslog = false;
     bool writable_files = false;
     bool native_dyld = false;
     bool allow_network = false;
@@ -5402,6 +5405,9 @@ int run_cli(int argc, char** argv) {
         }
         if (option == "--trace-syscalls") {
             trace_syscalls = true;
+            ++index;
+        } else if (option == "--trace-oslog") {
+            trace_oslog = true;
             ++index;
         } else if (option == "--writable-files") {
             writable_files = true;
@@ -5766,6 +5772,7 @@ int run_cli(int argc, char** argv) {
     std::optional<macosarm::HostAudioSession> audio_session;
     std::optional<macosarm::HostMidiSession> midi_session;
     std::optional<macosarm::HostDisplaySession> display_session;
+    std::shared_ptr<macosarm::HostLogdSession> logd_session;
     std::optional<macosarm::MachContext> host_mach_context;
     if (host_bootstrap) {
         host_mach_context.emplace();
@@ -5790,6 +5797,8 @@ int run_cli(int argc, char** argv) {
         macosarm::install_host_powerd(*host_mach_context);
         macosarm::install_host_distnoted(*host_mach_context);
         macosarm::install_host_cfprefsd(*host_mach_context, host.shm_registry());
+        macosarm::install_host_opendirectoryd(*host_mach_context);
+        logd_session = macosarm::install_host_logd(*host_mach_context);
         if (save_png_path || present_display || !injected_events.empty()) {
             display_session.emplace(present_display);
             for (const auto& ev : injected_events) {
@@ -5940,6 +5949,16 @@ int run_cli(int argc, char** argv) {
                 std::cerr << "macho-run: failed to save WAV: " << wav_error << '\n';
                 return 1;
             }
+        }
+        if (trace_oslog && logd_session) {
+            const auto s = logd_session->stats();
+            std::cerr << "oslog: registers=" << s.register_count
+                      << " push_sync=" << s.push_sync_count
+                      << " push_async=" << s.push_async_count
+                      << " chunks=" << s.drained_chunk_count
+                      << " tracepoints=" << s.tracepoint_count
+                      << " oversize=" << s.oversize_count
+                      << " sections=" << s.image_sections_count << '\n';
         }
         if (audio_session) audio_session->flush_playback();
         if (present_display && display_session && captured_framebuffer) {

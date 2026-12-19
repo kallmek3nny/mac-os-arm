@@ -215,6 +215,7 @@ def main():
     modes.add_argument("--fsevents-diskarb", action="store_true", help="Exercise unmodified stock CoreServices/FSEvents (live filesystem change stream, exclusions, history replay, FlushSync) and DiskArbitration.framework (DASession, DADiskCopyDescription, DACopyAllDiskDescriptions, live DARegisterDiskAppearedCallback)")
     modes.add_argument("--powerd-distnoted", action="store_true", help="Exercise unmodified stock IOKit PowerManagement (powerd IOPMAssertion, IOPSCopyPowerSourcesInfo, IOPMConnection, NSProcessInfo activity) and CoreFoundation distributed notifications (distnoted XPC)")
     modes.add_argument("--cfprefs-userinfo", action="store_true", help="Exercise unmodified stock libsystem_info (getpwuid/getpwnam/getgrgid/getgrnam), Foundation (NSUserName/NSHomeDirectory/NSUserDefaults), and CoreFoundation CFPreferences via cfprefsd XPC + POSIX shm generation counters")
+    modes.add_argument("--opendirectory-logd", action="store_true", help="Exercise unmodified stock libsystem_info opendirectoryd membership/libinfo RPCs (mbr_*, getpwuuid, getgruuid, getgrouplist, getpwent/getgrent, getservbyname/port) and libsystem_trace/libdispatch Unified Logging firehose + logd.events")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -319,7 +320,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -437,6 +438,11 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
         symbol = "_CFPreferencesCopyValue"
         expected_stdout = b"stock cfprefs userinfo ok\n"
+    elif args.opendirectory_logd:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_info.dylib"
+        symbol = "_mbr_uid_to_uuid"
+        expected_stdout = b"stock opendirectory logd ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -1016,6 +1022,25 @@ def main():
                     "_kCFPreferencesAnyApplication", "_kCFPreferencesCurrentUser",
                     "_kCFPreferencesAnyHost", "_kCFBooleanTrue",
                     "_kCFTypeArrayCallBacks", "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),
+            ]
+        elif args.opendirectory_logd:
+            test_source = Path(__file__).resolve().parent / "guest" / "opendirectory_logd_probe.m"
+            compiler.extend(["-fblocks", "-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_strcmp", "_memcmp", "_memset",
+                    "_mbr_uid_to_uuid", "_mbr_gid_to_uuid",
+                    "_mbr_user_name_to_uuid", "_mbr_group_name_to_uuid",
+                    "_mbr_uuid_to_id", "_mbr_check_membership", "_mbr_check_service_membership",
+                    "_getpwuid", "_getpwnam", "_getpwuuid", "_setpwent", "_getpwent", "_endpwent",
+                    "_getgrgid", "_getgrnam", "_getgruuid", "_setgrent", "_getgrent", "_endgrent",
+                    "_getgrouplist", "_getservbyname", "_getservbyport",
+                    "_os_log_create", "_os_log_type_enabled",
+                    "__os_log_impl", "__os_log_error_impl", "__os_log_fault_impl", "__os_log_default",
+                    "__os_activity_create", "__os_activity_current",
+                    "_os_activity_scope_enter", "_os_activity_scope_leave",
+                    "_os_signpost_id_generate", "__os_signpost_emit_with_name_impl",
+                    "_os_release"]),
             ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
@@ -1731,7 +1756,7 @@ def main():
                 budget = 100000000
             elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.audio_security or args.coreaudio or args.http_net or args.system_stack:
                 budget = 200000000
-            elif args.jsc or args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo:
+            elif args.jsc or args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd:
                 budget = 400000000
             elif args.audioqueue or args.ml_frameworks or args.avfoundation_media:
                 budget = 600000000
@@ -1750,10 +1775,25 @@ def main():
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
             if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb:
                 runner.append("--writable-files")
-            if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.ml_frameworks or args.avfoundation_media:
+            if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.ml_frameworks or args.avfoundation_media:
                 runner.append("--host-bootstrap")
-            if args.avfoundation_media or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo:
+            if args.avfoundation_media or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd:
                 runner.extend(["--wait-budget-ms", "5000"])
+            if args.opendirectory_logd:
+                runner.append("--trace-oslog")
+                subsys_dir = root / "Library" / "Preferences" / "Logging" / "Subsystems"
+                subsys_dir.mkdir(parents=True, exist_ok=True)
+                (subsys_dir / "com.macosarm.probe.plist").write_text(
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                    '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                    '<plist version="1.0"><dict>\n'
+                    '  <key>DEFAULT-OPTIONS</key><dict>\n'
+                    '    <key>Enable-Oversize-Messages</key><true/>\n'
+                    '  </dict>\n'
+                    '</dict></plist>\n',
+                    encoding="utf-8",
+                )
             if args.dns:
                 (root / "etc").mkdir(parents=True, exist_ok=True)
                 (root / "etc" / "hosts").write_text(
@@ -2112,6 +2152,19 @@ def main():
         syscall_pc = re.search(rb"pc=0x([0-9a-f]+) syscall=20 ", result.stderr)
         if not syscall_pc or not 0 <= int(syscall_pc[1], 16) - export_address < 64:
             raise AssertionError(f"getpid syscall did not originate from the stock export: {result.stderr!r}")
+    if args.opendirectory_logd:
+        m = re.search(
+            rb"oslog: registers=(\d+) push_sync=(\d+) push_async=(\d+) chunks=(\d+) tracepoints=(\d+) oversize=(\d+) sections=(\d+)",
+            result.stderr,
+        )
+        if not m:
+            raise AssertionError(f"missing --trace-oslog summary on stderr: {result.stderr[-1024:]!r}")
+        regs, psync, pasync, chunks, tps, oversize, sections = (int(m.group(i)) for i in range(1, 8))
+        if regs < 1 or (psync + pasync) < 1 or chunks < 1 or tps < 1 or oversize < 1:
+            raise AssertionError(
+                f"expected live logd firehose + oversize traffic, got: "
+                f"registers={regs} push_sync={psync} push_async={pasync} "
+                f"chunks={chunks} tracepoints={tps} oversize={oversize} sections={sections}")
     label = "stock Foundation" if args.foundation else expected_stdout.decode().strip()
     print(f"Passed stock cache probe for {label} (exit 43)")
 
