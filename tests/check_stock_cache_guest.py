@@ -214,6 +214,7 @@ def main():
     modes.add_argument("--notify-sysconfig", action="store_true", help="Exercise unmodified stock libsystem_notify (notifyd + apple.shm.notification_center), CFNotificationCenterGetDarwinNotifyCenter, and SystemConfiguration.framework (configd SCDynamicStore + live watched-key dispatch callbacks + SCNetworkReachability)")
     modes.add_argument("--fsevents-diskarb", action="store_true", help="Exercise unmodified stock CoreServices/FSEvents (live filesystem change stream, exclusions, history replay, FlushSync) and DiskArbitration.framework (DASession, DADiskCopyDescription, DACopyAllDiskDescriptions, live DARegisterDiskAppearedCallback)")
     modes.add_argument("--powerd-distnoted", action="store_true", help="Exercise unmodified stock IOKit PowerManagement (powerd IOPMAssertion, IOPSCopyPowerSourcesInfo, IOPMConnection, NSProcessInfo activity) and CoreFoundation distributed notifications (distnoted XPC)")
+    modes.add_argument("--cfprefs-userinfo", action="store_true", help="Exercise unmodified stock libsystem_info (getpwuid/getpwnam/getgrgid/getgrnam), Foundation (NSUserName/NSHomeDirectory/NSUserDefaults), and CoreFoundation CFPreferences via cfprefsd XPC + POSIX shm generation counters")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -318,7 +319,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -432,6 +433,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit"
         symbol = "_IOPMAssertionCreateWithName"
         expected_stdout = b"stock powerd distnoted ok\n"
+    elif args.cfprefs_userinfo:
+        install_name = inspect_name = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+        symbol = "_CFPreferencesCopyValue"
+        expected_stdout = b"stock cfprefs userinfo ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -986,6 +991,31 @@ def main():
                     "_IOPMConnectionCreate", "_IOPMConnectionGetSystemCapabilities", "_IOPMConnectionRelease",
                     "_IOPMGetUUID", "_IOPSCopyPowerSourcesInfo", "_IOPSCopyPowerSourcesList",
                     "_IOPSGetPowerSourceDescription", "_IOPSGetTimeRemainingEstimate"]),
+            ]
+        elif args.cfprefs_userinfo:
+            test_source = Path(__file__).resolve().parent / "guest" / "cfprefs_userinfo_probe.m"
+            compiler.extend(["-fblocks", "-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_strcmp", "_memcmp",
+                    "_getpwuid", "_getpwnam", "_getgrgid", "_getgrnam"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_getClass", "_sel_registerName", "_objc_msgSend",
+                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_NSUserName", "_NSFullUserName", "_NSHomeDirectory",
+                    "_OBJC_CLASS_$_NSUserDefaults"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "_CFStringCreateWithCString", "_CFStringGetCString",
+                    "_CFArrayCreate", "_CFArrayGetCount", "_CFArrayGetValueAtIndex",
+                    "_CFDictionaryCreateMutable", "_CFDictionarySetValue", "_CFDictionaryGetValue",
+                    "_CFNumberCreate", "_CFNumberGetValue", "_CFBooleanGetValue",
+                    "_CFDataCreate", "_CFDataGetLength", "_CFDataGetBytePtr", "_CFRelease",
+                    "_CFPreferencesSetValue", "_CFPreferencesCopyValue",
+                    "_CFPreferencesSynchronize", "_CFPreferencesCopyKeyList",
+                    "_kCFPreferencesAnyApplication", "_kCFPreferencesCurrentUser",
+                    "_kCFPreferencesAnyHost", "_kCFBooleanTrue",
+                    "_kCFTypeArrayCallBacks", "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),
             ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
@@ -1701,7 +1731,7 @@ def main():
                 budget = 100000000
             elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.audio_security or args.coreaudio or args.http_net or args.system_stack:
                 budget = 200000000
-            elif args.jsc or args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted:
+            elif args.jsc or args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo:
                 budget = 400000000
             elif args.audioqueue or args.ml_frameworks or args.avfoundation_media:
                 budget = 600000000
@@ -1720,9 +1750,9 @@ def main():
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
             if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb:
                 runner.append("--writable-files")
-            if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.ml_frameworks or args.avfoundation_media:
+            if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.ml_frameworks or args.avfoundation_media:
                 runner.append("--host-bootstrap")
-            if args.avfoundation_media or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted:
+            if args.avfoundation_media or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo:
                 runner.extend(["--wait-budget-ms", "5000"])
             if args.dns:
                 (root / "etc").mkdir(parents=True, exist_ok=True)

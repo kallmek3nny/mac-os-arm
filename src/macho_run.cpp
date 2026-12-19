@@ -3,6 +3,7 @@
 #include "macosarm/guest_threads.hpp"
 #include "macosarm/darwin_iokit.hpp"
 #include "macosarm/host_audio.hpp"
+#include "macosarm/host_cfprefsd.hpp"
 #include "macosarm/host_configd.hpp"
 #include "macosarm/host_diskarbitration.hpp"
 #include "macosarm/host_display.hpp"
@@ -2483,6 +2484,29 @@ public:
         virtual_files_.emplace("/private/etc/services", std::move(vservices));
         virtual_files_.emplace("/etc/protocols", vprotocols);
         virtual_files_.emplace("/private/etc/protocols", std::move(vprotocols));
+        auto vpasswd = make_vbytes(
+            "nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false\n"
+            "root:*:0:0:System Administrator:/var/root:/bin/sh\n"
+            "macosarm:*:501:20:mac-os-arm User:/Users/macosarm:/bin/zsh\n");
+        auto vmaster_passwd = make_vbytes(
+            "nobody:*:-2:-2::0:0:Unprivileged User:/var/empty:/usr/bin/false\n"
+            "root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
+            "macosarm:*:501:20::0:0:mac-os-arm User:/Users/macosarm:/bin/zsh\n");
+        auto vgroup = make_vbytes(
+            "wheel:*:0:root\n"
+            "nogroup:*:-1:\n"
+            "staff:*:20:root,macosarm\n"
+            "admin:*:80:root,macosarm\n");
+        virtual_files_.emplace("/etc/passwd", vpasswd);
+        virtual_files_.emplace("/private/etc/passwd", std::move(vpasswd));
+        virtual_files_.emplace("/etc/master.passwd", vmaster_passwd);
+        virtual_files_.emplace("/private/etc/master.passwd", std::move(vmaster_passwd));
+        virtual_files_.emplace("/etc/group", vgroup);
+        virtual_files_.emplace("/private/etc/group", std::move(vgroup));
+        virtual_framework_dirs_.insert("/Users");
+        virtual_framework_dirs_.insert("/Users/macosarm");
+        virtual_framework_dirs_.insert("/Users/macosarm/Library");
+        virtual_framework_dirs_.insert("/Users/macosarm/Library/Preferences");
     }
 
     [[nodiscard]] const std::shared_ptr<macosarm::HostDnsConfig>& dns_config() const noexcept { return dns_config_; }
@@ -5765,6 +5789,7 @@ int run_cli(int argc, char** argv) {
         });
         macosarm::install_host_powerd(*host_mach_context);
         macosarm::install_host_distnoted(*host_mach_context);
+        macosarm::install_host_cfprefsd(*host_mach_context, host.shm_registry());
         if (save_png_path || present_display || !injected_events.empty()) {
             display_session.emplace(present_display);
             for (const auto& ev : injected_events) {

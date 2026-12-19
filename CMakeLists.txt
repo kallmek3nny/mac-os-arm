@@ -59,6 +59,7 @@ add_library(macosarm_macho
     src/host_diskarbitration.cpp
     src/host_powerd.cpp
     src/host_distnoted.cpp
+    src/host_cfprefsd.cpp
     src/host_display.cpp
     src/mach_wait.cpp
     src/mach_continuation.cpp
@@ -443,6 +444,14 @@ if(BUILD_TESTING)
         target_link_options(test_host_powerd_distnoted PRIVATE -static -static-libstdc++ -static-libgcc)
     endif()
     add_test(NAME host-powerd-distnoted COMMAND test_host_powerd_distnoted)
+
+    add_executable(test_host_cfprefsd tests/test_host_cfprefsd.cpp)
+    target_link_libraries(test_host_cfprefsd PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_host_cfprefsd)
+    if(MINGW)
+        target_link_options(test_host_cfprefsd PRIVATE -static -static-libstdc++ -static-libgcc)
+    endif()
+    add_test(NAME host-cfprefsd COMMAND test_host_cfprefsd)
 
     add_executable(test_mach_host tests/test_mach_host.cpp)
     target_link_libraries(test_mach_host PRIVATE macosarm_macho)
