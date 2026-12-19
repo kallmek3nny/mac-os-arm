@@ -339,7 +339,7 @@ constexpr std::int64_t kOpSyncAll       = 999;
     const std::uint64_t m = mp + (mp < 10 ? 3 : -9);
     const std::int64_t year = y + (m <= 2 ? 1 : 0);
 
-    char buf[32];
+    char buf[64];
     std::snprintf(buf, sizeof(buf), "%04lld-%02u-%02uT%02lld:%02lld:%02lldZ",
                   static_cast<long long>(year),
                   static_cast<unsigned>(m),
