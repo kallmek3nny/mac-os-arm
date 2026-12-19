@@ -212,6 +212,7 @@ def main():
     modes.add_argument("--audioqueue", action="store_true", help="Exercise stock AudioToolbox.framework AudioFile WAV round-trip, AudioConverter LPCM conversion, and AudioQueue real-time playback through AQMixEngine/AQMEIO_HAL/audiohald to HostAudioSession WAV")
     modes.add_argument("--coremidi", action="store_true", help="Exercise POSIX shm_open/shm_unlink and unmodified stock CoreMIDI.framework (com.apple.midiserver MIG + com.apple.midiserver.io shared-memory ring buffer) with built-in loopback, virtual sources/destinations, properties, MIDI 1.0, and MIDI 2.0 UMP")
     modes.add_argument("--notify-sysconfig", action="store_true", help="Exercise unmodified stock libsystem_notify (notifyd + apple.shm.notification_center), CFNotificationCenterGetDarwinNotifyCenter, and SystemConfiguration.framework (configd SCDynamicStore + live watched-key dispatch callbacks + SCNetworkReachability)")
+    modes.add_argument("--fsevents-diskarb", action="store_true", help="Exercise unmodified stock CoreServices/FSEvents (live filesystem change stream, exclusions, history replay, FlushSync) and DiskArbitration.framework (DASession, DADiskCopyDescription, DACopyAllDiskDescriptions, live DARegisterDiskAppearedCallback)")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -316,7 +317,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -422,6 +423,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration"
         symbol = "_SCDynamicStoreCreate"
         expected_stdout = b"stock notify sysconfig ok\n"
+    elif args.fsevents_diskarb:
+        install_name = inspect_name = "/System/Library/Frameworks/DiskArbitration.framework/Versions/A/DiskArbitration"
+        symbol = "_DASessionCreate"
+        expected_stdout = b"stock fsevents diskarb ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -914,6 +919,42 @@ def main():
                     "_SCDynamicStoreCopyMultiple", "_SCDynamicStoreSetMultiple",
                     "_SCDynamicStoreSetNotificationKeys", "_SCDynamicStoreSetDispatchQueue",
                     "_SCNetworkReachabilityCreateWithAddress", "_SCNetworkReachabilityGetFlags"]),
+            ]
+        elif args.fsevents_diskarb:
+            test_source = Path(__file__).resolve().parent / "guest" / "fsevents_diskarb_probe.m"
+            compiler.extend(["-fblocks", "-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_strcmp", "_strstr", "_memset", "_bzero",
+                    "_open", "_write", "_close", "_mkdir", "_rmdir", "_unlink", "_rename",
+                    "_dispatch_queue_create", "_dispatch_semaphore_create",
+                    "_dispatch_semaphore_signal", "_dispatch_semaphore_wait", "_dispatch_time"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "_CFStringCreateWithCString", "_CFStringGetCString",
+                    "_CFArrayCreate", "_CFArrayGetCount", "_CFArrayGetValueAtIndex",
+                    "_CFDictionaryGetValue", "_CFURLCreateWithFileSystemPath",
+                    "_CFURLGetFileSystemRepresentation", "_CFUUIDCreateString",
+                    "_CFNumberGetValue", "_CFBooleanGetValue", "_CFRelease",
+                    "_CFRunLoopGetCurrent", "_CFRunLoopRunInMode",
+                    "_kCFAllocatorDefault", "_kCFRunLoopDefaultMode", "_kCFTypeArrayCallBacks"]),
+                write_stub(root, "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/FSEvents", [
+                    "_FSEventsCopyUUIDForDevice", "_FSEventsGetCurrentEventId",
+                    "_FSEventStreamCreate", "_FSEventStreamSetExclusionPaths",
+                    "_FSEventStreamSetDispatchQueue", "_FSEventStreamScheduleWithRunLoop",
+                    "_FSEventStreamUnscheduleFromRunLoop", "_FSEventStreamStart",
+                    "_FSEventStreamFlushSync", "_FSEventStreamStop",
+                    "_FSEventStreamInvalidate", "_FSEventStreamRelease"]),
+                write_stub(root, "/System/Library/Frameworks/DiskArbitration.framework/Versions/A/DiskArbitration", [
+                    "_DASessionCreate", "_DASessionSetDispatchQueue",
+                    "_DADiskCreateFromVolumePath", "_DADiskCreateFromBSDName",
+                    "_DADiskCopyDescription", "_DACopyAllDiskDescriptions",
+                    "_DARegisterDiskAppearedCallback", "_DAUnregisterCallback",
+                    "_kDADiskDescriptionMatchVolumeMountable",
+                    "_kDADiskDescriptionVolumeNameKey", "_kDADiskDescriptionVolumeKindKey",
+                    "_kDADiskDescriptionVolumePathKey", "_kDADiskDescriptionVolumeUUIDKey",
+                    "_kDADiskDescriptionMediaBSDNameKey", "_kDADiskDescriptionMediaUUIDKey",
+                    "_kDADiskDescriptionMediaSizeKey", "_kDADiskDescriptionMediaBlockSizeKey",
+                    "_kDADiskDescriptionMediaWholeKey"]),
             ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
@@ -1629,7 +1670,7 @@ def main():
                 budget = 100000000
             elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.audio_security or args.coreaudio or args.http_net or args.system_stack:
                 budget = 200000000
-            elif args.jsc or args.tls_https or args.dns or args.coremidi or args.notify_sysconfig:
+            elif args.jsc or args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb:
                 budget = 400000000
             elif args.audioqueue or args.ml_frameworks or args.avfoundation_media:
                 budget = 600000000
@@ -1646,11 +1687,11 @@ def main():
             elif args.view:
                 budget = 160000000
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
-            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media:
+            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb:
                 runner.append("--writable-files")
-            if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.ml_frameworks or args.avfoundation_media:
+            if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.ml_frameworks or args.avfoundation_media:
                 runner.append("--host-bootstrap")
-            if args.avfoundation_media or args.coremidi or args.notify_sysconfig:
+            if args.avfoundation_media or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb:
                 runner.extend(["--wait-budget-ms", "5000"])
             if args.dns:
                 (root / "etc").mkdir(parents=True, exist_ok=True)

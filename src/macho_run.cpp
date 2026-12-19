@@ -4,9 +4,11 @@
 #include "macosarm/darwin_iokit.hpp"
 #include "macosarm/host_audio.hpp"
 #include "macosarm/host_configd.hpp"
+#include "macosarm/host_diskarbitration.hpp"
 #include "macosarm/host_display.hpp"
 #include "macosarm/host_dns.hpp"
 #include "macosarm/host_fonts.hpp"
+#include "macosarm/host_fsevents.hpp"
 #include "macosarm/host_midi.hpp"
 #include "macosarm/host_notifyd.hpp"
 #include "macosarm/mach_bootstrap.hpp"
@@ -1312,6 +1314,7 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     std::shared_ptr<macosarm::GuestIoEngine> io_engine_;
     std::shared_ptr<macosarm::HostDnsConfig> dns_config_;
     std::shared_ptr<macosarm::PosixShmRegistry> shm_registry_;
+    std::shared_ptr<macosarm::HostFSEventsBus> fsevents_bus_;
     std::map<std::int32_t, GuestDescriptor> descriptors_;
     std::optional<SpawnEnvironment> spawn_env_;
     std::vector<ChildExitRecord> children_;
@@ -2482,6 +2485,12 @@ public:
 
     [[nodiscard]] const std::shared_ptr<macosarm::HostDnsConfig>& dns_config() const noexcept { return dns_config_; }
     [[nodiscard]] const std::shared_ptr<macosarm::PosixShmRegistry>& shm_registry() const noexcept { return shm_registry_; }
+    void set_fsevents_bus(std::shared_ptr<macosarm::HostFSEventsBus> bus) noexcept { fsevents_bus_ = std::move(bus); }
+    void notify_fs_event(std::string_view guest_path, std::uint32_t wire_flags) {
+        if (fsevents_bus_ && !guest_path.empty()) {
+            (void)fsevents_bus_->record_event(guest_path, wire_flags, true);
+        }
+    }
 
     void set_spawn_environment(SpawnEnvironment env) noexcept { spawn_env_ = env; }
 
@@ -2953,8 +2962,16 @@ public:
                 }
             }
         }
+        const std::string opened_guest_path = file->guest_path;
         descriptors_.emplace(descriptor, GuestDescriptor{
             -1, (flags & macosarm::kDarwinOpenCloseOnExec) != 0, std::move(file)});
+        if (creating) {
+            notify_fs_event(opened_guest_path,
+                macosarm::kFSEventWireItemCreated | macosarm::kFSEventWireItemIsFile);
+        } else if (!directory && (flags & macosarm::kDarwinOpenTruncate) != 0) {
+            notify_fs_event(opened_guest_path,
+                macosarm::kFSEventWireItemModified | macosarm::kFSEventWireItemIsFile);
+        }
         return {descriptor, 0};
     }
 
@@ -2970,6 +2987,10 @@ public:
                 if (result) shared->padding.reset();
                 shared->observe(file->size());
             }
+        }
+        if (result) {
+            notify_fs_event(file->guest_path,
+                macosarm::kFSEventWireItemModified | macosarm::kFSEventWireItemIsFile);
         }
         return result;
     }
@@ -3165,6 +3186,8 @@ public:
         if (result != 0) return {guest_file_error(std::error_code(errno, std::generic_category()))};
         file_identities_.erase(location.guest);
         static_cast<void>(identity_for(location.guest));
+        notify_fs_event(location.guest,
+            macosarm::kFSEventWireItemCreated | macosarm::kFSEventWireItemIsDir);
         return {0};
     }
 
@@ -3195,6 +3218,8 @@ public:
         }
 #endif
         retire_path_name(location.guest, true);
+        notify_fs_event(location.guest,
+            macosarm::kFSEventWireItemRemoved | macosarm::kFSEventWireItemIsDir);
         return {0};
     }
 
@@ -3245,6 +3270,11 @@ public:
         }
 #endif
         retire_path_name(location.guest, false);
+        notify_fs_event(location.guest,
+            macosarm::kFSEventWireItemRemoved |
+            (std::filesystem::is_symlink(status)
+                ? macosarm::kFSEventWireItemIsSymlink
+                : macosarm::kFSEventWireItemIsFile));
         return {0};
     }
 
@@ -3292,6 +3322,8 @@ public:
 #endif
         file_identities_.erase(location.guest);
         static_cast<void>(identity_for(location.guest));
+        notify_fs_event(location.guest,
+            macosarm::kFSEventWireItemCreated | macosarm::kFSEventWireItemIsSymlink);
         return {0};
     }
 
@@ -3322,6 +3354,8 @@ public:
         }
 #endif
         file_identities_.insert_or_assign(target.guest, identity);
+        notify_fs_event(target.guest,
+            macosarm::kFSEventWireItemCreated | macosarm::kFSEventWireItemIsHardlink | macosarm::kFSEventWireItemIsFile);
         return {0};
     }
 
@@ -3380,6 +3414,13 @@ public:
         if (failure != 0) return {failure};
         if (!target.creating && !same_entry) retire_path_name(existing.guest, directory);
         move_path_name(source.guest, target.guest, directory);
+        const std::uint32_t kind_flag = directory
+            ? macosarm::kFSEventWireItemIsDir
+            : (std::filesystem::is_symlink(source_status)
+                ? macosarm::kFSEventWireItemIsSymlink
+                : macosarm::kFSEventWireItemIsFile);
+        notify_fs_event(source.guest, macosarm::kFSEventWireItemRenamed | kind_flag);
+        notify_fs_event(target.guest, macosarm::kFSEventWireItemRenamed | kind_flag);
         return {0};
     }
 
@@ -4131,7 +4172,14 @@ public:
         std::int32_t fd,
         std::span<const std::byte> bytes,
         std::int64_t offset) override {
-        if (auto* file = file_of(fd)) return file->write_at(bytes, offset);
+        if (auto* file = file_of(fd)) {
+            const auto res = file->write_at(bytes, offset);
+            if (res.error == 0 && !bytes.empty()) {
+                notify_fs_event(file->guest_path,
+                    macosarm::kFSEventWireItemModified | macosarm::kFSEventWireItemIsFile);
+            }
+            return res;
+        }
         const std::int32_t stream = stream_of(fd);
         if (stream != 1 && stream != 2) {
             return {0, kGuestErrnoEbadf};
@@ -4347,7 +4395,14 @@ public:
         std::int32_t fd,
         std::span<const std::byte> bytes) override {
         if (auto* io = io_of(fd)) return io_engine_->write(*io, bytes);
-        if (auto* file = file_of(fd)) return file->write(bytes);
+        if (auto* file = file_of(fd)) {
+            const auto res = file->write(bytes);
+            if (res.error == 0 && !bytes.empty()) {
+                notify_fs_event(file->guest_path,
+                    macosarm::kFSEventWireItemModified | macosarm::kFSEventWireItemIsFile);
+            }
+            return res;
+        }
         // Only a descriptor naming stdout or stderr reaches a host stream.
         // Once the guest closes one, its writes report EBADF like any other
         // unknown descriptor, while a dup(2) copy still reaches the stream.
@@ -5696,6 +5751,16 @@ int run_cli(int argc, char** argv) {
         macosarm::install_host_midi_server(*host_mach_context, host.shm_registry(), *midi_session);
         macosarm::install_host_notifyd(*host_mach_context, host.shm_registry());
         macosarm::install_host_configd(*host_mach_context);
+        host.set_fsevents_bus(macosarm::install_host_fsevents(*host_mach_context));
+        macosarm::install_host_diskarbitration(*host_mach_context, [&host]() {
+            macosarm::HostDiskCapacity cap{};
+            if (const auto fs = host.root_filesystem(); fs) {
+                cap.block_size_bytes = fs.status.block_size;
+                cap.media_size_bytes = fs.status.blocks * static_cast<std::uint64_t>(fs.status.block_size);
+                cap.writable = (fs.status.flags & macosarm::kDarwinMountReadonly) == 0U;
+            }
+            return cap;
+        });
         if (save_png_path || present_display || !injected_events.empty()) {
             display_session.emplace(present_display);
             for (const auto& ev : injected_events) {
