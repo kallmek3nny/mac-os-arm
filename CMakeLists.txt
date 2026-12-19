@@ -44,6 +44,7 @@ add_library(macosarm_macho
     src/host_trustd.cpp
     src/host_keychain.cpp
     src/host_dns.cpp
+    src/host_file_meta.cpp
     src/host_fonts.cpp
     src/host_windowserver.cpp
     src/darwin_iokit.cpp
@@ -470,6 +471,14 @@ if(BUILD_TESTING)
         target_link_options(test_multiprocess_daemons PRIVATE -static -static-libstdc++ -static-libgcc)
     endif()
     add_test(NAME multiprocess-shared-daemons COMMAND test_multiprocess_daemons)
+
+    add_executable(test_host_file_meta tests/test_host_file_meta.cpp)
+    target_link_libraries(test_host_file_meta PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_host_file_meta)
+    if(MINGW)
+        target_link_options(test_host_file_meta PRIVATE -static -static-libstdc++ -static-libgcc)
+    endif()
+    add_test(NAME host-file-meta-and-pasteboard COMMAND test_host_file_meta)
 
     add_executable(test_mach_host tests/test_mach_host.cpp)
     target_link_libraries(test_mach_host PRIVATE macosarm_macho)

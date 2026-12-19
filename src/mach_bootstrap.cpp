@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -546,22 +547,33 @@ void append_xpc_value(
     return kMachMsgSuccess;
 }
 
-// Per-MachContext in-memory host pasteboard daemon ("com.apple.pasteboard.1").
+} // namespace
+
+// Shared multi-process in-memory host pasteboard daemon ("com.apple.pasteboard.1").
 // Implements the CoreFoundation CFPasteboard / AppKit NSPasteboard XPC protocol:
 // create, begin-generation, register-entries, get-counts, refresh-cache,
 // request-data, has-entries, and barrier/flush/release acknowledgements.
-struct HostPasteboardState {
+struct HostPasteboardStore {
     struct Board {
         std::vector<std::byte> uuid;
         std::uint64_t generation{1U};
         std::uint64_t change{0U};
+        std::uint32_t owner_pid{0U};
         std::vector<XpcValue> entries;
     };
+    std::mutex mutex;
     std::unordered_map<std::string, Board> boards;
     std::uint32_t next_board_id{1U};
-    std::uint32_t client_notify_port{0U};
+    std::unordered_map<std::uint32_t, std::uint32_t> client_notify_ports;
 
-    Board& get_or_create(std::string_view name) {
+    Board& get_or_create(std::string_view name, const XpcValue* req_uuid = nullptr) {
+        if (req_uuid && req_uuid->kind == XpcValue::Kind::uuid && !req_uuid->data_value.empty()) {
+            for (auto& [_, existing] : boards) {
+                if (existing.uuid == req_uuid->data_value) {
+                    return existing;
+                }
+            }
+        }
         const std::string key = name.empty() ? std::string("Apple CFPasteboard general") : std::string(name);
         auto it = boards.find(key);
         if (it != boards.end()) return it->second;
@@ -618,7 +630,9 @@ struct HostPasteboardState {
     }
 
     std::uint32_t handle(MachContext& context, const HostMachRequest& req,
-                         const std::shared_ptr<HostPasteboardState>& self) {
+                         const std::shared_ptr<HostPasteboardStore>& self) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const std::uint32_t caller_pid = context.process_id();
         // Handle libxpc xpc_connection_create_mach_service "w00t" / "wINt" handshake:
         // Descriptor 0 carries MOVE_RECEIVE for the per-connection server port that
         // the client will send all subsequent XPC requests to.
@@ -626,7 +640,7 @@ struct HostPasteboardState {
             if (req.complex && req.bytes.size() >= 40U && read_u32(req.bytes, 24) >= 1U) {
                 const std::uint32_t peer_server_port = read_u32(req.bytes, 28);
                 if (req.bytes.size() >= 52U && read_u32(req.bytes, 24) >= 2U) {
-                    client_notify_port = read_u32(req.bytes, 40);
+                    client_notify_ports[caller_pid] = read_u32(req.bytes, 40);
                 }
                 (void)context.adopt_host_service_port(
                     peer_server_port,
@@ -652,23 +666,29 @@ struct HostPasteboardState {
 
         const std::string_view msg = dict->get_string("com.apple.pboard.message").value_or("");
         const std::string_view pboard_name = dict->get_string("com.apple.pboard.pboardName").value_or("");
-        Board& board = get_or_create(pboard_name);
+        const XpcValue* pboard_uuid = dict->find("com.apple.pboard.uuid");
+        if (!pboard_uuid) pboard_uuid = dict->find("com.apple.pboard.pboard");
+        Board& board = get_or_create(pboard_name, pboard_uuid);
 
         XpcDictionary reply_dict{};
         if (msg == "com.apple.pboard.create") {
+            if (board.owner_pid == 0U) board.owner_pid = caller_pid;
+            const bool is_owner = (board.owner_pid == caller_pid);
             reply_dict.entries.push_back({"com.apple.pboard.uuid", make_uuid(board.uuid)});
             reply_dict.entries.push_back({"com.apple.pboard.generation", make_i64(static_cast<std::int64_t>(board.generation))});
             reply_dict.entries.push_back({"com.apple.pboard.change", make_i64(static_cast<std::int64_t>(board.change))});
-            reply_dict.entries.push_back({"com.apple.pboard.isOwner", make_bool(true)});
+            reply_dict.entries.push_back({"com.apple.pboard.isOwner", make_bool(is_owner)});
             reply_dict.entries.push_back({"com.apple.pboard.error", make_i64(0)});
         } else if (msg == "com.apple.pboard.begin-generation") {
             ++board.generation;
             ++board.change;
+            board.owner_pid = caller_pid;
             board.entries.clear();
             reply_dict.entries.push_back({"com.apple.pboard.generation", make_u64(board.generation)});
             reply_dict.entries.push_back({"com.apple.pboard.change", make_u64(board.change)});
             reply_dict.entries.push_back({"com.apple.pboard.error", make_i64(0)});
         } else if (msg == "com.apple.pboard.register-entries") {
+            if (board.owner_pid == 0U) board.owner_pid = caller_pid;
             auto upsert_entry = [&](const XpcValue& item) {
                 if (item.kind != XpcValue::Kind::dictionary || !item.dict_value) return;
                 for (auto& existing : board.entries) {
@@ -720,6 +740,9 @@ struct HostPasteboardState {
                         if (!has_alias) {
                             board.entries.push_back(std::move(alias_val));
                             ++board.generation;
+                            const auto notify_it = client_notify_ports.find(caller_pid);
+                            const std::uint32_t client_notify_port =
+                                notify_it != client_notify_ports.end() ? notify_it->second : 0U;
                             if (client_notify_port != 0U && context.is_receive_port(client_notify_port)) {
                                 XpcDictionary inv{};
                                 XpcValue m{XpcValue::Kind::string};
@@ -803,7 +826,20 @@ struct HostPasteboardState {
     }
 };
 
-} // namespace
+std::shared_ptr<HostPasteboardStore> create_host_pasteboard_store() {
+    return std::make_shared<HostPasteboardStore>();
+}
+
+void install_host_pasteboard(
+    MachContext& context,
+    std::shared_ptr<HostPasteboardStore> shared_store) {
+    auto pboard_state = shared_store ? std::move(shared_store) : create_host_pasteboard_store();
+    (void)context.register_host_service(
+        "com.apple.pasteboard.1",
+        [pboard = std::move(pboard_state)](MachContext& ctx, const HostMachRequest& req) {
+            return pboard->handle(ctx, req, pboard);
+        });
+}
 
 const XpcValue* XpcDictionary::find(std::string_view key) const noexcept {
     for (const auto& entry : entries) {
@@ -937,12 +973,7 @@ void install_host_bootstrap(MachContext& context) {
         MachContext::kDefaultBootstrapPort, "com.apple.system.launchd.bootstrap", handle_bootstrap_request);
     if (port != 0U) {
         context.set_bootstrap_port(port);
-        auto pboard_state = std::make_shared<HostPasteboardState>();
-        (void)context.register_host_service(
-            "com.apple.pasteboard.1",
-            [pboard = std::move(pboard_state)](MachContext& ctx, const HostMachRequest& req) {
-                return pboard->handle(ctx, req, pboard);
-            });
+        install_host_pasteboard(context);
         install_host_trustd(context);
         install_host_keychain(context);
         install_host_dnssd(context);

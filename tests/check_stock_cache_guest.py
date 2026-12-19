@@ -218,6 +218,7 @@ def main():
     modes.add_argument("--opendirectory-logd", action="store_true", help="Exercise unmodified stock libsystem_info opendirectoryd membership/libinfo RPCs (mbr_*, getpwuuid, getgruuid, getgrouplist, getpwent/getgrent, getservbyname/port) and libsystem_trace/libdispatch Unified Logging firehose + logd.events")
     modes.add_argument("--xpc-nsxpc", action="store_true", help="Exercise unmodified stock bootstrap_register2/bootstrap_check_in/bootstrap_look_up, libxpc named Mach service listener/client, and Foundation NSXPCListener/NSXPCConnection/NSXPCInterface remote ObjC proxy RPC")
     modes.add_argument("--multiprocess-ipc", action="store_true", help="Exercise unmodified stock Foundation NSTask/NSPipe child process sharing PosixShmRegistry (shm_open MAP_SHARED), CFPreferences/cfprefsd, notifyd state+posts, Keychain SecItemAdd/CopyMatching, opendirectoryd, and logd across processes")
+    modes.add_argument("--fs-xattr-clone-lock", action="store_true", help="Exercise unmodified stock Darwin extended attributes (*xattr), APFS clonefile/clonefileat/fclonefileat, copyfile(3), Foundation NSFileManager copyItemAtURL, cross-fd/cross-process POSIX+OFD+flock advisory file locking, and shared multi-process Pasteboard")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -322,7 +323,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -453,6 +454,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
         symbol = "_OBJC_CLASS_$_NSTask"
         expected_stdout = b"stock multiprocess ipc ok\n"
+    elif args.fs_xattr_clone_lock:
+        install_name = inspect_name = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
+        symbol = "_OBJC_CLASS_$_NSFileManager"
+        expected_stdout = b"stock fs xattr clone lock ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -1120,6 +1125,35 @@ def main():
                     "_kSecAttrAccount", "_kSecValueData", "_kSecReturnData",
                     "_kSecUseDataProtectionKeychain",
                     "_SecItemAdd", "_SecItemCopyMatching"]),
+            ]
+        elif args.fs_xattr_clone_lock:
+            test_source = Path(__file__).resolve().parent / "guest" / "fs_xattr_clone_lock_probe.m"
+            compiler.extend(["-fblocks", "-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_strcmp", "_memcmp", "_memcpy", "_memset", "_strlen",
+                    "_open", "_read", "_write", "_close", "_mkdir", "_unlink", "_rename",
+                    "_lseek", "_fcntl", "_flock", "_getpid", "_getppid", "___error",
+                    "_getxattr", "_fgetxattr", "_setxattr", "_fsetxattr",
+                    "_listxattr", "_flistxattr", "_removexattr", "_fremovexattr",
+                    "_clonefile", "_clonefileat", "_fclonefileat", "_copyfile"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_getClass", "_sel_registerName", "_objc_msgSend",
+                    "_objc_alloc", "_objc_alloc_init",
+                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop",
+                    "_objc_release"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "___CFConstantStringClassReference",
+                    "_CFStringCreateWithCString", "_CFDataCreate",
+                    "_CFDataGetLength", "_CFDataGetBytePtr", "_CFRelease"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSString", "_OBJC_CLASS_$_NSArray",
+                    "_OBJC_CLASS_$_NSPipe", "_OBJC_CLASS_$_NSTask",
+                    "_OBJC_CLASS_$_NSURL", "_OBJC_CLASS_$_NSFileManager"]),
+                write_stub(root, "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/HIServices", [
+                    "_PasteboardCreate", "_PasteboardClear", "_PasteboardPutItemFlavor",
+                    "_PasteboardSynchronize", "_PasteboardGetItemCount",
+                    "_PasteboardGetItemIdentifier", "_PasteboardCopyItemFlavorData"]),
             ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
@@ -1802,6 +1836,18 @@ def main():
                  "-fixup_chains", "-e", "_main", "-o", str(helper_bin), str(helper_obj), *stubs],
                 check=True, timeout=30,
             )
+        if args.fs_xattr_clone_lock:
+            helper_src = Path(__file__).resolve().parent / "guest" / "fs_xattr_clone_lock_helper.m"
+            helper_obj = root / "fs_helper.o"
+            helper_bin = root / "usr" / "local" / "bin" / "macosarm_fs_helper"
+            helper_bin.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run([*compiler, "-O2", "-ffreestanding", "-fno-stack-protector", "-c",
+                            str(helper_src), "-o", str(helper_obj)], check=True, timeout=30)
+            subprocess.run(
+                [str(linker), *flavor, "-arch", "arm64", "-platform_version", "macos", version, version,
+                 "-fixup_chains", "-e", "_main", "-o", str(helper_bin), str(helper_obj), *stubs],
+                check=True, timeout=30,
+            )
         runner = [str(args.runner.resolve()), "--shared-cache", str(args.cache.resolve()), "--trace-syscalls"]
         guest_image = str(image)
         if args.dylinker:
@@ -1849,7 +1895,7 @@ def main():
                 budget = 200000000
             elif args.jsc or args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc:
                 budget = 400000000
-            elif args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.multiprocess_ipc:
+            elif args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.multiprocess_ipc or args.fs_xattr_clone_lock:
                 budget = 600000000
             elif args.jsc_jit or args.nswindow:
                 budget = 800000000
@@ -1864,11 +1910,11 @@ def main():
             elif args.view:
                 budget = 160000000
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
-            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb:
+            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb or args.fs_xattr_clone_lock:
                 runner.append("--writable-files")
-            if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.ml_frameworks or args.avfoundation_media:
+            if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.ml_frameworks or args.avfoundation_media:
                 runner.append("--host-bootstrap")
-            if args.avfoundation_media or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc:
+            if args.avfoundation_media or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock:
                 runner.extend(["--wait-budget-ms", "5000"])
             if args.opendirectory_logd:
                 runner.append("--trace-oslog")

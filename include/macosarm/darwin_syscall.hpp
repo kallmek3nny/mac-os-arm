@@ -567,10 +567,16 @@ constexpr std::uint64_t kDarwinSysGetsid = 310;
 constexpr std::uint64_t kDarwinSysLchown = 364;
 constexpr std::uint64_t kDarwinSysShmOpen = 266;
 constexpr std::uint64_t kDarwinSysShmUnlink = 267;
+constexpr std::uint64_t kDarwinSysChmodExtended = 282;
+constexpr std::uint64_t kDarwinSysFchmodExtended = 283;
+constexpr std::uint64_t kDarwinSysStat64Extended = 341;
+constexpr std::uint64_t kDarwinSysLstat64Extended = 342;
+constexpr std::uint64_t kDarwinSysFstat64Extended = 343;
 constexpr std::uint64_t kDarwinSysFsgetpath = 427;
 constexpr std::uint64_t kDarwinSysGuardedOpenNp = 441;
 constexpr std::uint64_t kDarwinSysGuardedCloseNp = 442;
 constexpr std::uint64_t kDarwinSysChangeFdguardNp = 444;
+constexpr std::uint64_t kDarwinSysClonefileat = 462;
 constexpr std::uint64_t kDarwinSysFchmodat = 467;
 constexpr std::uint64_t kDarwinSysFchownat = 468;
 constexpr std::uint64_t kDarwinSysGuardedOpenDprotectedNp = 484;
@@ -578,6 +584,24 @@ constexpr std::uint64_t kDarwinSysGuardedWriteNp = 485;
 constexpr std::uint64_t kDarwinSysGuardedPwriteNp = 486;
 constexpr std::uint64_t kDarwinSysGuardedWritevNp = 487;
 constexpr std::uint64_t kDarwinSysRenameatxNp = 488;
+constexpr std::uint64_t kDarwinSysFclonefileat = 517;
+
+constexpr std::uint32_t kDarwinXattrNofollow = 0x0001U;
+constexpr std::uint32_t kDarwinXattrCreate = 0x0002U;
+constexpr std::uint32_t kDarwinXattrReplace = 0x0004U;
+constexpr std::uint32_t kDarwinXattrNosecurity = 0x0008U;
+constexpr std::uint32_t kDarwinXattrNodefault = 0x0010U;
+constexpr std::uint32_t kDarwinXattrShowcompression = 0x0020U;
+
+constexpr std::uint32_t kDarwinCloneNofollow = 0x0001U;
+constexpr std::uint32_t kDarwinCloneNoownercopy = 0x0002U;
+constexpr std::uint32_t kDarwinCloneAcl = 0x0004U;
+constexpr std::uint32_t kDarwinCloneNofollowAny = 0x0008U;
+
+constexpr std::uint32_t kDarwinFlockLockSh = 1U;
+constexpr std::uint32_t kDarwinFlockLockEx = 2U;
+constexpr std::uint32_t kDarwinFlockLockNb = 4U;
+constexpr std::uint32_t kDarwinFlockLockUn = 8U;
 
 constexpr std::uint32_t kDarwinRenameSeclude = 0x00000001U;
 constexpr std::uint32_t kDarwinRenameSwap = 0x00000002U;
@@ -2327,6 +2351,156 @@ public:
         static_cast<void>(fsid1);
         static_cast<void>(object_id);
         return {{}, kDarwinErrnoEnosys};
+    }
+
+    struct HostXattrDataResult {
+        std::vector<std::byte> bytes;
+        std::size_t total_size{};
+        std::uint32_t error{};
+
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0U; }
+    };
+
+    struct HostAdvisoryLockResult {
+        bool conflict{};
+        std::int16_t type{2}; // F_UNLCK
+        std::int32_t pid{};
+        std::int64_t start{};
+        std::int64_t len{};
+        std::uint32_t error{};
+
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0U; }
+    };
+
+    [[nodiscard]] virtual HostXattrDataResult get_xattr_path(
+        std::string_view path, std::string_view name, std::uint32_t position,
+        std::uint32_t options, bool size_only, std::size_t max_size) {
+        static_cast<void>(name);
+        static_cast<void>(position);
+        static_cast<void>(size_only);
+        static_cast<void>(max_size);
+        const auto st = (options & kDarwinXattrNofollow) != 0U ? link_status(path) : path_status(path);
+        if (!st) return {{}, 0U, st.error};
+        return {{}, 0U, kDarwinErrnoEnoattr};
+    }
+
+    [[nodiscard]] virtual HostXattrDataResult get_xattr_fd(
+        std::int32_t fd, std::string_view name, std::uint32_t position,
+        std::uint32_t options, bool size_only, std::size_t max_size) {
+        static_cast<void>(name);
+        static_cast<void>(position);
+        static_cast<void>(options);
+        static_cast<void>(size_only);
+        static_cast<void>(max_size);
+        const auto desc = descriptor_flags(fd);
+        if (!desc) return {{}, 0U, desc.error};
+        return {{}, 0U, kDarwinErrnoEnoattr};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult set_xattr_path(
+        std::string_view path, std::string_view name, std::span<const std::byte> value,
+        std::uint32_t position, std::uint32_t options) {
+        static_cast<void>(name);
+        static_cast<void>(value);
+        static_cast<void>(position);
+        const auto st = (options & kDarwinXattrNofollow) != 0U ? link_status(path) : path_status(path);
+        if (!st) return {st.error};
+        return {kDarwinErrnoEnotsup};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult set_xattr_fd(
+        std::int32_t fd, std::string_view name, std::span<const std::byte> value,
+        std::uint32_t position, std::uint32_t options) {
+        static_cast<void>(name);
+        static_cast<void>(value);
+        static_cast<void>(position);
+        static_cast<void>(options);
+        const auto desc = descriptor_flags(fd);
+        if (!desc) return {desc.error};
+        return {kDarwinErrnoEnotsup};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult remove_xattr_path(
+        std::string_view path, std::string_view name, std::uint32_t options) {
+        static_cast<void>(name);
+        const auto st = (options & kDarwinXattrNofollow) != 0U ? link_status(path) : path_status(path);
+        if (!st) return {st.error};
+        return {kDarwinErrnoEnoattr};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult remove_xattr_fd(
+        std::int32_t fd, std::string_view name, std::uint32_t options) {
+        static_cast<void>(name);
+        static_cast<void>(options);
+        const auto desc = descriptor_flags(fd);
+        if (!desc) return {desc.error};
+        return {kDarwinErrnoEnoattr};
+    }
+
+    [[nodiscard]] virtual HostXattrDataResult list_xattr_path(
+        std::string_view path, std::uint32_t options, bool size_only, std::size_t max_size) {
+        static_cast<void>(size_only);
+        static_cast<void>(max_size);
+        const auto st = (options & kDarwinXattrNofollow) != 0U ? link_status(path) : path_status(path);
+        if (!st) return {{}, 0U, st.error};
+        return {{}, 0U, 0U};
+    }
+
+    [[nodiscard]] virtual HostXattrDataResult list_xattr_fd(
+        std::int32_t fd, std::uint32_t options, bool size_only, std::size_t max_size) {
+        static_cast<void>(options);
+        static_cast<void>(size_only);
+        static_cast<void>(max_size);
+        const auto desc = descriptor_flags(fd);
+        if (!desc) return {{}, 0U, desc.error};
+        return {{}, 0U, 0U};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult clone_file_at(
+        std::int32_t src_dirfd, std::string_view src_path,
+        std::int32_t dst_dirfd, std::string_view dst_path, std::uint32_t flags) {
+        static_cast<void>(src_dirfd);
+        static_cast<void>(src_path);
+        static_cast<void>(dst_dirfd);
+        static_cast<void>(dst_path);
+        if ((flags & ~(kDarwinCloneNofollow | kDarwinCloneNoownercopy | kDarwinCloneAcl | kDarwinCloneNofollowAny)) != 0U) {
+            return {kDarwinErrnoEinval};
+        }
+        return {kDarwinErrnoEnotsup};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult clone_file_fd(
+        std::int32_t src_fd, std::int32_t dst_dirfd, std::string_view dst_path, std::uint32_t flags) {
+        static_cast<void>(src_fd);
+        static_cast<void>(dst_dirfd);
+        static_cast<void>(dst_path);
+        if ((flags & ~(kDarwinCloneNofollow | kDarwinCloneNoownercopy | kDarwinCloneAcl | kDarwinCloneNofollowAny)) != 0U) {
+            return {kDarwinErrnoEinval};
+        }
+        return {kDarwinErrnoEnotsup};
+    }
+
+    [[nodiscard]] virtual HostAdvisoryLockResult advisory_lock_fcntl(
+        std::int32_t fd, std::uint32_t caller_pid, bool ofd, bool query_only,
+        std::int16_t type, std::int16_t whence, std::int64_t start, std::int64_t len) {
+        static_cast<void>(caller_pid);
+        static_cast<void>(ofd);
+        static_cast<void>(query_only);
+        static_cast<void>(type);
+        static_cast<void>(whence);
+        static_cast<void>(start);
+        static_cast<void>(len);
+        const auto desc = descriptor_flags(fd);
+        if (!desc) return {false, 2, 0, 0, 0, desc.error};
+        return {false, 2, 0, 0, 0, 0U};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult advisory_lock_flock(
+        std::int32_t fd, std::uint32_t operation) {
+        static_cast<void>(operation);
+        const auto desc = descriptor_flags(fd);
+        if (!desc) return {desc.error};
+        return {0U};
     }
 
 private:

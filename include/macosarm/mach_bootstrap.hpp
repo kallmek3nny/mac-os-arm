@@ -138,6 +138,16 @@ inline constexpr std::uint32_t kHostDisplayPresentMessageId = 0x4d414344U;
 // Message ID ("MACE") for polling the next host input event.
 inline constexpr std::uint32_t kHostDisplayPollEventMessageId = 0x4d414345U;
 
+// Shared multi-process pasteboard store backing "com.apple.pasteboard.1"
+// across parent and spawned/forked/exec'd child processes.
+struct HostPasteboardStore;
+
+[[nodiscard]] std::shared_ptr<HostPasteboardStore> create_host_pasteboard_store();
+
+void install_host_pasteboard(
+    MachContext& context,
+    std::shared_ptr<HostPasteboardStore> shared_store = {});
+
 // Install the host Mach bootstrap service on MachContext::kDefaultBootstrapPort
 // (handling both libxpc bootstrap_look_up3 XPC pipe routines and legacy MIG
 // bootstrap_look_up2) along with minimal host services (cfprefsd, notifyd).

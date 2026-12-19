@@ -9,6 +9,7 @@
 #include "macosarm/host_display.hpp"
 #include "macosarm/host_distnoted.hpp"
 #include "macosarm/host_dns.hpp"
+#include "macosarm/host_file_meta.hpp"
 #include "macosarm/host_fonts.hpp"
 #include "macosarm/host_fsevents.hpp"
 #include "macosarm/host_keychain.hpp"
@@ -969,8 +970,15 @@ struct GuestFile {
     std::size_t directory_position{};
     bool directory_loaded{};
     NativeFileTimes directory_times{};
+    std::uint64_t ofd_id{};
+    std::weak_ptr<macosarm::HostFileMetaStore> meta_store_owner{};
 
     ~GuestFile() {
+        if (ofd_id != 0U) {
+            if (auto store = meta_store_owner.lock()) {
+                store->release_ofd(ofd_id);
+            }
+        }
         if (native_fd >= 0) {
 #if defined(_WIN32)
             ::_close(native_fd);
@@ -1323,7 +1331,9 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     std::shared_ptr<macosarm::GuestIoEngine> io_engine_;
     std::shared_ptr<macosarm::HostDnsConfig> dns_config_;
     std::shared_ptr<macosarm::PosixShmRegistry> shm_registry_;
+    std::shared_ptr<macosarm::HostFileMetaStore> file_meta_store_;
     std::shared_ptr<macosarm::HostFSEventsBus> fsevents_bus_;
+    std::uint32_t process_id_{1U};
     std::map<std::int32_t, GuestDescriptor> descriptors_;
     std::optional<SpawnEnvironment> spawn_env_;
     std::vector<ChildExitRecord> children_;
@@ -2318,6 +2328,9 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
         for (auto it = all_files_.begin(); it != all_files_.end();) {
             if (auto file = it->lock()) {
                 if (belongs(file->guest_path)) {
+                    if (!file->unlinked && file->ofd_id != 0U && file_meta_store_) {
+                        file_meta_store_->detach_unlinked_xattrs(file->guest_path, file->ofd_id);
+                    }
                     file->unlinked = true;
                     file->directory_snapshot.clear();
                     file->directory_loaded = false;
@@ -2327,10 +2340,16 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
                 it = all_files_.erase(it);
             }
         }
+        if (file_meta_store_) {
+            file_meta_store_->remove_xattrs(path, include_descendants);
+        }
         if (belongs(current_directory_)) current_directory_unlinked_ = true;
     }
 
     void move_path_name(const std::string& from, const std::string& to, bool directory) {
+        if (file_meta_store_) {
+            file_meta_store_->move_path(from, to, directory);
+        }
         std::map<std::string, std::uint64_t> moved;
         for (auto it = file_identities_.begin(); it != file_identities_.end();) {
             if (names_path(it->first, from, directory)) {
@@ -2446,10 +2465,12 @@ public:
                          bool writable_files = false, std::uint64_t wait_budget_nanoseconds = 5000000000ULL,
                          bool allow_external_network = false,
                          std::shared_ptr<macosarm::GuestIoEngine> shared_io = nullptr,
-                         std::shared_ptr<macosarm::PosixShmRegistry> shared_shm = nullptr)
+                         std::shared_ptr<macosarm::PosixShmRegistry> shared_shm = nullptr,
+                         std::shared_ptr<macosarm::HostFileMetaStore> shared_file_meta = nullptr)
         : io_engine_(shared_io ? std::move(shared_io) : std::make_shared<macosarm::GuestIoEngine>(allow_external_network)),
           dns_config_(std::make_shared<macosarm::HostDnsConfig>()),
           shm_registry_(shared_shm ? std::move(shared_shm) : std::make_shared<macosarm::PosixShmRegistry>()),
+          file_meta_store_(shared_file_meta ? std::move(shared_file_meta) : std::make_shared<macosarm::HostFileMetaStore>()),
           descriptors_{{0, {0, false}}, {1, {1, false}}, {2, {2, false}}},
           stack_size_(stack_size), wait_budget_remaining_(wait_budget_nanoseconds),
           file_root_(std::move(file_root)), writable_files_(writable_files) {
@@ -2516,8 +2537,25 @@ public:
         virtual_framework_dirs_.insert("/Users/macosarm/Library/Preferences");
     }
 
+    ~ConsoleHost() override {
+        if (file_meta_store_) {
+            file_meta_store_->release_all_posix_locks(process_id_);
+        }
+    }
+
+    [[nodiscard]] std::shared_ptr<GuestFile> make_guest_file() {
+        auto file = std::make_shared<GuestFile>();
+        if (file_meta_store_) {
+            file->ofd_id = file_meta_store_->allocate_ofd_id();
+            file->meta_store_owner = file_meta_store_;
+        }
+        return file;
+    }
+
+    void set_process_id(std::uint32_t pid) noexcept { process_id_ = pid; }
     [[nodiscard]] const std::shared_ptr<macosarm::HostDnsConfig>& dns_config() const noexcept { return dns_config_; }
     [[nodiscard]] const std::shared_ptr<macosarm::PosixShmRegistry>& shm_registry() const noexcept { return shm_registry_; }
+    [[nodiscard]] const std::shared_ptr<macosarm::HostFileMetaStore>& file_meta_store() const noexcept { return file_meta_store_; }
     void set_fsevents_bus(std::shared_ptr<macosarm::HostFSEventsBus> bus) noexcept { fsevents_bus_ = std::move(bus); }
     void notify_fs_event(std::string_view guest_path, std::uint32_t wire_flags) {
         if (fsevents_bus_ && !guest_path.empty()) {
@@ -2794,7 +2832,7 @@ public:
         static_cast<void>(mode);
         const auto opened = shm_registry_->open_object(name, flags);
         if (opened.error != 0U) return {0, opened.error};
-        auto file = std::make_shared<GuestFile>();
+        auto file = make_guest_file();
         file->shm_backing = opened.backing;
         file->status_flags = flags & macosarm::kDarwinOpenAccessMode;
         file->guest_path = std::string(name);
@@ -2833,7 +2871,7 @@ public:
             return finish_virtual_io(io_engine_->open_pty_slave(path, nb));
         }
         if (path == "/dev" || path == "/dev/") {
-            auto file = std::make_shared<GuestFile>();
+            auto file = make_guest_file();
             file->status_flags = (flags & macosarm::kDarwinOpenAccessMode) | (nb ? macosarm::kDarwinOpenNonblock : 0U);
             file->directory = true;
             file->virtual_dev_dir = true;
@@ -2870,7 +2908,7 @@ public:
                 (flags & (macosarm::kDarwinOpenCreate | macosarm::kDarwinOpenWriteOnly | macosarm::kDarwinOpenReadWrite)) == 0U) {
                 if (is_virtual_framework_dir(path)) {
                     const std::string canonical = expand_virtual_framework_symlinks(path, true);
-                    auto file = std::make_shared<GuestFile>();
+                    auto file = make_guest_file();
                     file->status_flags = macosarm::kDarwinOpenReadOnly | (nb ? macosarm::kDarwinOpenNonblock : 0U);
                     file->directory = true;
                     file->virtual_framework_dir = true;
@@ -2883,7 +2921,7 @@ public:
                 if (auto vbytes = find_virtual_file(path)) {
                     if ((flags & macosarm::kDarwinOpenDirectory) != 0U) return {0, macosarm::kDarwinErrnoEnotdir};
                     const std::string canonical = expand_virtual_framework_symlinks(path, true);
-                    auto file = std::make_shared<GuestFile>();
+                    auto file = make_guest_file();
                     file->status_flags = macosarm::kDarwinOpenReadOnly | (nb ? macosarm::kDarwinOpenNonblock : 0U);
                     file->virtual_file_bytes = std::move(vbytes);
                     file->guest_path = canonical;
@@ -2915,7 +2953,7 @@ public:
             return {0, guest_file_error(std::error_code(errno, std::generic_category()))};
         }
 #endif
-        auto file = std::make_shared<GuestFile>();
+        auto file = make_guest_file();
         file->directory = directory;
         file->guest_path = location.guest;
         file->identity = directory ? identity_for(file->guest_path) : 0;
@@ -3144,6 +3182,334 @@ public:
             }
         }
         return {{}, macosarm::kDarwinErrnoEnoent};
+    }
+
+    struct ResolvedXattrTarget {
+        std::string key;
+        bool read_only_virtual{};
+        bool directory{};
+        std::uint32_t error{};
+    };
+
+    [[nodiscard]] ResolvedXattrTarget resolve_xattr_path(std::string_view path, std::uint32_t options) {
+        if (path.empty()) return {{}, false, false, macosarm::kDarwinErrnoEnoent};
+        if (path == "/dev" || path == "/dev/" || is_virtual_char_device(path)) {
+            return {std::string(path), true, path == "/dev" || path == "/dev/", 0U};
+        }
+        if (!file_root_) return {{}, false, false, macosarm::kDarwinErrnoEnosys};
+        const bool nofollow = (options & macosarm::kDarwinXattrNofollow) != 0U;
+        const auto resolved = resolve_path(path, nofollow ? LeafMode::no_follow : LeafMode::follow);
+        if (resolved.error != 0U) {
+            if (resolved.error == macosarm::kDarwinErrnoEnoent) {
+                if (is_virtual_framework_dir(path)) {
+                    return {expand_virtual_framework_symlinks(path, true), true, true, 0U};
+                }
+                if (find_virtual_file(path)) {
+                    return {expand_virtual_framework_symlinks(path, true), true, false, 0U};
+                }
+            }
+            return {{}, false, false, resolved.error};
+        }
+        std::error_code ec;
+        const auto st = host_symlink_status(resolved.host, ec);
+        if (ec) return {{}, false, false, guest_file_error(ec)};
+        return {resolved.guest, false, std::filesystem::is_directory(st), 0U};
+    }
+
+    [[nodiscard]] ResolvedXattrTarget resolve_xattr_fd(std::int32_t fd) {
+        const auto* file = file_of(fd);
+        if (file == nullptr) {
+            return {{}, false, false, is_open(fd) ? macosarm::kDarwinErrnoEnotsup : kGuestErrnoEbadf};
+        }
+        if (file->virtual_dev_dir || file->virtual_framework_dir || file->virtual_file_bytes) {
+            return {file->guest_path, true, file->directory, 0U};
+        }
+        if (file->shm_backing) {
+            return {{}, false, false, macosarm::kDarwinErrnoEnotsup};
+        }
+        const std::string key = file->unlinked
+            ? macosarm::HostFileMetaStore::unlinked_ofd_key(file->ofd_id)
+            : file->guest_path;
+        return {key, false, file->directory, 0U};
+    }
+
+    HostXattrDataResult get_xattr_path(
+        std::string_view path, std::string_view name, std::uint32_t position,
+        std::uint32_t options, bool size_only, std::size_t max_size) override {
+        const auto target = resolve_xattr_path(path, options);
+        if (target.error != 0U) return {{}, 0U, target.error};
+        const auto r = file_meta_store_->get_xattr(target.key, name, position, size_only, max_size);
+        return {r.bytes, r.total_size, r.error};
+    }
+
+    HostXattrDataResult get_xattr_fd(
+        std::int32_t fd, std::string_view name, std::uint32_t position,
+        std::uint32_t options, bool size_only, std::size_t max_size) override {
+        static_cast<void>(options);
+        const auto target = resolve_xattr_fd(fd);
+        if (target.error != 0U) return {{}, 0U, target.error};
+        const auto r = file_meta_store_->get_xattr(target.key, name, position, size_only, max_size);
+        return {r.bytes, r.total_size, r.error};
+    }
+
+    macosarm::HostPathOperationResult set_xattr_path(
+        std::string_view path, std::string_view name, std::span<const std::byte> value,
+        std::uint32_t position, std::uint32_t options) override {
+        const auto target = resolve_xattr_path(path, options);
+        if (target.error != 0U) return {target.error};
+        if (!writable_files_ || target.read_only_virtual) return {macosarm::kDarwinErrnoErofs};
+        const auto err = file_meta_store_->set_xattr(target.key, name, value, position, options);
+        if (err == 0U && !target.key.empty() && target.key.front() == '/') {
+            notify_fs_event(target.key, macosarm::kFSEventWireItemInodeMetaMod |
+                (target.directory ? macosarm::kFSEventWireItemIsDir : macosarm::kFSEventWireItemIsFile));
+        }
+        return {err};
+    }
+
+    macosarm::HostPathOperationResult set_xattr_fd(
+        std::int32_t fd, std::string_view name, std::span<const std::byte> value,
+        std::uint32_t position, std::uint32_t options) override {
+        const auto target = resolve_xattr_fd(fd);
+        if (target.error != 0U) return {target.error};
+        if (!writable_files_ || target.read_only_virtual) return {macosarm::kDarwinErrnoErofs};
+        const auto err = file_meta_store_->set_xattr(target.key, name, value, position, options);
+        if (err == 0U && !target.key.empty() && target.key.front() == '/') {
+            notify_fs_event(target.key, macosarm::kFSEventWireItemInodeMetaMod |
+                (target.directory ? macosarm::kFSEventWireItemIsDir : macosarm::kFSEventWireItemIsFile));
+        }
+        return {err};
+    }
+
+    macosarm::HostPathOperationResult remove_xattr_path(
+        std::string_view path, std::string_view name, std::uint32_t options) override {
+        const auto target = resolve_xattr_path(path, options);
+        if (target.error != 0U) return {target.error};
+        if (!writable_files_ || target.read_only_virtual) return {macosarm::kDarwinErrnoErofs};
+        const auto err = file_meta_store_->remove_xattr(target.key, name);
+        if (err == 0U && !target.key.empty() && target.key.front() == '/') {
+            notify_fs_event(target.key, macosarm::kFSEventWireItemInodeMetaMod |
+                (target.directory ? macosarm::kFSEventWireItemIsDir : macosarm::kFSEventWireItemIsFile));
+        }
+        return {err};
+    }
+
+    macosarm::HostPathOperationResult remove_xattr_fd(
+        std::int32_t fd, std::string_view name, std::uint32_t options) override {
+        static_cast<void>(options);
+        const auto target = resolve_xattr_fd(fd);
+        if (target.error != 0U) return {target.error};
+        if (!writable_files_ || target.read_only_virtual) return {macosarm::kDarwinErrnoErofs};
+        const auto err = file_meta_store_->remove_xattr(target.key, name);
+        if (err == 0U && !target.key.empty() && target.key.front() == '/') {
+            notify_fs_event(target.key, macosarm::kFSEventWireItemInodeMetaMod |
+                (target.directory ? macosarm::kFSEventWireItemIsDir : macosarm::kFSEventWireItemIsFile));
+        }
+        return {err};
+    }
+
+    HostXattrDataResult list_xattr_path(
+        std::string_view path, std::uint32_t options, bool size_only, std::size_t max_size) override {
+        const auto target = resolve_xattr_path(path, options);
+        if (target.error != 0U) return {{}, 0U, target.error};
+        const auto r = file_meta_store_->list_xattr(target.key, size_only, max_size);
+        return {r.bytes, r.total_size, r.error};
+    }
+
+    HostXattrDataResult list_xattr_fd(
+        std::int32_t fd, std::uint32_t options, bool size_only, std::size_t max_size) override {
+        static_cast<void>(options);
+        const auto target = resolve_xattr_fd(fd);
+        if (target.error != 0U) return {{}, 0U, target.error};
+        const auto r = file_meta_store_->list_xattr(target.key, size_only, max_size);
+        return {r.bytes, r.total_size, r.error};
+    }
+
+    std::uint32_t clone_host_entry(
+        const std::filesystem::path& src_host,
+        const std::filesystem::path& dst_host,
+        const std::string& src_guest,
+        const std::string& dst_guest,
+        std::uint32_t flags,
+        std::uint32_t depth) {
+        if (depth > 64U) return 62U; // ELOOP
+        std::error_code ec;
+        const auto st = host_symlink_status(src_host, ec);
+        if (ec) return guest_file_error(ec);
+
+        if (std::filesystem::is_symlink(st)) {
+            const auto link = read_host_link(src_host);
+            if (link.error != 0U) return link.error;
+            const auto guest_target = virtual_link_text(link.target);
+            if (!guest_target) return guest_target.error;
+            const auto mk = make_symlink(guest_target.target, dst_guest);
+            if (!mk) return mk.error;
+            file_meta_store_->clone_xattrs(src_guest, dst_guest, false);
+            return 0U;
+        }
+        if (std::filesystem::is_regular_file(st)) {
+            std::filesystem::copy_file(src_host, dst_host, std::filesystem::copy_options::none, ec);
+            if (ec) return guest_file_error(ec);
+            const auto src_id = identity_for(src_guest);
+            file_identities_.erase(dst_guest);
+            const auto dst_id = identity_for(dst_guest);
+            if (const auto mit = file_meta_overrides_.find(src_id); mit != file_meta_overrides_.end()) {
+                FileMetaOverride copy = mit->second;
+                if ((flags & macosarm::kDarwinCloneNoownercopy) != 0U) {
+                    copy.uid.reset();
+                    copy.gid.reset();
+                }
+                file_meta_overrides_[dst_id] = std::move(copy);
+            }
+            file_meta_store_->clone_xattrs(src_guest, dst_guest, false);
+            notify_fs_event(dst_guest, macosarm::kFSEventWireItemCreated | macosarm::kFSEventWireItemIsFile);
+            return 0U;
+        }
+        if (std::filesystem::is_directory(st)) {
+            if (names_path(dst_guest, src_guest, true)) return macosarm::kDarwinErrnoEinval;
+            if (!std::filesystem::create_directory(dst_host, ec) || ec) {
+                return ec ? guest_file_error(ec) : macosarm::kDarwinErrnoEexist;
+            }
+            file_identities_.erase(dst_guest);
+            static_cast<void>(identity_for(dst_guest));
+            std::filesystem::directory_iterator it(src_host, ec);
+            if (ec) return guest_file_error(ec);
+            for (const auto& entry : it) {
+                const auto u8name = entry.path().filename().u8string();
+                const std::string name(u8name.begin(), u8name.end());
+                const std::string child_src_guest =
+                    (src_guest == "/" ? std::string() : src_guest) + "/" + name;
+                const std::string child_dst_guest =
+                    (dst_guest == "/" ? std::string() : dst_guest) + "/" + name;
+                const auto child_err = clone_host_entry(
+                    entry.path(), dst_host / entry.path().filename(),
+                    child_src_guest, child_dst_guest, flags, depth + 1U);
+                if (child_err != 0U) return child_err;
+            }
+            file_meta_store_->clone_xattrs(src_guest, dst_guest, false);
+            notify_fs_event(dst_guest, macosarm::kFSEventWireItemCreated | macosarm::kFSEventWireItemIsDir);
+            return 0U;
+        }
+        return macosarm::kDarwinErrnoEnotsup;
+    }
+
+    macosarm::HostPathOperationResult clone_resolved(
+        const ExistingPath& source,
+        std::int32_t dst_dirfd,
+        std::string_view dst_path,
+        std::uint32_t flags) {
+        const auto dst_bound = bind_directory(dst_dirfd, dst_path);
+        if (!dst_bound) return {dst_bound.error};
+        const bool nofollow_any = (flags & macosarm::kDarwinCloneNofollowAny) != 0U;
+        const auto target = resolve_path(dst_bound.path, LeafMode::rename_file, nofollow_any, false);
+        if (target.error != 0U) return {target.error};
+        if (!target.creating) return {macosarm::kDarwinErrnoEexist};
+        return {clone_host_entry(source.host, target.host, source.guest, target.guest, flags, 0U)};
+    }
+
+    macosarm::HostPathOperationResult clone_file_at(
+        std::int32_t src_dirfd, std::string_view src_path,
+        std::int32_t dst_dirfd, std::string_view dst_path, std::uint32_t flags) override {
+        constexpr std::uint32_t kAllowed =
+            macosarm::kDarwinCloneNofollow | macosarm::kDarwinCloneNoownercopy |
+            macosarm::kDarwinCloneAcl | macosarm::kDarwinCloneNofollowAny;
+        if ((flags & ~kAllowed) != 0U) return {macosarm::kDarwinErrnoEinval};
+        if (!file_root_) return {macosarm::kDarwinErrnoEnosys};
+        if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
+        if (src_path.empty() || dst_path.empty()) return {macosarm::kDarwinErrnoEnoent};
+        const auto src_bound = bind_directory(src_dirfd, src_path);
+        if (!src_bound) return {src_bound.error};
+        const bool nofollow = (flags & macosarm::kDarwinCloneNofollow) != 0U;
+        const bool nofollow_any = (flags & macosarm::kDarwinCloneNofollowAny) != 0U;
+        const auto source = resolve_path(
+            src_bound.path, nofollow ? LeafMode::no_follow : LeafMode::follow, nofollow_any, false);
+        if (source.error != 0U) return {source.error};
+        return clone_resolved(source, dst_dirfd, dst_path, flags);
+    }
+
+    macosarm::HostPathOperationResult clone_file_fd(
+        std::int32_t src_fd, std::int32_t dst_dirfd, std::string_view dst_path, std::uint32_t flags) override {
+        constexpr std::uint32_t kAllowed =
+            macosarm::kDarwinCloneNofollow | macosarm::kDarwinCloneNoownercopy |
+            macosarm::kDarwinCloneAcl | macosarm::kDarwinCloneNofollowAny;
+        if ((flags & ~kAllowed) != 0U) return {macosarm::kDarwinErrnoEinval};
+        if (!file_root_) return {macosarm::kDarwinErrnoEnosys};
+        if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
+        if (dst_path.empty()) return {macosarm::kDarwinErrnoEnoent};
+        const auto* file = file_of(src_fd);
+        if (file == nullptr) {
+            return {is_open(src_fd) ? macosarm::kDarwinErrnoEnotsup : kGuestErrnoEbadf};
+        }
+        if (file->unlinked || file->guest_path.empty() ||
+            file->virtual_dev_dir || file->virtual_framework_dir ||
+            file->virtual_file_bytes || file->shm_backing) {
+            return {file->unlinked ? macosarm::kDarwinErrnoEnoent : macosarm::kDarwinErrnoEnotsup};
+        }
+        const auto source = resolve_path(file->guest_path, LeafMode::follow);
+        if (source.error != 0U) return {source.error};
+        return clone_resolved(source, dst_dirfd, dst_path, flags);
+    }
+
+    HostAdvisoryLockResult advisory_lock_fcntl(
+        std::int32_t fd, std::uint32_t caller_pid, bool ofd, bool query_only,
+        std::int16_t type, std::int16_t whence, std::int64_t start, std::int64_t len) override {
+        if (caller_pid != 0U) process_id_ = caller_pid;
+        const auto* file = file_of(fd);
+        if (file == nullptr) {
+            if (!is_open(fd)) return {false, 2, 0, 0, 0, kGuestErrnoEbadf};
+            return {false, 2, 0, 0, 0, 0U};
+        }
+        std::int64_t norm_start = 0;
+        std::int64_t norm_end = 0;
+        const auto rerr = macosarm::normalize_flock_range(
+            start, len, whence, file->offset(), file->size(), norm_start, norm_end);
+        if (rerr != 0U) return {false, 2, 0, 0, 0, rerr};
+
+        const std::string key = file->unlinked
+            ? macosarm::HostFileMetaStore::unlinked_ofd_key(file->ofd_id)
+            : file->guest_path;
+        macosarm::FileLockRequest req{};
+        req.kind = ofd ? macosarm::FileLockKind::ofd : macosarm::FileLockKind::posix_pid;
+        req.owner_id = ofd ? file->ofd_id : static_cast<std::uint64_t>(process_id_);
+        req.holder_pid = ofd ? -1 : static_cast<std::int32_t>(process_id_);
+        req.type = type;
+        req.start = norm_start;
+        req.end = norm_end;
+
+        if (query_only) {
+            const auto q = file_meta_store_->test_lock(key, req);
+            return {q.conflict, q.type, q.pid, q.start, q.len, 0U};
+        }
+        const auto err = file_meta_store_->set_lock(key, req);
+        return {false, 2, 0, 0, 0, err};
+    }
+
+    macosarm::HostPathOperationResult advisory_lock_flock(
+        std::int32_t fd, std::uint32_t operation) override {
+        const auto* file = file_of(fd);
+        if (file == nullptr) {
+            return {is_open(fd) ? 0U : kGuestErrnoEbadf};
+        }
+        std::int16_t lock_type = 0;
+        if ((operation & macosarm::kDarwinFlockLockUn) != 0U) {
+            lock_type = 2; // F_UNLCK
+        } else if ((operation & macosarm::kDarwinFlockLockEx) != 0U) {
+            lock_type = 3; // F_WRLCK
+        } else if ((operation & macosarm::kDarwinFlockLockSh) != 0U) {
+            lock_type = 1; // F_RDLCK
+        } else {
+            return {macosarm::kDarwinErrnoEinval};
+        }
+        const std::string key = file->unlinked
+            ? macosarm::HostFileMetaStore::unlinked_ofd_key(file->ofd_id)
+            : file->guest_path;
+        macosarm::FileLockRequest req{};
+        req.kind = macosarm::FileLockKind::bsd_flock;
+        req.owner_id = file->ofd_id;
+        req.holder_pid = -1;
+        req.type = lock_type;
+        req.start = 0;
+        req.end = std::numeric_limits<std::int64_t>::max();
+        return {file_meta_store_->set_lock(key, req)};
     }
 
     macosarm::HostPathOperationResult link_path_at(
@@ -3738,6 +4104,14 @@ public:
         if (found->second.guard && (found->second.guard_flags & macosarm::kDarwinGuardClose) != 0U) {
             return {macosarm::kDarwinErrnoEperm};
         }
+        if (found->second.file && file_meta_store_) {
+            const std::string key = found->second.file->unlinked
+                ? macosarm::HostFileMetaStore::unlinked_ofd_key(found->second.file->ofd_id)
+                : found->second.file->guest_path;
+            if (!key.empty()) {
+                file_meta_store_->release_posix_locks_for_file(key, process_id_);
+            }
+        }
         descriptors_.erase(found);
         return {0};
     }
@@ -3767,6 +4141,14 @@ public:
         if (found == descriptors_.end()) return {kGuestErrnoEbadf};
         if (!found->second.guard || *found->second.guard != guard) {
             return {macosarm::kDarwinErrnoEperm};
+        }
+        if (found->second.file && file_meta_store_) {
+            const std::string key = found->second.file->unlinked
+                ? macosarm::HostFileMetaStore::unlinked_ofd_key(found->second.file->ofd_id)
+                : found->second.file->guest_path;
+            if (!key.empty()) {
+                file_meta_store_->release_posix_locks_for_file(key, process_id_);
+            }
         }
         descriptors_.erase(found);
         return {0};
@@ -4979,10 +5361,10 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     const auto parsed = macosarm::macho::parse(slice.bytes);
     if (!parsed) return {0, macosarm::kDarwinErrnoEnoexec};
 
-    // Build child ConsoleHost sharing our GuestIoEngine (pipes & Unix sockets!) and PosixShmRegistry.
+    // Build child ConsoleHost sharing our GuestIoEngine (pipes & Unix sockets!), PosixShmRegistry, and HostFileMetaStore.
     ConsoleHost child_host(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
-        io_engine_->allow_external_network(), io_engine_, shm_registry_);
+        io_engine_->allow_external_network(), io_engine_, shm_registry_, file_meta_store_);
     child_host.current_directory_ = current_directory_;
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
@@ -5068,6 +5450,7 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     for (const auto& e : request.environment) env_views.emplace_back(e);
 
     macosarm::MachContext child_mach;
+    child_host.set_process_id(child_mach.process_id());
     if (spawn_env_->install_child_daemons) {
         spawn_env_->install_child_daemons(child_mach, child_host);
     }
@@ -5144,7 +5527,7 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
     macosarm::GuestAddressSpace child_vm = parent_address_space.clone();
     ConsoleHost child_host(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
-        io_engine_->allow_external_network(), io_engine_, shm_registry_);
+        io_engine_->allow_external_network(), io_engine_, shm_registry_, file_meta_store_);
     child_host.current_directory_ = current_directory_;
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
@@ -5160,6 +5543,7 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
 
     macosarm::MachContext child_mach;
     child_mach.copy_fork_state_from(parent_mach);
+    child_host.set_process_id(child_mach.process_id());
     if (spawn_env_->install_child_daemons) {
         spawn_env_->install_child_daemons(child_mach, child_host);
     }
@@ -5217,7 +5601,7 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     // Close all FD_CLOEXEC descriptors and transfer surviving descriptors into the new image.
     ConsoleHost exec_host(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
-        io_engine_->allow_external_network(), io_engine_, shm_registry_);
+        io_engine_->allow_external_network(), io_engine_, shm_registry_, file_meta_store_);
     exec_host.current_directory_ = current_directory_;
     exec_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     exec_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
@@ -5247,6 +5631,7 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
 
     macosarm::MachContext exec_mach;
     exec_mach.set_parent_process_id(spawn_env_->parent_pid);
+    exec_host.set_process_id(exec_mach.process_id());
     if (spawn_env_->install_child_daemons) {
         spawn_env_->install_child_daemons(exec_mach, exec_host);
     }
@@ -5786,6 +6171,7 @@ int run_cli(int argc, char** argv) {
     std::shared_ptr<macosarm::HostNotifydBus> notifyd_bus;
     std::shared_ptr<macosarm::HostCfprefsdStore> cfprefsd_store;
     std::shared_ptr<macosarm::HostKeychainStore> keychain_store;
+    std::shared_ptr<macosarm::HostPasteboardStore> pasteboard_store;
     std::shared_ptr<macosarm::HostLogdSession> logd_session;
     std::optional<macosarm::MachContext> host_mach_context;
     std::function<void(macosarm::MachContext&, ConsoleHost&)> attach_system_daemons;
@@ -5795,10 +6181,12 @@ int run_cli(int argc, char** argv) {
         notifyd_bus = macosarm::create_host_notifyd_bus(host.shm_registry());
         cfprefsd_store = macosarm::create_host_cfprefsd_store(host.shm_registry());
         keychain_store = macosarm::create_host_keychain_store();
+        pasteboard_store = macosarm::create_host_pasteboard_store();
         logd_session = std::make_shared<macosarm::HostLogdSession>();
 
         attach_system_daemons = [&](macosarm::MachContext& ctx, ConsoleHost& target_host) {
             macosarm::install_host_bootstrap(ctx);
+            macosarm::install_host_pasteboard(ctx, pasteboard_store);
             macosarm::install_host_keychain(ctx, keychain_store);
             macosarm::install_host_dnssd(ctx, target_host.dns_config());
             (void)macosarm::install_host_audio_service(ctx, *audio_session);
@@ -5823,6 +6211,7 @@ int run_cli(int argc, char** argv) {
         };
 
         host_mach_context.emplace();
+        host.set_process_id(host_mach_context->process_id());
         attach_system_daemons(*host_mach_context, host);
         if (save_png_path || present_display || !injected_events.empty()) {
             display_session.emplace(present_display);
