@@ -565,6 +565,8 @@ constexpr std::uint64_t kDarwinSysListxattr = 240;
 constexpr std::uint64_t kDarwinSysFlistxattr = 241;
 constexpr std::uint64_t kDarwinSysGetsid = 310;
 constexpr std::uint64_t kDarwinSysLchown = 364;
+constexpr std::uint64_t kDarwinSysShmOpen = 266;
+constexpr std::uint64_t kDarwinSysShmUnlink = 267;
 constexpr std::uint64_t kDarwinSysFsgetpath = 427;
 constexpr std::uint64_t kDarwinSysGuardedOpenNp = 441;
 constexpr std::uint64_t kDarwinSysGuardedCloseNp = 442;
@@ -801,6 +803,7 @@ constexpr std::uint32_t kDarwinErrnoEchild = 10;
 constexpr std::uint32_t kDarwinErrnoEnomem = 12;
 constexpr std::uint32_t kDarwinErrnoEacces = 13;
 constexpr std::uint32_t kDarwinErrnoEbusy = 16;
+constexpr std::uint32_t kDarwinErrnoEexist = 17;
 constexpr std::uint32_t kDarwinErrnoEnotdir = 20;
 constexpr std::uint32_t kDarwinErrnoEisdir = 21;
 constexpr std::uint32_t kDarwinErrnoEinval = 22;
@@ -1346,6 +1349,20 @@ public:
         std::int32_t dirfd, std::string_view path, std::uint32_t flags, std::uint32_t mode) {
         if (dirfd == kDarwinAtFdcwd || path.starts_with('/')) return open_file(path, flags, mode);
         return {0, kDarwinErrnoEnosys};
+    }
+
+    // POSIX shared memory syscalls (XNU #266 shm_open, #267 shm_unlink).
+    [[nodiscard]] virtual HostOpenResult shm_open_object(
+        std::string_view name, std::uint32_t flags, std::uint32_t mode) {
+        static_cast<void>(name);
+        static_cast<void>(flags);
+        static_cast<void>(mode);
+        return {0, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult shm_unlink_object(std::string_view name) {
+        static_cast<void>(name);
+        return {kDarwinErrnoEnosys};
     }
 
     [[nodiscard]] virtual HostPathOperationResult check_access(

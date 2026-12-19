@@ -6,8 +6,10 @@
 #include "macosarm/host_display.hpp"
 #include "macosarm/host_dns.hpp"
 #include "macosarm/host_fonts.hpp"
+#include "macosarm/host_midi.hpp"
 #include "macosarm/mach_bootstrap.hpp"
 #include "macosarm/macho_container.hpp"
+#include "macosarm/posix_shm.hpp"
 #include "macosarm/session.hpp"
 
 #include <algorithm>
@@ -945,6 +947,7 @@ struct GuestFile {
     bool virtual_dev_dir{};
     bool virtual_framework_dir{};
     std::shared_ptr<const std::vector<std::byte>> virtual_file_bytes;
+    std::shared_ptr<macosarm::PosixShmBacking> shm_backing;
     std::uint64_t virtual_file_offset{};
     bool unlinked{};
 #if defined(_WIN32)
@@ -977,6 +980,7 @@ struct GuestFile {
 
     [[nodiscard]] std::int64_t size() const {
         if (directory) return 0;
+        if (shm_backing) return static_cast<std::int64_t>(shm_backing->size());
         if (virtual_file_bytes) return static_cast<std::int64_t>(virtual_file_bytes->size());
 #if defined(_WIN32)
         struct _stat64 status {};
@@ -990,7 +994,7 @@ struct GuestFile {
 
     [[nodiscard]] std::int64_t offset() const {
         if (directory) return static_cast<std::int64_t>(directory_position);
-        if (virtual_file_bytes) return static_cast<std::int64_t>(virtual_file_offset);
+        if (shm_backing || virtual_file_bytes) return static_cast<std::int64_t>(virtual_file_offset);
 #if defined(_WIN32)
         return ::_lseeki64(native_fd, 0, SEEK_CUR);
 #else
@@ -1010,7 +1014,7 @@ struct GuestFile {
             directory_position = static_cast<std::size_t>(position);
             return true;
         }
-        if (virtual_file_bytes) {
+        if (shm_backing || virtual_file_bytes) {
             virtual_file_offset = static_cast<std::uint64_t>(position);
             return true;
         }
@@ -1050,6 +1054,11 @@ struct GuestFile {
         if (!readable()) return {0, macosarm::kDarwinErrnoEbadf};
         if (directory) return {0, macosarm::kDarwinErrnoEisdir};
         if (bytes.empty()) return {0, 0};
+        if (shm_backing) {
+            const std::size_t taken = shm_backing->read_file_slice(static_cast<std::size_t>(virtual_file_offset), bytes);
+            virtual_file_offset += taken;
+            return {taken, 0};
+        }
         if (virtual_file_bytes) {
             if (virtual_file_offset >= virtual_file_bytes->size()) return {0, 0};
             const std::size_t avail = virtual_file_bytes->size() - static_cast<std::size_t>(virtual_file_offset);
@@ -1081,6 +1090,14 @@ struct GuestFile {
     macosarm::HostWriteResult write(std::span<const std::byte> bytes, bool honor_append = true) {
         if (!writable()) return {0, macosarm::kDarwinErrnoEbadf};
         if (directory) return {0, macosarm::kDarwinErrnoEisdir};
+        if (shm_backing) {
+            if (honor_append && (status_flags & macosarm::kDarwinOpenAppend) != 0) {
+                virtual_file_offset = shm_backing->size();
+            }
+            const std::size_t written = shm_backing->write_file_slice(static_cast<std::size_t>(virtual_file_offset), bytes);
+            virtual_file_offset += written;
+            return {written, 0};
+        }
         if (virtual_file_bytes) return {0, macosarm::kDarwinErrnoEbadf};
         if (bytes.empty()) return {0, 0};
         // Append is implemented in the serialized guest operation, so pwrite
@@ -1114,6 +1131,13 @@ struct GuestFile {
     macosarm::HostPathOperationResult resize(std::int64_t length) {
         if (length < 0 || !writable()) return {macosarm::kDarwinErrnoEinval};
         if (directory) return {macosarm::kDarwinErrnoEisdir};
+        if (shm_backing) {
+            if (static_cast<std::uint64_t>(length) > 256ULL * 1024ULL * 1024ULL) {
+                return {macosarm::kDarwinErrnoEnomem};
+            }
+            shm_backing->resize(static_cast<std::size_t>(length));
+            return {0U};
+        }
         const auto position = offset();
         if (position < 0) return {macosarm::kDarwinErrnoEio};
         std::uint32_t failure = 0;
@@ -1130,6 +1154,7 @@ struct GuestFile {
 
     macosarm::HostSyncResult sync(bool data_only) {
         if (directory) return {macosarm::kDarwinErrnoEnotsup};
+        if (shm_backing) return {0U};
 #if defined(_WIN32)
         static_cast<void>(data_only);
         const int result = ::_commit(native_fd);
@@ -1284,6 +1309,7 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     // a single entry, never a slot for every descriptor below it.
     std::shared_ptr<macosarm::GuestIoEngine> io_engine_;
     std::shared_ptr<macosarm::HostDnsConfig> dns_config_;
+    std::shared_ptr<macosarm::PosixShmRegistry> shm_registry_;
     std::map<std::int32_t, GuestDescriptor> descriptors_;
     std::optional<SpawnEnvironment> spawn_env_;
     std::vector<ChildExitRecord> children_;
@@ -2408,6 +2434,7 @@ public:
                          std::shared_ptr<macosarm::GuestIoEngine> shared_io = nullptr)
         : io_engine_(shared_io ? std::move(shared_io) : std::make_shared<macosarm::GuestIoEngine>(allow_external_network)),
           dns_config_(std::make_shared<macosarm::HostDnsConfig>()),
+          shm_registry_(std::make_shared<macosarm::PosixShmRegistry>()),
           descriptors_{{0, {0, false}}, {1, {1, false}}, {2, {2, false}}},
           stack_size_(stack_size), wait_budget_remaining_(wait_budget_nanoseconds),
           file_root_(std::move(file_root)), writable_files_(writable_files) {
@@ -2452,6 +2479,7 @@ public:
     }
 
     [[nodiscard]] const std::shared_ptr<macosarm::HostDnsConfig>& dns_config() const noexcept { return dns_config_; }
+    [[nodiscard]] const std::shared_ptr<macosarm::PosixShmRegistry>& shm_registry() const noexcept { return shm_registry_; }
 
     void set_spawn_environment(SpawnEnvironment env) noexcept { spawn_env_ = env; }
 
@@ -2715,6 +2743,25 @@ public:
             return set_path_times(file->guest_path, update);
         }
         return {set_native_times_fd(file->native_fd, update)};
+    }
+
+    macosarm::HostOpenResult shm_open_object(
+        std::string_view name, std::uint32_t flags, std::uint32_t mode) override {
+        static_cast<void>(mode);
+        const auto opened = shm_registry_->open_object(name, flags);
+        if (opened.error != 0U) return {0, opened.error};
+        auto file = std::make_shared<GuestFile>();
+        file->shm_backing = opened.backing;
+        file->status_flags = flags & macosarm::kDarwinOpenAccessMode;
+        file->guest_path = std::string(name);
+        file->identity = opened.identity;
+        const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, true /* POSIX shm_open sets FD_CLOEXEC */, std::move(file)});
+        if (fd < 0) return {0, kGuestErrnoEmfile};
+        return {fd, 0U};
+    }
+
+    macosarm::HostPathOperationResult shm_unlink_object(std::string_view name) override {
+        return {shm_registry_->unlink_object(name)};
     }
 
     macosarm::HostOpenResult open_file(std::string_view path, std::uint32_t flags, std::uint32_t mode) override {
@@ -3853,6 +3900,11 @@ public:
                 file->directory_times.copy_to(status);
                 return {status, 0};
             }
+            if (file->shm_backing) {
+                auto status = status_for(false, file->shm_backing->size(), file->identity);
+                status.mode = static_cast<std::uint16_t>(0100000U | 0666U);
+                return {status, 0};
+            }
             if (file->virtual_file_bytes) {
                 auto status = status_for(false, file->virtual_file_bytes->size(), file->identity);
                 status.mode = static_cast<std::uint16_t>(0100000U | 0444U);
@@ -3905,6 +3957,9 @@ public:
         auto file = found->second.file;
         if (!file || file->directory) return {{}, macosarm::kDarwinErrnoEnotsup};
         if (!file->readable()) return {{}, macosarm::kDarwinErrnoEacces};
+        if (file->shm_backing) {
+            return {file->shm_backing, 0};
+        }
         for (auto it = shared_files_.begin(); it != shared_files_.end();) {
             if (it->second.expired()) it = shared_files_.erase(it);
             else ++it;
@@ -5626,6 +5681,7 @@ int run_cli(int argc, char** argv) {
 #endif
 
     std::optional<macosarm::HostAudioSession> audio_session;
+    std::optional<macosarm::HostMidiSession> midi_session;
     std::optional<macosarm::HostDisplaySession> display_session;
     std::optional<macosarm::MachContext> host_mach_context;
     if (host_bootstrap) {
@@ -5634,6 +5690,8 @@ int run_cli(int argc, char** argv) {
         macosarm::install_host_dnssd(*host_mach_context, host.dns_config());
         audio_session.emplace(play_audio);
         (void)macosarm::install_host_audio_service(*host_mach_context, *audio_session);
+        midi_session.emplace();
+        macosarm::install_host_midi_server(*host_mach_context, host.shm_registry(), *midi_session);
         if (save_png_path || present_display || !injected_events.empty()) {
             display_session.emplace(present_display);
             for (const auto& ev : injected_events) {

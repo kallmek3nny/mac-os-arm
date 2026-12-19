@@ -4180,6 +4180,35 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysTruncate:
     case kDarwinSysFtruncate:
         return dispatch_truncate(state, address_space, host, syscall_number);
+    case kDarwinSysShmOpen: {
+        const auto copied = copy_guest_path(address_space, state.x[0]);
+        if (copied.error != 0U) {
+            set_error(state, copied.error);
+        } else {
+            const auto flags = static_cast<std::uint32_t>(state.x[1]);
+            const auto mode = static_cast<std::uint32_t>(state.x[2]);
+            const auto opened = host.shm_open_object(copied.path, flags, mode);
+            if (!opened) {
+                set_error(state, opened.error);
+            } else if (opened.descriptor < 0) {
+                return {SyscallDispatchError::host_contract_violation, SyscallAction::resume, syscall_number, 0};
+            } else {
+                set_success(state, static_cast<std::uint64_t>(opened.descriptor));
+            }
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysShmUnlink: {
+        const auto copied = copy_guest_path(address_space, state.x[0]);
+        if (copied.error != 0U) {
+            set_error(state, copied.error);
+        } else {
+            const auto unlinked = host.shm_unlink_object(copied.path);
+            if (!unlinked) set_error(state, unlinked.error);
+            else set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysGetdirentries64:
         return dispatch_getdirentries64(state, address_space, host, syscall_number);
     case kDarwinSysExit:

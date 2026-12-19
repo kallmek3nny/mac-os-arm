@@ -210,6 +210,7 @@ def main():
     modes.add_argument("--audio-security", action="store_true", help="Exercise stock Security ECDSA P-256, CoreImage CIFilter/CIContext, AudioToolboxCore AudioConverter and HostAudioSession WAV output")
     modes.add_argument("--coreaudio", action="store_true", help="Exercise unmodified stock CoreAudio.framework HAL daemon (com.apple.audio.audiohald), default output device discovery, real-time HALB_IOThread AudioDeviceIOProc sine playback and WAV capture")
     modes.add_argument("--audioqueue", action="store_true", help="Exercise stock AudioToolbox.framework AudioFile WAV round-trip, AudioConverter LPCM conversion, and AudioQueue real-time playback through AQMixEngine/AQMEIO_HAL/audiohald to HostAudioSession WAV")
+    modes.add_argument("--coremidi", action="store_true", help="Exercise POSIX shm_open/shm_unlink and unmodified stock CoreMIDI.framework (com.apple.midiserver MIG + com.apple.midiserver.io shared-memory ring buffer) with built-in loopback, virtual sources/destinations, properties, MIDI 1.0, and MIDI 2.0 UMP")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -314,7 +315,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -412,6 +413,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox"
         symbol = "_AudioQueueStart"
         expected_stdout = b"stock audioqueue ok\n"
+    elif args.coremidi:
+        install_name = inspect_name = "/System/Library/Frameworks/CoreMIDI.framework/Versions/A/CoreMIDI"
+        symbol = "_MIDIClientCreate"
+        expected_stdout = b"stock coremidi ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -845,6 +850,36 @@ def main():
                     "_AudioComponentRegister", "_AudioQueueNewOutputWithDispatchQueue",
                     "_AudioQueueAllocateBuffer", "_AudioQueueEnqueueBuffer",
                     "_AudioQueuePrime", "_AudioQueueStart", "_AudioQueueStop", "_AudioQueueDispose"]),
+            ]
+        elif args.coremidi:
+            test_source = Path(__file__).resolve().parent / "guest" / "coremidi_probe.m"
+            compiler.extend(["-fblocks", "-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_usleep", "_mach_absolute_time", "_strcmp", "_memcmp", "_memset", "_bzero",
+                    "___error", "_shm_open", "_shm_unlink", "_ftruncate", "_close", "_mmap", "_munmap",
+                    "__NSConcreteGlobalBlock"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "_CFStringCreateWithCString", "_CFStringGetCString",
+                    "_CFDataCreate", "_CFDataGetLength", "_CFDataGetBytePtr",
+                    "_CFDictionaryGetCount", "_CFRelease"]),
+                write_stub(root, "/System/Library/Frameworks/CoreMIDI.framework/Versions/A/CoreMIDI", [
+                    "_MIDIClientCreate", "_MIDIClientDispose",
+                    "_MIDIGetNumberOfDevices", "_MIDIGetDevice",
+                    "_MIDIDeviceGetNumberOfEntities", "_MIDIDeviceGetEntity",
+                    "_MIDIGetNumberOfSources", "_MIDIGetSource",
+                    "_MIDIGetNumberOfDestinations", "_MIDIGetDestination",
+                    "_MIDIObjectGetStringProperty", "_MIDIObjectSetStringProperty",
+                    "_MIDIObjectGetIntegerProperty", "_MIDIObjectSetIntegerProperty",
+                    "_MIDIObjectGetDataProperty", "_MIDIObjectSetDataProperty",
+                    "_MIDIObjectRemoveProperty", "_MIDIObjectGetProperties", "_MIDIObjectFindByUniqueID",
+                    "_MIDIInputPortCreate", "_MIDIOutputPortCreate",
+                    "_MIDIPortConnectSource", "_MIDIPortDisconnectSource",
+                    "_MIDIDestinationCreate", "_MIDIDestinationCreateWithProtocol", "_MIDISourceCreate",
+                    "_MIDISend", "_MIDIReceived", "_MIDISendEventList",
+                    "_MIDIPortDispose", "_MIDIEndpointDispose",
+                    "_MIDIPacketListInit", "_MIDIPacketListAdd",
+                    "_MIDIEventListInit", "_MIDIEventListAdd"]),
             ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
@@ -1560,7 +1595,7 @@ def main():
                 budget = 100000000
             elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.audio_security or args.coreaudio or args.http_net or args.system_stack:
                 budget = 200000000
-            elif args.jsc or args.tls_https or args.dns:
+            elif args.jsc or args.tls_https or args.dns or args.coremidi:
                 budget = 400000000
             elif args.audioqueue or args.ml_frameworks or args.avfoundation_media:
                 budget = 600000000
@@ -1579,9 +1614,9 @@ def main():
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
             if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media:
                 runner.append("--writable-files")
-            if args.tls_https or args.dns or args.ml_frameworks or args.avfoundation_media:
+            if args.tls_https or args.dns or args.coremidi or args.ml_frameworks or args.avfoundation_media:
                 runner.append("--host-bootstrap")
-            if args.avfoundation_media:
+            if args.avfoundation_media or args.coremidi:
                 runner.extend(["--wait-budget-ms", "5000"])
             if args.dns:
                 (root / "etc").mkdir(parents=True, exist_ok=True)
