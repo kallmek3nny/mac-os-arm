@@ -27,11 +27,22 @@ constexpr std::uint32_t kXpcMagicV5 = 0x40585043U;        // "CPX@"
 constexpr std::uint32_t kXpcMagicLegacy = 0x42133742U;    // legacy XPC
 constexpr std::uint32_t kXpcVersion5 = 5U;
 
+constexpr std::uint32_t kMigBootstrapCheckIn = 401U;
 constexpr std::uint32_t kMigBootstrapLookUp = 402U;
+constexpr std::uint32_t kMigBootstrapRegister = 403U;
 constexpr std::uint32_t kMigBootstrapLookUp2 = 404U;
+constexpr std::uint32_t kBootstrapNameInUse = 1101U;
 constexpr std::uint32_t kBootstrapUnknownService = 1102U;
-constexpr std::uint32_t kXpcRoutineBootstrapLookUp = 207U; // 0xcf
-constexpr std::uint32_t kXpcRoutineDomainLookUp = 804U;    // 0x324 (xpc_connection_create_mach_service)
+constexpr std::uint32_t kXpcRoutineBootstrapRegister = 204U; // 0xcc (bootstrap_register2)
+constexpr std::uint32_t kXpcRoutineBootstrapCheckIn = 206U;  // 0xce (bootstrap_check_in / 2 / 3)
+constexpr std::uint32_t kXpcRoutineBootstrapLookUp = 207U;   // 0xcf (bootstrap_look_up)
+constexpr std::uint32_t kXpcRoutineDomainLookUp = 804U;      // 0x324 (xpc_connection_create_mach_service client)
+constexpr std::uint32_t kXpcRoutineDomainCheckIn = 805U;     // 0x325 (xpc_connection_create_mach_service listener)
+
+struct XpcPortAttachment {
+    std::uint32_t port{};
+    std::uint8_t disposition{};
+};
 
 constexpr std::array<std::byte, 8> kLittleEndianNdr{
     std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0},
@@ -78,7 +89,12 @@ void pad_to_4(std::vector<std::byte>& out) {
 }
 
 [[nodiscard]] bool parse_xpc_value(
-    std::span<const std::byte> data, std::size_t& offset, XpcValue& out, int depth) {
+    std::span<const std::byte> data,
+    std::size_t& offset,
+    XpcValue& out,
+    std::span<const std::uint32_t> attached_ports,
+    std::size_t& port_cursor,
+    int depth) {
     if (depth > 8 || data.size() - offset < 4U) return false;
     const auto type = read_u32(data, offset);
     offset += 4U;
@@ -152,11 +168,22 @@ void pad_to_4(std::vector<std::byte>& out) {
     }
     case 0x0000b000U: // FD (consumes port descriptor)
     case 0x0000d000U: // MACH_SEND (consumes port descriptor)
+    case 0x00014000U: // ENDPOINT (consumes port descriptor)
         out = {XpcValue::Kind::mach_send};
+        if (port_cursor < attached_ports.size()) {
+            out.port_value = attached_ports[port_cursor++];
+        }
+        return true;
+    case 0x00015000U: // MACH_RECV (consumes port descriptor)
+        out = {XpcValue::Kind::mach_recv};
+        if (port_cursor < attached_ports.size()) {
+            out.port_value = attached_ports[port_cursor++];
+        }
         return true;
     case 0x0000c000U: // SHMEM (8-byte size + port descriptor)
         if (data.size() - offset < 8U) return false;
         offset += 8U;
+        if (port_cursor < attached_ports.size()) ++port_cursor;
         out = {XpcValue::Kind::null_value};
         return true;
     case 0x0000e000U: { // ARRAY
@@ -172,7 +199,7 @@ void pad_to_4(std::vector<std::byte>& out) {
         out.array_value.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
             XpcValue elem{};
-            if (!parse_xpc_value(data.first(end), offset, elem, depth + 1)) return false;
+            if (!parse_xpc_value(data.first(end), offset, elem, attached_ports, port_cursor, depth + 1)) return false;
             out.array_value.push_back(std::move(elem));
         }
         offset = end;
@@ -199,7 +226,7 @@ void pad_to_4(std::vector<std::byte>& out) {
             offset = align4(offset + 1U);
             if (offset > end) return false;
             XpcValue val{};
-            if (!parse_xpc_value(data.first(end), offset, val, depth + 1)) return false;
+            if (!parse_xpc_value(data.first(end), offset, val, attached_ports, port_cursor, depth + 1)) return false;
             out.dict_value->entries.push_back({std::move(key), std::move(val)});
         }
         offset = end;
@@ -213,7 +240,7 @@ void pad_to_4(std::vector<std::byte>& out) {
 void append_xpc_value(
     std::vector<std::byte>& out,
     const XpcValue& value,
-    std::vector<std::uint32_t>& out_ports) {
+    std::vector<XpcPortAttachment>& out_ports) {
     append_u32(out, static_cast<std::uint32_t>(value.kind));
     switch (value.kind) {
     case XpcValue::Kind::null_value:
@@ -250,7 +277,10 @@ void append_xpc_value(
         break;
     }
     case XpcValue::Kind::mach_send:
-        out_ports.push_back(value.port_value);
+        out_ports.push_back({value.port_value, static_cast<std::uint8_t>(kMachMsgTypeMoveSend)});
+        break;
+    case XpcValue::Kind::mach_recv:
+        out_ports.push_back({value.port_value, static_cast<std::uint8_t>(kMachMsgTypeMoveReceive)});
         break;
     case XpcValue::Kind::array: {
         const std::size_t len_offset = out.size();
@@ -282,24 +312,140 @@ void append_xpc_value(
     }
 }
 
+[[nodiscard]] std::vector<std::byte> serialize_xpc_dictionary_attached(
+    const XpcDictionary& dict,
+    std::vector<XpcPortAttachment>& out_ports) {
+    std::vector<std::byte> out;
+    append_u32(out, kXpcMagicV5);
+    append_u32(out, kXpcVersion5);
+    append_u32(out, static_cast<std::uint32_t>(XpcValue::Kind::dictionary));
+    const std::size_t len_offset = out.size();
+    append_u32(out, 0U); // placeholder for body_len
+    append_u32(out, static_cast<std::uint32_t>(dict.entries.size()));
+    for (const auto& entry : dict.entries) {
+        for (char c : entry.key) out.push_back(static_cast<std::byte>(c));
+        out.push_back(std::byte{0});
+        pad_to_4(out);
+        append_xpc_value(out, entry.value, out_ports);
+    }
+    const auto body_len = static_cast<std::uint32_t>(out.size() - (len_offset + 4U));
+    write_u32(out, len_offset, body_len);
+    return out;
+}
+
+[[nodiscard]] std::optional<XpcDictionary> parse_xpc_dictionary_with_ports(
+    std::span<const std::byte> bytes,
+    std::span<const std::uint32_t> attached_ports) {
+    if (bytes.size() < 20U) return std::nullopt;
+    const auto magic = read_u32(bytes, 0);
+    const auto version = read_u32(bytes, 4);
+    if ((magic != kXpcMagicV5 && magic != kXpcMagicLegacy) || version != kXpcVersion5) {
+        return std::nullopt;
+    }
+    const auto root_type = read_u32(bytes, 8);
+    if (root_type != static_cast<std::uint32_t>(XpcValue::Kind::dictionary)) return std::nullopt;
+    const auto body_len = read_u32(bytes, 12);
+    const auto count = read_u32(bytes, 16);
+    if (body_len < 4U || bytes.size() - 16U < body_len || count > 256U) return std::nullopt;
+
+    const auto end = 16U + static_cast<std::size_t>(body_len);
+    std::size_t offset = 20U;
+    std::size_t port_cursor = 0U;
+    XpcDictionary result{};
+    result.entries.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::size_t key_start = offset;
+        while (offset < end && bytes[offset] != std::byte{0}) ++offset;
+        if (offset >= end) return std::nullopt;
+        std::string key(offset - key_start, '\0');
+        if (!key.empty()) std::memcpy(key.data(), bytes.data() + key_start, key.size());
+        offset = align4(offset + 1U);
+        if (offset > end) return std::nullopt;
+        XpcValue val{};
+        if (!parse_xpc_value(bytes.first(end), offset, val, attached_ports, port_cursor, 0)) return std::nullopt;
+        result.entries.push_back({std::move(key), std::move(val)});
+    }
+    return result;
+}
+
+[[nodiscard]] std::string read_mig_service_name(std::span<const std::byte> bytes, std::size_t start) {
+    std::string name;
+    if (bytes.size() <= start) return name;
+    const std::size_t max_len = std::min<std::size_t>(128U, bytes.size() - start);
+    for (std::size_t i = 0; i < max_len; ++i) {
+        const char c = static_cast<char>(std::to_integer<unsigned char>(bytes[start + i]));
+        if (c == '\0') break;
+        name.push_back(c);
+    }
+    return name;
+}
+
+[[nodiscard]] std::vector<std::byte> make_service_instance_uuid(std::uint32_t port) {
+    std::vector<std::byte> uuid(16U, std::byte{0});
+    uuid[0] = std::byte{'B'}; uuid[1] = std::byte{'S'};
+    uuid[2] = std::byte{'V'}; uuid[3] = std::byte{'C'};
+    uuid[6] = std::byte{0x40};
+    uuid[8] = std::byte{0x80};
+    uuid[12] = static_cast<std::byte>((port >> 24U) & 0xffU);
+    uuid[13] = static_cast<std::byte>((port >> 16U) & 0xffU);
+    uuid[14] = static_cast<std::byte>((port >> 8U) & 0xffU);
+    uuid[15] = static_cast<std::byte>(port & 0xffU);
+    return uuid;
+}
+
 [[nodiscard]] std::uint32_t handle_bootstrap_request(
     MachContext& context, const HostMachRequest& req) {
     if (req.reply_port == 0U) return kMachMsgSuccess;
 
-    // 1. Legacy MIG bootstrap_look_up / bootstrap_look_up2 (msgh_id = 402 or 404).
-    if (req.message_id == kMigBootstrapLookUp || req.message_id == kMigBootstrapLookUp2) {
-        std::string name;
-        if (req.bytes.size() >= 36U) {
-            // MIG layout: 24-byte header + 8-byte NDR + 128-byte NUL-terminated service name.
-            const std::size_t start = 32U;
-            const std::size_t max_len = std::min<std::size_t>(128U, req.bytes.size() - start);
-            for (std::size_t i = 0; i < max_len; ++i) {
-                const char c = static_cast<char>(std::to_integer<unsigned char>(req.bytes[start + i]));
-                if (c == '\0') break;
-                name.push_back(c);
-            }
+    // 1a. Legacy MIG bootstrap_check_in (msgh_id = 401).
+    if (req.message_id == kMigBootstrapCheckIn) {
+        const std::string name = read_mig_service_name(req.bytes, 32U);
+        const auto port = context.checkin_guest_bootstrap_service(name);
+        if (port) {
+            std::vector<std::byte> reply(40U, std::byte{0});
+            write_u32(reply, 0, kMachMsgBitsComplex | (kMachMsgTypeMoveSendOnce << 8U));
+            write_u32(reply, 4, static_cast<std::uint32_t>(reply.size()));
+            write_u32(reply, 12, req.reply_port);
+            write_u32(reply, 20, req.message_id + 100U);
+            write_u32(reply, 24, 1U);
+            write_u32(reply, 28, *port);
+            reply[38] = std::byte{kMachMsgTypeMoveReceive};
+            reply[39] = std::byte{0};
+            (void)context.enqueue_host_reply(req.reply_port, std::move(reply), 1U);
+        } else {
+            std::vector<std::byte> reply(36U, std::byte{0});
+            write_u32(reply, 0, kMachMsgTypeMoveSendOnce << 8U);
+            write_u32(reply, 4, static_cast<std::uint32_t>(reply.size()));
+            write_u32(reply, 12, req.reply_port);
+            write_u32(reply, 20, req.message_id + 100U);
+            std::copy(kLittleEndianNdr.begin(), kLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32(reply, 32, kBootstrapNameInUse);
+            (void)context.enqueue_host_reply(req.reply_port, std::move(reply), 1U);
         }
-        const auto found = context.lookup_host_service(name);
+        return kMachMsgSuccess;
+    }
+
+    // 1b. Legacy MIG bootstrap_register / bootstrap_register2 (msgh_id = 403).
+    if (req.message_id == kMigBootstrapRegister) {
+        const std::uint32_t port = (req.complex && req.bytes.size() >= 40U && read_u32(req.bytes, 24U) >= 1U)
+            ? read_u32(req.bytes, 28U) : 0U;
+        const std::string name = read_mig_service_name(req.bytes, 48U);
+        const bool ok = port != 0U && context.register_guest_bootstrap_service(name, port);
+        std::vector<std::byte> reply(36U, std::byte{0});
+        write_u32(reply, 0, kMachMsgTypeMoveSendOnce << 8U);
+        write_u32(reply, 4, static_cast<std::uint32_t>(reply.size()));
+        write_u32(reply, 12, req.reply_port);
+        write_u32(reply, 20, req.message_id + 100U);
+        std::copy(kLittleEndianNdr.begin(), kLittleEndianNdr.end(), reply.begin() + 24);
+        write_u32(reply, 32, ok ? 0U : kBootstrapNameInUse);
+        (void)context.enqueue_host_reply(req.reply_port, std::move(reply), 1U);
+        return kMachMsgSuccess;
+    }
+
+    // 1c. Legacy MIG bootstrap_look_up / bootstrap_look_up2 (msgh_id = 402 or 404).
+    if (req.message_id == kMigBootstrapLookUp || req.message_id == kMigBootstrapLookUp2) {
+        const std::string name = read_mig_service_name(req.bytes, 32U);
+        const auto found = context.lookup_bootstrap_service(name);
         if (found) {
             std::vector<std::byte> reply(40U, std::byte{0});
             write_u32(reply, 0, kMachMsgBitsComplex | (kMachMsgTypeMoveSendOnce << 8U));
@@ -325,11 +471,7 @@ void append_xpc_value(
     }
 
     // 2. Modern libxpc launchd bootstrap routine (XPC v5 payload over mach_msg2).
-    const auto body_offset = mach_inline_body_offset(req.bytes, req.complex);
-    std::optional<XpcDictionary> dict;
-    if (body_offset && *body_offset < req.bytes.size()) {
-        dict = parse_xpc_dictionary(req.bytes.subspan(*body_offset));
-    }
+    const auto dict = parse_xpc_mach_message(req.bytes, req.complex);
     const std::uint32_t routine = (req.message_id & 0x00ffffffU) != 0U
         ? (req.message_id & 0x00ffffffU)
         : static_cast<std::uint32_t>(dict ? dict->get_uint64("routine").value_or(0U) : 0U);
@@ -337,7 +479,7 @@ void append_xpc_value(
     XpcDictionary reply_dict{};
     if (dict && (routine == kXpcRoutineBootstrapLookUp || routine == kXpcRoutineDomainLookUp)) {
         const auto name = dict->get_string("name");
-        const auto found = name ? context.lookup_host_service(*name) : std::nullopt;
+        const auto found = name ? context.lookup_bootstrap_service(*name) : std::nullopt;
         if (found) {
             XpcValue err_val{XpcValue::Kind::int64};
             err_val.int64_value = 0;
@@ -357,6 +499,39 @@ void append_xpc_value(
         } else {
             XpcValue err_val{XpcValue::Kind::int64};
             err_val.int64_value = static_cast<std::int64_t>(kBootstrapUnknownService);
+            reply_dict.entries.push_back({"error", err_val});
+        }
+    } else if (dict && routine == kXpcRoutineBootstrapRegister) {
+        const auto name = dict->get_string("name");
+        const XpcValue* port_entry = dict->find("port");
+        const std::uint32_t port = (port_entry && port_entry->kind == XpcValue::Kind::mach_send)
+            ? port_entry->port_value : 0U;
+        const bool ok = name && port != 0U &&
+            context.register_guest_bootstrap_service(std::string(*name), port);
+        XpcValue err_val{XpcValue::Kind::int64};
+        err_val.int64_value = ok ? 0 : static_cast<std::int64_t>(kBootstrapNameInUse);
+        reply_dict.entries.push_back({"error", err_val});
+    } else if (dict && (routine == kXpcRoutineBootstrapCheckIn || routine == kXpcRoutineDomainCheckIn)) {
+        const auto name = dict->get_string("name");
+        const auto checked_in = name
+            ? context.checkin_guest_bootstrap_service(std::string(*name))
+            : std::nullopt;
+        if (checked_in) {
+            XpcValue err_val{XpcValue::Kind::int64};
+            err_val.int64_value = 0;
+            reply_dict.entries.push_back({"error", err_val});
+            XpcValue non_launch{XpcValue::Kind::boolean};
+            non_launch.bool_value = false;
+            reply_dict.entries.push_back({"non-launching", non_launch});
+            XpcValue inst{XpcValue::Kind::uuid};
+            inst.data_value = make_service_instance_uuid(*checked_in);
+            reply_dict.entries.push_back({"instance", std::move(inst)});
+            XpcValue port_val{XpcValue::Kind::mach_recv};
+            port_val.port_value = *checked_in;
+            reply_dict.entries.push_back({"port", port_val});
+        } else {
+            XpcValue err_val{XpcValue::Kind::int64};
+            err_val.int64_value = static_cast<std::int64_t>(kBootstrapNameInUse);
             reply_dict.entries.push_back({"error", err_val});
         }
     } else {
@@ -692,55 +867,39 @@ std::optional<std::size_t> mach_inline_body_offset(
 }
 
 std::optional<XpcDictionary> parse_xpc_dictionary(std::span<const std::byte> bytes) {
-    if (bytes.size() < 20U) return std::nullopt;
-    const auto magic = read_u32(bytes, 0);
-    const auto version = read_u32(bytes, 4);
-    if ((magic != kXpcMagicV5 && magic != kXpcMagicLegacy) || version != kXpcVersion5) {
-        return std::nullopt;
-    }
-    const auto root_type = read_u32(bytes, 8);
-    if (root_type != static_cast<std::uint32_t>(XpcValue::Kind::dictionary)) return std::nullopt;
-    const auto body_len = read_u32(bytes, 12);
-    const auto count = read_u32(bytes, 16);
-    if (body_len < 4U || bytes.size() - 16U < body_len || count > 256U) return std::nullopt;
+    return parse_xpc_dictionary_with_ports(bytes, {});
+}
 
-    const auto end = 16U + static_cast<std::size_t>(body_len);
-    std::size_t offset = 20U;
-    XpcDictionary result{};
-    result.entries.reserve(count);
-    for (std::uint32_t i = 0; i < count; ++i) {
-        const std::size_t key_start = offset;
-        while (offset < end && bytes[offset] != std::byte{0}) ++offset;
-        if (offset >= end) return std::nullopt;
-        std::string key(offset - key_start, '\0');
-        if (!key.empty()) std::memcpy(key.data(), bytes.data() + key_start, key.size());
-        offset = align4(offset + 1U);
-        if (offset > end) return std::nullopt;
-        XpcValue val{};
-        if (!parse_xpc_value(bytes.first(end), offset, val, 0)) return std::nullopt;
-        result.entries.push_back({std::move(key), std::move(val)});
+std::optional<XpcDictionary> parse_xpc_mach_message(std::span<const std::byte> bytes, bool complex) {
+    if (bytes.size() < kMachMsgHeaderSize) return std::nullopt;
+    std::vector<std::uint32_t> ports;
+    std::size_t offset = kMachMsgHeaderSize;
+    if (complex) {
+        if (bytes.size() - offset < 4U) return std::nullopt;
+        const auto descriptor_count = read_u32(bytes, offset);
+        offset += 4U;
+        for (std::uint32_t i = 0; i < descriptor_count; ++i) {
+            if (bytes.size() - offset < 12U) return std::nullopt;
+            const auto type = std::to_integer<std::uint32_t>(bytes[offset + 11U]);
+            const std::size_t desc_size = type == 0U ? 12U : 16U;
+            if (bytes.size() - offset < desc_size) return std::nullopt;
+            if (type == 0U) {
+                ports.push_back(read_u32(bytes, offset));
+            }
+            offset += desc_size;
+        }
     }
-    return result;
+    if (offset >= bytes.size()) return std::nullopt;
+    return parse_xpc_dictionary_with_ports(bytes.subspan(offset), ports);
 }
 
 std::vector<std::byte> serialize_xpc_dictionary(
     const XpcDictionary& dict,
     std::vector<std::uint32_t>& out_ports) {
-    std::vector<std::byte> out;
-    append_u32(out, kXpcMagicV5);
-    append_u32(out, kXpcVersion5);
-    append_u32(out, static_cast<std::uint32_t>(XpcValue::Kind::dictionary));
-    const std::size_t len_offset = out.size();
-    append_u32(out, 0U); // placeholder for body_len
-    append_u32(out, static_cast<std::uint32_t>(dict.entries.size()));
-    for (const auto& entry : dict.entries) {
-        for (char c : entry.key) out.push_back(static_cast<std::byte>(c));
-        out.push_back(std::byte{0});
-        pad_to_4(out);
-        append_xpc_value(out, entry.value, out_ports);
-    }
-    const auto body_len = static_cast<std::uint32_t>(out.size() - (len_offset + 4U));
-    write_u32(out, len_offset, body_len);
+    std::vector<XpcPortAttachment> attached;
+    auto out = serialize_xpc_dictionary_attached(dict, attached);
+    out_ports.reserve(out_ports.size() + attached.size());
+    for (const auto& a : attached) out_ports.push_back(a.port);
     return out;
 }
 
@@ -748,8 +907,8 @@ std::vector<std::byte> build_xpc_mach_message(
     std::uint32_t reply_port,
     std::uint32_t message_id,
     const XpcDictionary& dict) {
-    std::vector<std::uint32_t> ports;
-    auto payload = serialize_xpc_dictionary(dict, ports);
+    std::vector<XpcPortAttachment> ports;
+    auto payload = serialize_xpc_dictionary_attached(dict, ports);
     const bool complex = !ports.empty();
     const std::size_t header_and_desc = kMachMsgHeaderSize + (complex ? 4U + ports.size() * 12U : 0U);
     std::vector<std::byte> message(header_and_desc + payload.size(), std::byte{0});
@@ -763,8 +922,8 @@ std::vector<std::byte> build_xpc_mach_message(
         write_u32(message, 24, static_cast<std::uint32_t>(ports.size()));
         for (std::size_t i = 0; i < ports.size(); ++i) {
             const std::size_t off = 28U + i * 12U;
-            write_u32(message, off, ports[i]);
-            message[off + 10U] = std::byte{kMachMsgTypeMoveSend};
+            write_u32(message, off, ports[i].port);
+            message[off + 10U] = std::byte{ports[i].disposition};
             message[off + 11U] = std::byte{0}; // MACH_MSG_PORT_DESCRIPTOR
         }
     }

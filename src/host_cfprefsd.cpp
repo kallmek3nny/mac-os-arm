@@ -408,6 +408,7 @@ void serialize_xpc_value_as_plist_xml(std::string& xml, const XpcValue& value, i
         break;
     case XpcValue::Kind::null_value:
     case XpcValue::Kind::mach_send:
+    case XpcValue::Kind::mach_recv:
         xml += "<string></string>\n";
         break;
     }

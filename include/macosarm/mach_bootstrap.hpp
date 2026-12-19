@@ -33,6 +33,7 @@ struct XpcValue {
         mach_send = 0x0000d000U,
         array = 0x0000e000U,
         dictionary = 0x0000f000U,
+        mach_recv = 0x00015000U,
     };
 
     Kind kind{Kind::null_value};
@@ -77,6 +78,11 @@ inline constexpr std::uint32_t kXpcMessageIdW00tInline = 0x77494e74U; // 'wINt'
 // Parse an "XPC@" v5 serialized dictionary from a Mach message body (starting at
 // the XPC magic). Returns std::nullopt if malformed or truncated.
 [[nodiscard]] std::optional<XpcDictionary> parse_xpc_dictionary(std::span<const std::byte> bytes);
+
+// Parse an "XPC@" v5 serialized dictionary from a complete Mach message, binding
+// any mach_send / mach_recv entries in wire order to the Mach port descriptors.
+[[nodiscard]] std::optional<XpcDictionary> parse_xpc_mach_message(
+    std::span<const std::byte> bytes, bool complex);
 
 // Serialize a dictionary into Apple's "XPC@" v5 wire format. Any mach_send
 // entries are appended in order to out_ports so the caller can emit matching

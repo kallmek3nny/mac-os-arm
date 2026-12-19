@@ -1046,6 +1046,72 @@ std::optional<std::uint32_t> MachContext::lookup_host_service(std::string_view n
     return std::nullopt;
 }
 
+bool MachContext::register_guest_bootstrap_service(std::string name, std::uint32_t port) {
+    if (name.empty() || port == 0U || port == kMachPortDead) return false;
+    if (lookup_host_service(name).has_value()) return false;
+    const auto it = local_ports_.find(port);
+    if (it == local_ports_.end() || it->second.kind != PortKind::receive) return false;
+    if (it->second.refs < kMachPortUrefsMax) ++it->second.refs;
+    ++it->second.make_send_count;
+    it->second.awaiting_sender = false;
+    guest_bootstrap_services_[std::move(name)] = port;
+    return true;
+}
+
+std::optional<std::uint32_t> MachContext::checkin_guest_bootstrap_service(std::string name) {
+    if (name.empty() || lookup_host_service(name).has_value()) return std::nullopt;
+    if (guest_bootstrap_services_.find(name) != guest_bootstrap_services_.end()) {
+        return std::nullopt;
+    }
+    const auto allocated = allocate_port(
+        kMachPortRightReceive, kMachPortDefaultQueueLimit, /*insert_send=*/true);
+    if (!allocated) return std::nullopt;
+    guest_bootstrap_services_.emplace(std::move(name), allocated.value);
+    return allocated.value;
+}
+
+std::optional<std::uint32_t> MachContext::lookup_bootstrap_service(std::string_view name) noexcept {
+    if (const auto host_port = lookup_host_service(name)) {
+        return host_port;
+    }
+    for (const auto& [svc_name, port] : guest_bootstrap_services_) {
+        if (svc_name != name) continue;
+        const auto it = local_ports_.find(port);
+        if (it == local_ports_.end() || it->second.kind != PortKind::receive) {
+            return std::nullopt;
+        }
+        // Grant the caller its own send right reference while retaining bootstrap's ref.
+        if (it->second.refs < kMachPortUrefsMax) ++it->second.refs;
+        ++it->second.make_send_count;
+        it->second.awaiting_sender = false;
+        return port;
+    }
+    return std::nullopt;
+}
+
+bool MachContext::is_bootstrap_service_port(std::uint32_t port) const noexcept {
+    if (port == 0U) return false;
+    if (is_host_service_port(port)) return true;
+    for (const auto& [svc_name, svc_port] : guest_bootstrap_services_) {
+        (void)svc_name;
+        if (svc_port == port) return true;
+    }
+    return false;
+}
+
+void MachContext::set_port_connection_service(std::uint32_t port, std::uint32_t service_port) noexcept {
+    if (const auto it = local_ports_.find(port); it != local_ports_.end()) {
+        it->second.connection_service_port = service_port;
+    }
+}
+
+bool MachContext::is_connection_for_service(std::uint32_t connection_port, std::uint32_t service_port) const noexcept {
+    if (connection_port == 0U || service_port == 0U) return false;
+    const auto it = local_ports_.find(connection_port);
+    if (it == local_ports_.end() || it->second.kind != PortKind::receive) return false;
+    return it->second.connection_service_port == service_port;
+}
+
 bool MachContext::is_host_service_port(std::uint32_t port) const noexcept {
     return host_services_.find(port) != host_services_.end();
 }
@@ -2082,7 +2148,7 @@ MachTrapDispatchResult dispatch_mach_port(CpuState& state, GuestAddressSpace& me
         write32(bytes, 0, result.value);
         return finish(memory.write(state.x[2], bytes) ? 0 : kMachKernInvalidAddress);
     }
-    const auto publish = [&](std::uint32_t right, std::uint32_t limit, std::uint32_t flags, std::uint64_t output, std::uint64_t port_context) {
+    const auto publish = [&](std::uint32_t right, std::uint32_t limit, std::uint32_t flags, std::uint64_t output, std::uint64_t port_context, std::uint32_t conn_service = 0U) {
         if (right != kMachPortRightReceive && right != kMachPortRightPortSet && right != kMachPortRightDeadName) return finish(kMachKernInvalidValue);
         if (!memory.probe_write(output, 4)) return finish(kMachKernInvalidAddress);
         const auto allocated = context.allocate_port(right, limit, (flags & kMachPortOptionsInsertSend) != 0, port_context, flags);
@@ -2092,6 +2158,9 @@ MachTrapDispatchResult dispatch_mach_port(CpuState& state, GuestAddressSpace& me
         if (!memory.write(output, bytes)) {
             if (!context.rollback_reply_port_allocation(allocated.value)) (void)context.destroy_port(allocated.value);
             return finish(kMachKernInvalidAddress);
+        }
+        if (conn_service != 0U) {
+            context.set_port_connection_service(allocated.value, conn_service);
         }
         state.x[0] = 0;
         return MachTrapDispatchResult{MachTrapDispatchError::none, number, allocated.value};
@@ -2115,20 +2184,23 @@ MachTrapDispatchResult dispatch_mach_port(CpuState& state, GuestAddressSpace& me
         std::any_of(options.begin() + (connection ? 12 : 8), options.end(), [](std::byte byte) { return byte != std::byte{0}; })) {
         return finish(kMachKernInvalidArgument);
     }
+    std::uint32_t connection_service = 0U;
     if (connection) {
         const auto service = read32(options, 8);
         if (!service) return finish(kMachKernInvalidArgument);
         if (service != kMachPortAnonymousService) {
-            // No launchd service labels are installed in the guest namespace.
             const auto type = context.port_type(service);
             if (!type || service == kMachPortDead) return finish(kMachKernInvalidName);
             if (!(type.value & (1U << (kMachPortRightSend + 16)))) return finish(kMachKernInvalidRight);
-            return finish(kMachKernInvalidCapability);
+            if (!context.is_bootstrap_service_port(service)) {
+                return finish(kMachKernInvalidCapability);
+            }
+            connection_service = service;
         }
     }
     const auto limit = flags & kMachPortOptionsQueueLimit ? read32(options, 4) : kMachPortDefaultQueueLimit;
     if (limit > kMachPortMaxQueueLimit) return finish(kMachKernInvalidValue);
-    return publish(kMachPortRightReceive, limit, flags, state.x[3], state.x[2]);
+    return publish(kMachPortRightReceive, limit, flags, state.x[3], state.x[2], connection_service);
 }
 
 } // namespace macosarm

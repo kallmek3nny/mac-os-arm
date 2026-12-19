@@ -216,6 +216,7 @@ def main():
     modes.add_argument("--powerd-distnoted", action="store_true", help="Exercise unmodified stock IOKit PowerManagement (powerd IOPMAssertion, IOPSCopyPowerSourcesInfo, IOPMConnection, NSProcessInfo activity) and CoreFoundation distributed notifications (distnoted XPC)")
     modes.add_argument("--cfprefs-userinfo", action="store_true", help="Exercise unmodified stock libsystem_info (getpwuid/getpwnam/getgrgid/getgrnam), Foundation (NSUserName/NSHomeDirectory/NSUserDefaults), and CoreFoundation CFPreferences via cfprefsd XPC + POSIX shm generation counters")
     modes.add_argument("--opendirectory-logd", action="store_true", help="Exercise unmodified stock libsystem_info opendirectoryd membership/libinfo RPCs (mbr_*, getpwuuid, getgruuid, getgrouplist, getpwent/getgrent, getservbyname/port) and libsystem_trace/libdispatch Unified Logging firehose + logd.events")
+    modes.add_argument("--xpc-nsxpc", action="store_true", help="Exercise unmodified stock bootstrap_register2/bootstrap_check_in/bootstrap_look_up, libxpc named Mach service listener/client, and Foundation NSXPCListener/NSXPCConnection/NSXPCInterface remote ObjC proxy RPC")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -320,7 +321,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -443,6 +444,10 @@ def main():
         inspect_name = "/usr/lib/system/libsystem_info.dylib"
         symbol = "_mbr_uid_to_uuid"
         expected_stdout = b"stock opendirectory logd ok\n"
+    elif args.xpc_nsxpc:
+        install_name = inspect_name = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
+        symbol = "_OBJC_CLASS_$_NSXPCListener"
+        expected_stdout = b"stock xpc nsxpc ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -1041,6 +1046,42 @@ def main():
                     "_os_activity_scope_enter", "_os_activity_scope_leave",
                     "_os_signpost_id_generate", "__os_signpost_emit_with_name_impl",
                     "_os_release"]),
+            ]
+        elif args.xpc_nsxpc:
+            test_source = Path(__file__).resolve().parent / "guest" / "xpc_nsxpc_probe.m"
+            compiler.extend(["-fblocks", "-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_strcmp", "_memset",
+                    "_mach_task_self_", "_bootstrap_port",
+                    "_mach_port_allocate", "_mach_port_deallocate", "_mach_msg",
+                    "_bootstrap_register2", "_bootstrap_check_in", "_bootstrap_look_up",
+                    "_dispatch_queue_create", "_dispatch_semaphore_create",
+                    "_dispatch_semaphore_signal", "_dispatch_semaphore_wait",
+                    "_dispatch_time", "_dispatch_release",
+                    "__NSConcreteStackBlock", "__NSConcreteGlobalBlock",
+                    "__Block_object_assign", "__Block_object_dispose",
+                    "_xpc_connection_create_mach_service", "_xpc_connection_set_event_handler",
+                    "_xpc_connection_resume", "_xpc_connection_cancel",
+                    "_xpc_connection_send_message", "_xpc_connection_send_message_with_reply_sync",
+                    "_xpc_dictionary_create", "_xpc_dictionary_create_reply",
+                    "_xpc_dictionary_set_string", "_xpc_dictionary_set_int64",
+                    "_xpc_dictionary_get_string", "_xpc_dictionary_get_int64",
+                    "_xpc_get_type", "__xpc_type_connection", "__xpc_type_dictionary",
+                    "_xpc_release"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_OBJC_CLASS_$_NSObject", "_OBJC_METACLASS_$_NSObject",
+                    "__objc_empty_cache", "_objc_alloc", "_objc_alloc_init",
+                    "_objc_getClass", "_sel_registerName", "_objc_msgSend", "_objc_msgSendSuper2",
+                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop",
+                    "_objc_retain", "_objc_release"]),
+                write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
+                    "___CFConstantStringClassReference"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSString",
+                    "_OBJC_CLASS_$_NSXPCListener",
+                    "_OBJC_CLASS_$_NSXPCConnection",
+                    "_OBJC_CLASS_$_NSXPCInterface"]),
             ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
@@ -1756,7 +1797,7 @@ def main():
                 budget = 100000000
             elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.audio_security or args.coreaudio or args.http_net or args.system_stack:
                 budget = 200000000
-            elif args.jsc or args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd:
+            elif args.jsc or args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc:
                 budget = 400000000
             elif args.audioqueue or args.ml_frameworks or args.avfoundation_media:
                 budget = 600000000
@@ -1775,9 +1816,9 @@ def main():
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
             if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb:
                 runner.append("--writable-files")
-            if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.ml_frameworks or args.avfoundation_media:
+            if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.ml_frameworks or args.avfoundation_media:
                 runner.append("--host-bootstrap")
-            if args.avfoundation_media or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd:
+            if args.avfoundation_media or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc:
                 runner.extend(["--wait-budget-ms", "5000"])
             if args.opendirectory_logd:
                 runner.append("--trace-oslog")

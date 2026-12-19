@@ -499,6 +499,7 @@ constexpr std::uint32_t kPortExtractMemberMessageId = 3227U;
 constexpr std::uint32_t kPortGetContextMessageId = 3228U;
 constexpr std::uint32_t kPortSetContextMessageId = 3229U;
 constexpr std::uint32_t kPortDestructMessageId = 3232U;
+constexpr std::uint32_t kPortIsConnectionForServiceMessageId = 3240U; // 0xca8
 constexpr std::uint32_t kHostBasicInfoFlavor = 1U;
 constexpr std::uint32_t kHostPriorityInfoFlavor = 5U;
 constexpr std::uint32_t kHostPreferredUserArchFlavor = 12U;
@@ -920,6 +921,25 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 write_u32_le(reply, 32, ret);
                 if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
             }
+            return {};
+        }
+        if (id == kPortIsConnectionForServiceMessageId) {
+            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+            std::uint32_t ret = kMigBadArguments;
+            if (!complex && bytes.size() == 40U &&
+                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                const auto conn_port = read_u32_le(bytes, 32);
+                const auto svc_port = read_u32_le(bytes, 36);
+                ret = context.is_connection_for_service(conn_port, svc_port)
+                    ? kMachKernSuccess
+                    : kMachKernInvalidCapability;
+            }
+            std::vector<std::byte> reply(ret == kMachKernSuccess ? 44U : 36U, std::byte{0});
+            write_service_reply_header(reply, reply_port, id);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32_le(reply, 32, ret);
+            // filter_policy_id (uint64_t at +36..+43) remains 0 when ret == KERN_SUCCESS.
+            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
             return {};
         }
         if (id == kPortAllocateMessageId) {

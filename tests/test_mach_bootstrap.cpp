@@ -1428,6 +1428,167 @@ void test_shared_memory_entry_forwarding_and_cfprefsd() {
            "com.apple.cfprefsd.daemon is not stubbed with invalid empty XPC replies");
 }
 
+void test_guest_bootstrap_checkin_and_register() {
+    Fixture f;
+    install_host_bootstrap(f.ctx);
+    const auto reply = f.mach_trap(kMachTrapReplyPort, {});
+    expect(reply != 0U, "guest bootstrap test reply port allocates");
+
+    auto str_val = [](std::string s) {
+        XpcValue v{XpcValue::Kind::string};
+        v.string_value = std::move(s);
+        return v;
+    };
+    auto u64_val = [](std::uint64_t n) {
+        XpcValue v{XpcValue::Kind::uint64};
+        v.uint64_value = n;
+        return v;
+    };
+
+    // 1. XPC routine 805 (0x325, xpc_connection_create_mach_service LISTENER) checks in a fresh receive port.
+    XpcDictionary ci_req{};
+    ci_req.entries.push_back({"type", u64_val(6U)});
+    ci_req.entries.push_back({"handle", u64_val(0U)});
+    ci_req.entries.push_back({"flags", u64_val(0U)});
+    ci_req.entries.push_back({"name", str_val("com.guest.listener")});
+    std::vector<std::uint32_t> ports;
+    const auto ci_body = serialize_xpc_dictionary(ci_req, ports);
+    std::vector<std::byte> ci_msg(kMachMsgHeaderSize + ci_body.size(), std::byte{0});
+    put_u32(ci_msg, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(ci_msg, 4, static_cast<std::uint32_t>(ci_msg.size()));
+    put_u32(ci_msg, 8, f.ctx.bootstrap_port());
+    put_u32(ci_msg, 12, reply);
+    put_u32(ci_msg, 20, 0x40000325U);
+    std::copy(ci_body.begin(), ci_body.end(), ci_msg.begin() + kMachMsgHeaderSize);
+    expect(static_cast<bool>(f.vm.write(kBufBase, ci_msg)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, ci_msg.size(), 512U, reply, 0, 0}) == 0U,
+           "launchd routine 805 (0x325) domain check-in succeeds");
+    std::array<std::byte, 512> ci_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, ci_rep)), "read domain check-in reply");
+    const std::uint32_t ci_rep_size = get_u32(ci_rep, 4);
+    const std::uint32_t listener_port = get_u32(ci_rep, 28);
+    const auto ci_parsed = parse_xpc_mach_message(std::span<const std::byte>{ci_rep}.first(ci_rep_size), true);
+    expect(listener_port != 0U && f.ctx.is_receive_port(listener_port) &&
+               std::to_integer<std::uint32_t>(ci_rep[38]) == kMachMsgTypeMoveReceive &&
+               ci_parsed.has_value() && ci_parsed->get_int64("error") == std::optional<std::int64_t>{0} &&
+               ci_parsed->find("port") != nullptr &&
+               ci_parsed->find("port")->kind == XpcValue::Kind::mach_recv &&
+               ci_parsed->find("port")->port_value == listener_port,
+           "domain check-in returns live guest receive port with XPC_TYPE_MACH_RECV + MOVE_RECEIVE");
+
+    // 2. Routine 804 (0x324) lookup resolves guest-checked-in service and grants a send right.
+    XpcDictionary lk_req{};
+    lk_req.entries.push_back({"name", str_val("com.guest.listener")});
+    ports.clear();
+    const auto lk_body = serialize_xpc_dictionary(lk_req, ports);
+    std::vector<std::byte> lk_msg(kMachMsgHeaderSize + lk_body.size(), std::byte{0});
+    put_u32(lk_msg, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(lk_msg, 4, static_cast<std::uint32_t>(lk_msg.size()));
+    put_u32(lk_msg, 8, f.ctx.bootstrap_port());
+    put_u32(lk_msg, 12, reply);
+    put_u32(lk_msg, 20, 0x40000324U);
+    std::copy(lk_body.begin(), lk_body.end(), lk_msg.begin() + kMachMsgHeaderSize);
+    expect(static_cast<bool>(f.vm.write(kBufBase, lk_msg)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, lk_msg.size(), 512U, reply, 0, 0}) == 0U,
+           "routine 804 lookup finds guest-checked-in service");
+    std::array<std::byte, 512> lk_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, lk_rep)) && get_u32(lk_rep, 28) == listener_port &&
+               std::to_integer<std::uint32_t>(lk_rep[38]) == kMachMsgTypeMoveSend,
+           "routine 804 returns listener_port with MOVE_SEND");
+
+    // 3. Routine 204 (0xcc, bootstrap_register2) with preceding domain-port descriptor (2 port descriptors!).
+    const auto custom_port = f.ctx.allocate_port(kMachPortRightReceive, kMachPortDefaultQueueLimit, true).value;
+    expect(custom_port != 0U, "allocate custom guest service port");
+    XpcDictionary reg_req{};
+    XpcValue dom_port_val{XpcValue::Kind::mach_send};
+    dom_port_val.port_value = f.ctx.bootstrap_port();
+    XpcValue svc_port_val{XpcValue::Kind::mach_send};
+    svc_port_val.port_value = custom_port;
+    reg_req.entries.push_back({"type", u64_val(7U)});
+    reg_req.entries.push_back({"handle", u64_val(0U)});
+    reg_req.entries.push_back({"domain-port", dom_port_val});
+    reg_req.entries.push_back({"name", str_val("com.guest.registered")});
+    reg_req.entries.push_back({"port", svc_port_val});
+    reg_req.entries.push_back({"flags", u64_val(0U)});
+    ports.clear();
+    const auto reg_body = serialize_xpc_dictionary(reg_req, ports);
+    expect(ports.size() == 2U && ports[0] == f.ctx.bootstrap_port() && ports[1] == custom_port,
+           "bootstrap_register2 request serializes domain-port then service port");
+    std::vector<std::byte> reg_msg(kMachMsgHeaderSize + 4U + 2U * 12U + reg_body.size(), std::byte{0});
+    put_u32(reg_msg, 0, kMachMsgBitsComplex | kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(reg_msg, 4, static_cast<std::uint32_t>(reg_msg.size()));
+    put_u32(reg_msg, 8, f.ctx.bootstrap_port());
+    put_u32(reg_msg, 12, reply);
+    put_u32(reg_msg, 20, 0x400000ccU);
+    put_u32(reg_msg, 24, 2U);
+    put_u32(reg_msg, 28, f.ctx.bootstrap_port());
+    reg_msg[38] = std::byte{kMachMsgTypeCopySend};
+    put_u32(reg_msg, 40, custom_port);
+    reg_msg[50] = std::byte{kMachMsgTypeCopySend};
+    std::copy(reg_body.begin(), reg_body.end(), reg_msg.begin() + 52);
+    expect(static_cast<bool>(f.vm.write(kBufBase, reg_msg)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, reg_msg.size(), 512U, reply, 0, 0}) == 0U,
+           "routine 204 (bootstrap_register2) completes");
+    std::array<std::byte, 512> reg_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, reg_rep)), "read bootstrap_register2 reply");
+    const auto reg_parsed = parse_xpc_mach_message(std::span<const std::byte>{reg_rep}.first(get_u32(reg_rep, 4)), false);
+    expect(reg_parsed.has_value() && reg_parsed->get_int64("error") == std::optional<std::int64_t>{0},
+           "bootstrap_register2 returns error=0");
+    expect(f.ctx.lookup_bootstrap_service("com.guest.registered") == std::optional<std::uint32_t>{custom_port},
+           "bootstrap lookup resolves guest-registered port (descriptor 1, not domain-port)");
+
+    // 4. MPO_CONNECTION_PORT with checked-in guest service port + MIG 3240 (mach_port_is_connection_for_service).
+    std::array<std::byte, kMachPortOptionsSize> conn_opts{};
+    put_u32(conn_opts, 0, kMachPortOptionsConnection | kMachPortOptionsContextAsGuard | kMachPortOptionsStrict | kMachPortOptionsInsertSend);
+    put_u32(conn_opts, 8, listener_port);
+    expect(static_cast<bool>(f.vm.write(kBufBase, conn_opts)) &&
+               f.mach_trap(kMachTrapPortConstruct, {f.ctx.task_self_port(), kBufBase, 0x1234U, kBufBase + 64U}) == 0U,
+           "mach_port_construct accepts MPO_CONNECTION_PORT referencing a checked-in guest service port");
+    std::array<std::byte, 4> conn_port_bytes{};
+    expect(static_cast<bool>(f.vm.read(kBufBase + 64U, conn_port_bytes)), "read derived connection port");
+    const std::uint32_t derived_conn_port = get_u32(conn_port_bytes, 0);
+    expect(derived_conn_port != 0U && f.ctx.is_connection_for_service(derived_conn_port, listener_port),
+           "derived connection port is recorded against listener_port");
+
+    std::array<std::byte, 40> chk_req{};
+    put_u32(chk_req, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(chk_req, 4, 40U);
+    put_u32(chk_req, 8, f.ctx.task_self_port());
+    put_u32(chk_req, 12, reply);
+    put_u32(chk_req, 20, 3240U); // mach_port_is_connection_for_service (0xca8)
+    chk_req[28] = std::byte{1};
+    put_u32(chk_req, 32, derived_conn_port);
+    put_u32(chk_req, 36, listener_port);
+    expect(static_cast<bool>(f.vm.write(kBufBase, chk_req)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 40U, 64U, reply, 0, 0}) == 0U,
+           "MIG 3240 mach_port_is_connection_for_service succeeds");
+    std::array<std::byte, 44> chk_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, chk_rep)) && get_u32(chk_rep, 20) == 3340U &&
+               get_u32(chk_rep, 4) == 44U && get_u32(chk_rep, 32) == 0U,
+           "MIG 3240 returns KERN_SUCCESS (44-byte reply) for valid derived connection port");
+
+    // 5. Attempting to hijack an existing host service fails with BOOTSTRAP_NAME_IN_USE (1101).
+    XpcDictionary hijack_req{};
+    hijack_req.entries.push_back({"name", str_val("com.apple.pasteboard.1")});
+    ports.clear();
+    const auto hj_body = serialize_xpc_dictionary(hijack_req, ports);
+    std::vector<std::byte> hj_msg(kMachMsgHeaderSize + hj_body.size(), std::byte{0});
+    put_u32(hj_msg, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
+    put_u32(hj_msg, 4, static_cast<std::uint32_t>(hj_msg.size()));
+    put_u32(hj_msg, 8, f.ctx.bootstrap_port());
+    put_u32(hj_msg, 12, reply);
+    put_u32(hj_msg, 20, 0x400000ceU);
+    std::copy(hj_body.begin(), hj_body.end(), hj_msg.begin() + kMachMsgHeaderSize);
+    expect(static_cast<bool>(f.vm.write(kBufBase, hj_msg)) &&
+               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, hj_msg.size(), 512U, reply, 0, 0}) == 0U,
+           "host service hijack check-in returns error cleanly");
+    std::array<std::byte, 512> hj_rep{};
+    expect(static_cast<bool>(f.vm.read(kBufBase, hj_rep)), "read hijack reply");
+    const auto hj_parsed = parse_xpc_mach_message(std::span<const std::byte>{hj_rep}.first(get_u32(hj_rep, 4)), false);
+    expect(hj_parsed.has_value() && hj_parsed->get_int64("error") == std::optional<std::int64_t>{1101},
+           "cannot check in over an existing host daemon");
+}
+
 } // namespace
 
 int main() {
@@ -1438,6 +1599,7 @@ int main() {
     test_skylight_hierarchical_layer_tree();
     test_pasteboard_xpc_service();
     test_shared_memory_entry_forwarding_and_cfprefsd();
+    test_guest_bootstrap_checkin_and_register();
     if (g_failures != 0) return 1;
     std::cout << "mach bootstrap and host display tests passed\n";
     return 0;

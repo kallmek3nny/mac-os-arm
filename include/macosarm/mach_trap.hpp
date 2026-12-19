@@ -748,6 +748,14 @@ public:
     [[nodiscard]] bool adopt_host_service_port(std::uint32_t port, HostMachServiceHandler handler);
     void unregister_host_service(std::uint32_t port) noexcept;
     [[nodiscard]] std::optional<std::uint32_t> lookup_host_service(std::string_view name) const noexcept;
+    // Guest-hosted launchd bootstrap service registry (bootstrap_register2,
+    // bootstrap_check_in, xpc_connection_create_mach_service listener, NSXPCListener).
+    [[nodiscard]] bool register_guest_bootstrap_service(std::string name, std::uint32_t port);
+    [[nodiscard]] std::optional<std::uint32_t> checkin_guest_bootstrap_service(std::string name);
+    [[nodiscard]] std::optional<std::uint32_t> lookup_bootstrap_service(std::string_view name) noexcept;
+    [[nodiscard]] bool is_bootstrap_service_port(std::uint32_t port) const noexcept;
+    void set_port_connection_service(std::uint32_t port, std::uint32_t service_port) noexcept;
+    [[nodiscard]] bool is_connection_for_service(std::uint32_t connection_port, std::uint32_t service_port) const noexcept;
     [[nodiscard]] bool is_host_service_port(std::uint32_t port) const noexcept;
     [[nodiscard]] std::uint32_t dispatch_host_service(const HostMachRequest& request);
     void set_iokit_trap_handler(HostIokitTrapHandler handler) { iokit_trap_handler_ = std::move(handler); }
@@ -919,6 +927,7 @@ private:
     };
     std::unordered_map<std::uint32_t, HostServiceEntry> host_services_;
     std::unordered_map<std::string, std::uint32_t> host_service_names_;
+    std::unordered_map<std::string, std::uint32_t> guest_bootstrap_services_;
     std::unordered_map<std::uint32_t, std::vector<std::byte>> host_memory_entries_;
     std::unordered_map<std::uint32_t, std::uint64_t> host_memory_mapped_addresses_;
     std::unordered_map<std::uint32_t, GuestMemoryEntry> guest_memory_entries_;
@@ -1008,6 +1017,7 @@ private:
         std::uint64_t context{};
         std::optional<std::uint64_t> guard;
         std::uint32_t options{};
+        std::uint32_t connection_service_port{};
         std::uint32_t destroyed_notify{};
         std::uint32_t no_senders_notify{};
         bool awaiting_sender{};
