@@ -170,6 +170,11 @@ bool GuestThreadGroup::start_workqueue_turn(DarwinHostServices& host) {
             if (host.query_descriptor_readiness(arr) != 0U) return false;
             return arr[0].revents != 0;
         }
+        if (event.filter == GuestWorkqueue::vnode_filter) {
+            const auto vres = host.query_vnode_events(static_cast<std::int32_t>(event.ident), event.vnode_seq);
+            if (!vres || vres.closed) return true;
+            return ((event.value | vres.notes) & event.interests) != 0U;
+        }
         if (event.filter == GuestWorkqueue::sock_filter) {
             DarwinHostServices::HostPollQuery q{};
             q.fd = static_cast<std::int32_t>(event.ident);

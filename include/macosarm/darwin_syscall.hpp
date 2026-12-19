@@ -608,6 +608,7 @@ constexpr std::uint32_t kDarwinRenameSwap = 0x00000002U;
 constexpr std::uint32_t kDarwinRenameExcl = 0x00000004U;
 constexpr std::uint32_t kDarwinRenameNofollowAny = 0x00000010U;
 constexpr std::uint64_t kDarwinSysWait4 = 7;
+constexpr std::uint64_t kDarwinSysWaitid = 173;
 constexpr std::uint64_t kDarwinSysPosixSpawn = 244;
 constexpr std::uint64_t kDarwinSysGettid = 286;
 constexpr std::uint64_t kDarwinSysPsynchRwLongrdlock = 297;
@@ -628,6 +629,7 @@ constexpr std::uint64_t kDarwinSysAuditon = 351;
 constexpr std::uint64_t kDarwinSysGetauid = 353;
 constexpr std::uint64_t kDarwinSysGetauditAddr = 357;
 constexpr std::uint64_t kDarwinSysWait4Nocancel = 400;
+constexpr std::uint64_t kDarwinSysWaitidNocancel = 416;
 constexpr std::uint64_t kDarwinSysAuditSessionSelf = 428;
 constexpr std::uint64_t kDarwinSysCsrctl = 483;
 
@@ -672,10 +674,24 @@ constexpr std::int16_t kDarwinPollWrband = 0x0100;
 constexpr std::int16_t kDarwinEvfiltRead = -1;
 constexpr std::int16_t kDarwinEvfiltWrite = -2;
 constexpr std::int16_t kDarwinEvfiltVnode = -4;
+constexpr std::int16_t kDarwinEvfiltProc = -5;
 constexpr std::int16_t kDarwinEvfiltSignal = -6;
 constexpr std::int16_t kDarwinEvfiltTimer = -7;
 constexpr std::int16_t kDarwinEvfiltUser = -10;
 constexpr std::int16_t kDarwinEvfiltSock = -13;
+
+constexpr std::uint32_t kDarwinNoteDelete = 0x00000001U;
+constexpr std::uint32_t kDarwinNoteWrite = 0x00000002U;
+constexpr std::uint32_t kDarwinNoteExtend = 0x00000004U;
+constexpr std::uint32_t kDarwinNoteAttrib = 0x00000008U;
+constexpr std::uint32_t kDarwinNoteLink = 0x00000010U;
+constexpr std::uint32_t kDarwinNoteRename = 0x00000020U;
+constexpr std::uint32_t kDarwinNoteRevoke = 0x00000040U;
+
+constexpr std::uint32_t kDarwinNoteExit = 0x80000000U;
+constexpr std::uint32_t kDarwinNoteFork = 0x40000000U;
+constexpr std::uint32_t kDarwinNoteExec = 0x20000000U;
+constexpr std::uint32_t kDarwinNoteExitStatus = 0x04000000U;
 constexpr std::uint32_t kDarwinNoteConnreset = 0x00000001U;
 constexpr std::uint32_t kDarwinNoteReadclosed = 0x00000002U;
 constexpr std::uint32_t kDarwinNoteWriteclosed = 0x00000004U;
@@ -2501,6 +2517,23 @@ public:
         const auto desc = descriptor_flags(fd);
         if (!desc) return {desc.error};
         return {0U};
+    }
+
+    struct HostVnodeEventResult {
+        std::uint32_t notes{};
+        std::uint64_t latest_seq{};
+        bool closed{};
+        std::uint32_t error{};
+
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0U; }
+    };
+
+    [[nodiscard]] virtual HostVnodeEventResult query_vnode_events(
+        std::int32_t fd, std::uint64_t since_seq) {
+        static_cast<void>(since_seq);
+        const auto desc = descriptor_flags(fd);
+        if (!desc) return {0U, 0ULL, true, desc.error};
+        return {0U, 0ULL, false, 0U};
     }
 
 private:

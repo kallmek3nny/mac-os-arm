@@ -2136,11 +2136,14 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
                 if (found == descriptors_.end()) return nullptr;
                 auto copy = std::make_shared<GuestDescriptor>(found->second);
                 copy->close_on_exec = false;
+                copy->guard.reset();
+                copy->guard_flags = 0U;
                 return copy;
             },
             [this](std::shared_ptr<void> boxed) -> std::int32_t {
                 auto desc = std::static_pointer_cast<GuestDescriptor>(std::move(boxed));
                 if (!desc) return -1;
+                if (desc->file) all_files_.push_back(desc->file);
                 return allocate_descriptor(*desc);
             },
             [this](std::span<HostPollQuery> queries) -> std::uint32_t {
@@ -2150,6 +2153,12 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
                 const auto found = descriptors_.find(fd);
                 if (found == descriptors_.end()) return nullptr;
                 return found->second.io;
+            },
+            [this](std::int32_t fd, std::uint64_t since_seq) -> HostVnodeEventResult {
+                return query_vnode_events(fd, since_seq);
+            },
+            [this](std::uint32_t pid) -> HostChildWaitResult {
+                return peek_child_exit(pid);
             },
         };
     }
@@ -2557,9 +2566,39 @@ public:
     [[nodiscard]] const std::shared_ptr<macosarm::PosixShmRegistry>& shm_registry() const noexcept { return shm_registry_; }
     [[nodiscard]] const std::shared_ptr<macosarm::HostFileMetaStore>& file_meta_store() const noexcept { return file_meta_store_; }
     void set_fsevents_bus(std::shared_ptr<macosarm::HostFSEventsBus> bus) noexcept { fsevents_bus_ = std::move(bus); }
+    void notify_vnode_key(std::string_view key, std::uint32_t notes) {
+        if (file_meta_store_ && !key.empty() && notes != 0U) {
+            file_meta_store_->record_vnode_event(key, notes);
+        }
+    }
+    void notify_vnode_file(const GuestFile& file, std::uint32_t notes) {
+        const std::string key = file.unlinked
+            ? macosarm::HostFileMetaStore::unlinked_ofd_key(file.ofd_id)
+            : file.guest_path;
+        notify_vnode_key(key, notes);
+    }
     void notify_fs_event(std::string_view guest_path, std::uint32_t wire_flags) {
         if (fsevents_bus_ && !guest_path.empty()) {
             (void)fsevents_bus_->record_event(guest_path, wire_flags, true);
+        }
+        if (file_meta_store_ && !guest_path.empty()) {
+            std::uint32_t notes = 0U;
+            if ((wire_flags & macosarm::kFSEventWireItemModified) != 0U) notes |= macosarm::kDarwinNoteWrite;
+            if ((wire_flags & (macosarm::kFSEventWireItemInodeMetaMod | macosarm::kFSEventWireItemChangeOwner)) != 0U) {
+                notes |= macosarm::kDarwinNoteAttrib;
+            }
+            if (notes != 0U) {
+                file_meta_store_->record_vnode_event(guest_path, notes);
+            }
+            if ((wire_flags & (macosarm::kFSEventWireItemCreated | macosarm::kFSEventWireItemRemoved |
+                               macosarm::kFSEventWireItemRenamed)) != 0U &&
+                guest_path.size() > 1U && guest_path.front() == '/') {
+                const auto slash = guest_path.find_last_of('/');
+                const std::string_view parent = (slash == 0U || slash == std::string_view::npos)
+                    ? std::string_view("/")
+                    : guest_path.substr(0U, slash);
+                file_meta_store_->record_vnode_event(parent, macosarm::kDarwinNoteWrite);
+            }
         }
     }
 
@@ -2812,6 +2851,7 @@ public:
                     }
                 }
             }
+            notify_vnode_key(location.guest, macosarm::kDarwinNoteAttrib);
         }
         return {error};
     }
@@ -2824,7 +2864,9 @@ public:
             if (file->unlinked) return {macosarm::kDarwinErrnoEnoent};
             return set_path_times(file->guest_path, update);
         }
-        return {set_native_times_fd(file->native_fd, update)};
+        const auto error = set_native_times_fd(file->native_fd, update);
+        if (error == 0U) notify_vnode_file(*file, macosarm::kDarwinNoteAttrib);
+        return {error};
     }
 
     macosarm::HostOpenResult shm_open_object(
@@ -3052,6 +3094,7 @@ public:
         auto* file = file_of(fd);
         if (!file || !file->writable()) return {macosarm::kDarwinErrnoEinval};
         if (file->directory) return {macosarm::kDarwinErrnoEisdir};
+        const std::int64_t old_size = file->size();
         const auto result = file->resize(length);
         if (const auto found = shared_files_.find(file->identity); found != shared_files_.end()) {
             if (auto shared = found->second.lock()) {
@@ -3060,8 +3103,15 @@ public:
             }
         }
         if (result) {
-            notify_fs_event(file->guest_path,
-                macosarm::kFSEventWireItemModified | macosarm::kFSEventWireItemIsFile);
+            if (file->unlinked) {
+                notify_vnode_file(*file, macosarm::kDarwinNoteWrite | macosarm::kDarwinNoteAttrib |
+                    (length > old_size ? macosarm::kDarwinNoteExtend : 0U));
+            } else {
+                notify_fs_event(file->guest_path,
+                    macosarm::kFSEventWireItemModified | macosarm::kFSEventWireItemInodeMetaMod |
+                    macosarm::kFSEventWireItemIsFile);
+                if (length > old_size) notify_vnode_key(file->guest_path, macosarm::kDarwinNoteExtend);
+            }
         }
         return result;
     }
@@ -3273,9 +3323,13 @@ public:
         if (target.error != 0U) return {target.error};
         if (!writable_files_ || target.read_only_virtual) return {macosarm::kDarwinErrnoErofs};
         const auto err = file_meta_store_->set_xattr(target.key, name, value, position, options);
-        if (err == 0U && !target.key.empty() && target.key.front() == '/') {
-            notify_fs_event(target.key, macosarm::kFSEventWireItemInodeMetaMod |
-                (target.directory ? macosarm::kFSEventWireItemIsDir : macosarm::kFSEventWireItemIsFile));
+        if (err == 0U && !target.key.empty()) {
+            if (target.key.front() == '/') {
+                notify_fs_event(target.key, macosarm::kFSEventWireItemInodeMetaMod |
+                    (target.directory ? macosarm::kFSEventWireItemIsDir : macosarm::kFSEventWireItemIsFile));
+            } else {
+                notify_vnode_key(target.key, macosarm::kDarwinNoteAttrib);
+            }
         }
         return {err};
     }
@@ -3300,9 +3354,13 @@ public:
         if (target.error != 0U) return {target.error};
         if (!writable_files_ || target.read_only_virtual) return {macosarm::kDarwinErrnoErofs};
         const auto err = file_meta_store_->remove_xattr(target.key, name);
-        if (err == 0U && !target.key.empty() && target.key.front() == '/') {
-            notify_fs_event(target.key, macosarm::kFSEventWireItemInodeMetaMod |
-                (target.directory ? macosarm::kFSEventWireItemIsDir : macosarm::kFSEventWireItemIsFile));
+        if (err == 0U && !target.key.empty()) {
+            if (target.key.front() == '/') {
+                notify_fs_event(target.key, macosarm::kFSEventWireItemInodeMetaMod |
+                    (target.directory ? macosarm::kFSEventWireItemIsDir : macosarm::kFSEventWireItemIsFile));
+            } else {
+                notify_vnode_key(target.key, macosarm::kDarwinNoteAttrib);
+            }
         }
         return {err};
     }
@@ -3753,6 +3811,7 @@ public:
         }
 #endif
         file_identities_.insert_or_assign(target.guest, identity);
+        notify_vnode_key(source.guest, macosarm::kDarwinNoteLink);
         notify_fs_event(target.guest,
             macosarm::kFSEventWireItemCreated | macosarm::kFSEventWireItemIsHardlink | macosarm::kFSEventWireItemIsFile);
         return {0};
@@ -4174,6 +4233,7 @@ public:
         if (resolved.error != 0U) return {resolved.error};
         if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
         file_meta_overrides_[identity_for_resolved(resolved)].perm_mode = static_cast<std::uint16_t>(mode & 07777U);
+        notify_vnode_key(resolved.guest, macosarm::kDarwinNoteAttrib);
         return {0};
     }
 
@@ -4183,6 +4243,7 @@ public:
         if (!file) return {macosarm::kDarwinErrnoEinval};
         if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
         file_meta_overrides_[file->identity].perm_mode = static_cast<std::uint16_t>(mode & 07777U);
+        notify_vnode_file(*file, macosarm::kDarwinNoteAttrib);
         return {0};
     }
 
@@ -4200,6 +4261,7 @@ public:
         auto& meta = file_meta_overrides_[identity_for_resolved(resolved)];
         if (uid != 0xffffffffU) meta.uid = uid;
         if (gid != 0xffffffffU) meta.gid = gid;
+        notify_vnode_key(resolved.guest, macosarm::kDarwinNoteAttrib);
         return {0};
     }
 
@@ -4214,6 +4276,7 @@ public:
         auto& meta = file_meta_overrides_[file->identity];
         if (uid != 0xffffffffU) meta.uid = uid;
         if (gid != 0xffffffffU) meta.gid = gid;
+        notify_vnode_file(*file, macosarm::kDarwinNoteAttrib);
         return {0};
     }
 
@@ -4224,6 +4287,7 @@ public:
         if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
         if ((flags & 0xffff0000U) != 0U) return {macosarm::kDarwinErrnoEperm};
         file_meta_overrides_[identity_for_resolved(resolved)].flags = flags;
+        notify_vnode_key(resolved.guest, macosarm::kDarwinNoteAttrib);
         return {0};
     }
 
@@ -4234,6 +4298,7 @@ public:
         if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
         if ((flags & 0xffff0000U) != 0U) return {macosarm::kDarwinErrnoEperm};
         file_meta_overrides_[file->identity].flags = flags;
+        notify_vnode_file(*file, macosarm::kDarwinNoteAttrib);
         return {0};
     }
 
@@ -4588,10 +4653,17 @@ public:
         std::span<const std::byte> bytes,
         std::int64_t offset) override {
         if (auto* file = file_of(fd)) {
+            const std::int64_t old_size = file->size();
             const auto res = file->write_at(bytes, offset);
             if (res.error == 0 && !bytes.empty()) {
-                notify_fs_event(file->guest_path,
-                    macosarm::kFSEventWireItemModified | macosarm::kFSEventWireItemIsFile);
+                const bool extended = file->size() > old_size;
+                if (file->unlinked) {
+                    notify_vnode_file(*file, macosarm::kDarwinNoteWrite | (extended ? macosarm::kDarwinNoteExtend : 0U));
+                } else {
+                    notify_fs_event(file->guest_path,
+                        macosarm::kFSEventWireItemModified | macosarm::kFSEventWireItemIsFile);
+                    if (extended) notify_vnode_key(file->guest_path, macosarm::kDarwinNoteExtend);
+                }
             }
             return res;
         }
@@ -4811,10 +4883,17 @@ public:
         std::span<const std::byte> bytes) override {
         if (auto* io = io_of(fd)) return io_engine_->write(*io, bytes);
         if (auto* file = file_of(fd)) {
+            const std::int64_t old_size = file->size();
             const auto res = file->write(bytes);
             if (res.error == 0 && !bytes.empty()) {
-                notify_fs_event(file->guest_path,
-                    macosarm::kFSEventWireItemModified | macosarm::kFSEventWireItemIsFile);
+                const bool extended = file->size() > old_size;
+                if (file->unlinked) {
+                    notify_vnode_file(*file, macosarm::kDarwinNoteWrite | (extended ? macosarm::kDarwinNoteExtend : 0U));
+                } else {
+                    notify_fs_event(file->guest_path,
+                        macosarm::kFSEventWireItemModified | macosarm::kFSEventWireItemIsFile);
+                    if (extended) notify_vnode_key(file->guest_path, macosarm::kDarwinNoteExtend);
+                }
             }
             return res;
         }
@@ -5265,12 +5344,25 @@ public:
                                 const macosarm::MachContext& parent_mach) override;
     HostExecResult exec_image(const HostSpawnRequest& request) override;
 
+    HostVnodeEventResult query_vnode_events(std::int32_t fd, std::uint64_t since_seq) override {
+        const auto* file = file_of(fd);
+        if (file == nullptr) {
+            return {0U, 0ULL, true, is_open(fd) ? macosarm::kDarwinErrnoEinval : kGuestErrnoEbadf};
+        }
+        const std::string key = file->unlinked
+            ? macosarm::HostFileMetaStore::unlinked_ofd_key(file->ofd_id)
+            : file->guest_path;
+        if (key.empty() || !file_meta_store_) return {0U, 0ULL, false, 0U};
+        const auto [notes, latest] = file_meta_store_->query_vnode_events(key, since_seq);
+        return {notes, latest, false, 0U};
+    }
+
     HostChildWaitResult wait_child(std::int32_t pid, std::uint32_t options) override {
-        static_cast<void>(options);
+        const bool nowait = (options & 0x20U /* WNOWAIT */) != 0U;
         for (auto it = children_.begin(); it != children_.end(); ++it) {
             if (pid == -1 || pid == 0 || static_cast<std::uint32_t>(pid) == it->pid) {
                 const auto found = *it;
-                children_.erase(it);
+                if (!nowait) children_.erase(it);
                 return {found.pid, found.wait_status, 0};
             }
         }

@@ -226,6 +226,7 @@ struct PthreadRegistrationPreflight {
 struct GuestWorkqueue {
     static constexpr std::uint16_t read_filter = 0xffff; // EVFILT_READ (-1)
     static constexpr std::uint16_t write_filter = 0xfffe; // EVFILT_WRITE (-2)
+    static constexpr std::uint16_t vnode_filter = 0xfffc; // EVFILT_VNODE (-4)
     static constexpr std::uint16_t proc_filter = 0xfffb; // EVFILT_PROC (-5)
     static constexpr std::uint16_t signal_filter = 0xfffa; // EVFILT_SIGNAL (-6)
     static constexpr std::uint16_t timer_filter = 0xfff9; // EVFILT_TIMER (-7)
@@ -250,6 +251,7 @@ struct GuestWorkqueue {
         std::uint64_t timer_period_ns{};
         bool timer_absolute{};
         bool timer_fired_once{};
+        std::uint64_t vnode_seq{};
     };
     std::vector<Event> events;
     // Pre-posted NOTE_WL_SYNC_WAKE (workloop, ident) pairs awaiting NOTE_WL_SYNC_WAIT.

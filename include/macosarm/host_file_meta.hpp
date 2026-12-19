@@ -117,7 +117,23 @@ public:
     void release_all_posix_locks(std::uint32_t pid);
     void release_ofd(std::uint64_t ofd_id);
 
+    // Vnode mutation event log for kqueue / libdispatch EVFILT_VNODE watchers.
+    void record_vnode_event(std::string_view file_key, std::uint32_t notes);
+    [[nodiscard]] std::uint64_t current_vnode_seq(std::string_view file_key) const;
+    [[nodiscard]] std::pair<std::uint32_t, std::uint64_t> query_vnode_events(
+        std::string_view file_key, std::uint64_t since_seq) const;
+
 private:
+    struct VnodeEventEntry {
+        std::uint64_t seq{};
+        std::uint32_t notes{};
+    };
+    struct VnodeEventLog {
+        static constexpr std::size_t kMaxHistory = 256U;
+        std::uint64_t latest_seq{};
+        std::uint32_t overflow_notes{};
+        std::vector<VnodeEventEntry> entries;
+    };
     struct LockEntry {
         FileLockKind kind{FileLockKind::posix_pid};
         std::uint64_t owner_id{};
@@ -136,6 +152,7 @@ private:
     std::uint64_t next_ofd_id_{1U};
     std::map<std::string, std::map<std::string, std::vector<std::byte>>, std::less<>> xattrs_;
     std::map<std::string, std::vector<LockEntry>, std::less<>> locks_;
+    std::map<std::string, VnodeEventLog, std::less<>> vnode_events_;
 };
 
 } // namespace macosarm

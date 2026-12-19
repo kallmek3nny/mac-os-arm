@@ -49,6 +49,8 @@ struct GuestIoDescriptorBridge {
     std::function<std::int32_t(std::shared_ptr<void>)> import_fd{};
     std::function<std::uint32_t(std::span<DarwinHostServices::HostPollQuery>)> query_readiness{};
     std::function<std::shared_ptr<GuestIoObject>(std::int32_t)> lookup_io{};
+    std::function<DarwinHostServices::HostVnodeEventResult(std::int32_t, std::uint64_t)> query_vnode_events{};
+    std::function<DarwinHostServices::HostChildWaitResult(std::uint32_t)> peek_child_exit{};
 };
 
 class GuestIoEngine;

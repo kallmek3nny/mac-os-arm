@@ -463,6 +463,8 @@ struct KqueueFilter {
     bool timer_fired_once{};
     std::int64_t last_reported_data{};
     bool clear_armed{true};
+    std::uint64_t vnode_seq{};
+    std::uint32_t pending_vnode_notes{};
 };
 
 class KqueueObject final : public GuestIoObject {
@@ -2458,7 +2460,7 @@ DarwinHostServices::HostKeventResult GuestIoEngine::poll_kqueue(
             change.filter == kDarwinEvfiltRead || change.filter == kDarwinEvfiltWrite ||
             change.filter == kDarwinEvfiltTimer || change.filter == kDarwinEvfiltUser ||
             change.filter == kDarwinEvfiltSignal || change.filter == kDarwinEvfiltVnode ||
-            change.filter == kDarwinEvfiltSock;
+            change.filter == kDarwinEvfiltProc || change.filter == kDarwinEvfiltSock;
         if (!supported_filter) {
             emit_receipt_or_error(change, kDarwinErrnoEinval);
             continue;
@@ -2502,7 +2504,15 @@ DarwinHostServices::HostKeventResult GuestIoEngine::poll_kqueue(
                 emit_receipt_or_error(change, kDarwinErrnoEinval);
                 continue;
             }
-            if (it == kq.filters_.end()) {
+            if (change.filter == kDarwinEvfiltProc) {
+                if (change.ident == 0 || change.ident > UINT32_MAX ||
+                    !bridge.peek_child_exit || !bridge.peek_child_exit(static_cast<std::uint32_t>(change.ident))) {
+                    emit_receipt_or_error(change, kDarwinErrnoEsrch);
+                    continue;
+                }
+            }
+            const bool newly_added = (it == kq.filters_.end());
+            if (newly_added) {
                 if (kq.filters_.size() >= kMaxKqueueFilters) {
                     emit_receipt_or_error(change, kDarwinErrnoEnomem);
                     continue;
@@ -2520,6 +2530,12 @@ DarwinHostServices::HostKeventResult GuestIoEngine::poll_kqueue(
             it->ext = change.ext;
             it->enabled = (change.flags & kDarwinEvDisable) == 0U;
             it->clear_armed = true;
+            if (change.filter == kDarwinEvfiltVnode && newly_added) {
+                it->pending_vnode_notes = 0U;
+                it->vnode_seq = bridge.query_vnode_events
+                    ? bridge.query_vnode_events(static_cast<std::int32_t>(change.ident), 0ULL).latest_seq
+                    : 0ULL;
+            }
             if (change.filter == kDarwinEvfiltTimer) {
                 const auto dur = timer_duration_ns(change.fflags, change.data);
                 it->timer_absolute = (change.fflags & kDarwinNoteAbsolute) != 0U;
@@ -2644,6 +2660,40 @@ DarwinHostServices::HostKeventResult GuestIoEngine::poll_kqueue(
             } else if (!f.timer_absolute || !f.timer_fired_once) {
                 if (!result.next_timer_deadline || f.timer_next_ns < *result.next_timer_deadline) {
                     result.next_timer_deadline = f.timer_next_ns;
+                }
+            }
+        } else if (f.filter == kDarwinEvfiltVnode) {
+            if (bridge.query_vnode_events) {
+                const auto vres = bridge.query_vnode_events(static_cast<std::int32_t>(f.ident), f.vnode_seq);
+                if (vres.closed || !vres) {
+                    if (!peek_only) to_delete.push_back(idx);
+                    continue;
+                }
+                const std::uint32_t combined = f.pending_vnode_notes | vres.notes;
+                const std::uint32_t matched = combined & f.fflags;
+                if (matched != 0U) {
+                    ready = true;
+                    out.fflags = matched;
+                    out.data = 0;
+                    if (!peek_only) {
+                        f.vnode_seq = vres.latest_seq;
+                        f.pending_vnode_notes = (f.flags & kDarwinEvClear) ? 0U : combined;
+                    }
+                } else if (!peek_only && vres.latest_seq > f.vnode_seq) {
+                    f.vnode_seq = vres.latest_seq;
+                }
+            }
+        } else if (f.filter == kDarwinEvfiltProc) {
+            if (bridge.peek_child_exit) {
+                const auto exited = bridge.peek_child_exit(static_cast<std::uint32_t>(f.ident));
+                if (exited) {
+                    ready = true;
+                    out.flags |= kDarwinEvEof | kDarwinEvOneshot;
+                    out.fflags = kDarwinNoteExit | (f.fflags & kDarwinNoteExitStatus);
+                    out.data = (f.fflags & kDarwinNoteExitStatus)
+                        ? static_cast<std::int64_t>(static_cast<std::uint32_t>(exited.wait_status))
+                        : 0;
+                    if (!peek_only) to_delete.push_back(idx);
                 }
             }
         } else if (f.filter == kDarwinEvfiltSignal) {

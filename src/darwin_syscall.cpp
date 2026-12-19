@@ -2455,12 +2455,13 @@ constexpr unsigned ev_udata_specific = 0x100, ev_vanished = 0x200, ev_error = 0x
     const auto notes = pthread_record_u32(record, 24);
     const bool thread_request = filter == GuestWorkqueue::workloop_filter;
     const bool fd_filter = filter == GuestWorkqueue::read_filter || filter == GuestWorkqueue::write_filter;
+    const bool vnode_filter = filter == GuestWorkqueue::vnode_filter;
     const bool sock_filter = filter == GuestWorkqueue::sock_filter;
     const bool proc_filter = filter == GuestWorkqueue::proc_filter;
     const bool timer_filter = filter == GuestWorkqueue::timer_filter;
     const bool signal_filter = filter == GuestWorkqueue::signal_filter;
-    if (!thread_request && !fd_filter && !sock_filter && !proc_filter && !timer_filter && !signal_filter &&
-        filter != GuestWorkqueue::user_filter && filter != GuestWorkqueue::memory_filter &&
+    if (!thread_request && !fd_filter && !vnode_filter && !sock_filter && !proc_filter && !timer_filter &&
+        !signal_filter && filter != GuestWorkqueue::user_filter && filter != GuestWorkqueue::memory_filter &&
         filter != GuestWorkqueue::mach_filter) return kDarwinErrnoEnotsup;
     if (action & ~0x3ffU) return kDarwinErrnoEnotsup;
     constexpr auto vanish_required = ev_add | ev_dispatch | ev_udata_specific;
@@ -2548,6 +2549,10 @@ constexpr unsigned ev_udata_specific = 0x100, ev_vanished = 0x200, ev_error = 0x
         if (host.query_descriptor_readiness(arr) == 0U && (arr[0].revents & kDarwinPollNval) != 0) {
             return kDarwinErrnoEbadf;
         }
+    } else if (vnode_filter) {
+        if (id > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) return kDarwinErrnoEbadf;
+        const auto vres = host.query_vnode_events(static_cast<std::int32_t>(id), 0ULL);
+        if (!vres || vres.closed) return vres.error != 0U ? vres.error : kDarwinErrnoEbadf;
     } else if (proc_filter) {
         if (id == 0 || id > UINT32_MAX) return kDarwinErrnoEsrch;
         if (!host.peek_child_exit(static_cast<std::uint32_t>(id))) return kDarwinErrnoEsrch;
@@ -2596,6 +2601,13 @@ constexpr unsigned ev_udata_specific = 0x100, ev_vanished = 0x200, ev_error = 0x
     } else if (fd_filter || sock_filter) {
         it->interests = notes;
         if (creating && sock_filter) it->value = 0U;
+        store_guest_word(it->record, 12, pthread_record_u32(record, 12), 4);
+    } else if (vnode_filter) {
+        it->interests = notes;
+        if (creating) {
+            it->value = 0U;
+            it->vnode_seq = host.query_vnode_events(static_cast<std::int32_t>(id), 0ULL).latest_seq;
+        }
         store_guest_word(it->record, 12, pthread_record_u32(record, 12), 4);
     } else if (timer_filter) {
         it->interests = notes;
@@ -2799,6 +2811,26 @@ void deliver_mach_event(MachContext& context, GuestAddressSpace& memory, const M
                 const auto avail = (event.filter == GuestWorkqueue::read_filter) ? arr[0].read_bytes : arr[0].write_bytes;
                 store_guest_word(output, 24, 0, 8);
                 store_guest_word(output, 32, static_cast<std::uint64_t>(avail), 8);
+            }
+        } else if (event.filter == GuestWorkqueue::vnode_filter) {
+            const auto vres = host.query_vnode_events(static_cast<std::int32_t>(event.ident), event.vnode_seq);
+            if (!vres || vres.closed) {
+                behavior |= ev_oneshot | (event.report_vanish ? ev_vanished : ev_eof);
+                store_guest_word(output, 10, behavior, 2);
+                store_guest_word(output, 24, 0, 8);
+                store_guest_word(output, 32, 0, 8);
+            } else {
+                const std::uint32_t combined = event.value | vres.notes;
+                const std::uint32_t matched = combined & event.interests;
+                if (matched == 0U) {
+                    if (vres.latest_seq > event.vnode_seq) event.vnode_seq = vres.latest_seq;
+                    continue;
+                }
+                event.vnode_seq = vres.latest_seq;
+                event.value = (behavior & (ev_clear | ev_dispatch)) ? 0U : combined;
+                store_guest_word(output, 24, matched, 4);
+                store_guest_word(output, 28, 0, 4);
+                store_guest_word(output, 32, 0, 8);
             }
         } else if (event.filter == GuestWorkqueue::sock_filter) {
             DarwinHostServices::HostPollQuery q{};
@@ -4834,6 +4866,56 @@ SyscallDispatchResult dispatch_darwin_syscall(
             }
         }
         set_success(state, waited.child_pid);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysWaitid:
+    case kDarwinSysWaitidNocancel: {
+        // XNU syscalls.master #173/#416: int waitid(idtype_t idtype, id_t id, siginfo_t *infop, int options).
+        const auto idtype = static_cast<std::uint32_t>(state.x[0]);
+        const auto id = static_cast<std::uint32_t>(state.x[1]);
+        const std::uint64_t infop = state.x[2];
+        const auto options = static_cast<std::uint32_t>(state.x[3]);
+        constexpr std::uint32_t kWaitidAllowed = 0x3fU; // WNOHANG|WUNTRACED|WEXITED|WSTOPPED|WCONTINUED|WNOWAIT
+        if (idtype > 2U || (options & ~kWaitidAllowed) != 0U || (options & 0x1cU /* WEXITED|WSTOPPED|WCONTINUED */) == 0U) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (infop == 0U || !address_space.probe_write(infop, 104U)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        std::int32_t query_pid = -1;
+        if (idtype == 1U) { // P_PID
+            if (id == 0U) {
+                set_error(state, kDarwinErrnoEinval);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            query_pid = static_cast<std::int32_t>(id);
+        }
+        const auto waited = host.wait_child(query_pid, options);
+        if (!waited) {
+            set_error(state, waited.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        std::array<std::byte, 104> siginfo{};
+        if (waited.child_pid != 0U) {
+            const auto ws = static_cast<std::uint32_t>(waited.wait_status);
+            const std::uint32_t term_sig = ws & 0x7fU;
+            const bool exited = (term_sig == 0U);
+            const std::uint32_t si_code = exited ? 1U /* CLD_EXITED */ : 2U /* CLD_KILLED */;
+            const std::uint32_t si_status = exited ? ((ws >> 8U) & 0xffU) : term_sig;
+            store_guest_word(siginfo, 0U, 20U, 4U);                     // si_signo = SIGCHLD
+            store_guest_word(siginfo, 4U, 0U, 4U);                      // si_errno = 0
+            store_guest_word(siginfo, 8U, si_code, 4U);                 // si_code
+            store_guest_word(siginfo, 12U, waited.child_pid, 4U);       // si_pid
+            store_guest_word(siginfo, 16U, kDarwinSyntheticUserId, 4U); // si_uid
+            store_guest_word(siginfo, 20U, si_status, 4U);              // si_status
+        }
+        if (!address_space.write(infop, siginfo)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        set_success(state, 0U);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
     case kDarwinSysProcInfo: {

@@ -283,6 +283,36 @@ void HostFileMetaStore::move_path(std::string_view from, std::string_view to, bo
         auto& target = locks_[dst];
         target.insert(target.end(), entries.begin(), entries.end());
     }
+
+    // Move vnode event logs matching `from` and append NOTE_RENAME (0x20).
+    std::vector<std::pair<std::string, VnodeEventLog>> moved_v;
+    for (auto it = vnode_events_.begin(); it != vnode_events_.end();) {
+        if (path_matches(it->first, from, include_descendants)) {
+            std::string dst = std::string(to) + it->first.substr(from.size());
+            moved_v.emplace_back(std::move(dst), std::move(it->second));
+            it = vnode_events_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    bool moved_exact = false;
+    for (auto& [dst, log] : moved_v) {
+        if (dst == to) moved_exact = true;
+        if (log.entries.size() >= VnodeEventLog::kMaxHistory) {
+            log.overflow_notes |= log.entries.front().notes;
+            log.entries.erase(log.entries.begin());
+        }
+        log.entries.push_back({++log.latest_seq, 0x00000020U /* NOTE_RENAME */});
+        vnode_events_[dst] = std::move(log);
+    }
+    if (!moved_exact && !to.empty()) {
+        auto& log = vnode_events_[std::string(to)];
+        if (log.entries.size() >= VnodeEventLog::kMaxHistory) {
+            log.overflow_notes |= log.entries.front().notes;
+            log.entries.erase(log.entries.begin());
+        }
+        log.entries.push_back({++log.latest_seq, 0x00000020U /* NOTE_RENAME */});
+    }
 }
 
 void HostFileMetaStore::remove_xattrs(std::string_view path, bool include_descendants) {
@@ -334,10 +364,21 @@ void HostFileMetaStore::swap_xattrs(std::string_view lhs, std::string_view rhs) 
 
 void HostFileMetaStore::detach_unlinked_xattrs(std::string_view path, std::uint64_t ofd_id) {
     std::lock_guard<std::mutex> lock(mutex_);
+    const std::string ofd_key = unlinked_ofd_key(ofd_id);
     const auto fit = xattrs_.find(path);
     if (fit != xattrs_.end() && !fit->second.empty()) {
-        xattrs_[unlinked_ofd_key(ofd_id)] = fit->second;
+        xattrs_[ofd_key] = fit->second;
     }
+    VnodeEventLog log{};
+    if (const auto vit = vnode_events_.find(path); vit != vnode_events_.end()) {
+        log = vit->second;
+    }
+    if (log.entries.size() >= VnodeEventLog::kMaxHistory) {
+        log.overflow_notes |= log.entries.front().notes;
+        log.entries.erase(log.entries.begin());
+    }
+    log.entries.push_back({++log.latest_seq, 0x00000001U /* NOTE_DELETE */});
+    vnode_events_[ofd_key] = std::move(log);
 }
 
 FileLockQueryResult HostFileMetaStore::test_lock(
@@ -483,7 +524,9 @@ void HostFileMetaStore::release_all_posix_locks(std::uint32_t pid) {
 
 void HostFileMetaStore::release_ofd(std::uint64_t ofd_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    xattrs_.erase(unlinked_ofd_key(ofd_id));
+    const std::string ofd_key = unlinked_ofd_key(ofd_id);
+    xattrs_.erase(ofd_key);
+    vnode_events_.erase(ofd_key);
     for (auto it = locks_.begin(); it != locks_.end();) {
         auto& list = it->second;
         list.erase(
@@ -498,6 +541,40 @@ void HostFileMetaStore::release_ofd(std::uint64_t ofd_id) {
             ++it;
         }
     }
+}
+
+void HostFileMetaStore::record_vnode_event(std::string_view file_key, std::uint32_t notes) {
+    if (file_key.empty() || notes == 0U) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& log = vnode_events_[std::string(file_key)];
+    if (log.entries.size() >= VnodeEventLog::kMaxHistory) {
+        log.overflow_notes |= log.entries.front().notes;
+        log.entries.erase(log.entries.begin());
+    }
+    log.entries.push_back({++log.latest_seq, notes});
+}
+
+std::uint64_t HostFileMetaStore::current_vnode_seq(std::string_view file_key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = vnode_events_.find(file_key);
+    return it == vnode_events_.end() ? 0ULL : it->second.latest_seq;
+}
+
+std::pair<std::uint32_t, std::uint64_t> HostFileMetaStore::query_vnode_events(
+    std::string_view file_key, std::uint64_t since_seq) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = vnode_events_.find(file_key);
+    if (it == vnode_events_.end()) return {0U, 0ULL};
+    const auto& log = it->second;
+    if (since_seq >= log.latest_seq) return {0U, log.latest_seq};
+    std::uint32_t mask = 0U;
+    if (!log.entries.empty() && since_seq + 1ULL < log.entries.front().seq) {
+        mask |= log.overflow_notes;
+    }
+    for (const auto& ev : log.entries) {
+        if (ev.seq > since_seq) mask |= ev.notes;
+    }
+    return {mask, log.latest_seq};
 }
 
 } // namespace macosarm
