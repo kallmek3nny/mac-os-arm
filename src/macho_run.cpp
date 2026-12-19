@@ -6,11 +6,13 @@
 #include "macosarm/host_configd.hpp"
 #include "macosarm/host_diskarbitration.hpp"
 #include "macosarm/host_display.hpp"
+#include "macosarm/host_distnoted.hpp"
 #include "macosarm/host_dns.hpp"
 #include "macosarm/host_fonts.hpp"
 #include "macosarm/host_fsevents.hpp"
 #include "macosarm/host_midi.hpp"
 #include "macosarm/host_notifyd.hpp"
+#include "macosarm/host_powerd.hpp"
 #include "macosarm/mach_bootstrap.hpp"
 #include "macosarm/macho_container.hpp"
 #include "macosarm/posix_shm.hpp"
@@ -5761,6 +5763,8 @@ int run_cli(int argc, char** argv) {
             }
             return cap;
         });
+        macosarm::install_host_powerd(*host_mach_context);
+        macosarm::install_host_distnoted(*host_mach_context);
         if (save_png_path || present_display || !injected_events.empty()) {
             display_session.emplace(present_display);
             for (const auto& ev : injected_events) {
