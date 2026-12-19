@@ -97,6 +97,14 @@ enum class GpuIrOp : std::uint8_t {
     jmp_if_nz = 51,    // if (r[src1] != 0) pc = imm
     tex_read_2d = 52,  // f[dst..dst+3] = read2d(tex[imm & 3], x=r[src1], y=r[src2])
     tex_write_2d = 53, // write2d(tex[imm & 3], x=r[dst], y=r[src1], rgba=f[src2..src2+3])
+    get_grid_y = 54,   // r[dst] = grid.y
+    get_grid_z = 55,   // r[dst] = grid.z
+    div_u32 = 56,      // r[dst] = r[src2] ? r[src1] / r[src2] : 0
+    mod_u32 = 57,      // r[dst] = r[src2] ? r[src1] % r[src2] : 0
+    jmp_if_z = 58,     // if (r[src1] == 0) pc = imm
+    load_uniform_u32 = 59, // r[dst] = bit_cast<uint32>(uniform_f32[imm32])
+    i32_to_f32 = 60,   // f[dst] = float(int32(r[src1]))
+    f32_to_i32 = 61,   // r[dst] = uint32(int32(f[src1]))
 };
 
 struct GpuIrInstruction {

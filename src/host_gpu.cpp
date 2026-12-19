@@ -24,7 +24,7 @@ constexpr std::uint32_t kGpuErrNotFound = 0xe00002f0U;
 constexpr std::uint64_t kMaxGpuAllocBytes = 256ULL * 1024ULL * 1024ULL;
 constexpr std::uint32_t kMaxTextureDim = 8192U;
 constexpr std::uint32_t kMaxComputeThreads = 1024U * 1024U;
-constexpr std::uint32_t kMaxComputeSteps = 65536U;
+constexpr std::uint32_t kMaxComputeSteps = 262144U;
 
 [[nodiscard]] std::uint32_t read_u32(std::span<const std::byte> b, std::size_t off) noexcept {
     if (off + 4U > b.size()) return 0U;
@@ -268,6 +268,16 @@ void run_portable_float_ir(
             break;
         case GpuIrOp::tex_write_2d:
             break;
+        case GpuIrOp::get_grid_y:
+        case GpuIrOp::get_grid_z: r[d] = 1U; break;
+        case GpuIrOp::div_u32: r[d] = r[s2] != 0U ? (r[s1] / r[s2]) : 0U; break;
+        case GpuIrOp::mod_u32: r[d] = r[s2] != 0U ? (r[s1] % r[s2]) : 0U; break;
+        case GpuIrOp::jmp_if_z:
+            if (r[s1] == 0U) pc = ins.imm;
+            break;
+        case GpuIrOp::load_uniform_u32: r[d] = 0U; break;
+        case GpuIrOp::i32_to_f32: f[d] = static_cast<float>(static_cast<std::int32_t>(r[s1])); break;
+        case GpuIrOp::f32_to_i32: r[d] = static_cast<std::uint32_t>(static_cast<std::int32_t>(f[s1])); break;
         }
     }
 }
@@ -708,6 +718,22 @@ std::uint32_t HostGpuDevice::execute_compute(
                         }
                         break;
                     }
+                    case GpuIrOp::get_grid_y: r[d] = grid_y; break;
+                    case GpuIrOp::get_grid_z: r[d] = grid_z; break;
+                    case GpuIrOp::div_u32: r[d] = r[s2] != 0U ? (r[s1] / r[s2]) : 0U; break;
+                    case GpuIrOp::mod_u32: r[d] = r[s2] != 0U ? (r[s1] % r[s2]) : 0U; break;
+                    case GpuIrOp::jmp_if_z:
+                        if (r[s1] == 0U) pc = ins.imm;
+                        break;
+                    case GpuIrOp::load_uniform_u32:
+                        r[d] = std::bit_cast<std::uint32_t>(uniforms[ins.imm & 15U]);
+                        break;
+                    case GpuIrOp::i32_to_f32:
+                        f[d] = static_cast<float>(static_cast<std::int32_t>(r[s1]));
+                        break;
+                    case GpuIrOp::f32_to_i32:
+                        r[d] = static_cast<std::uint32_t>(static_cast<std::int32_t>(f[s1]));
+                        break;
                     }
                 }
             }

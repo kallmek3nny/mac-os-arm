@@ -203,6 +203,7 @@ def main():
     modes.add_argument("--mach-exc", action="store_true", help="Exercise stock Mach EXC_BAD_ACCESS exception port delivery and ARM_THREAD_STATE64 recovery")
     modes.add_argument("--iokit-skylight", action="store_true", help="Exercise stock SkyLight SLSNewConnection, IOKit IOSurface, CoreGraphics and Metal discovery")
     modes.add_argument("--metal", action="store_true", help="Run unmodified Metal.framework MTLCreateSystemDefaultDevice compute+render+IOSurface GPU pipeline")
+    modes.add_argument("--metal-compute", action="store_true", help="Run unmodified Metal.framework structured MSL compute shaders (2D GEMM, 2D texture read/write filter, integer/bitwise/loops)")
     modes.add_argument("--fork-exec", type=Path, metavar="SYSROOT", help="Exercise stock fork() COW isolation, pipes, waitpid and execve(/usr/bin/sort)")
     modes.add_argument("--io-sockets", action="store_true", help="Exercise stock pipe, poll, select, kqueue and AF_UNIX/AF_INET/AF_INET6 sockets")
     modes.add_argument("--fs-b7", action="store_true", help="Exercise stock renameatx_np SWAP/EXCL, exchangedata, chown, chflags, setattrlist/fsetattrlist and fsgetpath")
@@ -323,7 +324,7 @@ def main():
         args.pthread or args.psynch or args.dispatch_source or args.sqlite or args.spawn or
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
-        args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or
+        args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or args.metal_compute or
         args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
@@ -507,6 +508,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/Metal.framework/Versions/A/Metal"
         symbol = "_MTLCreateSystemDefaultDevice"
         expected_stdout = b"stock Metal GPU compute+render\n"
+    elif args.metal_compute:
+        install_name = inspect_name = "/System/Library/Frameworks/Metal.framework/Versions/A/Metal"
+        symbol = "_MTLCreateSystemDefaultDevice"
+        expected_stdout = b"stock metal compute ok\n"
     elif args.fork_exec:
         install_name = "/usr/lib/libSystem.B.dylib"
         inspect_name = "/usr/lib/system/libsystem_c.dylib"
@@ -1277,8 +1282,10 @@ def main():
                 write_stub(root, "/System/Library/Frameworks/Metal.framework/Versions/A/Metal", [
                     "_MTLCopyAllDevices"]),
             ]
-        elif args.metal or args.appkit_metal:
-            test_source = Path(__file__).resolve().parent / "guest" / ("appkit_metal_probe.m" if args.appkit_metal else "metal_probe.m")
+        elif args.metal or args.metal_compute or args.appkit_metal:
+            test_source = Path(__file__).resolve().parent / "guest" / (
+                "appkit_metal_probe.m" if args.appkit_metal else
+                ("metal_compute_probe.m" if args.metal_compute else "metal_probe.m"))
             compiler.extend(["-fno-objc-exceptions"])
             # Compile the MacOSArmMetal.bundle ARM64 Metal driver plugin into /System/Library/Extensions!
             bundle_dir = root / "System" / "Library" / "Extensions" / "MacOSArmMetal.bundle" / "Contents"
@@ -1927,7 +1934,7 @@ def main():
             budget = 50000000 if args.graphics else 20000000
             if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc:
                 budget = 100000000
-            elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.audio_security or args.coreaudio or args.http_net or args.system_stack:
+            elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.metal_compute or args.audio_security or args.coreaudio or args.http_net or args.system_stack:
                 budget = 200000000
             elif args.jsc or args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc:
                 budget = 400000000
@@ -1999,6 +2006,8 @@ def main():
             if args.metal:
                 metal_png = root / "metal_presented.png"
                 runner.extend(["--host-gpu", "--save-png", str(metal_png)])
+            if args.metal_compute:
+                runner.extend(["--host-gpu", "--host-bootstrap"])
             if args.jsc:
                 runner.extend(["--env", "JSC_useJIT=0"])
             if args.jsc_jit:

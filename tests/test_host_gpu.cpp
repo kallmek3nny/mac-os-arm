@@ -1059,11 +1059,247 @@ void test_metallib_compute_2d_textures(bool enable_hw) {
     }
 }
 
+void test_msl_structured_compute(bool enable_hw) {
+    GuestAddressSpace vm;
+    HostGpuDevice gpu({}, enable_hw);
+    const std::string tag = enable_hw ? "hw-d3d11" : "sw-ir";
+    const auto chk = [&](bool cond, const std::string& msg) { expect(cond, msg.c_str()); };
+
+    // 1. 2D Matrix Multiply (GEMM): C = alpha * (A * B) + beta * C with uniform struct, 2D gid, early return, and for-loop!
+    static constexpr const char* kGemmMsl = R"(
+struct GemmParams {
+    uint M;
+    uint N;
+    uint K;
+    float alpha;
+    float beta;
+};
+
+kernel void gemm_f32(
+    device const float* A [[buffer(0)]],
+    device const float* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant GemmParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.N || gid.y >= p.M) {
+        return;
+    }
+    float acc = 0.0f;
+    for (uint k = 0; k < p.K; ++k) {
+        acc += A[gid.y * p.K + k] * B[k * p.N + gid.x];
+    }
+    uint out_idx = gid.y * p.N + gid.x;
+    C[out_idx] = p.alpha * acc + p.beta * C[out_idx];
+}
+)";
+    const auto kid_gemm = gpu.compile_msl_shader(kGemmMsl, "gemm_f32", 0U);
+    chk(kid_gemm != 0U, "compile structured MSL GEMM (" + tag + ")");
+
+    // M=3, N=4, K=3; dispatch oversized 4x4 grid to verify early-exit bounds check!
+    constexpr std::uint32_t M = 3U, N = 4U, K = 3U;
+    const std::array<float, 9> A{1, 2, 3,  4, 5, 6,  -1, 0, 2};
+    const std::array<float, 12> B{1, 0, 2, -1,  3, 1, 0, 2,  -2, 4, 1, 1};
+    const std::array<float, 12> C_init{1, 2, 3, 4,  5, 6, 7, 8,  9, 10, 11, 12};
+    const float alpha = 2.0f, beta = 0.5f;
+
+    std::uint64_t va_a = 0, va_b = 0, va_c = 0;
+    const auto ba = gpu.create_buffer(vm, A.size() * 4U, va_a);
+    const auto bb = gpu.create_buffer(vm, B.size() * 4U, va_b);
+    const auto bc = gpu.create_buffer(vm, C_init.size() * 4U, va_c);
+    chk(ba && bb && bc, "allocate GEMM buffers (" + tag + ")");
+    expect(static_cast<bool>(vm.write(va_a, std::as_bytes(std::span{A}))), "upload A");
+    expect(static_cast<bool>(vm.write(va_b, std::as_bytes(std::span{B}))), "upload B");
+    expect(static_cast<bool>(vm.write(va_c, std::as_bytes(std::span{C_init}))), "upload C");
+
+    std::vector<std::byte> cmd;
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+    append_u32(cmd, 8U + 48U + 64U + 16U);
+    append_u32(cmd, kid_gemm);
+    append_u32(cmd, 4U); // oversized grid_x > N (tests early return!)
+    append_u32(cmd, 4U); // oversized grid_y > M
+    append_u32(cmd, 1U);
+    append_u32(cmd, ba); append_u32(cmd, bb); append_u32(cmd, bc);
+    for (int i = 3; i < 8; ++i) append_u32(cmd, 0U);
+    append_u32(cmd, M);
+    append_u32(cmd, N);
+    append_u32(cmd, K);
+    append_f32(cmd, alpha);
+    append_f32(cmd, beta);
+    for (int i = 5; i < 16; ++i) append_f32(cmd, 0.0f);
+    for (int i = 0; i < 4; ++i) append_u32(cmd, 0U);
+    chk(gpu.submit_command_stream(vm, cmd) == 0U, "dispatch GEMM (" + tag + ")");
+
+    std::array<float, 12> C_out{};
+    expect(static_cast<bool>(vm.read(va_c, std::as_writable_bytes(std::span{C_out}))), "readback GEMM C");
+    bool gemm_ok = true;
+    for (std::uint32_t r = 0U; r < M; ++r) {
+        for (std::uint32_t c = 0U; c < N; ++c) {
+            float dot = 0.0f;
+            for (std::uint32_t k = 0U; k < K; ++k) dot += A[r * K + k] * B[k * N + c];
+            const float want = alpha * dot + beta * C_init[r * N + c];
+            if (std::fabs(C_out[r * N + c] - want) > 1e-4f) gemm_ok = false;
+        }
+    }
+    chk(gemm_ok, "structured MSL GEMM exact (" + tag + ")");
+
+    // 2. 2D Compute Texture Filter (read texture2d + float4 + write texture2d)!
+    static constexpr const char* kTexFilterMsl = R"(
+kernel void box_invert(
+    texture2d<float, access::read> inTex [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    float4 c = inTex.read(gid);
+    float4 inv = float4(1.0f - c.r, c.g * 0.5f, saturate(c.b + 0.25f), 1.0f);
+    outTex.write(inv, gid);
+}
+)";
+    const auto kid_tex = gpu.compile_msl_shader(kTexFilterMsl, "box_invert", 0U);
+    chk(kid_tex != 0U, "compile MSL 2D compute texture kernel (" + tag + ")");
+
+    constexpr std::uint32_t kW = 8U, kH = 8U;
+    std::uint64_t in_tva = 0, out_tva = 0;
+    std::uint32_t in_bpr = 0, out_bpr = 0;
+    const auto tin = gpu.create_texture(vm, kW, kH, GpuPixelFormat::rgba8_unorm, 0U, 0U, 0U, 0U, in_tva, in_bpr);
+    const auto tout = gpu.create_texture(vm, kW, kH, GpuPixelFormat::rgba8_unorm, 0U, 0U, 0U, 0U, out_tva, out_bpr);
+    chk(tin && tout, "create 2D compute textures (" + tag + ")");
+    std::vector<std::byte> tsrc(static_cast<std::size_t>(in_bpr) * kH, std::byte{0});
+    for (std::uint32_t y = 0U; y < kH; ++y) {
+        for (std::uint32_t x = 0U; x < kW; ++x) {
+            const std::size_t off = static_cast<std::size_t>(y) * in_bpr + static_cast<std::size_t>(x) * 4U;
+            tsrc[off + 0U] = static_cast<std::byte>(x * 32U);
+            tsrc[off + 1U] = static_cast<std::byte>(y * 32U);
+            tsrc[off + 2U] = static_cast<std::byte>(64U);
+            tsrc[off + 3U] = static_cast<std::byte>(255U);
+        }
+    }
+    expect(static_cast<bool>(vm.write(in_tva, tsrc)), "upload compute input texture");
+
+    cmd.clear();
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+    append_u32(cmd, 8U + 48U + 64U + 16U);
+    append_u32(cmd, kid_tex);
+    append_u32(cmd, kW); append_u32(cmd, kH); append_u32(cmd, 1U);
+    for (int i = 0; i < 8; ++i) append_u32(cmd, 0U);
+    for (int i = 0; i < 16; ++i) append_f32(cmd, 0.0f);
+    append_u32(cmd, tin); append_u32(cmd, tout); append_u32(cmd, 0U); append_u32(cmd, 0U);
+    chk(gpu.submit_command_stream(vm, cmd) == 0U, "dispatch MSL 2D texture filter (" + tag + ")");
+
+    std::vector<std::byte> tdst(static_cast<std::size_t>(out_bpr) * kH, std::byte{0});
+    expect(static_cast<bool>(vm.read(out_tva, tdst)), "readback compute output texture");
+    bool tex_ok = true;
+    for (std::uint32_t y = 0U; y < kH && tex_ok; ++y) {
+        for (std::uint32_t x = 0U; x < kW; ++x) {
+            const std::size_t off = static_cast<std::size_t>(y) * out_bpr + static_cast<std::size_t>(x) * 4U;
+            const int want_r = 255 - static_cast<int>(x * 32U);
+            const int want_g = static_cast<int>(y * 32U) / 2;
+            const int want_b = 128;
+            const int gr = std::to_integer<int>(tdst[off + 0U]);
+            const int gg = std::to_integer<int>(tdst[off + 1U]);
+            const int gb = std::to_integer<int>(tdst[off + 2U]);
+            const int ga = std::to_integer<int>(tdst[off + 3U]);
+            if (std::abs(gr - want_r) > 2 || std::abs(gg - want_g) > 2 ||
+                std::abs(gb - want_b) > 2 || ga != 255) {
+                tex_ok = false;
+                break;
+            }
+        }
+    }
+    chk(tex_ok, "structured MSL 2D texture read/write exact (" + tag + ")");
+
+    // 3. Integer/Bitwise/While/Break/If-Else + Transcendental ML Activation kernel!
+    static constexpr const char* kIntAndMathMsl = R"(
+kernel void bit_collatz(
+    device const uint* inp [[buffer(0)]],
+    device uint* outp [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]) {
+    uint v = inp[tid];
+    uint steps = 0;
+    while (v > 1) {
+        if ((v & 1) == 0) {
+            v = v >> 1;
+        } else {
+            v = v * 3 + 1;
+        }
+        steps++;
+        if (steps >= 100) {
+            break;
+        }
+    }
+    outp[tid] = (steps % 2 == 0) ? (steps ^ 0x10) : (steps + 1000);
+}
+
+kernel void ml_activate(
+    device const float* x [[buffer(0)]],
+    device float* y [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]) {
+    float v = x[tid];
+    float sig = 1.0f / (1.0f + exp(-v));
+    float s = mix(sig, smoothstep(0.0f, 2.0f, v), 0.25f);
+    y[tid] = s + 0.1f * sin(v) * cos(v);
+}
+)";
+    const auto kid_int = gpu.compile_msl_shader(kIntAndMathMsl, "bit_collatz", 0U);
+    const auto kid_math = gpu.compile_msl_shader(kIntAndMathMsl, "ml_activate", 0U);
+    chk(kid_int != 0U && kid_math != 0U, "compile integer bitwise + ML activation MSL (" + tag + ")");
+
+    const std::array<std::uint32_t, 4> uin2{3U, 6U, 7U, 16U};
+    const std::array<std::uint32_t, 4> uwant{1007U, 24U, 0U, 20U};
+    std::uint64_t va_ui = 0, va_uo = 0;
+    const auto bui = gpu.create_buffer(vm, uin2.size() * 4U, va_ui);
+    const auto buo = gpu.create_buffer(vm, uin2.size() * 4U, va_uo);
+    expect(static_cast<bool>(vm.write(va_ui, std::as_bytes(std::span{uin2}))), "upload uint inputs");
+
+    cmd.clear();
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+    append_u32(cmd, 8U + 48U + 64U + 16U);
+    append_u32(cmd, kid_int);
+    append_u32(cmd, 4U); append_u32(cmd, 1U); append_u32(cmd, 1U);
+    append_u32(cmd, bui); append_u32(cmd, buo);
+    for (int i = 2; i < 8; ++i) append_u32(cmd, 0U);
+    for (int i = 0; i < 16; ++i) append_f32(cmd, 0.0f);
+    for (int i = 0; i < 4; ++i) append_u32(cmd, 0U);
+    chk(gpu.submit_command_stream(vm, cmd) == 0U, "dispatch bit_collatz (" + tag + ")");
+    std::array<std::uint32_t, 4> uout{};
+    expect(static_cast<bool>(vm.read(va_uo, std::as_writable_bytes(std::span{uout}))), "readback bit_collatz");
+    chk(uout == uwant, "structured MSL while/if-else/break/bitwise/ternary exact (" + tag + ")");
+
+    const std::array<float, 4> xin{-1.0f, 0.0f, 1.0f, 2.5f};
+    std::uint64_t va_xi = 0, va_xo = 0;
+    const auto bxi = gpu.create_buffer(vm, xin.size() * 4U, va_xi);
+    const auto bxo = gpu.create_buffer(vm, xin.size() * 4U, va_xo);
+    expect(static_cast<bool>(vm.write(va_xi, std::as_bytes(std::span{xin}))), "upload math inputs");
+
+    cmd.clear();
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+    append_u32(cmd, 8U + 48U + 64U + 16U);
+    append_u32(cmd, kid_math);
+    append_u32(cmd, 4U); append_u32(cmd, 1U); append_u32(cmd, 1U);
+    append_u32(cmd, bxi); append_u32(cmd, bxo);
+    for (int i = 2; i < 8; ++i) append_u32(cmd, 0U);
+    for (int i = 0; i < 16; ++i) append_f32(cmd, 0.0f);
+    for (int i = 0; i < 4; ++i) append_u32(cmd, 0U);
+    chk(gpu.submit_command_stream(vm, cmd) == 0U, "dispatch ml_activate (" + tag + ")");
+    std::array<float, 4> xout{};
+    expect(static_cast<bool>(vm.read(va_xo, std::as_writable_bytes(std::span{xout}))), "readback ml_activate");
+    bool math_ok = true;
+    for (std::size_t i = 0U; i < xin.size(); ++i) {
+        const float v = xin[i];
+        const float sig = 1.0f / (1.0f + std::exp(-v));
+        const float t = std::clamp(v / 2.0f, 0.0f, 1.0f);
+        const float ss = t * t * (3.0f - 2.0f * t);
+        const float want = (sig + (ss - sig) * 0.25f) + 0.1f * std::sin(v) * std::cos(v);
+        if (std::fabs(xout[i] - want) > 1e-4f) math_ok = false;
+    }
+    chk(math_ok, "structured MSL exp/mix/smoothstep/sin/cos exact (" + tag + ")");
+}
+
 } // namespace
 
 int main() {
     test_host_gpu_blit_compute_and_render(false); // Portable software reference + MSL->IR
     test_host_gpu_blit_compute_and_render(true);  // Hardware D3D11 + MSL->HLSL->DXBC (when available)
+    test_msl_structured_compute(false);           // Structured MSL (GEMM/loops/textures/bitwise/math) -> Portable IR
+    test_msl_structured_compute(true);            // Structured MSL (GEMM/loops/textures/bitwise/math) -> D3D11 HLSL DXBC
     test_metallib_and_air_bitcode(false);         // Portable software reference + MTLB/AIR->IR
     test_metallib_and_air_bitcode(true);          // Hardware D3D11 + MTLB/AIR->HLSL->DXBC (when available)
     test_textured_indexed_blended_render(false);  // Portable software reference textured/indexed/blended
