@@ -299,7 +299,7 @@ int dynarmic_pthread_main_thread_init_main() {
         pthread_main_put_u32(
             bad_options,
             0,
-            macosarm::kMachPortOptionsReplyPort | 0x1U);
+            macosarm::kMachPortOptionsReplyPort | 0x400U);
         if (!reject_vm.load_bytes(options_address, bad_options)) {
             std::cerr << "FAIL: rejected construct options load\n";
             return EXIT_FAILURE;

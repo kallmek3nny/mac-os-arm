@@ -572,7 +572,9 @@ std::uint32_t MachContext::get_port_context(std::uint32_t name, std::uint64_t& v
     const auto& port = local_ports_.at(name);
     // In XNU (osfmk/ipc/mach_port.c), strictly guarded ports hide ip_context,
     // while non-strict guarded ports expose the guard value as their context.
-    value = (port.options & kMachPortOptionsStrict) != 0 ? 0ULL : port.guard.value_or(port.context);
+    value = (port.options & (kMachPortOptionsContextAsGuard | kMachPortOptionsStrict)) ==
+            (kMachPortOptionsContextAsGuard | kMachPortOptionsStrict)
+        ? 0ULL : port.guard.value_or(port.context);
     return kMachKernSuccess;
 }
 
@@ -2109,7 +2111,6 @@ MachTrapDispatchResult dispatch_mach_port(CpuState& state, GuestAddressSpace& me
     const bool connection = (flags & kMachPortOptionsConnection) != 0;
     const bool is_reply = (flags & (kMachPortOptionsReplyPort | kMachPortOptionsProvisionalReplyPort)) != 0;
     if ((flags & ~supported) != 0 ||
-        ((flags & kMachPortOptionsContextAsGuard) != 0 && (flags & kMachPortOptionsStrict) == 0) ||
         (is_reply && (flags & (kMachPortOptionsConnection | kMachPortOptionsEnforceReply)) != 0) ||
         std::any_of(options.begin() + (connection ? 12 : 8), options.end(), [](std::byte byte) { return byte != std::byte{0}; })) {
         return finish(kMachKernInvalidArgument);

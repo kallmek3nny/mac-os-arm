@@ -53,6 +53,8 @@ add_library(macosarm_macho
     src/air_metallib.cpp
     src/host_audio.cpp
     src/host_midi.cpp
+    src/host_notifyd.cpp
+    src/host_configd.cpp
     src/host_display.cpp
     src/mach_wait.cpp
     src/mach_continuation.cpp
@@ -413,6 +415,14 @@ if(BUILD_TESTING)
         target_link_options(test_posix_shm_and_midi PRIVATE -static -static-libstdc++ -static-libgcc)
     endif()
     add_test(NAME posix-shm-and-midi COMMAND test_posix_shm_and_midi)
+
+    add_executable(test_host_notifyd_configd tests/test_host_notifyd_configd.cpp)
+    target_link_libraries(test_host_notifyd_configd PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_host_notifyd_configd)
+    if(MINGW)
+        target_link_options(test_host_notifyd_configd PRIVATE -static -static-libstdc++ -static-libgcc)
+    endif()
+    add_test(NAME host-notifyd-configd COMMAND test_host_notifyd_configd)
 
     add_executable(test_mach_host tests/test_mach_host.cpp)
     target_link_libraries(test_mach_host PRIVATE macosarm_macho)

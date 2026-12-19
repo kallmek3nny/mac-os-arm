@@ -3,10 +3,12 @@
 #include "macosarm/guest_threads.hpp"
 #include "macosarm/darwin_iokit.hpp"
 #include "macosarm/host_audio.hpp"
+#include "macosarm/host_configd.hpp"
 #include "macosarm/host_display.hpp"
 #include "macosarm/host_dns.hpp"
 #include "macosarm/host_fonts.hpp"
 #include "macosarm/host_midi.hpp"
+#include "macosarm/host_notifyd.hpp"
 #include "macosarm/mach_bootstrap.hpp"
 #include "macosarm/macho_container.hpp"
 #include "macosarm/posix_shm.hpp"
@@ -5692,6 +5694,8 @@ int run_cli(int argc, char** argv) {
         (void)macosarm::install_host_audio_service(*host_mach_context, *audio_session);
         midi_session.emplace();
         macosarm::install_host_midi_server(*host_mach_context, host.shm_registry(), *midi_session);
+        macosarm::install_host_notifyd(*host_mach_context, host.shm_registry());
+        macosarm::install_host_configd(*host_mach_context);
         if (save_png_path || present_display || !injected_events.empty()) {
             display_session.emplace(present_display);
             for (const auto& ev : injected_events) {

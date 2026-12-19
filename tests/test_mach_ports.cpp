@@ -123,8 +123,13 @@ void lifecycle_tests() {
     expect(f.context.send_local_message(message(limited, 19), true) == 0 &&
                f.context.send_local_message(message(limited, 17), true) == kMachSendTimedOut && f.context.port_refs(limited, 0).value == 1,
            "full zero-timeout send queues preserve the caller's move-send reference");
-    put(options, 0, 1); expect(static_cast<bool>(f.memory.write(base, options)), "guard options write");
-    expect(f.call(-24, {task, base, 0, base + 64}) == 4, "a context guard requires strict mode");
+    put(options, 0, kMachPortOptionsStrict | kMachPortOptionsImmovableReceive | kMachPortOptionsDenapReceiver);
+    expect(static_cast<bool>(f.memory.write(base, options)), "SkyLight strict-without-guard options write");
+    expect(f.call(-24, {task, base, 0x99ULL, base + 64}) == 0 && f.context.destroy_port(f.word(base + 64)) == 0,
+           "MPO_STRICT without MPO_CONTEXT_AS_GUARD is accepted like XNU");
+    put(options, 0, kMachPortOptionsContextAsGuard); expect(static_cast<bool>(f.memory.write(base, options)), "non-strict guard options write");
+    expect(f.call(-24, {task, base, 0x42ULL, base + 64}) == 0 && f.call(-25, {task, f.word(base + 64), 0, 0x42ULL}) == 0,
+           "a non-strict context guard is accepted and destructible with its guard");
     constexpr auto guard = 0x12345678abcdef01ULL;
     put(options, 0, 0x203b); put(options, 4, 16);
     expect(f.memory.write(base, options) && f.call(-24, {task, base, guard, base + 64}) == 0,
