@@ -557,6 +557,20 @@ public:
     }
     [[nodiscard]] GuestWorkqueue& workqueue() noexcept { return workqueue_; }
 
+    struct IntervalTimerState {
+        std::uint64_t interval_ns{};
+        std::uint64_t deadline_ns{};
+        bool armed{};
+    };
+    void set_interval_timer(std::uint32_t which, std::uint64_t now_ns,
+                            std::uint64_t value_ns, std::uint64_t interval_ns,
+                            std::uint64_t& prev_remaining_ns, std::uint64_t& prev_interval_ns) noexcept;
+    void get_interval_timer(std::uint32_t which, std::uint64_t now_ns,
+                            std::uint64_t& remaining_ns, std::uint64_t& interval_ns) const noexcept;
+    [[nodiscard]] bool has_armed_interval_timer() const noexcept;
+    [[nodiscard]] std::optional<std::uint64_t> next_interval_timer_deadline() const noexcept;
+    void poll_interval_timers(std::uint64_t now_ns) noexcept;
+
     [[nodiscard]] std::uint32_t process_id() const noexcept { return process_id_; }
     [[nodiscard]] std::uint32_t parent_process_id() const noexcept { return parent_process_id_; }
     void set_parent_process_id(std::uint32_t ppid) noexcept { parent_process_id_ = ppid; }
@@ -967,6 +981,7 @@ private:
         std::uint32_t lock_owner{};
     };
     std::array<std::optional<WaitRecord>, kMaxGuestThreads> waits_{};
+    std::array<IntervalTimerState, 3> interval_timers_{};
     std::uint64_t next_wait_sequence_{1};
     [[nodiscard]] std::uint32_t register_wait(MachWaitContinuation continuation,
         std::uint32_t destination = 0, MachMessageSend send = {}, GuestAddressSpace* memory = nullptr) noexcept;

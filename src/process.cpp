@@ -209,6 +209,11 @@ ProcessResult run_process(
     }
 
     const auto check_pending_signals = [&]() -> std::optional<ProcessResult> {
+        if (mach_context.has_armed_interval_timer()) {
+            if (const auto now = host.monotonic_time()) {
+                mach_context.poll_interval_timers(now.nanoseconds);
+            }
+        }
         const auto delivered = deliver_pending_signal(state, address_space, host, mach_context, current_thread);
         if (delivered.kind == SignalDeliveryKind::terminated) {
             return ProcessResult{

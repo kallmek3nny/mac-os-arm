@@ -358,6 +358,9 @@ public:
 
     [[nodiscard]] std::optional<std::uint64_t> next_wait_deadline() const noexcept {
         auto next = mach_.next_timer_deadline();
+        if (const auto it_next = mach_.next_interval_timer_deadline()) {
+            if (!next || *it_next < *next) next = *it_next;
+        }
         for (const auto& ev : mach_.workqueue().events) {
             if (!ev.disabled && ev.filter == GuestWorkqueue::timer_filter &&
                 (!ev.timer_absolute || !ev.timer_fired_once) &&

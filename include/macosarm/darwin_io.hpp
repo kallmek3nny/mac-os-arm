@@ -17,6 +17,7 @@ namespace macosarm {
 enum class GuestIoKind {
     pipe_read,
     pipe_write,
+    named_fifo,
     unix_socket,
     inet_socket,
     kqueue,
@@ -100,6 +101,15 @@ public:
         std::uint32_t error{};
     };
 
+    [[nodiscard]] std::uint32_t create_named_fifo(std::string_view canonical_path, std::uint32_t perm_mode);
+    [[nodiscard]] bool has_named_fifo(std::string_view canonical_path) const;
+    [[nodiscard]] std::optional<std::uint16_t> named_fifo_mode(std::string_view canonical_path) const;
+    bool set_named_fifo_mode(std::string_view canonical_path, std::uint32_t perm_mode);
+    bool remove_named_fifo(std::string_view canonical_path);
+    bool rename_named_fifo(std::string_view from_path, std::string_view to_path);
+    [[nodiscard]] std::vector<std::string> list_named_fifos_in_dir(std::string_view dir_path) const;
+    [[nodiscard]] SocketObjectResult open_named_fifo(std::string_view canonical_path, std::uint32_t open_flags);
+
     [[nodiscard]] SocketObjectResult create_socket(std::int32_t domain, std::int32_t type, std::int32_t protocol);
     [[nodiscard]] SocketPairObjectsResult create_socketpair(std::int32_t domain, std::int32_t type, std::int32_t protocol);
     [[nodiscard]] SocketObjectResult create_kqueue(bool guarded, std::uint64_t guard, std::uint32_t guard_flags);
@@ -177,6 +187,7 @@ private:
     std::unordered_map<std::string, std::weak_ptr<GuestIoObject>> unix_bound_;
     std::unordered_map<std::string, VirtualUnixServiceFactory> virtual_unix_services_;
     std::unordered_map<std::string, std::weak_ptr<void>> ptys_;
+    std::unordered_map<std::string, std::shared_ptr<void>> named_fifos_;
     std::uint32_t next_pty_unit_{0U};
 };
 

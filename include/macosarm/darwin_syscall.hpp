@@ -545,7 +545,12 @@ constexpr std::uint64_t kDarwinSysGetpriority = 100;
 constexpr std::uint64_t kDarwinSysGetrusage = 117;
 constexpr std::uint64_t kDarwinSysFchown = 123;
 constexpr std::uint64_t kDarwinSysFchmod = 124;
+constexpr std::uint64_t kDarwinSysSetitimer = 83;
+constexpr std::uint64_t kDarwinSysGetitimer = 86;
 constexpr std::uint64_t kDarwinSysFlock = 131;
+constexpr std::uint64_t kDarwinSysMkfifo = 132;
+constexpr std::uint64_t kDarwinSysMkfifoExtended = 291;
+constexpr std::uint64_t kDarwinSysSendfile = 337;
 constexpr std::uint64_t kDarwinSysSetsid = 147;
 constexpr std::uint64_t kDarwinSysGetpgid = 151;
 constexpr std::uint64_t kDarwinSysCsops = 169;
@@ -1468,6 +1473,12 @@ public:
     }
 
     [[nodiscard]] virtual HostPathOperationResult make_directory(std::string_view path, std::uint32_t mode) {
+        static_cast<void>(path);
+        static_cast<void>(mode);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult make_fifo(std::string_view path, std::uint32_t mode) {
         static_cast<void>(path);
         static_cast<void>(mode);
         return {kDarwinErrnoEnosys};

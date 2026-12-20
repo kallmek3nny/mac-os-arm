@@ -5063,6 +5063,103 @@ SyscallDispatchResult dispatch_darwin_syscall(
         }
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
+    case kDarwinSysMkfifo:
+    case kDarwinSysMkfifoExtended: {
+        // XNU #132 mkfifo(path, mode) and #291 mkfifo_extended(path, uid, gid, mode, xsecurity).
+        const auto copied = copy_guest_path(address_space, state.x[0]);
+        if (copied.error != 0U) {
+            set_error(state, copied.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto mode = static_cast<std::uint32_t>(
+            syscall_number == kDarwinSysMkfifo ? state.x[1] : state.x[3]) & 07777U;
+        const auto res = host.make_fifo(copied.path, mode);
+        if (!res) set_error(state, res.error);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysSetitimer:
+    case kDarwinSysGetitimer: {
+        // XNU #83 setitimer(which, value, ovalue) and #86 getitimer(which, value).
+        const auto which = static_cast<std::uint32_t>(state.x[0]);
+        if (which > 2U) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto now_sample = host.monotonic_time();
+        const std::uint64_t now_ns = now_sample ? now_sample.nanoseconds : 0ULL;
+        const auto encode_itimer = [](std::array<std::byte, 32>& out,
+                                      std::uint64_t interval_ns, std::uint64_t remaining_ns) {
+            const std::uint64_t isec = interval_ns / 1000000000ULL;
+            const std::uint32_t iusec = static_cast<std::uint32_t>((interval_ns % 1000000000ULL) / 1000ULL);
+            const std::uint64_t vsec = remaining_ns / 1000000000ULL;
+            const std::uint32_t vusec = static_cast<std::uint32_t>((remaining_ns % 1000000000ULL) / 1000ULL);
+            store_guest_word(out, 0U, isec, 8U);
+            store_guest_word(out, 8U, iusec, 4U);
+            store_guest_word(out, 16U, vsec, 8U);
+            store_guest_word(out, 24U, vusec, 4U);
+        };
+        if (syscall_number == kDarwinSysGetitimer) {
+            const std::uint64_t out_ptr = state.x[1];
+            if (out_ptr == 0U) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            context.poll_interval_timers(now_ns);
+            std::uint64_t rem_ns = 0U, iv_ns = 0U;
+            context.get_interval_timer(which, now_ns, rem_ns, iv_ns);
+            std::array<std::byte, 32> out{};
+            encode_itimer(out, iv_ns, rem_ns);
+            if (!address_space.write(out_ptr, out)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            set_success(state, 0U);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        // setitimer
+        const std::uint64_t val_ptr = state.x[1];
+        const std::uint64_t oval_ptr = state.x[2];
+        if (val_ptr == 0U) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        std::array<std::byte, 32> in{};
+        if (!address_space.read(val_ptr, in)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (oval_ptr != 0U && !address_space.probe_write(oval_ptr, 32U)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto isec = static_cast<std::int64_t>(guest_record_u64(in, 0U));
+        const auto iusec = static_cast<std::int32_t>(pthread_record_u32(in, 8U));
+        const auto vsec = static_cast<std::int64_t>(guest_record_u64(in, 16U));
+        const auto vusec = static_cast<std::int32_t>(pthread_record_u32(in, 24U));
+        if (isec < 0 || iusec < 0 || iusec >= 1000000 || vsec < 0 || vusec < 0 || vusec >= 1000000) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto to_ns = [](std::int64_t sec, std::int32_t usec) noexcept -> std::uint64_t {
+            constexpr std::uint64_t kMaxSec = std::numeric_limits<std::uint64_t>::max() / 1000000000ULL - 1ULL;
+            const std::uint64_t s = static_cast<std::uint64_t>(sec);
+            if (s > kMaxSec) return std::numeric_limits<std::uint64_t>::max();
+            return s * 1000000000ULL + static_cast<std::uint64_t>(usec) * 1000ULL;
+        };
+        std::uint64_t prev_rem = 0U, prev_iv = 0U;
+        context.set_interval_timer(which, now_ns, to_ns(vsec, vusec), to_ns(isec, iusec), prev_rem, prev_iv);
+        if (oval_ptr != 0U) {
+            std::array<std::byte, 32> out{};
+            encode_itimer(out, prev_iv, prev_rem);
+            if (!address_space.write(oval_ptr, out)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
+        set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysChmod:
     case kDarwinSysFchmodat: {
         const bool at = syscall_number == kDarwinSysFchmodat;
@@ -5970,6 +6067,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysGetpeername:
     case kDarwinSysSetsockopt:
     case kDarwinSysGetsockopt:
+    case kDarwinSysSendfile:
         return dispatch_darwin_io_or_socket(state, address_space, host, context, current_thread, cooperative, syscall_number);
     case kDarwinSysKill:
     case kDarwinSysSigaction:

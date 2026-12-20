@@ -2788,6 +2788,13 @@ public:
                 if ((mode & macosarm::kDarwinAccessExtendedMask) != 0) return {macosarm::kDarwinErrnoEnotsup};
                 return {0};
             }
+            if (location.error == macosarm::kDarwinErrnoEnoent && file_root_) {
+                const auto floc = resolve_path(path, LeafMode::rename_file);
+                if (floc.error == 0U && io_engine_->has_named_fifo(floc.guest)) {
+                    if ((mode & macosarm::kDarwinAccessExtendedMask) != 0) return {macosarm::kDarwinErrnoEnotsup};
+                    return {0};
+                }
+            }
             if (location.error == macosarm::kDarwinErrnoEnoent &&
                 (is_virtual_framework_dir(path) || find_virtual_file(path) != nullptr)) {
                 if ((mode & macosarm::kDarwinAccessExtendedMask) != 0) return {macosarm::kDarwinErrnoEnotsup};
@@ -2940,6 +2947,16 @@ public:
         if ((flags & ~allowed) != 0 ||
             ((flags & macosarm::kDarwinOpenExclusive) != 0 && (flags & macosarm::kDarwinOpenCreate) == 0)) {
             return {0, macosarm::kDarwinErrnoEnotsup};
+        }
+        // Named FIFO lookup: check if canonical path is a virtual mkfifo node in io_engine_.
+        if (const auto fifo_loc = resolve_path(path, LeafMode::rename_file);
+            fifo_loc.error == 0U && io_engine_->has_named_fifo(fifo_loc.guest)) {
+            if ((flags & macosarm::kDarwinOpenDirectory) != 0U) return {0, macosarm::kDarwinErrnoEnotdir};
+            if ((flags & (macosarm::kDarwinOpenCreate | macosarm::kDarwinOpenExclusive)) ==
+                (macosarm::kDarwinOpenCreate | macosarm::kDarwinOpenExclusive)) {
+                return {0, macosarm::kDarwinErrnoEexist};
+            }
+            return finish_virtual_io(io_engine_->open_named_fifo(fifo_loc.guest, flags));
         }
         const auto location = resolve_path(path, (flags & macosarm::kDarwinOpenCreate) != 0
             ? ((flags & macosarm::kDarwinOpenExclusive) != 0 ? LeafMode::create_exclusive : LeafMode::create_file)
@@ -3680,12 +3697,39 @@ public:
         return {0};
     }
 
+    macosarm::HostPathOperationResult make_fifo(std::string_view path, std::uint32_t mode) override {
+        if (!file_root_) return {macosarm::kDarwinErrnoEnosys};
+        if (path.empty()) return {macosarm::kDarwinErrnoEnoent};
+        if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
+        const auto location = resolve_path(path, LeafMode::rename_file);
+        if (location.error != 0U) return {location.error};
+        if (!location.creating || io_engine_->has_named_fifo(location.guest)) {
+            return {macosarm::kDarwinErrnoEexist};
+        }
+        const auto err = io_engine_->create_named_fifo(location.guest, mode);
+        if (err != 0U) return {err};
+        file_identities_.erase(location.guest);
+        static_cast<void>(identity_for(location.guest));
+        notify_fs_event(location.guest, macosarm::kFSEventWireItemCreated);
+        return {0U};
+    }
+
     macosarm::HostPathOperationResult remove_file(std::string_view path) override {
         if (!file_root_) return {macosarm::kDarwinErrnoEnosys};
         if (path.empty()) return {macosarm::kDarwinErrnoEnoent};
         if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
         const auto location = resolve_path(path, LeafMode::no_follow);
-        if (location.error != 0) return {location.error};
+        if (location.error != 0) {
+            if (location.error == macosarm::kDarwinErrnoEnoent) {
+                const auto floc = resolve_path(path, LeafMode::rename_file);
+                if (floc.error == 0U && io_engine_->remove_named_fifo(floc.guest)) {
+                    file_identities_.erase(floc.guest);
+                    notify_fs_event(floc.guest, macosarm::kFSEventWireItemRemoved);
+                    return {0U};
+                }
+            }
+            return {location.error};
+        }
         if (location.guest == "/") return {16}; // XNU rejects mounted roots with EBUSY.
         std::error_code error;
         const auto status = host_symlink_status(location.host, error);
@@ -3822,7 +3866,28 @@ public:
         if (from.empty() || to.empty()) return {macosarm::kDarwinErrnoEnoent};
         if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
         const auto source = resolve_path(from, LeafMode::no_follow);
-        if (source.error != 0) return {source.error};
+        if (source.error != 0) {
+            if (source.error == macosarm::kDarwinErrnoEnoent) {
+                const auto fsrc = resolve_path(from, LeafMode::rename_file);
+                if (fsrc.error == 0U && io_engine_->has_named_fifo(fsrc.guest)) {
+                    const auto fdst = resolve_path(to, LeafMode::rename_file);
+                    if (fdst.error != 0U) return {fdst.error};
+                    if (!fdst.creating) {
+                        std::error_code ec;
+                        if (std::filesystem::is_directory(host_symlink_status(fdst.host, ec))) {
+                            return {macosarm::kDarwinErrnoEisdir};
+                        }
+                    }
+                    if (io_engine_->rename_named_fifo(fsrc.guest, fdst.guest)) {
+                        move_path_name(fsrc.guest, fdst.guest, false);
+                        notify_fs_event(fsrc.guest, macosarm::kFSEventWireItemRenamed);
+                        notify_fs_event(fdst.guest, macosarm::kFSEventWireItemRenamed);
+                        return {0U};
+                    }
+                }
+            }
+            return {source.error};
+        }
         std::error_code error;
         const auto source_status = host_symlink_status(source.host, error);
         if (error) return {guest_file_error(error)};
@@ -3908,6 +3973,16 @@ public:
         const auto resolved = resolve_path(path);
         if (resolved.error != 0) {
             if (resolved.error == macosarm::kDarwinErrnoEnoent) {
+                if (file_root_) {
+                    const auto floc = resolve_path(path, LeafMode::rename_file);
+                    if (floc.error == 0U) {
+                        if (const auto fmode = io_engine_->named_fifo_mode(floc.guest)) {
+                            auto status = status_for(false, 0, identity_for(floc.guest));
+                            status.mode = *fmode;
+                            return {status, 0};
+                        }
+                    }
+                }
                 if (is_virtual_framework_dir(path)) {
                     auto status = status_for(true, 0, identity_for(expand_virtual_framework_symlinks(path, true)));
                     status.mode = macosarm::kDarwinModeDirectory | 0555U;
@@ -3976,6 +4051,16 @@ public:
         const auto location = resolve_path(path, LeafMode::no_follow);
         if (location.error != 0) {
             if (location.error == macosarm::kDarwinErrnoEnoent) {
+                if (file_root_) {
+                    const auto floc = resolve_path(path, LeafMode::rename_file);
+                    if (floc.error == 0U) {
+                        if (const auto fmode = io_engine_->named_fifo_mode(floc.guest)) {
+                            auto status = status_for(false, 0, identity_for(floc.guest));
+                            status.mode = *fmode;
+                            return {status, 0};
+                        }
+                    }
+                }
                 if (const auto target = virtual_framework_symlink_target(path)) {
                     auto status = status_for(false, target->size(), identity_for(expand_virtual_framework_symlinks(path, false)));
                     status.mode = static_cast<std::uint16_t>(0120000U | 0755U); // S_IFLNK | 0755
@@ -4105,6 +4190,10 @@ public:
                 entries.push_back({identity, 0, type, name});
             }
             if (error) return {{}, 0, false, guest_file_error(error)};
+            for (const auto& fifo_name : io_engine_->list_named_fifos_in_dir(file->guest_path)) {
+                const std::string fpath = file->guest_path == "/" ? "/" + fifo_name : file->guest_path + "/" + fifo_name;
+                entries.push_back({identity_for(fpath), 0, 1U /* DT_FIFO */, fifo_name});
+            }
             if (host_font_bridge_ &&
                 (file->guest_path == "/System/Library/Fonts" ||
                  file->guest_path == "/System/Library/Fonts/Supplemental")) {
@@ -4230,7 +4319,16 @@ public:
         if (!bound) return {bound.error};
         const auto resolved = resolve_path(bound.path,
             (flags & macosarm::kDarwinAtSymlinkNofollow) != 0U ? LeafMode::no_follow : LeafMode::follow);
-        if (resolved.error != 0U) return {resolved.error};
+        if (resolved.error != 0U) {
+            if (resolved.error == macosarm::kDarwinErrnoEnoent && file_root_ && writable_files_) {
+                const auto floc = resolve_path(bound.path, LeafMode::rename_file);
+                if (floc.error == 0U && io_engine_->set_named_fifo_mode(floc.guest, mode)) {
+                    notify_vnode_key(floc.guest, macosarm::kDarwinNoteAttrib);
+                    return {0};
+                }
+            }
+            return {resolved.error};
+        }
         if (!writable_files_) return {macosarm::kDarwinErrnoErofs};
         file_meta_overrides_[identity_for_resolved(resolved)].perm_mode = static_cast<std::uint16_t>(mode & 07777U);
         notify_vnode_key(resolved.guest, macosarm::kDarwinNoteAttrib);

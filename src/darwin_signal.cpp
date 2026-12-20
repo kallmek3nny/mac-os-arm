@@ -210,6 +210,23 @@ bool MachContext::wake_signal_waiters(std::uint32_t signum,
         selected_suspend->continuation.result = kDarwinErrnoEintr;
         return true;
     }
+
+    // Wake a thread parked in an interruptible I/O wait (poll/select/kevent/read/write)
+    // if it can take this unmasked, non-ignored signal.
+    WaitRecord* selected_io = nullptr;
+    for (auto& wait : waits_) {
+        if (!wait || wait->continuation.result || wait->continuation.kind != MachWaitKind::io_wait) continue;
+        if (target_thread_id && wait->continuation.thread.thread_id != *target_thread_id) continue;
+        const auto* tstate = find_thread_signals(wait->continuation.thread.thread_id);
+        const std::uint32_t mask = tstate ? tstate->mask : 0U;
+        if (tstate && tstate->signals_disabled && signum != kDarwinSigkill) continue;
+        if ((mask & bit) != 0 && signum != kDarwinSigkill) continue;
+        if (!selected_io || wait->sequence < selected_io->sequence) selected_io = &*wait;
+    }
+    if (selected_io != nullptr) {
+        selected_io->continuation.result = kDarwinErrnoEintr;
+        return true;
+    }
     return false;
 }
 

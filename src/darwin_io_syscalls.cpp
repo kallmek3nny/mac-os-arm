@@ -1136,6 +1136,141 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
         return finish();
     }
 
+    case kDarwinSysSendfile: {
+        // XNU syscalls.master #337:
+        // int sendfile(int fd, int s, off_t offset, off_t *len, struct sf_hdtr *hdtr, int flags).
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const auto sock_fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
+        const auto offset = static_cast<std::int64_t>(state.x[2]);
+        const std::uint64_t len_ptr = state.x[3];
+        const std::uint64_t hdtr_ptr = state.x[4];
+        const auto flags = static_cast<std::uint32_t>(state.x[5]);
+        if (fd < 0 || sock_fd < 0) return reject(kDarwinErrnoEbadf);
+        if (offset < 0 || flags != 0U || len_ptr == 0U) return reject(kDarwinErrnoEinval);
+
+        std::array<std::byte, 8> len_bytes{};
+        if (!address_space.read(len_ptr, len_bytes) || !address_space.probe_write(len_ptr, 8U)) {
+            return reject(kDarwinErrnoEfault);
+        }
+        const auto req_len = static_cast<std::int64_t>(read_u64_le(len_bytes, 0U));
+        if (req_len < 0) return reject(kDarwinErrnoEinval);
+
+        const auto fstat = host.file_status(fd);
+        if (!fstat) return reject(fstat.error);
+        if ((fstat.status.mode & kDarwinModeTypeMask) != kDarwinModeRegular) {
+            return reject(kDarwinErrnoEinval);
+        }
+        const auto fdesc = host.descriptor_flags(fd);
+        if (!fdesc) return reject(fdesc.error);
+        if ((fdesc.status_flags & kDarwinOpenAccessMode) == kDarwinOpenWriteOnly) {
+            return reject(kDarwinErrnoEbadf);
+        }
+
+        const auto read_iovecs = [&](std::uint64_t iov_ptr, std::int32_t cnt, std::vector<std::byte>& out) -> std::uint32_t {
+            if (cnt < 0 || static_cast<std::size_t>(cnt) > kMaxIovCount) return kDarwinErrnoEinval;
+            if (cnt == 0) return 0U;
+            if (iov_ptr == 0U) return kDarwinErrnoEfault;
+            for (std::int32_t i = 0; i < cnt; ++i) {
+                std::array<std::byte, 16> iov{};
+                if (!address_space.read(iov_ptr + static_cast<std::uint64_t>(i) * 16U, iov)) {
+                    return kDarwinErrnoEfault;
+                }
+                const std::uint64_t base = read_u64_le(iov, 0U);
+                const std::uint64_t ilen = read_u64_le(iov, 8U);
+                if (ilen > 16ULL * 1024ULL * 1024ULL - out.size()) return kDarwinErrnoEinval;
+                if (ilen > 0U) {
+                    const std::size_t prev = out.size();
+                    out.resize(prev + static_cast<std::size_t>(ilen));
+                    if (!address_space.read(base, std::span{out}.subspan(prev, static_cast<std::size_t>(ilen)))) {
+                        return kDarwinErrnoEfault;
+                    }
+                }
+            }
+            return 0U;
+        };
+
+        std::vector<std::byte> headers;
+        std::vector<std::byte> trailers;
+        if (hdtr_ptr != 0U) {
+            std::array<std::byte, 32> hdtr{};
+            if (!address_space.read(hdtr_ptr, hdtr)) return reject(kDarwinErrnoEfault);
+            const std::uint64_t h_ptr = read_u64_le(hdtr, 0U);
+            const auto h_cnt = static_cast<std::int32_t>(read_u32_le(hdtr, 8U));
+            const std::uint64_t t_ptr = read_u64_le(hdtr, 16U);
+            const auto t_cnt = static_cast<std::int32_t>(read_u32_le(hdtr, 24U));
+            if (const auto herr = read_iovecs(h_ptr, h_cnt, headers); herr != 0U) return reject(herr);
+            if (const auto terr = read_iovecs(t_ptr, t_cnt, trailers); terr != 0U) return reject(terr);
+        }
+
+        // Compute file bytes to transmit matching Darwin XNU sendfile(2):
+        // *len == 0 sends all headers + file from offset to EOF + all trailers;
+        // *len > 0 caps headers + file bytes, and trailers are still appended after file bytes.
+        const std::uint64_t file_avail = (fstat.status.size > offset)
+            ? static_cast<std::uint64_t>(fstat.status.size - offset)
+            : 0ULL;
+        std::uint64_t file_to_send = file_avail;
+        if (req_len > 0) {
+            const auto req_u = static_cast<std::uint64_t>(req_len);
+            if (req_u <= headers.size()) {
+                headers.resize(static_cast<std::size_t>(req_u));
+                file_to_send = 0ULL;
+            } else {
+                const std::uint64_t remain_after_hdr = req_u - headers.size();
+                file_to_send = std::min<std::uint64_t>(file_avail, remain_after_hdr);
+            }
+        }
+        if (file_to_send > 64ULL * 1024ULL * 1024ULL) return reject(kDarwinErrnoEinval);
+
+        std::vector<std::byte> payload;
+        payload.reserve(headers.size() + static_cast<std::size_t>(file_to_send) + trailers.size());
+        payload.insert(payload.end(), headers.begin(), headers.end());
+        if (file_to_send > 0ULL) {
+            std::uint64_t cur_off = static_cast<std::uint64_t>(offset);
+            std::uint64_t rem = file_to_send;
+            std::vector<std::byte> chunk(std::min<std::uint64_t>(rem, 65536ULL));
+            while (rem > 0ULL) {
+                const std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(rem, chunk.size()));
+                const auto rr = host.read_at(fd, std::span{chunk}.first(want), static_cast<std::int64_t>(cur_off));
+                if (!rr) return reject(rr.error);
+                if (rr.bytes_read == 0U) break;
+                payload.insert(payload.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(rr.bytes_read));
+                cur_off += rr.bytes_read;
+                rem -= rr.bytes_read;
+            }
+        }
+        payload.insert(payload.end(), trailers.begin(), trailers.end());
+
+        std::uint64_t total_sent = 0ULL;
+        std::uint32_t send_err = 0U;
+        while (total_sent < payload.size()) {
+            const std::size_t step = std::min<std::size_t>(payload.size() - static_cast<std::size_t>(total_sent), 32768U);
+            const auto sent = host.send_socket(
+                sock_fd, std::span{payload}.subspan(static_cast<std::size_t>(total_sent), step), 0U, {}, {});
+            if (!sent) {
+                send_err = sent.error;
+                if (send_err == kDarwinErrnoEpipe) {
+                    post_sigpipe_if_enabled(host, context, current_thread, sock_fd, false);
+                }
+                break;
+            }
+            if (sent.bytes == 0U) break;
+            total_sent += sent.bytes;
+        }
+        if (payload.empty()) {
+            // Still validate socket descriptor even on 0-byte sendfile.
+            const auto probe = host.send_socket(sock_fd, {}, 0U, {}, {});
+            if (!probe && probe.error != kDarwinErrnoEagain) {
+                send_err = probe.error;
+            }
+        }
+
+        write_u64_le(len_bytes, 0U, total_sent);
+        if (!address_space.write(len_ptr, len_bytes)) return reject(kDarwinErrnoEfault);
+        if (send_err != 0U) return reject(send_err);
+        set_success(state, 0U);
+        return finish();
+    }
+
     default:
         return reject(kDarwinErrnoEnosys);
     }

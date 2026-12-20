@@ -312,6 +312,9 @@ bool MachContext::interrupt_wait(MachThreadIdentity thread) noexcept {
 
 std::optional<std::uint64_t> MachContext::next_wait_deadline() const noexcept {
     auto next = next_timer_deadline();
+    if (const auto it_next = next_interval_timer_deadline()) {
+        if (!next || *it_next < *next) next = *it_next;
+    }
     for (const auto& wait : waits_) {
         if (wait && !wait->continuation.result && wait->continuation.deadline != 0 && (!next || wait->continuation.deadline < *next)) {
             next = wait->continuation.deadline;
@@ -320,8 +323,90 @@ std::optional<std::uint64_t> MachContext::next_wait_deadline() const noexcept {
     return next;
 }
 
+void MachContext::set_interval_timer(
+    std::uint32_t which, std::uint64_t now_ns,
+    std::uint64_t value_ns, std::uint64_t interval_ns,
+    std::uint64_t& prev_remaining_ns, std::uint64_t& prev_interval_ns) noexcept {
+    prev_remaining_ns = 0U;
+    prev_interval_ns = 0U;
+    if (which >= interval_timers_.size()) return;
+    poll_interval_timers(now_ns);
+    auto& t = interval_timers_[which];
+    prev_interval_ns = t.interval_ns;
+    if (t.armed && t.deadline_ns > now_ns) {
+        prev_remaining_ns = t.deadline_ns - now_ns;
+    }
+    t.interval_ns = interval_ns;
+    if (value_ns == 0U) {
+        t.armed = false;
+        t.deadline_ns = 0U;
+    } else {
+        t.armed = true;
+        t.deadline_ns = (now_ns > std::numeric_limits<std::uint64_t>::max() - value_ns)
+            ? std::numeric_limits<std::uint64_t>::max()
+            : (now_ns + value_ns);
+    }
+}
+
+void MachContext::get_interval_timer(
+    std::uint32_t which, std::uint64_t now_ns,
+    std::uint64_t& remaining_ns, std::uint64_t& interval_ns) const noexcept {
+    remaining_ns = 0U;
+    interval_ns = 0U;
+    if (which >= interval_timers_.size()) return;
+    const auto& t = interval_timers_[which];
+    interval_ns = t.interval_ns;
+    if (t.armed && t.deadline_ns > now_ns) {
+        remaining_ns = t.deadline_ns - now_ns;
+    }
+}
+
+bool MachContext::has_armed_interval_timer() const noexcept {
+    for (const auto& t : interval_timers_) {
+        if (t.armed) return true;
+    }
+    return false;
+}
+
+std::optional<std::uint64_t> MachContext::next_interval_timer_deadline() const noexcept {
+    std::optional<std::uint64_t> earliest;
+    for (const auto& t : interval_timers_) {
+        if (t.armed && (!earliest || t.deadline_ns < *earliest)) {
+            earliest = t.deadline_ns;
+        }
+    }
+    return earliest;
+}
+
+void MachContext::poll_interval_timers(std::uint64_t now_ns) noexcept {
+    static constexpr std::array<std::uint32_t, 3> kTimerSignals{14U /* SIGALRM */, 26U /* SIGVTALRM */, 27U /* SIGPROF */};
+    for (std::size_t i = 0U; i < interval_timers_.size(); ++i) {
+        auto& t = interval_timers_[i];
+        if (!t.armed || now_ns < t.deadline_ns) continue;
+        if (t.interval_ns > 0U) {
+            const std::uint64_t elapsed = now_ns - t.deadline_ns;
+            const std::uint64_t periods = 1ULL + elapsed / t.interval_ns;
+            const std::uint64_t advance = periods > (std::numeric_limits<std::uint64_t>::max() - t.deadline_ns) / t.interval_ns
+                ? (std::numeric_limits<std::uint64_t>::max() - t.deadline_ns)
+                : (periods * t.interval_ns);
+            t.deadline_ns += advance;
+        } else {
+            t.armed = false;
+            t.deadline_ns = 0U;
+        }
+        const std::uint32_t sig = kTimerSignals[i];
+        bool consumed = false;
+        (void)wake_signal_waiters(sig, std::nullopt, consumed);
+        if (!consumed) {
+            signals_.pending_process |= (1U << (sig - 1U));
+            (void)wake_signal_waiters(sig, std::nullopt, consumed);
+        }
+    }
+}
+
 void MachContext::expire_waits(std::uint64_t now) noexcept {
     expire_timers(now);
+    poll_interval_timers(now);
     for (auto& wait : waits_) {
         if (wait && !wait->continuation.result && wait->continuation.deadline != 0 && wait->continuation.deadline <= now) {
             switch (wait->continuation.kind) {

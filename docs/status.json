@@ -2,7 +2,7 @@
   "verified_date": "2026-12-19",
   "source_revision": "d390edf8320bc322217fbcd8e2e9b2bc04540fd2",
   "platform": "Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3",
-  "core_test_count": 71,
+  "core_test_count": 72,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
   "tests": [
     "macos-system-boot-control",
@@ -63,6 +63,7 @@
     "host-file-meta-and-pasteboard",
     "kqueue-vnode-proc-waitid",
     "mach-vm-mig",
+    "fifo-sendfile-itimer",
     "mach-host-discovery",
     "mach-clock-services",
     "mach-deadline-waits",

@@ -327,6 +327,60 @@ private:
     bool no_sigpipe_{};
 };
 
+// ---------- Named FIFO (POSIX mkfifo) ----------
+struct NamedFifoChannel {
+    std::deque<std::byte> buffer;
+    std::size_t readers{0};
+    std::size_t writers{0};
+    bool had_writer{false};
+    std::uint16_t perm_mode{0644U};
+};
+
+class NamedFifoObject final : public GuestIoObject {
+public:
+    NamedFifoObject(std::shared_ptr<NamedFifoChannel> channel, bool can_read, bool can_write, bool nonblocking) noexcept
+        : channel_(std::move(channel)), can_read_(can_read), can_write_(can_write), nonblocking_(nonblocking) {
+        if (channel_) {
+            if (can_read_) ++channel_->readers;
+            if (can_write_) {
+                ++channel_->writers;
+                channel_->had_writer = true;
+            }
+        }
+    }
+
+    ~NamedFifoObject() override {
+        if (!channel_) return;
+        if (can_read_ && channel_->readers > 0U) --channel_->readers;
+        if (can_write_ && channel_->writers > 0U) --channel_->writers;
+    }
+
+    GuestIoKind kind() const noexcept override { return GuestIoKind::named_fifo; }
+    bool nonblocking() const noexcept override { return nonblocking_; }
+    void set_nonblocking(bool value) noexcept override { nonblocking_ = value; }
+    bool no_sigpipe() const noexcept override { return no_sigpipe_; }
+    void set_no_sigpipe(bool value) noexcept override { no_sigpipe_ = value; }
+    std::uint32_t status_flags() const noexcept override {
+        const std::uint32_t acc = (can_read_ && can_write_) ? kDarwinOpenReadWrite
+            : (can_write_ ? kDarwinOpenWriteOnly : kDarwinOpenReadOnly);
+        return acc | (nonblocking_ ? kDarwinOpenNonblock : 0U);
+    }
+    std::uint16_t darwin_mode() const noexcept override {
+        return static_cast<std::uint16_t>(kDarwinModeFifo | (channel_ ? channel_->perm_mode : 0644U));
+    }
+
+    NamedFifoChannel& channel() noexcept { return *channel_; }
+    [[nodiscard]] bool can_read() const noexcept { return can_read_; }
+    [[nodiscard]] bool can_write() const noexcept { return can_write_; }
+
+private:
+    std::shared_ptr<NamedFifoChannel> channel_;
+    bool can_read_{};
+    bool can_write_{};
+    bool nonblocking_{};
+    bool no_sigpipe_{};
+};
+
 // ---------- In-process AF_UNIX Socket ----------
 struct UnixStreamHalf {
     std::deque<std::byte> bytes;
@@ -1128,6 +1182,85 @@ GuestIoEngine::PipePair GuestIoEngine::create_pipe() {
     }
 }
 
+std::uint32_t GuestIoEngine::create_named_fifo(std::string_view canonical_path, std::uint32_t perm_mode) {
+    if (canonical_path.empty() || canonical_path.front() != '/') return kDarwinErrnoEinval;
+    const std::string key(canonical_path);
+    if (named_fifos_.find(key) != named_fifos_.end()) return kDarwinErrnoEexist;
+    try {
+        auto ch = std::make_shared<NamedFifoChannel>();
+        ch->perm_mode = static_cast<std::uint16_t>(perm_mode & 07777U);
+        named_fifos_.emplace(key, std::move(ch));
+        return 0U;
+    } catch (const std::bad_alloc&) {
+        return kDarwinErrnoEnomem;
+    }
+}
+
+bool GuestIoEngine::has_named_fifo(std::string_view canonical_path) const {
+    return named_fifos_.find(std::string(canonical_path)) != named_fifos_.end();
+}
+
+std::optional<std::uint16_t> GuestIoEngine::named_fifo_mode(std::string_view canonical_path) const {
+    const auto it = named_fifos_.find(std::string(canonical_path));
+    if (it == named_fifos_.end() || !it->second) return std::nullopt;
+    const auto ch = std::static_pointer_cast<NamedFifoChannel>(it->second);
+    return static_cast<std::uint16_t>(kDarwinModeFifo | ch->perm_mode);
+}
+
+bool GuestIoEngine::set_named_fifo_mode(std::string_view canonical_path, std::uint32_t perm_mode) {
+    const auto it = named_fifos_.find(std::string(canonical_path));
+    if (it == named_fifos_.end() || !it->second) return false;
+    const auto ch = std::static_pointer_cast<NamedFifoChannel>(it->second);
+    ch->perm_mode = static_cast<std::uint16_t>(perm_mode & 07777U);
+    return true;
+}
+
+bool GuestIoEngine::remove_named_fifo(std::string_view canonical_path) {
+    return named_fifos_.erase(std::string(canonical_path)) > 0U;
+}
+
+bool GuestIoEngine::rename_named_fifo(std::string_view from_path, std::string_view to_path) {
+    const auto it = named_fifos_.find(std::string(from_path));
+    if (it == named_fifos_.end()) return false;
+    auto node = std::move(it->second);
+    named_fifos_.erase(it);
+    named_fifos_[std::string(to_path)] = std::move(node);
+    return true;
+}
+
+std::vector<std::string> GuestIoEngine::list_named_fifos_in_dir(std::string_view dir_path) const {
+    std::vector<std::string> out;
+    const std::string prefix = (dir_path == "/") ? std::string("/") : (std::string(dir_path) + "/");
+    for (const auto& [path, _] : named_fifos_) {
+        if (!path.starts_with(prefix)) continue;
+        const std::string_view rest(path.data() + prefix.size(), path.size() - prefix.size());
+        if (!rest.empty() && rest.find('/') == std::string_view::npos) {
+            out.emplace_back(rest);
+        }
+    }
+    return out;
+}
+
+GuestIoEngine::SocketObjectResult GuestIoEngine::open_named_fifo(
+    std::string_view canonical_path, std::uint32_t open_flags) {
+    const auto it = named_fifos_.find(std::string(canonical_path));
+    if (it == named_fifos_.end() || !it->second) return {nullptr, kDarwinErrnoEnoent};
+    const auto ch = std::static_pointer_cast<NamedFifoChannel>(it->second);
+    const std::uint32_t acc = open_flags & kDarwinOpenAccessMode;
+    const bool nb = (open_flags & kDarwinOpenNonblock) != 0U;
+    const bool can_read = (acc == kDarwinOpenReadOnly || acc == kDarwinOpenReadWrite);
+    const bool can_write = (acc == kDarwinOpenWriteOnly || acc == kDarwinOpenReadWrite);
+    // POSIX: opening a FIFO O_WRONLY | O_NONBLOCK with no readers fails with ENXIO (6).
+    if (can_write && !can_read && nb && ch->readers == 0U) {
+        return {nullptr, 6U}; // ENXIO
+    }
+    try {
+        return {std::make_shared<NamedFifoObject>(ch, can_read, can_write, nb), 0U};
+    } catch (const std::bad_alloc&) {
+        return {nullptr, kDarwinErrnoEnomem};
+    }
+}
+
 GuestIoEngine::SocketObjectResult GuestIoEngine::create_socket(
     std::int32_t domain, std::int32_t type, std::int32_t protocol) {
     if (type != kDarwinSockStream && type != kDarwinSockDgram) {
@@ -1232,6 +1365,22 @@ HostReadResult GuestIoEngine::read(GuestIoObject& object, std::span<std::byte> o
         if (ch.writers == 0) return {0, 0}; // EOF
         return {0, kDarwinErrnoEagain};
     }
+    case GuestIoKind::named_fifo: {
+        auto& fifo = static_cast<NamedFifoObject&>(object);
+        if (!fifo.can_read()) return {0, kDarwinErrnoEbadf};
+        auto& ch = fifo.channel();
+        if (out.empty()) return {0, 0};
+        if (!ch.buffer.empty()) {
+            const std::size_t count = std::min(out.size(), ch.buffer.size());
+            for (std::size_t i = 0; i < count; ++i) {
+                out[i] = ch.buffer.front();
+                ch.buffer.pop_front();
+            }
+            return {count, 0};
+        }
+        if (ch.writers == 0U) return {0, 0}; // EOF when no writers remain
+        return {0, kDarwinErrnoEagain};
+    }
     case GuestIoKind::pipe_write:
     case GuestIoKind::kqueue:
     case GuestIoKind::necp:
@@ -1288,6 +1437,22 @@ HostWriteResult GuestIoEngine::write(GuestIoObject& object, std::span<const std:
         auto& pipe = static_cast<PipeEndObject&>(object);
         auto& ch = pipe.channel();
         if (ch.readers == 0) return {0, kDarwinErrnoEpipe};
+        if (data.empty()) return {0, 0};
+        if (ch.buffer.size() >= kPipeCapacity) return {0, kDarwinErrnoEagain};
+        const std::size_t space = kPipeCapacity - ch.buffer.size();
+        const std::size_t count = std::min(data.size(), space);
+        try {
+            ch.buffer.insert(ch.buffer.end(), data.begin(), data.begin() + static_cast<std::ptrdiff_t>(count));
+        } catch (const std::bad_alloc&) {
+            return {0, kDarwinErrnoEnomem};
+        }
+        return {count, 0};
+    }
+    case GuestIoKind::named_fifo: {
+        auto& fifo = static_cast<NamedFifoObject&>(object);
+        if (!fifo.can_write()) return {0, kDarwinErrnoEbadf};
+        auto& ch = fifo.channel();
+        if (ch.readers == 0U) return {0, kDarwinErrnoEpipe};
         if (data.empty()) return {0, 0};
         if (ch.buffer.size() >= kPipeCapacity) return {0, kDarwinErrnoEagain};
         const std::size_t space = kPipeCapacity - ch.buffer.size();
@@ -1390,6 +1555,14 @@ std::uint32_t GuestIoEngine::bytes_available(GuestIoObject& object, std::uint32_
     case GuestIoKind::pipe_write:
         bytes = 0;
         return 0;
+    case GuestIoKind::named_fifo: {
+        auto& fifo = static_cast<NamedFifoObject&>(object);
+        bytes = fifo.can_read()
+            ? static_cast<std::uint32_t>(std::min<std::size_t>(
+                  fifo.channel().buffer.size(), std::numeric_limits<std::uint32_t>::max()))
+            : 0U;
+        return 0;
+    }
     case GuestIoKind::unix_socket: {
         auto& sock = static_cast<UnixSocketObject&>(object);
         if (sock.sock_type_ == kDarwinSockStream && sock.stream_link_) {
@@ -1474,6 +1647,34 @@ void GuestIoEngine::query_object_readiness(GuestIoObject& object, DarwinHostServ
         } else if (ch.buffer.size() < kPipeCapacity) {
             query.write_bytes = static_cast<std::int64_t>(kPipeCapacity - ch.buffer.size());
             query.revents |= static_cast<std::int16_t>(query.events & kDarwinPollOut);
+        }
+        return;
+    }
+    case GuestIoKind::named_fifo: {
+        auto& fifo = static_cast<NamedFifoObject&>(object);
+        auto& ch = fifo.channel();
+        if (fifo.can_read()) {
+            query.read_bytes = static_cast<std::int64_t>(ch.buffer.size());
+            if (!ch.buffer.empty()) {
+                query.revents |= static_cast<std::int16_t>(query.events & (kDarwinPollIn | kDarwinPollRdnorm));
+            }
+            if (ch.writers == 0U && ch.had_writer) {
+                query.eof = true;
+                query.revents |= kDarwinPollHup;
+                if (ch.buffer.empty()) {
+                    query.revents |= static_cast<std::int16_t>(query.events & (kDarwinPollIn | kDarwinPollRdnorm));
+                }
+            }
+        }
+        if (fifo.can_write()) {
+            if (ch.readers == 0U) {
+                query.eof = true;
+                query.revents |= kDarwinPollErr | kDarwinPollHup;
+                query.write_bytes = 0;
+            } else if (ch.buffer.size() < kPipeCapacity) {
+                query.write_bytes = static_cast<std::int64_t>(kPipeCapacity - ch.buffer.size());
+                query.revents |= static_cast<std::int16_t>(query.events & kDarwinPollOut);
+            }
         }
         return;
     }
