@@ -251,5 +251,28 @@ int main() {
            "NET_RT_IFLIST returns en0 (index 2, 10.0.2.15/24)");
     expect(numeric({4, 17, 0, 0, 6, 9}, 256) && ok() && word(length) == 0U,
            "NET_RT_IFLIST2 returns empty list for non-existent interface index");
+
+    // kern.boottime ({1, 21}, stable 16B timeval), kern.bootargs, and CTL_KERN / KERN_PROC ({1, 14, ...}, 648B kinfo_proc)
+    expect(named("kern.boottime", 16) && ok() && word(length) == 16U && word(output) > 0U,
+           "kern.boottime returns a 16-byte struct timeval");
+    const auto boot1 = word(output);
+    expect(numeric({1, 21}, 16) && ok() && word(length) == 16U && word(output) == boot1 && word(output + 8, 4) == 0U,
+           "kern.boottime stays constant across consecutive reads");
+    expect(named("kern.bootargs", 32) && ok() && word(length) == 1U && word(output, 1) == 0U,
+           "kern.bootargs returns an empty NUL-terminated string");
+    expect(numeric({1, 14, 0}, 0, 0) && ok() && word(length) == 648U,
+           "KERN_PROC_ALL size query reports 648-byte LP64 kinfo_proc");
+    expect(numeric({1, 14, 0}, 1024) && ok() && word(length) == 648U &&
+               word(output + 32, 4) == 4U && word(output + 36, 1) == 2U &&
+               word(output + 40, 4) >= 0x10000U &&
+               word(output + 392, 4) == kDarwinSyntheticUserId &&
+               word(output + 420, 4) == kDarwinSyntheticUserId &&
+               word(output + 560, 4) == kDarwinSyntheticParentProcessId &&
+               word(output + 616, 1) == 'm' && word(output + 623, 1) == 'm',
+           "KERN_PROC_ALL emits valid LP64 struct kinfo_proc fields");
+    expect(numeric({1, 14, 1, 999999}, 1024) && ok() && word(length) == 0U &&
+               numeric({1, 14, 5, static_cast<std::int32_t>(kDarwinSyntheticUserId)}, 1024) && ok() && word(length) == 648U &&
+               numeric({1, 14, 99, 0}, 1024) && error(kDarwinErrnoEinval),
+           "KERN_PROC_UID/non-matching PID/invalid subtype match XNU behavior");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

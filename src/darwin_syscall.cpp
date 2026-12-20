@@ -4375,7 +4375,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
         return dispatch_darwin_semwait(state, context, host, syscall_number, cooperative ? current_thread : nullptr);
     case kDarwinSysSysctl:
     case kDarwinSysSysctlbyname:
-        return dispatch_darwin_sysctl(state, address_space, host, syscall_number);
+        return dispatch_darwin_sysctl(state, address_space, host, syscall_number, &context);
     case kDarwinSysSharedRegionCheck: {
         // XNU uses -1 as an acknowledgement to stop kernel page-in linking.
         // The runtime resolves all supplied shared-cache chains eagerly.

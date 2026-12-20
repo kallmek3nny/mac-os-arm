@@ -1,5 +1,6 @@
 #include "darwin_sysctl.hpp"
 #include "darwin_machine.hpp"
+#include "macosarm/mach_trap.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,7 +11,7 @@
 namespace macosarm {
 namespace {
 
-enum class Action { branch, name, next, name2oid, format, description, integer, quad, string, physical_memory };
+enum class Action { branch, name, next, name2oid, format, description, integer, quad, string, physical_memory, boottime };
 constexpr std::uint32_t readable = 0x80000000U, writable = 0x40000000U, anybody = 0x10000000U, masked = 0x04000000U;
 
 struct Node {
@@ -29,10 +30,12 @@ struct Node {
     [[nodiscard]] std::uint32_t kind() const {
         const auto type = action == Action::integer ? 2U : action == Action::string ? 3U :
                           action == Action::quad || action == Action::physical_memory ? 4U :
+                          action == Action::boottime ? 5U :
                           action == Action::name2oid ? 0U : 1U;
         return readable | type | (hidden ? masked : 0U) | (action == Action::name2oid ? writable | anybody : 0U);
     }
     [[nodiscard]] std::string_view format() const {
+        if (action == Action::boottime) return "S";
         const auto type = kind() & 15U;
         return type == 2 || action == Action::name2oid ? "I" : type == 3 ? "A" : type == 4 ? "Q" : "N";
     }
@@ -55,10 +58,12 @@ constexpr Node nodes[] = {
     {{1, 4}, 2, "kern.version", Action::string, 0, "Darwin Kernel Version 26.0.0: macosarm/ARM64", "Guest kernel version"},
     {{1, 10}, 2, "kern.hostname", Action::string, 0, "macosarm", "Guest host name"},
     {{1, 18}, 2, "kern.ngroups", Action::integer, 16, "", "Maximum supplementary group IDs"},
+    {{1, 21}, 2, "kern.boottime", Action::boottime, 0, "", "System boot time"},
     {{1, 29}, 2, "kern.maxfilesperproc", Action::integer, std::numeric_limits<std::int32_t>::max(), "", "Guest descriptor-table integer ceiling"},
     {{1, 65}, 2, "kern.osversion", Action::string, 0, "26A428", "Guest OS build version"},
     {{1, 1000}, 2, "kern.osproductversion", Action::string, 0, "27.0", "Guest macOS product version"},
     {{1, 1001}, 2, "kern.hv_vmm_present", Action::integer, 0, "", "Guest hypervisor presence flag"},
+    {{1, 1002}, 2, "kern.bootargs", Action::string, 0, "", "Kernel boot arguments"},
     {{6}, 1, "hw", Action::branch, 0, "", "Guest machine and backing capacity"},
     {{6, 1}, 2, "hw.machine", Action::string, 0, "arm64", "Guest machine architecture", true},
     {{6, 2}, 2, "hw.model", Action::string, 0, "macosarm", "Virtual machine model", true},
@@ -353,10 +358,84 @@ std::uint32_t write_oid_name(Output& output, std::span<const std::int32_t> oid) 
     return out;
 }
 
+[[nodiscard]] std::vector<std::byte> build_darwin_kinfo_proc(
+    std::int32_t subtype,
+    std::int32_t arg,
+    const MachContext* context,
+    DarwinHostServices& host) {
+    const std::uint32_t pid = context ? context->process_id() : 0x10000U;
+    const std::uint32_t ppid = context ? context->parent_process_id() : kDarwinSyntheticParentProcessId;
+    const std::uint32_t pgid = context ? context->process_group_id() : pid;
+    const std::uint32_t sid = context ? context->session_id() : pid;
+
+    bool match = false;
+    switch (subtype) {
+    case 0: /* KERN_PROC_ALL */ match = true; break;
+    case 1: /* KERN_PROC_PID */ match = (static_cast<std::uint32_t>(arg) == pid); break;
+    case 2: /* KERN_PROC_PGRP */ match = (static_cast<std::uint32_t>(arg) == pgid); break;
+    case 3: /* KERN_PROC_SESSION */ match = (static_cast<std::uint32_t>(arg) == sid); break;
+    case 5: /* KERN_PROC_UID */
+    case 6: /* KERN_PROC_RUID */
+        match = (static_cast<std::uint32_t>(arg) == kDarwinSyntheticUserId);
+        break;
+    default:
+        return {};
+    }
+    if (!match) return {};
+
+    // LP64 arm64 struct kinfo_proc = 648 bytes (extern_proc 296B + eproc 352B).
+    std::vector<std::byte> kp(648U, std::byte{0});
+    const auto put16 = [&](std::size_t off, std::uint16_t v) {
+        kp[off] = static_cast<std::byte>(v & 0xffU);
+        kp[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xffU);
+    };
+    const auto put32 = [&](std::size_t off, std::uint32_t v) {
+        for (std::size_t i = 0; i < 4U; ++i) kp[off + i] = static_cast<std::byte>((v >> (i * 8U)) & 0xffU);
+    };
+    const auto put64 = [&](std::size_t off, std::uint64_t v) {
+        for (std::size_t i = 0; i < 8U; ++i) kp[off + i] = static_cast<std::byte>((v >> (i * 8U)) & 0xffU);
+    };
+
+    if (const auto wall = host.wall_clock(); wall) {
+        put64(0U, static_cast<std::uint64_t>(wall.seconds));
+        put32(8U, wall.microseconds);
+    }
+    put32(32U, 0x00000004U); // kp_proc.p_flag = P_LP64
+    kp[36U] = std::byte{2};  // kp_proc.p_stat = SRUN
+    put32(40U, pid);         // kp_proc.p_pid
+    put32(44U, ppid);        // kp_proc.p_oppid
+    if (context) {
+        const auto full = context->executable_path();
+        const auto slash = full.rfind('/');
+        const auto base = slash == std::string_view::npos ? full : full.substr(slash + 1);
+        const std::size_t n = std::min<std::size_t>(base.size(), 16U);
+        for (std::size_t i = 0; i < n; ++i) kp[243U + i] = static_cast<std::byte>(static_cast<unsigned char>(base[i]));
+    }
+    put32(392U, kDarwinSyntheticUserId);  // kp_eproc.e_pcred.p_ruid
+    put32(396U, kDarwinSyntheticUserId);  // kp_eproc.e_pcred.p_svuid
+    put32(400U, kDarwinSyntheticGroupId); // kp_eproc.e_pcred.p_rgid
+    put32(404U, kDarwinSyntheticGroupId); // kp_eproc.e_pcred.p_svgid
+    put32(408U, 1U);                      // kp_eproc.e_pcred.p_refcnt
+    put32(416U, 1U);                      // kp_eproc.e_ucred.cr_ref
+    put32(420U, kDarwinSyntheticUserId);  // kp_eproc.e_ucred.cr_uid
+    put16(424U, 1U);                      // kp_eproc.e_ucred.cr_ngroups
+    put32(428U, kDarwinSyntheticGroupId); // kp_eproc.e_ucred.cr_groups[0]
+    put32(560U, ppid);                    // kp_eproc.e_ppid
+    put32(564U, pgid);                    // kp_eproc.e_pgid
+    put32(572U, 0xffffffffU);             // kp_eproc.e_tdev = NODEV
+    constexpr std::string_view kLogin = "macosarm";
+    for (std::size_t i = 0; i < kLogin.size(); ++i) kp[616U + i] = static_cast<std::byte>(static_cast<unsigned char>(kLogin[i]));
+    return kp;
+}
+
 } // namespace
 
 SyscallDispatchResult dispatch_darwin_sysctl(
-    CpuState& state, GuestAddressSpace& memory, DarwinHostServices& host, std::uint64_t number) {
+    CpuState& state,
+    GuestAddressSpace& memory,
+    DarwinHostServices& host,
+    std::uint64_t number,
+    const MachContext* context) {
     const auto finish = [&](std::uint32_t error) {
         state.x[0] = error;
         if (error != 0) state.pstate |= kA64PstateCarry;
@@ -393,6 +472,23 @@ SyscallDispatchResult dispatch_darwin_sysctl(
             count = node->depth;
             std::copy(node->oid().begin(), node->oid().end(), components.begin());
         } else {
+            // CTL_KERN (1) / KERN_PROC (14) / subtype / [arg] -> LP64 struct kinfo_proc (648B)
+            if (count >= 3U && count <= 4U && components[0] == 1 && components[1] == 14) {
+                if (new_address != 0 && new_length != 0) return finish(kDarwinErrnoEperm);
+                const std::int32_t subtype = components[2];
+                if (subtype < 0 || subtype > 7) return finish(kDarwinErrnoEinval);
+                if (subtype != 0 && count < 4U) return finish(kDarwinErrnoEinval);
+                const std::int32_t arg = count >= 4U ? components[3] : 0;
+                const auto blob = build_darwin_kinfo_proc(subtype, arg, context, host);
+                Output output{memory, old_address, capacity, 0};
+                const auto err = output.write(blob);
+                if (err != 0 && err != kDarwinErrnoEnomem) return finish(err);
+                if (length_address != 0) {
+                    const auto bytes = word_bytes(output.used);
+                    if (!memory.write(length_address, bytes)) return finish(kDarwinErrnoEfault);
+                }
+                return finish(err);
+            }
             // CTL_NET (4) / PF_ROUTE (17) / 0 / af / NET_RT_IFLIST (3) | NET_RT_IFLIST2 (6) / ifindex
             if (count == 6U && components[0] == 4 && components[1] == 17 &&
                 (components[4] == 3 || components[4] == 6)) {
@@ -430,6 +526,27 @@ SyscallDispatchResult dispatch_darwin_sysctl(
                 return {SyscallDispatchError::host_contract_violation, SyscallAction::resume, number, 0};
             }
             error = output.number(static_cast<std::int64_t>(result.bytes), 8);
+            break;
+        }
+        case Action::boottime: {
+            // XNU kern.boottime must remain stable across consecutive reads
+            // (libsystem_c loops reading boottime before/after gettimeofday
+            // until both reads match exactly).
+            static const std::int64_t kBootSeconds = [&]() {
+                if (const auto wall = host.wall_clock(); wall) {
+                    std::int64_t sec = wall.seconds;
+                    if (const auto mono = host.monotonic_time(); mono) {
+                        const auto up_sec = static_cast<std::int64_t>(mono.nanoseconds / 1000000000ULL);
+                        if (sec > up_sec) sec -= up_sec;
+                    }
+                    return sec;
+                }
+                return std::int64_t{1700000000LL};
+            }();
+            std::array<std::byte, 16> tv{};
+            const auto sb = word_bytes(static_cast<std::uint64_t>(kBootSeconds));
+            std::copy_n(sb.begin(), 8U, tv.begin());
+            error = output.write(tv);
             break;
         }
         case Action::name: error = write_oid_name(output, tail); break;
