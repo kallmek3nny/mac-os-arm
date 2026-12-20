@@ -1,8 +1,8 @@
 {
   "verified_date": "2026-12-20",
-  "source_revision": "9be8cd2e918b91db2f5efed40cc30632feb91a67",
+  "source_revision": "eaa5e28d767e43563d156d9549ef5c9d2547eec1",
   "platform": "Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3",
-  "core_test_count": 84,
+  "core_test_count": 85,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
   "tests": [
     "macos-system-boot-control",
@@ -76,6 +76,7 @@
     "vfs-creds-kdebug",
     "sysctl-kinfo-boottime",
     "procargs-cpu-fdinfo",
+    "jobcontrol-sigpipe",
     "mach-host-discovery",
     "mach-clock-services",
     "mach-deadline-waits",

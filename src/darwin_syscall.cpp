@@ -1183,6 +1183,8 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirEntrycou
     CpuState& state,
     GuestAddressSpace& address_space,
     DarwinHostServices& host,
+    MachContext& context,
+    const MachThreadIdentity* current_thread,
     std::uint64_t syscall_number) {
 
     static_assert(kDarwinIovecSize == 16U, "LP64 struct iovec is 16 bytes");
@@ -1242,12 +1244,18 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirEntrycou
         return contract_violation();
     }
     if (!probe) {
+        if (probe.error == kDarwinErrnoEpipe) {
+            post_sigpipe_if_enabled(host, context, current_thread, fd);
+        }
         return fail(probe.error);
     }
 
     std::uint64_t total_written = 0;
     const auto stop = [&](std::uint32_t error) {
         if (total_written == 0U) {
+            if (error == kDarwinErrnoEpipe) {
+                post_sigpipe_if_enabled(host, context, current_thread, fd);
+            }
             set_error(state, error);
         } else {
             set_success(state, total_written);
@@ -4188,35 +4196,62 @@ void deliver_mach_event(MachContext& context, GuestAddressSpace& memory, const M
     case kDarwinIoctlTiocswinsz:
     case kDarwinIoctlTiocspgrp:
     case kDarwinIoctlTiocflush: {
+        const std::uint32_t caller =
+            (command == kDarwinIoctlTiocspgrp) ? context.process_group_id() : context.process_id();
         const auto pty_err = host.descriptor_pty_ioctl(
             fd, static_cast<std::uint32_t>(command),
-            std::span<std::byte>(argument.data(), size), context.process_id());
-        if (pty_err != 0U) set_error(state, pty_err);
-        else set_success(state, 0U);
+            std::span<std::byte>(argument.data(), size), caller);
+        if (pty_err != 0U) {
+            if (command == kDarwinIoctlTiocspgrp && terminal) {
+                const std::uint32_t pg = pthread_record_u32(argument, 0U);
+                if (pg == 0U) set_error(state, kDarwinErrnoEinval);
+                else set_success(state, 0U);
+                return finish();
+            }
+            set_error(state, pty_err);
+        } else {
+            set_success(state, 0U);
+        }
         return finish();
     }
     case kDarwinIoctlTiocptygrant:
     case kDarwinIoctlTiocptyunlk:
     case kDarwinIoctlTiocsctty:
     case kDarwinIoctlTiocnotty: {
+        const std::uint32_t caller =
+            (command == kDarwinIoctlTiocsctty || command == kDarwinIoctlTiocnotty)
+                ? context.session_id()
+                : context.process_id();
         const auto pty_err = host.descriptor_pty_ioctl(
-            fd, static_cast<std::uint32_t>(command), {}, context.process_id());
+            fd, static_cast<std::uint32_t>(command), {}, caller);
         if (pty_err != 0U) set_error(state, pty_err);
         else set_success(state, 0U);
         return finish();
     }
     case kDarwinIoctlTiocptygname:
     case kDarwinIoctlTiocgpgrp:
+    case kDarwinIoctlTiocgsid:
     case kDarwinIoctlTiocoutq:
     case kDarwinIoctlFiodtype: {
         const std::size_t out_sz = (command == kDarwinIoctlTiocptygname) ? kDarwinPtyNameSize : 4U;
         std::array<std::byte, kDarwinPtyNameSize> out_buf{};
+        const std::uint32_t caller =
+            (command == kDarwinIoctlTiocgpgrp) ? context.process_group_id() :
+            (command == kDarwinIoctlTiocgsid) ? context.session_id() : context.process_id();
         const auto pty_err = host.descriptor_pty_ioctl(
             fd, static_cast<std::uint32_t>(command),
-            std::span<std::byte>(out_buf.data(), out_sz), context.process_id());
+            std::span<std::byte>(out_buf.data(), out_sz), caller);
         if (pty_err != 0U) {
             if (command == kDarwinIoctlFiodtype && terminal) {
                 out_buf[0] = std::byte{3}; // D_TTY from bsd/sys/conf.h
+                return copy_out(std::span<const std::byte>(out_buf.data(), 4U));
+            }
+            if ((command == kDarwinIoctlTiocgpgrp || command == kDarwinIoctlTiocgsid) && terminal) {
+                const std::uint32_t val =
+                    (command == kDarwinIoctlTiocgpgrp) ? context.process_group_id() : context.session_id();
+                for (std::size_t i = 0U; i < 4U; ++i) {
+                    out_buf[i] = static_cast<std::byte>((val >> (8U * i)) & 0xffU);
+                }
                 return copy_out(std::span<const std::byte>(out_buf.data(), 4U));
             }
             set_error(state, pty_err);
@@ -5005,7 +5040,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
         // guest's iovec array; each vector reaches the host only through the
         // same bounded write path, in order. No guest pthread can be
         // cancelled yet, so both entry points share one handler.
-        return dispatch_writev(state, address_space, host, syscall_number);
+        return dispatch_writev(state, address_space, host, context, current_thread, syscall_number);
     case kDarwinSysMmap:
         return dispatch_mmap(state, address_space, host, syscall_number);
     case kDarwinSysMsync:
@@ -5581,7 +5616,11 @@ SyscallDispatchResult dispatch_darwin_syscall(
             set_error(state, kDarwinErrnoEfault);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
-        const auto waited = host.wait_child(pid, options);
+        const auto waited = (pid == 0)
+            ? host.wait_child_pgid(context.process_group_id(), options)
+            : (pid < -1)
+                ? host.wait_child_pgid(static_cast<std::uint32_t>(-pid), options)
+                : host.wait_child(pid, options);
         if (!waited) {
             set_error(state, waited.error);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
@@ -5620,15 +5659,24 @@ SyscallDispatchResult dispatch_darwin_syscall(
             set_error(state, kDarwinErrnoEfault);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
-        std::int32_t query_pid = -1;
-        if (idtype == 1U) { // P_PID
-            if (id == 0U) {
+        DarwinHostServices::HostChildWaitResult waited{};
+        if (idtype == 0U) { // P_ALL
+            waited = host.wait_child(-1, options);
+        } else if (idtype == 1U) { // P_PID
+            if (id == 0U || static_cast<std::int32_t>(id) < 0) {
                 set_error(state, kDarwinErrnoEinval);
                 return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
             }
-            query_pid = static_cast<std::int32_t>(id);
+            waited = host.wait_child(static_cast<std::int32_t>(id), options);
+        } else { // P_PGID
+            if (static_cast<std::int32_t>(id) < 0) {
+                set_error(state, kDarwinErrnoEinval);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            waited = (id == 0U)
+                ? DarwinHostServices::HostChildWaitResult{0U, 0, kDarwinErrnoEchild}
+                : host.wait_child_pgid(id, options);
         }
-        const auto waited = host.wait_child(query_pid, options);
         if (!waited) {
             set_error(state, waited.error);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
@@ -6160,8 +6208,12 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysSetpgid: {
         const auto pid = static_cast<std::uint32_t>(state.x[0]);
         const auto pgid = static_cast<std::uint32_t>(state.x[1]);
-        if (pid != 0U && pid != context.process_id()) {
-            set_error(state, kDarwinErrnoEsrch);
+        if (static_cast<std::int32_t>(pgid) < 0) {
+            set_error(state, kDarwinErrnoEinval);
+        } else if (pid != 0U && pid != context.process_id()) {
+            const auto err = host.set_child_process_group(pid, pgid == 0U ? pid : pgid);
+            if (err != 0U) set_error(state, err);
+            else set_success(state, 0U);
         } else {
             context.set_process_group_id(pgid == 0U ? context.process_id() : pgid);
             set_success(state, 0U);
@@ -6176,14 +6228,24 @@ SyscallDispatchResult dispatch_darwin_syscall(
     }
     case kDarwinSysGetpgid: {
         const auto pid = static_cast<std::uint32_t>(state.x[0]);
-        if (pid == 0U || pid == context.process_id()) set_success(state, context.process_group_id());
-        else set_error(state, kDarwinErrnoEsrch);
+        if (pid == 0U || pid == context.process_id()) {
+            set_success(state, context.process_group_id());
+        } else {
+            const auto info = host.query_child_job_info(pid);
+            if (info) set_success(state, info.pgid);
+            else set_error(state, info.error);
+        }
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
     case kDarwinSysGetsid: {
         const auto pid = static_cast<std::uint32_t>(state.x[0]);
-        if (pid == 0U || pid == context.process_id()) set_success(state, context.session_id());
-        else set_error(state, kDarwinErrnoEsrch);
+        if (pid == 0U || pid == context.process_id()) {
+            set_success(state, context.session_id());
+        } else {
+            const auto info = host.query_child_job_info(pid);
+            if (info) set_success(state, info.sid);
+            else set_error(state, info.error);
+        }
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
     case kDarwinSysGetpriority:
@@ -7104,7 +7166,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
         } else if (syscall_number == kDarwinSysGuardedPwriteNp) {
             res = dispatch_pwrite(shifted, address_space, host, syscall_number);
         } else {
-            res = dispatch_writev(shifted, address_space, host, syscall_number);
+            res = dispatch_writev(shifted, address_space, host, context, current_thread, syscall_number);
         }
         state.x[0] = shifted.x[0];
         state.pstate = shifted.pstate;

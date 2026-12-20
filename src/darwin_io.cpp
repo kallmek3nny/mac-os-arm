@@ -582,6 +582,7 @@ struct PtyPair {
     std::array<std::byte, kDarwinTermiosSize> termios{};
     std::array<std::uint16_t, 4> winsize{24U, 80U, 0U, 0U};
     std::uint32_t pgrp{};
+    std::uint32_t sid{};
     std::deque<std::byte> m2s_line;
     std::deque<std::byte> m2s_ready;
     std::deque<std::byte> s2m_ready;
@@ -1157,9 +1158,17 @@ std::uint32_t GuestIoEngine::pty_ioctl(
     }
     case kDarwinIoctlTiocsctty:
         p.pgrp = caller_pid;
+        p.sid = caller_pid;
         return 0U;
+    case kDarwinIoctlTiocgsid: {
+        if (arg_bytes.size() < 4U) return kDarwinErrnoEinval;
+        const std::uint32_t s = p.sid != 0U ? p.sid : caller_pid;
+        for (std::size_t i = 0U; i < 4U; ++i) arg_bytes[i] = static_cast<std::byte>((s >> (i * 8U)) & 0xffU);
+        return 0U;
+    }
     case kDarwinIoctlTiocnotty:
         if (p.pgrp == caller_pid) p.pgrp = 0U;
+        if (p.sid == caller_pid) p.sid = 0U;
         return 0U;
     case kDarwinIoctlTiocflush: {
         std::uint32_t what = 0U;

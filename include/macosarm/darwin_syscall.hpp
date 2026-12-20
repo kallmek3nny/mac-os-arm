@@ -244,6 +244,7 @@ constexpr std::uint64_t kDarwinIoctlTiocptyunlk = 0x20007452;
 constexpr std::uint64_t kDarwinIoctlTiocptygname = 0x40807453;
 constexpr std::uint64_t kDarwinIoctlTiocptygrant = 0x20007454;
 constexpr std::uint64_t kDarwinIoctlTiocsctty = 0x20007461;
+constexpr std::uint64_t kDarwinIoctlTiocgsid = 0x40047463;
 constexpr std::uint64_t kDarwinIoctlTiocswinsz = 0x80087467;
 constexpr std::uint64_t kDarwinIoctlTiocgwinsz = 0x40087468;
 constexpr std::uint64_t kDarwinIoctlTiocnotty = 0x20007471;
@@ -2477,10 +2478,37 @@ public:
         return {kDarwinErrnoEnosys, false, 0, 0};
     }
 
+    struct HostChildJobInfo {
+        std::uint32_t pgid{};
+        std::uint32_t sid{};
+        std::uint32_t error{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
+    };
+
     [[nodiscard]] virtual HostChildWaitResult wait_child(std::int32_t pid, std::uint32_t options) {
         static_cast<void>(pid);
         static_cast<void>(options);
         return {0, 0, kDarwinErrnoEchild};
+    }
+
+    [[nodiscard]] virtual HostChildWaitResult wait_child_pgid(std::uint32_t pgid, std::uint32_t options) {
+        return wait_child(pgid > 1U ? -static_cast<std::int32_t>(pgid) : 0, options);
+    }
+
+    [[nodiscard]] virtual HostChildJobInfo query_child_job_info(std::uint32_t pid) {
+        static_cast<void>(pid);
+        return {0, 0, kDarwinErrnoEsrch};
+    }
+
+    [[nodiscard]] virtual std::uint32_t set_child_process_group(std::uint32_t pid, std::uint32_t pgid) {
+        static_cast<void>(pid);
+        static_cast<void>(pgid);
+        return kDarwinErrnoEsrch;
+    }
+
+    [[nodiscard]] virtual bool has_child_in_pgid(std::uint32_t pgid) {
+        static_cast<void>(pgid);
+        return false;
     }
 
     // Non-consuming query for EVFILT_PROC NOTE_EXIT on an already-exited child.

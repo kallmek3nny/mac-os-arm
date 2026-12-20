@@ -390,8 +390,16 @@ SyscallDispatchResult dispatch_darwin_signal(
             return reject(kDarwinErrnoEinval);
         }
         const auto self_pid = static_cast<std::int32_t>(context.process_id());
-        const bool targets_self = (pid == self_pid) || (pid == 0) || (pid == -1) || (pid == -self_pid);
-        if (!targets_self) return reject(kDarwinErrnoEsrch);
+        const auto self_pgid = static_cast<std::int32_t>(context.process_group_id());
+        const bool targets_self = (pid == self_pid) || (pid == 0) || (pid == -1) || (pid == -self_pgid);
+        if (!targets_self) {
+            const bool targets_child =
+                (pid > 0 && static_cast<bool>(host.peek_child_exit(static_cast<std::uint32_t>(pid)))) ||
+                (pid < -1 && host.has_child_in_pgid(static_cast<std::uint32_t>(-pid)));
+            if (!targets_child) return reject(kDarwinErrnoEsrch);
+            set_success(state, 0U);
+            return finish();
+        }
         if (signum != 0) {
             const auto sig = static_cast<std::uint32_t>(signum);
             bool consumed = false;

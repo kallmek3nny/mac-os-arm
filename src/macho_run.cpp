@@ -1321,6 +1321,8 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
 
     struct ChildExitRecord {
         std::uint32_t pid{};
+        std::uint32_t pgid{};
+        std::uint32_t sid{};
         std::int32_t wait_status{};
     };
 
@@ -5633,13 +5635,50 @@ public:
     HostChildWaitResult wait_child(std::int32_t pid, std::uint32_t options) override {
         const bool nowait = (options & 0x20U /* WNOWAIT */) != 0U;
         for (auto it = children_.begin(); it != children_.end(); ++it) {
-            if (pid == -1 || pid == 0 || static_cast<std::uint32_t>(pid) == it->pid) {
+            if (pid == -1 || pid == 0 || (pid > 0 && static_cast<std::uint32_t>(pid) == it->pid) ||
+                (pid < -1 && static_cast<std::uint32_t>(-pid) == it->pgid)) {
                 const auto found = *it;
                 if (!nowait) children_.erase(it);
                 return {found.pid, found.wait_status, 0};
             }
         }
         return {0, 0, macosarm::kDarwinErrnoEchild};
+    }
+
+    HostChildWaitResult wait_child_pgid(std::uint32_t pgid, std::uint32_t options) override {
+        const bool nowait = (options & 0x20U /* WNOWAIT */) != 0U;
+        for (auto it = children_.begin(); it != children_.end(); ++it) {
+            if (it->pgid == pgid) {
+                const auto found = *it;
+                if (!nowait) children_.erase(it);
+                return {found.pid, found.wait_status, 0};
+            }
+        }
+        return {0, 0, macosarm::kDarwinErrnoEchild};
+    }
+
+    HostChildJobInfo query_child_job_info(std::uint32_t pid) override {
+        for (const auto& entry : children_) {
+            if (entry.pid == pid) return {entry.pgid, entry.sid, 0U};
+        }
+        return {0U, 0U, macosarm::kDarwinErrnoEsrch};
+    }
+
+    std::uint32_t set_child_process_group(std::uint32_t pid, std::uint32_t pgid) override {
+        for (auto& entry : children_) {
+            if (entry.pid == pid) {
+                entry.pgid = pgid;
+                return 0U;
+            }
+        }
+        return macosarm::kDarwinErrnoEsrch;
+    }
+
+    bool has_child_in_pgid(std::uint32_t pgid) override {
+        for (const auto& entry : children_) {
+            if (entry.pgid == pgid) return true;
+        }
+        return false;
     }
 
     HostChildWaitResult peek_child_exit(std::uint32_t pid) override {
@@ -5912,7 +5951,7 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
             wait_status = (child_res.process.exit_status & 0xff) << 8;
         }
     }
-    children_.push_back({child_pid, wait_status});
+    children_.push_back({child_pid, child_mach.process_group_id(), child_mach.session_id(), wait_status});
     return {child_pid, 0};
 }
 
@@ -5976,7 +6015,7 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
     } else if (child_proc.reason == macosarm::ProcessStopReason::exited) {
         wait_status = (child_proc.exit_status & 0xff) << 8;
     }
-    children_.push_back({child_pid, wait_status});
+    children_.push_back({child_pid, child_mach.process_group_id(), child_mach.session_id(), wait_status});
     return {child_pid, 0};
 }
 
