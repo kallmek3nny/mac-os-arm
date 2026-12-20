@@ -5514,7 +5514,7 @@ public:
     }
 
     HostSocketResult create_socket(std::int32_t domain, std::int32_t type, std::int32_t protocol) override {
-        auto created = io_engine_->create_socket(domain, type, protocol);
+        auto created = io_engine_->create_socket(domain, type, protocol, process_id_);
         if (created.error != 0U) return {-1, created.error};
         const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, false, {}, std::move(created.object)});
         if (fd < 0) return {-1, kGuestErrnoEmfile};
@@ -5522,7 +5522,7 @@ public:
     }
 
     HostSocketPairResult create_socketpair(std::int32_t domain, std::int32_t type, std::int32_t protocol) override {
-        auto created = io_engine_->create_socketpair(domain, type, protocol);
+        auto created = io_engine_->create_socketpair(domain, type, protocol, process_id_);
         if (created.error != 0U) return {-1, -1, created.error};
         const std::int32_t fd0 = allocate_descriptor(GuestDescriptor{-1, false, {}, std::move(created.first)});
         if (fd0 < 0) return {-1, -1, kGuestErrnoEmfile};
@@ -5560,7 +5560,7 @@ public:
         std::int32_t fd, std::span<const std::byte> darwin_addr, bool nonblocking) override {
         auto* io = io_of(fd);
         if (!io) return {is_open(fd) ? macosarm::kDarwinErrnoEnotsock : kGuestErrnoEbadf};
-        return {io_engine_->connect(*io, darwin_addr, nonblocking)};
+        return {io_engine_->connect(*io, darwin_addr, nonblocking, process_id_)};
     }
 
     HostSocketTransferResult send_socket(
@@ -5603,6 +5603,12 @@ public:
         auto* io = io_of(fd);
         if (!io) return {0, -1, 0, {}, {}, {}, is_open(fd) ? macosarm::kDarwinErrnoEnotsock : kGuestErrnoEbadf};
         return io_engine_->get_option(*io, level, option, max_len);
+    }
+
+    std::uint64_t socket_timeout_ns(std::int32_t fd, bool is_send) override {
+        auto* io = io_of(fd);
+        if (!io) return 0ULL;
+        return is_send ? io->snd_timeout_ns() : io->rcv_timeout_ns();
     }
 
     HostSpawnResult spawn_process(const HostSpawnRequest& request) override;
@@ -5809,6 +5815,7 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     for (const auto& e : request.environment) env_views.emplace_back(e);
 
     macosarm::MachContext child_mach;
+    child_mach.set_parent_process_id(process_id_);
     child_host.set_process_id(child_mach.process_id());
     if (spawn_env_->install_child_daemons) {
         spawn_env_->install_child_daemons(child_mach, child_host);

@@ -839,6 +839,9 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
         const auto sent = host.send_socket(fd, data, flags, dest_bytes, {});
         if (!sent) {
             if (sent.error == kDarwinErrnoEagain && !nonblocking && cooperative) {
+                const std::uint64_t tmo_ns = host.socket_timeout_ns(fd, true);
+                if (from_io_resume && tmo_ns > 0U) return reject(kDarwinErrnoEagain);
+                const std::uint64_t deadline = tmo_ns > 0U ? add_saturated(current_time_ns(host), tmo_ns) : 0U;
                 DarwinHostServices::HostPollQuery q{};
                 q.fd = fd;
                 q.events = kDarwinPollOut;
@@ -848,7 +851,7 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
                 spec.mode = GuestIoWaitMode::fd_write;
                 spec.fd = fd;
                 spec.has_host_socket = arr[0].is_host_socket;
-                return park_io(state, context, current_thread, syscall_number, std::move(spec));
+                return park_io(state, context, current_thread, syscall_number, std::move(spec), deadline);
             }
             if (sent.error == kDarwinErrnoEpipe) {
                 post_sigpipe_if_enabled(host, context, current_thread, fd, (flags & kDarwinMsgNosignal) != 0U);
@@ -875,6 +878,9 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
         const auto recvd = host.recv_socket(fd, buf, flags, from_ptr != 0U && fromlen_ptr != 0U, false);
         if (!recvd) {
             if (recvd.error == kDarwinErrnoEagain && !nonblocking && cooperative) {
+                const std::uint64_t tmo_ns = host.socket_timeout_ns(fd, false);
+                if (from_io_resume && tmo_ns > 0U) return reject(kDarwinErrnoEagain);
+                const std::uint64_t deadline = tmo_ns > 0U ? add_saturated(current_time_ns(host), tmo_ns) : 0U;
                 DarwinHostServices::HostPollQuery q{};
                 q.fd = fd;
                 q.events = kDarwinPollIn;
@@ -884,7 +890,7 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
                 spec.mode = GuestIoWaitMode::fd_read;
                 spec.fd = fd;
                 spec.has_host_socket = arr[0].is_host_socket;
-                return park_io(state, context, current_thread, syscall_number, std::move(spec));
+                return park_io(state, context, current_thread, syscall_number, std::move(spec), deadline);
             }
             return reject(recvd.error);
         }
@@ -951,6 +957,9 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
         const auto sent = host.send_socket(fd, payload, flags, dest_bytes, pass_fds);
         if (!sent) {
             if (sent.error == kDarwinErrnoEagain && !nonblocking && cooperative) {
+                const std::uint64_t tmo_ns = host.socket_timeout_ns(fd, true);
+                if (from_io_resume && tmo_ns > 0U) return reject(kDarwinErrnoEagain);
+                const std::uint64_t deadline = tmo_ns > 0U ? add_saturated(current_time_ns(host), tmo_ns) : 0U;
                 DarwinHostServices::HostPollQuery q{};
                 q.fd = fd;
                 q.events = kDarwinPollOut;
@@ -960,7 +969,7 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
                 spec.mode = GuestIoWaitMode::fd_write;
                 spec.fd = fd;
                 spec.has_host_socket = arr[0].is_host_socket;
-                return park_io(state, context, current_thread, syscall_number, std::move(spec));
+                return park_io(state, context, current_thread, syscall_number, std::move(spec), deadline);
             }
             if (sent.error == kDarwinErrnoEpipe) {
                 post_sigpipe_if_enabled(host, context, current_thread, fd, (flags & kDarwinMsgNosignal) != 0U);
@@ -1008,6 +1017,9 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
             fd, buf, flags, name_ptr != 0U && name_len > 0U, ctrl_ptr != 0U && ctrl_len >= 12U);
         if (!recvd) {
             if (recvd.error == kDarwinErrnoEagain && !nonblocking && cooperative) {
+                const std::uint64_t tmo_ns = host.socket_timeout_ns(fd, false);
+                if (from_io_resume && tmo_ns > 0U) return reject(kDarwinErrnoEagain);
+                const std::uint64_t deadline = tmo_ns > 0U ? add_saturated(current_time_ns(host), tmo_ns) : 0U;
                 DarwinHostServices::HostPollQuery q{};
                 q.fd = fd;
                 q.events = kDarwinPollIn;
@@ -1017,7 +1029,7 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
                 spec.mode = GuestIoWaitMode::fd_read;
                 spec.fd = fd;
                 spec.has_host_socket = arr[0].is_host_socket;
-                return park_io(state, context, current_thread, syscall_number, std::move(spec));
+                return park_io(state, context, current_thread, syscall_number, std::move(spec), deadline);
             }
             return reject(recvd.error);
         }

@@ -783,6 +783,13 @@ constexpr std::int32_t kDarwinSoError = 0x1007;
 constexpr std::int32_t kDarwinSoType = 0x1008;
 constexpr std::int32_t kDarwinSoNread = 0x1020;
 constexpr std::int32_t kDarwinSoNosigpipe = 0x1022;
+constexpr std::int32_t kDarwinSolLocal = 0;
+constexpr std::int32_t kDarwinLocalPeercred = 1;
+constexpr std::int32_t kDarwinLocalPeerpid = 2;
+constexpr std::int32_t kDarwinLocalPeerepid = 3;
+constexpr std::int32_t kDarwinLocalPeeruuid = 4;
+constexpr std::int32_t kDarwinLocalPeereuuid = 5;
+constexpr std::int32_t kDarwinLocalPeertoken = 6;
 constexpr std::int32_t kDarwinTcpNodelay = 1;
 constexpr std::int32_t kDarwinIpv6V6only = 27;
 constexpr std::int32_t kDarwinShutRd = 0;
@@ -2335,6 +2342,12 @@ public:
         static_cast<void>(option);
         static_cast<void>(max_len);
         return {0, -1, 0, {}, {}, {}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual std::uint64_t socket_timeout_ns(std::int32_t fd, bool is_send) {
+        static_cast<void>(fd);
+        static_cast<void>(is_send);
+        return 0ULL;
     }
 
     [[nodiscard]] virtual HostCloseResult set_descriptor_guard(

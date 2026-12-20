@@ -43,6 +43,8 @@ struct GuestIoObject {
     [[nodiscard]] virtual std::uint32_t status_flags() const noexcept = 0;
     [[nodiscard]] virtual std::uint16_t darwin_mode() const noexcept = 0;
     [[nodiscard]] virtual std::int32_t darwin_rdev() const noexcept { return 0; }
+    [[nodiscard]] virtual std::uint64_t rcv_timeout_ns() const noexcept { return 0ULL; }
+    [[nodiscard]] virtual std::uint64_t snd_timeout_ns() const noexcept { return 0ULL; }
 };
 
 struct GuestIoDescriptorBridge {
@@ -110,8 +112,10 @@ public:
     [[nodiscard]] std::vector<std::string> list_named_fifos_in_dir(std::string_view dir_path) const;
     [[nodiscard]] SocketObjectResult open_named_fifo(std::string_view canonical_path, std::uint32_t open_flags);
 
-    [[nodiscard]] SocketObjectResult create_socket(std::int32_t domain, std::int32_t type, std::int32_t protocol);
-    [[nodiscard]] SocketPairObjectsResult create_socketpair(std::int32_t domain, std::int32_t type, std::int32_t protocol);
+    [[nodiscard]] SocketObjectResult create_socket(std::int32_t domain, std::int32_t type, std::int32_t protocol,
+                                                   std::uint32_t caller_pid = 1U);
+    [[nodiscard]] SocketPairObjectsResult create_socketpair(std::int32_t domain, std::int32_t type, std::int32_t protocol,
+                                                            std::uint32_t caller_pid = 1U);
     [[nodiscard]] SocketObjectResult create_kqueue(bool guarded, std::uint64_t guard, std::uint32_t guard_flags);
     [[nodiscard]] SocketObjectResult open_pty_master(bool nonblocking);
     [[nodiscard]] SocketObjectResult open_pty_slave(std::string_view slave_path, bool nonblocking);
@@ -147,7 +151,8 @@ public:
         std::uint32_t error{};
     };
     [[nodiscard]] AcceptObjectResult accept(GuestIoObject& object, bool nonblocking);
-    [[nodiscard]] std::uint32_t connect(GuestIoObject& object, std::span<const std::byte> darwin_addr, bool nonblocking);
+    [[nodiscard]] std::uint32_t connect(GuestIoObject& object, std::span<const std::byte> darwin_addr, bool nonblocking,
+                                        std::uint32_t caller_pid = 1U);
     [[nodiscard]] DarwinHostServices::HostSocketTransferResult send(
         GuestIoObject& object,
         std::span<const std::byte> data,

@@ -396,6 +396,8 @@ struct UnixStreamHalf {
 struct UnixStreamLink {
     UnixStreamHalf a_to_b;
     UnixStreamHalf b_to_a;
+    std::uint32_t side_a_pid{1U};
+    std::uint32_t side_b_pid{1U};
 };
 
 struct UnixDgramPacket {
@@ -430,6 +432,8 @@ public:
     std::uint16_t darwin_mode() const noexcept override {
         return static_cast<std::uint16_t>(kDarwinModeSocket | 0777U);
     }
+    std::uint64_t rcv_timeout_ns() const noexcept override { return rcv_timeout_ns_; }
+    std::uint64_t snd_timeout_ns() const noexcept override { return snd_timeout_ns_; }
 
     UnixStreamHalf& incoming_half() noexcept {
         return is_side_a_ ? stream_link_->b_to_a : stream_link_->a_to_b;
@@ -441,6 +445,9 @@ public:
     GuestIoEngine* engine_{};
     std::shared_ptr<bool> engine_alive_;
     std::int32_t sock_type_{kDarwinSockStream};
+    std::uint32_t creator_pid_{1U};
+    std::uint64_t rcv_timeout_ns_{0ULL};
+    std::uint64_t snd_timeout_ns_{0ULL};
     bool nonblocking_{};
     bool no_sigpipe_{};
     bool listening_{};
@@ -484,6 +491,8 @@ public:
     std::uint16_t darwin_mode() const noexcept override {
         return static_cast<std::uint16_t>(kDarwinModeSocket | 0777U);
     }
+    std::uint64_t rcv_timeout_ns() const noexcept override { return rcv_timeout_ns_; }
+    std::uint64_t snd_timeout_ns() const noexcept override { return snd_timeout_ns_; }
 
     NativeSocket native_{kInvalidNativeSocket};
     std::int32_t domain_{kDarwinAfInet};
@@ -497,6 +506,20 @@ public:
     bool shut_wr_{};
     std::uint32_t pending_error_{};
     std::uint32_t bound_if_{};
+    std::uint64_t rcv_timeout_ns_{0ULL};
+    std::uint64_t snd_timeout_ns_{0ULL};
+    std::uint32_t linger_on_{0U};
+    std::uint32_t linger_sec_{0U};
+    std::uint32_t ip_ttl_{64U};
+    std::uint32_t ip_tos_{0U};
+    std::uint32_t ip_mcast_ttl_{1U};
+    std::uint32_t ip_mcast_loop_{1U};
+    std::uint32_t ipv6_hops_{64U};
+    std::uint32_t tcp_keepalive_{7200U};
+    std::uint32_t tcp_keepintvl_{75U};
+    std::uint32_t tcp_keepcnt_{8U};
+    std::uint32_t ip_pktinfo_{0U};
+    std::uint32_t ipv6_pktinfo_{0U};
 };
 
 // ---------- General kqueue ----------
@@ -1262,14 +1285,16 @@ GuestIoEngine::SocketObjectResult GuestIoEngine::open_named_fifo(
 }
 
 GuestIoEngine::SocketObjectResult GuestIoEngine::create_socket(
-    std::int32_t domain, std::int32_t type, std::int32_t protocol) {
+    std::int32_t domain, std::int32_t type, std::int32_t protocol, std::uint32_t caller_pid) {
     if (type != kDarwinSockStream && type != kDarwinSockDgram) {
         return {nullptr, kDarwinErrnoEsocktnosupport};
     }
     if (domain == kDarwinAfUnix) {
         if (protocol != 0) return {nullptr, kDarwinErrnoEprotonosupport};
         try {
-            return {std::make_shared<UnixSocketObject>(this, alive_, type), 0};
+            auto obj = std::make_shared<UnixSocketObject>(this, alive_, type);
+            obj->creator_pid_ = caller_pid;
+            return {std::move(obj), 0};
         } catch (const std::bad_alloc&) {
             return {nullptr, kDarwinErrnoEnomem};
         }
@@ -1307,7 +1332,7 @@ GuestIoEngine::SocketObjectResult GuestIoEngine::create_socket(
 }
 
 GuestIoEngine::SocketPairObjectsResult GuestIoEngine::create_socketpair(
-    std::int32_t domain, std::int32_t type, std::int32_t protocol) {
+    std::int32_t domain, std::int32_t type, std::int32_t protocol, std::uint32_t caller_pid) {
     if (domain != kDarwinAfUnix) return {nullptr, nullptr, kDarwinErrnoEopnotsupp};
     if (type != kDarwinSockStream && type != kDarwinSockDgram) {
         return {nullptr, nullptr, kDarwinErrnoEsocktnosupport};
@@ -1316,8 +1341,12 @@ GuestIoEngine::SocketPairObjectsResult GuestIoEngine::create_socketpair(
     try {
         auto first = std::make_shared<UnixSocketObject>(this, alive_, type);
         auto second = std::make_shared<UnixSocketObject>(this, alive_, type);
+        first->creator_pid_ = caller_pid;
+        second->creator_pid_ = caller_pid;
         if (type == kDarwinSockStream) {
             auto link = std::make_shared<UnixStreamLink>();
+            link->side_a_pid = caller_pid;
+            link->side_b_pid = caller_pid;
             first->stream_link_ = link;
             first->is_side_a_ = true;
             second->stream_link_ = link;
@@ -1953,7 +1982,7 @@ GuestIoEngine::AcceptObjectResult GuestIoEngine::accept(GuestIoObject& object, b
 }
 
 std::uint32_t GuestIoEngine::connect(
-    GuestIoObject& object, std::span<const std::byte> darwin_addr, bool nonblocking) {
+    GuestIoObject& object, std::span<const std::byte> darwin_addr, bool nonblocking, std::uint32_t caller_pid) {
     if (object.kind() == GuestIoKind::unix_socket) {
         auto& sock = static_cast<UnixSocketObject&>(object);
         if (sock.listening_) return kDarwinErrnoEopnotsupp;
@@ -1992,7 +2021,10 @@ std::uint32_t GuestIoEngine::connect(
         if (target.pending_accepts_.size() >= target.backlog_) return kDarwinErrnoEconnrefused;
         try {
             auto link = std::make_shared<UnixStreamLink>();
+            link->side_a_pid = caller_pid;
+            link->side_b_pid = target.creator_pid_;
             auto server_side = std::make_shared<UnixSocketObject>(this, alive_, kDarwinSockStream);
+            server_side->creator_pid_ = target.creator_pid_;
             server_side->stream_link_ = link;
             server_side->is_side_a_ = false;
             server_side->peer_path_ = sock.bound_path_;
@@ -2441,9 +2473,31 @@ std::uint32_t GuestIoEngine::set_option(
         object.set_no_sigpipe(read_u32_le(value, 0) != 0U);
         return 0;
     }
+    const auto parse_timeval_ns = [](std::span<const std::byte> val, std::uint64_t& out_ns) -> std::uint32_t {
+        if (val.size() < 16U) return kDarwinErrnoEinval;
+        std::uint64_t sec_u = 0;
+        for (std::size_t i = 0; i < 8U; ++i) {
+            sec_u |= static_cast<std::uint64_t>(std::to_integer<unsigned char>(val[i])) << (i * 8U);
+        }
+        const auto sec = static_cast<std::int64_t>(sec_u);
+        const auto usec = static_cast<std::int32_t>(read_u32_le(val, 8U));
+        if (sec < 0 || usec < 0 || usec >= 1000000) return kDarwinErrnoEdom;
+        constexpr std::uint64_t kMaxSec = std::numeric_limits<std::uint64_t>::max() / 1000000000ULL - 1ULL;
+        const std::uint64_t s = static_cast<std::uint64_t>(sec);
+        out_ns = (s > kMaxSec) ? std::numeric_limits<std::uint64_t>::max()
+                               : (s * 1000000000ULL + static_cast<std::uint64_t>(usec) * 1000ULL);
+        return 0U;
+    };
     if (object.kind() == GuestIoKind::unix_socket) {
         auto& sock = static_cast<UnixSocketObject&>(object);
         if (level != kDarwinSolSocket) return kDarwinErrnoEnoprotoopt;
+        if (option == kDarwinSoRcvtimeo || option == kDarwinSoSndtimeo) {
+            std::uint64_t ns = 0U;
+            if (const auto err = parse_timeval_ns(value, ns); err != 0U) return err;
+            if (option == kDarwinSoRcvtimeo) sock.rcv_timeout_ns_ = ns;
+            else sock.snd_timeout_ns_ = ns;
+            return 0U;
+        }
         if (value.size() < 4U) return kDarwinErrnoEinval;
         const std::uint32_t v = read_u32_le(value, 0);
         switch (option) {
@@ -2460,6 +2514,13 @@ std::uint32_t GuestIoEngine::set_option(
     }
     auto& sock = static_cast<InetSocketObject&>(object);
     if (level == kDarwinSolSocket) {
+        if (option == kDarwinSoRcvtimeo || option == kDarwinSoSndtimeo) {
+            std::uint64_t ns = 0U;
+            if (const auto err = parse_timeval_ns(value, ns); err != 0U) return err;
+            if (option == kDarwinSoRcvtimeo) sock.rcv_timeout_ns_ = ns;
+            else sock.snd_timeout_ns_ = ns;
+            return 0U;
+        }
         if (option == kDarwinSoReuseport || option == 0x1109 /* SO_NECP_ATTRIBUTES */ ||
             option == 0x1111 /* SO_NECP_CLIENTUUID */ || option == 0x1120 /* SO_NECP_LISTENUUID */ ||
             option == 0x1105 /* SO_NET_SERVICE_TYPE */ || option == 0x1106 /* SO_RECV_ANYIF */ ||
@@ -2468,13 +2529,17 @@ std::uint32_t GuestIoEngine::set_option(
         }
         if (option == kDarwinSoLinger || option == kDarwinSoLingerSec) {
             if (value.size() < 8U) return kDarwinErrnoEinval;
+            const std::uint32_t onoff = read_u32_le(value, 0);
+            const std::uint32_t lsec = read_u32_le(value, 4);
             struct linger lg {};
-            lg.l_onoff = static_cast<decltype(lg.l_onoff)>(read_u32_le(value, 0));
-            lg.l_linger = static_cast<decltype(lg.l_linger)>(read_u32_le(value, 4));
+            lg.l_onoff = static_cast<decltype(lg.l_onoff)>(onoff);
+            lg.l_linger = static_cast<decltype(lg.l_linger)>(lsec);
             if (::setsockopt(sock.native_, SOL_SOCKET, SO_LINGER,
                              reinterpret_cast<const char*>(&lg), sizeof(lg)) != 0) {
                 return last_native_socket_error();
             }
+            sock.linger_on_ = onoff;
+            sock.linger_sec_ = lsec;
             return 0;
         }
         if (value.size() < 4U) return kDarwinErrnoEinval;
@@ -2494,29 +2559,54 @@ std::uint32_t GuestIoEngine::set_option(
         }
         return 0;
     }
-    if (level == kDarwinIpprotoTcp && option == kDarwinTcpNodelay) {
+    if (level == kDarwinIpprotoTcp) {
         if (value.size() < 4U) return kDarwinErrnoEinval;
-        int optval = static_cast<int>(read_u32_le(value, 0));
-        if (::setsockopt(sock.native_, IPPROTO_TCP, TCP_NODELAY,
-                         reinterpret_cast<const char*>(&optval), sizeof(optval)) != 0) {
-            return last_native_socket_error();
+        const std::uint32_t uval = read_u32_le(value, 0);
+        if (option == kDarwinTcpNodelay) {
+            int optval = static_cast<int>(uval);
+            if (::setsockopt(sock.native_, IPPROTO_TCP, TCP_NODELAY,
+                             reinterpret_cast<const char*>(&optval), sizeof(optval)) != 0) {
+                return last_native_socket_error();
+            }
+            return 0;
         }
-        return 0;
+        if (option == 0x10 /* TCP_KEEPALIVE */) { sock.tcp_keepalive_ = uval; return 0; }
+        if (option == 0x101 /* TCP_KEEPINTVL */) { sock.tcp_keepintvl_ = uval; return 0; }
+        if (option == 0x102 /* TCP_KEEPCNT */) { sock.tcp_keepcnt_ = uval; return 0; }
+        return kDarwinErrnoEnoprotoopt;
     }
-    if (level == kDarwinIpprotoIpv6 && option == kDarwinIpv6V6only) {
+    if (level == kDarwinIpprotoIpv6) {
         if (value.size() < 4U) return kDarwinErrnoEinval;
-        int optval = static_cast<int>(read_u32_le(value, 0));
-        if (::setsockopt(sock.native_, IPPROTO_IPV6, IPV6_V6ONLY,
-                         reinterpret_cast<const char*>(&optval), sizeof(optval)) != 0) {
-            return last_native_socket_error();
+        const std::uint32_t uval = read_u32_le(value, 0);
+        if (option == kDarwinIpv6V6only) {
+            int optval = static_cast<int>(uval);
+            if (::setsockopt(sock.native_, IPPROTO_IPV6, IPV6_V6ONLY,
+                             reinterpret_cast<const char*>(&optval), sizeof(optval)) != 0) {
+                return last_native_socket_error();
+            }
+            return 0;
         }
-        return 0;
+        if (option == 125 /* IPV6_BOUND_IF */) { sock.bound_if_ = uval; return 0; }
+        if (option == 4 /* IPV6_UNICAST_HOPS */ || option == 10 /* IPV6_MULTICAST_HOPS */) { sock.ipv6_hops_ = uval; return 0; }
+        if (option == 11 /* IPV6_MULTICAST_LOOP */) { sock.ip_mcast_loop_ = uval ? 1U : 0U; return 0; }
+        if (option == 61 /* IPV6_RECVPKTINFO */) { sock.ipv6_pktinfo_ = uval ? 1U : 0U; return 0; }
+        return kDarwinErrnoEnoprotoopt;
     }
-    if ((level == kDarwinIpprotoIpv6 && option == 125 /* IPV6_BOUND_IF */) ||
-        (level == 0 /* IPPROTO_IP */ && option == 25 /* IP_BOUND_IF */)) {
+    if (level == 0 /* IPPROTO_IP */) {
         if (value.size() < 4U) return kDarwinErrnoEinval;
-        sock.bound_if_ = read_u32_le(value, 0);
-        return 0;
+        const std::uint32_t uval = read_u32_le(value, 0);
+        if (option == 25 /* IP_BOUND_IF */) { sock.bound_if_ = uval; return 0; }
+        if (option == 4 /* IP_TTL */) {
+            int optval = static_cast<int>(uval);
+            (void)::setsockopt(sock.native_, IPPROTO_IP, IP_TTL, reinterpret_cast<const char*>(&optval), sizeof(optval));
+            sock.ip_ttl_ = uval;
+            return 0;
+        }
+        if (option == 3 /* IP_TOS */) { sock.ip_tos_ = uval; return 0; }
+        if (option == 10 /* IP_MULTICAST_TTL */) { sock.ip_mcast_ttl_ = uval; return 0; }
+        if (option == 11 /* IP_MULTICAST_LOOP */) { sock.ip_mcast_loop_ = uval ? 1U : 0U; return 0; }
+        if (option == 26 /* IP_PKTINFO / IP_RECVPKTINFO */) { sock.ip_pktinfo_ = uval ? 1U : 0U; return 0; }
+        return kDarwinErrnoEnoprotoopt;
     }
     return kDarwinErrnoEnoprotoopt;
 }
@@ -2540,9 +2630,73 @@ DarwinHostServices::HostSocketTransferResult GuestIoEngine::get_option(
         if (result.option_value.size() > max_len) result.option_value.resize(max_len);
         return result;
     }
+    const auto encode_timeval_ns = [](std::uint64_t ns) {
+        std::vector<std::byte> out(16U, std::byte{0});
+        const std::uint64_t sec = ns / 1000000000ULL;
+        const std::uint32_t usec = static_cast<std::uint32_t>((ns % 1000000000ULL) / 1000ULL);
+        for (std::size_t i = 0; i < 8U; ++i) out[i] = static_cast<std::byte>((sec >> (i * 8U)) & 0xffU);
+        write_u32_le(out, 8U, usec);
+        return out;
+    };
     if (object.kind() == GuestIoKind::unix_socket) {
         auto& sock = static_cast<UnixSocketObject&>(object);
+        if (level == kDarwinSolLocal) {
+            if (!sock.stream_link_ && !sock.virtual_service_) {
+                result.error = kDarwinErrnoEnotconn;
+                return result;
+            }
+            const std::uint32_t peer_pid = sock.stream_link_
+                ? (sock.is_side_a_ ? sock.stream_link_->side_b_pid : sock.stream_link_->side_a_pid)
+                : 1U;
+            if (option == kDarwinLocalPeercred) {
+                // struct xucred (76 bytes): cr_version=0, cr_uid=501, cr_ngroups=1, cr_groups[0]=20
+                std::vector<std::byte> cred(76U, std::byte{0});
+                write_u32_le(cred, 0U, 0U);
+                write_u32_le(cred, 4U, kDarwinSyntheticUserId);
+                cred[8U] = std::byte{1}; // cr_ngroups = 1 (short @ offset 8)
+                write_u32_le(cred, 12U, kDarwinSyntheticGroupId);
+                result.option_value = std::move(cred);
+                if (result.option_value.size() > max_len) result.option_value.resize(max_len);
+                return result;
+            }
+            if (option == kDarwinLocalPeerpid || option == kDarwinLocalPeerepid) {
+                result.option_value = encode_u32(peer_pid);
+                if (result.option_value.size() > max_len) result.option_value.resize(max_len);
+                return result;
+            }
+            if (option == kDarwinLocalPeeruuid || option == kDarwinLocalPeereuuid) {
+                std::vector<std::byte> uuid(16U, std::byte{0});
+                uuid[0] = std::byte{0x4d}; uuid[1] = std::byte{0x41};
+                uuid[2] = std::byte{0x43}; uuid[3] = std::byte{0x27};
+                write_u32_le(uuid, 12U, peer_pid);
+                result.option_value = std::move(uuid);
+                if (result.option_value.size() > max_len) result.option_value.resize(max_len);
+                return result;
+            }
+            if (option == kDarwinLocalPeertoken) {
+                std::vector<std::byte> tok(32U, std::byte{0});
+                write_u32_le(tok, 0U, kDarwinSyntheticUserId);
+                write_u32_le(tok, 4U, kDarwinSyntheticUserId);
+                write_u32_le(tok, 8U, kDarwinSyntheticGroupId);
+                write_u32_le(tok, 12U, kDarwinSyntheticUserId);
+                write_u32_le(tok, 16U, kDarwinSyntheticGroupId);
+                write_u32_le(tok, 20U, peer_pid);
+                write_u32_le(tok, 24U, 100000U);
+                write_u32_le(tok, 28U, peer_pid);
+                result.option_value = std::move(tok);
+                if (result.option_value.size() > max_len) result.option_value.resize(max_len);
+                return result;
+            }
+            result.error = kDarwinErrnoEnoprotoopt;
+            return result;
+        }
         if (level != kDarwinSolSocket) { result.error = kDarwinErrnoEnoprotoopt; return result; }
+        if (option == kDarwinSoRcvtimeo || option == kDarwinSoSndtimeo) {
+            result.option_value = encode_timeval_ns(
+                option == kDarwinSoRcvtimeo ? sock.rcv_timeout_ns_ : sock.snd_timeout_ns_);
+            if (result.option_value.size() > max_len) result.option_value.resize(max_len);
+            return result;
+        }
         std::uint32_t val = 0;
         switch (option) {
         case kDarwinSoType: val = static_cast<std::uint32_t>(sock.sock_type_); break;
@@ -2558,6 +2712,20 @@ DarwinHostServices::HostSocketTransferResult GuestIoEngine::get_option(
     }
     auto& sock = static_cast<InetSocketObject&>(object);
     if (level == kDarwinSolSocket) {
+        if (option == kDarwinSoRcvtimeo || option == kDarwinSoSndtimeo) {
+            result.option_value = encode_timeval_ns(
+                option == kDarwinSoRcvtimeo ? sock.rcv_timeout_ns_ : sock.snd_timeout_ns_);
+            if (result.option_value.size() > max_len) result.option_value.resize(max_len);
+            return result;
+        }
+        if (option == kDarwinSoLinger || option == kDarwinSoLingerSec) {
+            std::vector<std::byte> lg(8U, std::byte{0});
+            write_u32_le(lg, 0U, sock.linger_on_);
+            write_u32_le(lg, 4U, sock.linger_sec_);
+            result.option_value = std::move(lg);
+            if (result.option_value.size() > max_len) result.option_value.resize(max_len);
+            return result;
+        }
         if (option == kDarwinSoType) {
             result.option_value = encode_u32(static_cast<std::uint32_t>(sock.sock_type_));
             if (result.option_value.size() > max_len) result.option_value.resize(max_len);
@@ -2592,23 +2760,62 @@ DarwinHostServices::HostSocketTransferResult GuestIoEngine::get_option(
         if (result.option_value.size() > max_len) result.option_value.resize(max_len);
         return result;
     }
-    if (level == kDarwinIpprotoTcp && option == kDarwinTcpNodelay) {
-        int optval = 0;
-        socklen_t optlen = static_cast<socklen_t>(sizeof(optval));
-        if (::getsockopt(sock.native_, IPPROTO_TCP, TCP_NODELAY,
-                         reinterpret_cast<char*>(&optval), &optlen) != 0) {
-            result.error = last_native_socket_error();
+    if (level == kDarwinIpprotoTcp) {
+        if (option == kDarwinTcpNodelay) {
+            int optval = 0;
+            socklen_t optlen = static_cast<socklen_t>(sizeof(optval));
+            if (::getsockopt(sock.native_, IPPROTO_TCP, TCP_NODELAY,
+                             reinterpret_cast<char*>(&optval), &optlen) != 0) {
+                result.error = last_native_socket_error();
+                return result;
+            }
+            result.option_value = encode_u32(static_cast<std::uint32_t>(optval));
+            if (result.option_value.size() > max_len) result.option_value.resize(max_len);
             return result;
         }
-        result.option_value = encode_u32(static_cast<std::uint32_t>(optval));
+        std::uint32_t val = 0U;
+        if (option == 0x10 /* TCP_KEEPALIVE */) val = sock.tcp_keepalive_;
+        else if (option == 0x101 /* TCP_KEEPINTVL */) val = sock.tcp_keepintvl_;
+        else if (option == 0x102 /* TCP_KEEPCNT */) val = sock.tcp_keepcnt_;
+        else { result.error = kDarwinErrnoEnoprotoopt; return result; }
+        result.option_value = encode_u32(val);
         if (result.option_value.size() > max_len) result.option_value.resize(max_len);
         return result;
     }
-    if ((level == kDarwinIpprotoIpv6 && option == 125 /* IPV6_BOUND_IF */) ||
-        (level == 0 /* IPPROTO_IP */ && option == 25 /* IP_BOUND_IF */)) {
-        result.option_value = encode_u32(sock.bound_if_);
+    if (level == 0 /* IPPROTO_IP */) {
+        std::uint32_t val = 0U;
+        if (option == 25 /* IP_BOUND_IF */) val = sock.bound_if_;
+        else if (option == 4 /* IP_TTL */) val = sock.ip_ttl_;
+        else if (option == 3 /* IP_TOS */) val = sock.ip_tos_;
+        else if (option == 10 /* IP_MULTICAST_TTL */) val = sock.ip_mcast_ttl_;
+        else if (option == 11 /* IP_MULTICAST_LOOP */) val = sock.ip_mcast_loop_;
+        else if (option == 26 /* IP_PKTINFO */) val = sock.ip_pktinfo_;
+        else { result.error = kDarwinErrnoEnoprotoopt; return result; }
+        result.option_value = encode_u32(val);
         if (result.option_value.size() > max_len) result.option_value.resize(max_len);
         return result;
+    }
+    if (level == kDarwinIpprotoIpv6) {
+        if (option == 125 /* IPV6_BOUND_IF */) {
+            result.option_value = encode_u32(sock.bound_if_);
+            if (result.option_value.size() > max_len) result.option_value.resize(max_len);
+            return result;
+        }
+        if (option == 4 /* IPV6_UNICAST_HOPS */ || option == 10 /* IPV6_MULTICAST_HOPS */) {
+            result.option_value = encode_u32(sock.ipv6_hops_);
+            if (result.option_value.size() > max_len) result.option_value.resize(max_len);
+            return result;
+        }
+        if (option == 11 /* IPV6_MULTICAST_LOOP */) {
+            result.option_value = encode_u32(sock.ip_mcast_loop_);
+            if (result.option_value.size() > max_len) result.option_value.resize(max_len);
+            return result;
+        }
+        if (option == 61 /* IPV6_RECVPKTINFO */) {
+            result.option_value = encode_u32(sock.ipv6_pktinfo_);
+            if (result.option_value.size() > max_len) result.option_value.resize(max_len);
+            return result;
+        }
     }
     if (level == kDarwinIpprotoIpv6 && option == kDarwinIpv6V6only) {
         int optval = 0;
