@@ -299,6 +299,7 @@ enum class MachWaitKind {
     exception_reply,
     workloop_sync,
     posix_sem,
+    sysv_ipc,
 };
 
 struct GuestExceptionHandler {
@@ -463,6 +464,7 @@ struct MachWaitContinuation {
     std::uint8_t psynch_type{};
     std::uint8_t psynch_queue{};
     GuestIoWaitSpec io_wait{};
+    std::uint64_t sysv_wait_key{};
     // Mach exception delivery state (MachWaitKind::exception_reply).
     std::uint32_t exception_reply_port{};
     std::uint32_t exception_flavor{};
@@ -604,6 +606,7 @@ public:
         executable_uuid_ = parent.executable_uuid_;
         executable_path_ = parent.executable_path_;
         umask_ = parent.umask_;
+        sysv_shm_attachments_ = parent.sysv_shm_attachments_;
         pthread_registration_ = parent.pthread_registration_;
         pthread_registration_preflight_ = parent.pthread_registration_preflight_;
         signals_.actions = parent.signals_.actions;
@@ -667,6 +670,26 @@ public:
     [[nodiscard]] std::uint32_t begin_io_wait(const MachWaitContinuation& continuation) noexcept;
     [[nodiscard]] std::uint32_t begin_posix_sem_wait(const MachWaitContinuation& continuation) noexcept;
     [[nodiscard]] bool wake_posix_sem_waiter(std::uint64_t sem_id) noexcept;
+    [[nodiscard]] std::uint32_t begin_sysv_ipc_wait(const MachWaitContinuation& continuation) noexcept;
+    void wake_sysv_ipc_waiters(std::uint64_t wait_key, std::uint32_t result_code = 0U) noexcept;
+
+    struct SysvShmAttachment {
+        std::int32_t shmid{-1};
+        std::uint64_t mapped_size{};
+    };
+    void record_sysv_shm_attach(std::uint64_t addr, std::int32_t shmid, std::uint64_t mapped_size) {
+        sysv_shm_attachments_[addr] = SysvShmAttachment{shmid, mapped_size};
+    }
+    [[nodiscard]] std::optional<SysvShmAttachment> take_sysv_shm_attach(std::uint64_t addr) noexcept {
+        const auto it = sysv_shm_attachments_.find(addr);
+        if (it == sysv_shm_attachments_.end()) return std::nullopt;
+        const auto att = it->second;
+        sysv_shm_attachments_.erase(it);
+        return att;
+    }
+    [[nodiscard]] const std::unordered_map<std::uint64_t, SysvShmAttachment>& sysv_shm_attachments() const noexcept {
+        return sysv_shm_attachments_;
+    }
     [[nodiscard]] GuestPsynchState& psynch() noexcept { return psynch_; }
     [[nodiscard]] std::uint32_t begin_psynch_wait(const MachWaitContinuation& continuation) noexcept;
     [[nodiscard]] bool wake_psynch_waiter(MachThreadIdentity thread, std::uint32_t retval) noexcept;
@@ -1026,6 +1049,7 @@ private:
     GuestThreadInspector* thread_inspector_{nullptr};
     std::unordered_map<std::uint32_t, std::uint32_t> thread_suspend_counts_;
     std::unordered_map<std::uint32_t, bool> retired_thread_ports_;
+    std::unordered_map<std::uint64_t, SysvShmAttachment> sysv_shm_attachments_;
     struct QueuedMessage {
         struct ReplyRight {
             std::uint32_t target{};

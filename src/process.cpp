@@ -115,6 +115,26 @@ ProcessResult run_process(
                 state.x[0] = error;
                 if (error) state.pstate |= kA64PstateCarry;
                 else state.pstate &= ~kA64PstateCarry;
+            } else if (completed->kind == MachWaitKind::sysv_ipc) {
+                const auto err = *completed->result;
+                if (err != 0U) {
+                    state.x[0] = err;
+                    state.pstate |= kA64PstateCarry;
+                } else {
+                    for (std::size_t i = 0; i < completed->arguments.size(); ++i) {
+                        state.x[i] = completed->arguments[i];
+                    }
+                    state.x[16] = static_cast<std::uint64_t>(completed->call_number);
+                    const ExecutionResult synth{StopReason::supervisor_call, 1, kDarwinSvcImmediate, VmError::none};
+                    const auto resumed = dispatch_darwin_syscall(
+                        state, address_space, synth, host, mach_context, current_thread, cooperative, pthreads);
+                    if (!resumed) {
+                        return {ProcessStopReason::syscall_error, 0, 0, VmError::none, resumed.error, MachTrapDispatchError::none};
+                    }
+                    if (resumed.action == SyscallAction::block_thread) {
+                        return {ProcessStopReason::blocked, 0, 0, VmError::none, SyscallDispatchError::none, MachTrapDispatchError::none};
+                    }
+                }
             } else if (completed->kind == MachWaitKind::io_wait) {
                 if (completed->io_wait.active && completed->io_wait.has_pselect_mask) {
                     mach_context.thread_signals(completed->thread.thread_id).mask = completed->io_wait.saved_sigmask;

@@ -1,5 +1,6 @@
 #include "macosarm/darwin_syscall.hpp"
 #include "macosarm/mach_trap.hpp"
+#include "macosarm/sysv_ipc.hpp"
 #include "darwin_io_syscalls.hpp"
 #include "darwin_psynch.hpp"
 #include "darwin_signal.hpp"
@@ -4258,6 +4259,351 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysTruncate:
     case kDarwinSysFtruncate:
         return dispatch_truncate(state, address_space, host, syscall_number);
+    case kDarwinSysShmget:
+    case kDarwinSysShmat:
+    case kDarwinSysShmdt:
+    case kDarwinSysShmctl:
+    case kDarwinSysSemget:
+    case kDarwinSysSemop:
+    case kDarwinSysSemctl:
+    case kDarwinSysMsgget:
+    case kDarwinSysMsgsnd:
+    case kDarwinSysMsgsndNocancel:
+    case kDarwinSysMsgrcv:
+    case kDarwinSysMsgrcvNocancel:
+    case kDarwinSysMsgctl: {
+        auto* reg = host.sysv_ipc_registry();
+        if (reg == nullptr) {
+            set_error(state, kDarwinErrnoEnosys);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto wc = host.wall_clock();
+        const std::int64_t now_sec = wc ? wc.seconds : 0;
+        const std::uint32_t pid = context.process_id();
+        const auto park_sysv = [&](std::uint64_t wait_key) -> SyscallDispatchResult {
+            const auto caller = current_thread != nullptr ? *current_thread : context.main_thread_identity();
+            MachWaitContinuation saved{};
+            saved.thread = caller;
+            saved.resume_pc = state.pc;
+            saved.call_number = static_cast<std::int64_t>(syscall_number);
+            for (std::size_t i = 0; i < saved.arguments.size(); ++i) saved.arguments[i] = state.x[i];
+            saved.kind = MachWaitKind::sysv_ipc;
+            saved.sysv_wait_key = wait_key;
+            if (const auto err = context.begin_sysv_ipc_wait(saved); err != 0U) {
+                set_error(state, err);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            return {SyscallDispatchError::none, SyscallAction::block_thread, syscall_number, 0};
+        };
+
+        switch (syscall_number) {
+        case kDarwinSysShmget: {
+            const auto key = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            const std::uint64_t size = state.x[1];
+            const auto flags = static_cast<std::uint32_t>(state.x[2]);
+            const auto res = reg->shmget(key, size, flags, pid, now_sec);
+            if (!res) set_error(state, res.error);
+            else set_success(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(res.id)));
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        case kDarwinSysShmat: {
+            const auto shmid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            std::uint64_t req_addr = state.x[1];
+            const auto flags = static_cast<std::uint32_t>(state.x[2]);
+            if (req_addr != 0U) {
+                if ((flags & kDarwinShmRnd) != 0U) {
+                    req_addr &= ~(kDarwinShmLba - 1ULL);
+                } else if ((req_addr & (kDarwinShmLba - 1ULL)) != 0U) {
+                    set_error(state, kDarwinErrnoEinval);
+                    return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                }
+            }
+            const auto att = reg->shmat_acquire(shmid, pid, now_sec);
+            if (!att) {
+                set_error(state, att.error);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            std::uint64_t map_addr = req_addr;
+            if (map_addr == 0U) {
+                const auto found = address_space.find_free_range(MachContext::kVmAnywhereBase, att.mapped_size);
+                if (!found) {
+                    (void)reg->shmdt_release(shmid, pid, now_sec);
+                    set_error(state, kDarwinErrnoEnomem);
+                    return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                }
+                map_addr = *found;
+            }
+            const Protection prot = (flags & kDarwinShmRdonly) != 0U
+                ? Protection::read
+                : (Protection::read | Protection::write);
+            const auto mapped = address_space.map_backed(map_addr, att.mapped_size, prot, prot, att.backing, 0ULL);
+            if (!mapped) {
+                (void)reg->shmdt_release(shmid, pid, now_sec);
+                set_error(state, mapped.error == VmError::overlap ? kDarwinErrnoEinval : kDarwinErrnoEnomem);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            context.record_sysv_shm_attach(map_addr, shmid, att.mapped_size);
+            set_success(state, map_addr);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        case kDarwinSysShmdt: {
+            const std::uint64_t addr = state.x[0];
+            const auto att = context.take_sysv_shm_attach(addr);
+            if (!att) {
+                set_error(state, kDarwinErrnoEinval);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            (void)address_space.unmap_range(addr, att->mapped_size);
+            (void)reg->shmdt_release(att->shmid, pid, now_sec);
+            set_success(state, 0U);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        case kDarwinSysShmctl: {
+            const auto shmid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            const auto cmd = static_cast<std::uint32_t>(state.x[1]);
+            const std::uint64_t buf_ptr = state.x[2];
+            std::array<std::byte, kDarwinShmidDsSize> in_ds{};
+            std::span<const std::byte> in_span{};
+            if (cmd == kDarwinIpcSet) {
+                if (buf_ptr == 0U || !address_space.read(buf_ptr, in_ds)) {
+                    set_error(state, kDarwinErrnoEfault);
+                    return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                }
+                in_span = in_ds;
+            } else if (cmd == kDarwinIpcStat && buf_ptr == 0U) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            const auto res = reg->shmctl(shmid, cmd, in_span, now_sec);
+            if (!res) {
+                set_error(state, res.error);
+            } else if (cmd == kDarwinIpcStat && !address_space.write(buf_ptr, res.ds)) {
+                set_error(state, kDarwinErrnoEfault);
+            } else {
+                set_success(state, 0U);
+            }
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        case kDarwinSysSemget: {
+            const auto key = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            const auto nsems = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
+            const auto flags = static_cast<std::uint32_t>(state.x[2]);
+            const auto res = reg->semget(key, nsems, flags, pid, now_sec);
+            if (!res) set_error(state, res.error);
+            else set_success(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(res.id)));
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        case kDarwinSysSemop: {
+            const auto semid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            const std::uint64_t sops_ptr = state.x[1];
+            const std::uint64_t nsops = state.x[2];
+            if (nsops == 0U || nsops > 32U) {
+                set_error(state, kDarwinErrnoE2big);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            std::vector<std::byte> raw(static_cast<std::size_t>(nsops) * 6U);
+            if (sops_ptr == 0U || !address_space.read(sops_ptr, raw)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            std::vector<SysvSemBuf> ops(static_cast<std::size_t>(nsops));
+            for (std::size_t i = 0; i < ops.size(); ++i) {
+                const auto u16 = [&](std::size_t o) {
+                    return static_cast<std::uint16_t>(
+                        static_cast<std::uint32_t>(std::to_integer<unsigned char>(raw[i * 6U + o])) |
+                        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(raw[i * 6U + o + 1U])) << 8U));
+                };
+                ops[i].num = u16(0U);
+                ops[i].op = static_cast<std::int16_t>(u16(2U));
+                ops[i].flg = static_cast<std::int16_t>(u16(4U));
+            }
+            const auto res = reg->semop(semid, ops, pid, now_sec);
+            if (res.would_block) {
+                if (cooperative) {
+                    return park_sysv((1ULL << 32U) | static_cast<std::uint32_t>(semid));
+                }
+                set_error(state, kDarwinErrnoEagain);
+            } else if (res.error != 0U) {
+                set_error(state, res.error);
+            } else {
+                if (res.modified) {
+                    context.wake_sysv_ipc_waiters((1ULL << 32U) | static_cast<std::uint32_t>(semid), 0U);
+                }
+                set_success(state, 0U);
+            }
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        case kDarwinSysSemctl: {
+            const auto semid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            const auto semnum = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
+            const auto cmd = static_cast<std::uint32_t>(state.x[2]);
+            const std::uint64_t arg = state.x[3];
+            std::array<std::byte, kDarwinSemidDsSize> in_ds{};
+            std::span<const std::byte> in_ds_span{};
+            std::vector<std::uint16_t> in_all;
+            if (cmd == kDarwinIpcSet) {
+                if (arg == 0U || !address_space.read(arg, in_ds)) {
+                    set_error(state, kDarwinErrnoEfault);
+                    return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                }
+                in_ds_span = in_ds;
+            } else if (cmd == kDarwinSemSetall) {
+                const auto cnt = reg->sem_count(semid);
+                if (!cnt) {
+                    set_error(state, kDarwinErrnoEinval);
+                    return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                }
+                std::vector<std::byte> raw(*cnt * 2U);
+                if (arg == 0U || !address_space.read(arg, raw)) {
+                    set_error(state, kDarwinErrnoEfault);
+                    return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                }
+                in_all.resize(*cnt);
+                for (std::size_t i = 0; i < *cnt; ++i) {
+                    in_all[i] = static_cast<std::uint16_t>(
+                        static_cast<std::uint32_t>(std::to_integer<unsigned char>(raw[i * 2U])) |
+                        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(raw[i * 2U + 1U])) << 8U));
+                }
+            }
+            const auto res = reg->semctl(
+                semid, semnum, cmd, static_cast<std::int32_t>(static_cast<std::uint32_t>(arg)),
+                in_ds_span, in_all, pid, now_sec);
+            if (!res) {
+                set_error(state, res.error);
+            } else if (cmd == kDarwinIpcStat) {
+                if (arg == 0U || !address_space.write(arg, res.ds)) set_error(state, kDarwinErrnoEfault);
+                else set_success(state, 0U);
+            } else if (cmd == kDarwinSemGetall) {
+                std::vector<std::byte> raw(res.all_vals.size() * 2U);
+                for (std::size_t i = 0; i < res.all_vals.size(); ++i) {
+                    raw[i * 2U] = static_cast<std::byte>(res.all_vals[i] & 0xffU);
+                    raw[i * 2U + 1U] = static_cast<std::byte>((res.all_vals[i] >> 8U) & 0xffU);
+                }
+                if (arg == 0U || !address_space.write(arg, raw)) set_error(state, kDarwinErrnoEfault);
+                else set_success(state, 0U);
+            } else {
+                if (res.removed) {
+                    context.wake_sysv_ipc_waiters((1ULL << 32U) | static_cast<std::uint32_t>(semid), kDarwinErrnoEidrm);
+                } else if (res.modified) {
+                    context.wake_sysv_ipc_waiters((1ULL << 32U) | static_cast<std::uint32_t>(semid), 0U);
+                }
+                set_success(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(res.value)));
+            }
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        case kDarwinSysMsgget: {
+            const auto key = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            const auto flags = static_cast<std::uint32_t>(state.x[1]);
+            const auto res = reg->msgget(key, flags, now_sec);
+            if (!res) set_error(state, res.error);
+            else set_success(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(res.id)));
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        case kDarwinSysMsgsnd:
+        case kDarwinSysMsgsndNocancel: {
+            const auto msqid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            const std::uint64_t msgp = state.x[1];
+            const std::uint64_t msgsz = state.x[2];
+            const auto flags = static_cast<std::uint32_t>(state.x[3]);
+            if (msgsz > 4ULL * 1024ULL * 1024ULL) {
+                set_error(state, kDarwinErrnoEinval);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            std::array<std::byte, 8> mtype_bytes{};
+            if (msgp == 0U || !address_space.read(msgp, mtype_bytes)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            const auto mtype = static_cast<std::int64_t>(guest_record_u64(mtype_bytes, 0U));
+            std::vector<std::byte> payload(static_cast<std::size_t>(msgsz));
+            if (msgsz > 0U && !address_space.read(msgp + 8U, payload)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            const auto res = reg->msgsnd(msqid, mtype, payload, flags, pid, now_sec);
+            if (res.would_block) {
+                if (cooperative) {
+                    return park_sysv((2ULL << 32U) | static_cast<std::uint32_t>(msqid));
+                }
+                set_error(state, kDarwinErrnoEagain);
+            } else if (res.error != 0U) {
+                set_error(state, res.error);
+            } else {
+                context.wake_sysv_ipc_waiters((2ULL << 32U) | static_cast<std::uint32_t>(msqid), 0U);
+                set_success(state, 0U);
+            }
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        case kDarwinSysMsgrcv:
+        case kDarwinSysMsgrcvNocancel: {
+            const auto msqid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            const std::uint64_t msgp = state.x[1];
+            const std::uint64_t msgsz = state.x[2];
+            const auto msgtyp = static_cast<std::int64_t>(state.x[3]);
+            const auto flags = static_cast<std::uint32_t>(state.x[4]);
+            if (msgsz > 4ULL * 1024ULL * 1024ULL) {
+                set_error(state, kDarwinErrnoEinval);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            if (msgp == 0U || !address_space.probe_write(msgp, 8U + static_cast<std::size_t>(msgsz))) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            const auto res = reg->msgrcv(msqid, static_cast<std::size_t>(msgsz), msgtyp, flags, pid, now_sec);
+            if (res.would_block) {
+                if (cooperative) {
+                    return park_sysv((2ULL << 32U) | static_cast<std::uint32_t>(msqid));
+                }
+                set_error(state, kDarwinErrnoEnomsg);
+            } else if (res.error != 0U) {
+                set_error(state, res.error);
+            } else {
+                std::array<std::byte, 8> mtype_bytes{};
+                store_guest_word(mtype_bytes, 0U, static_cast<std::uint64_t>(res.mtype), 8U);
+                if (!address_space.write(msgp, mtype_bytes) ||
+                    (!res.payload.empty() && !address_space.write(msgp + 8U, res.payload))) {
+                    set_error(state, kDarwinErrnoEfault);
+                } else {
+                    context.wake_sysv_ipc_waiters((2ULL << 32U) | static_cast<std::uint32_t>(msqid), 0U);
+                    set_success(state, res.payload.size());
+                }
+            }
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        case kDarwinSysMsgctl: {
+            const auto msqid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            const auto cmd = static_cast<std::uint32_t>(state.x[1]);
+            const std::uint64_t buf_ptr = state.x[2];
+            std::array<std::byte, kDarwinMsqidDsSize> in_ds{};
+            std::span<const std::byte> in_span{};
+            if (cmd == kDarwinIpcSet) {
+                if (buf_ptr == 0U || !address_space.read(buf_ptr, in_ds)) {
+                    set_error(state, kDarwinErrnoEfault);
+                    return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                }
+                in_span = in_ds;
+            } else if (cmd == kDarwinIpcStat && buf_ptr == 0U) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            const auto res = reg->msgctl(msqid, cmd, in_span, now_sec);
+            if (!res) {
+                set_error(state, res.error);
+            } else if (cmd == kDarwinIpcStat && !address_space.write(buf_ptr, res.ds)) {
+                set_error(state, kDarwinErrnoEfault);
+            } else {
+                if (res.removed) {
+                    context.wake_sysv_ipc_waiters((2ULL << 32U) | static_cast<std::uint32_t>(msqid), kDarwinErrnoEidrm);
+                }
+                set_success(state, 0U);
+            }
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        default:
+            set_error(state, kDarwinErrnoEnosys);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+    }
     case kDarwinSysShmOpen: {
         const auto copied = copy_guest_path(address_space, state.x[0]);
         if (copied.error != 0U) {

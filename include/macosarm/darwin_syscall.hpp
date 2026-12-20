@@ -570,6 +570,17 @@ constexpr std::uint64_t kDarwinSysListxattr = 240;
 constexpr std::uint64_t kDarwinSysFlistxattr = 241;
 constexpr std::uint64_t kDarwinSysGetsid = 310;
 constexpr std::uint64_t kDarwinSysLchown = 364;
+constexpr std::uint64_t kDarwinSysSemctl = 254;
+constexpr std::uint64_t kDarwinSysSemget = 255;
+constexpr std::uint64_t kDarwinSysSemop = 256;
+constexpr std::uint64_t kDarwinSysMsgctl = 258;
+constexpr std::uint64_t kDarwinSysMsgget = 259;
+constexpr std::uint64_t kDarwinSysMsgsnd = 260;
+constexpr std::uint64_t kDarwinSysMsgrcv = 261;
+constexpr std::uint64_t kDarwinSysShmat = 262;
+constexpr std::uint64_t kDarwinSysShmctl = 263;
+constexpr std::uint64_t kDarwinSysShmdt = 264;
+constexpr std::uint64_t kDarwinSysShmget = 265;
 constexpr std::uint64_t kDarwinSysShmOpen = 266;
 constexpr std::uint64_t kDarwinSysShmUnlink = 267;
 constexpr std::uint64_t kDarwinSysSemOpen = 268;
@@ -578,6 +589,8 @@ constexpr std::uint64_t kDarwinSysSemUnlink = 270;
 constexpr std::uint64_t kDarwinSysSemWait = 271;
 constexpr std::uint64_t kDarwinSysSemTrywait = 272;
 constexpr std::uint64_t kDarwinSysSemPost = 273;
+constexpr std::uint64_t kDarwinSysMsgsndNocancel = 418;
+constexpr std::uint64_t kDarwinSysMsgrcvNocancel = 419;
 constexpr std::uint64_t kDarwinSysSemWaitNocancel = 420;
 constexpr std::uint64_t kDarwinSysChmodExtended = 282;
 constexpr std::uint64_t kDarwinSysFchmodExtended = 283;
@@ -1377,6 +1390,8 @@ struct HostSyncResult {
     }
 };
 
+class SysvIpcRegistry;
+
 class DarwinHostServices : public CpuCounterSource {
 public:
     virtual ~DarwinHostServices() = default;
@@ -1489,6 +1504,10 @@ public:
     [[nodiscard]] virtual HostProcFdVnodeInfo describe_descriptor_vnode(std::int32_t fd) {
         static_cast<void>(fd);
         return {0U, 0, 0U, {}, {}, kDarwinErrnoEbadf};
+    }
+
+    [[nodiscard]] virtual SysvIpcRegistry* sysv_ipc_registry() {
+        return nullptr;
     }
 
     [[nodiscard]] virtual HostPathOperationResult check_access(

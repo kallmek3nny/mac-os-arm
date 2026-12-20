@@ -163,6 +163,22 @@ bool MachContext::wake_posix_sem_waiter(std::uint64_t sem_id) noexcept {
     return true;
 }
 
+std::uint32_t MachContext::begin_sysv_ipc_wait(const MachWaitContinuation& continuation) noexcept {
+    if (continuation.kind != MachWaitKind::sysv_ipc || continuation.sysv_wait_key == 0U) return kDarwinErrnoEinval;
+    const auto result = register_wait(continuation);
+    return result == kMachKernSuccess ? 0U
+        : (result == kMachKernResourceShortage ? kDarwinErrnoEnomem : kDarwinErrnoEinval);
+}
+
+void MachContext::wake_sysv_ipc_waiters(std::uint64_t wait_key, std::uint32_t result_code) noexcept {
+    if (wait_key == 0U) return;
+    for (auto& wait : waits_) {
+        if (!wait || wait->continuation.result || wait->continuation.kind != MachWaitKind::sysv_ipc) continue;
+        if (wait->continuation.sysv_wait_key != wait_key) continue;
+        wait->continuation.result = result_code;
+    }
+}
+
 bool MachContext::has_active_io_wait() const noexcept {
     for (const auto& wait : waits_) {
         if (wait && !wait->continuation.result && wait->continuation.kind == MachWaitKind::io_wait &&
@@ -312,6 +328,7 @@ bool MachContext::interrupt_wait(MachThreadIdentity thread) noexcept {
             case MachWaitKind::io_wait:
             case MachWaitKind::workloop_sync:
             case MachWaitKind::posix_sem:
+            case MachWaitKind::sysv_ipc:
                 wait->continuation.result = kDarwinErrnoEintr;
                 break;
             case MachWaitKind::psynch:
@@ -451,6 +468,7 @@ void MachContext::expire_waits(std::uint64_t now) noexcept {
                 break;
             case MachWaitKind::workloop_sync:
             case MachWaitKind::posix_sem:
+            case MachWaitKind::sysv_ipc:
                 wait->continuation.result = kDarwinErrnoEtimedout;
                 break;
             }

@@ -217,7 +217,8 @@ bool MachContext::wake_signal_waiters(std::uint32_t signum,
     for (auto& wait : waits_) {
         if (!wait || wait->continuation.result) continue;
         if (wait->continuation.kind != MachWaitKind::io_wait &&
-            wait->continuation.kind != MachWaitKind::posix_sem) {
+            wait->continuation.kind != MachWaitKind::posix_sem &&
+            wait->continuation.kind != MachWaitKind::sysv_ipc) {
             continue;
         }
         if (target_thread_id && wait->continuation.thread.thread_id != *target_thread_id) continue;

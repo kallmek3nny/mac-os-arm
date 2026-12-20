@@ -21,6 +21,7 @@
 #include "macosarm/mach_bootstrap.hpp"
 #include "macosarm/macho_container.hpp"
 #include "macosarm/posix_shm.hpp"
+#include "macosarm/sysv_ipc.hpp"
 #include "macosarm/session.hpp"
 
 #include <algorithm>
@@ -1331,6 +1332,7 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     std::shared_ptr<macosarm::GuestIoEngine> io_engine_;
     std::shared_ptr<macosarm::HostDnsConfig> dns_config_;
     std::shared_ptr<macosarm::PosixShmRegistry> shm_registry_;
+    std::shared_ptr<macosarm::SysvIpcRegistry> sysv_ipc_registry_;
     std::shared_ptr<macosarm::HostFileMetaStore> file_meta_store_;
     std::shared_ptr<macosarm::HostFSEventsBus> fsevents_bus_;
     std::uint32_t process_id_{1U};
@@ -2481,10 +2483,12 @@ public:
                          bool allow_external_network = false,
                          std::shared_ptr<macosarm::GuestIoEngine> shared_io = nullptr,
                          std::shared_ptr<macosarm::PosixShmRegistry> shared_shm = nullptr,
-                         std::shared_ptr<macosarm::HostFileMetaStore> shared_file_meta = nullptr)
+                         std::shared_ptr<macosarm::HostFileMetaStore> shared_file_meta = nullptr,
+                         std::shared_ptr<macosarm::SysvIpcRegistry> shared_sysv_ipc = nullptr)
         : io_engine_(shared_io ? std::move(shared_io) : std::make_shared<macosarm::GuestIoEngine>(allow_external_network)),
           dns_config_(std::make_shared<macosarm::HostDnsConfig>()),
           shm_registry_(shared_shm ? std::move(shared_shm) : std::make_shared<macosarm::PosixShmRegistry>()),
+          sysv_ipc_registry_(shared_sysv_ipc ? std::move(shared_sysv_ipc) : std::make_shared<macosarm::SysvIpcRegistry>()),
           file_meta_store_(shared_file_meta ? std::move(shared_file_meta) : std::make_shared<macosarm::HostFileMetaStore>()),
           descriptors_{{0, {0, false}}, {1, {1, false}}, {2, {2, false}}},
           stack_size_(stack_size), wait_budget_remaining_(wait_budget_nanoseconds),
@@ -2964,6 +2968,10 @@ public:
             ++st.value;
         }
         return {st.id, true, 0U};
+    }
+
+    macosarm::SysvIpcRegistry* sysv_ipc_registry() override {
+        return sysv_ipc_registry_.get();
     }
 
     std::string current_working_directory() override {
@@ -5689,7 +5697,7 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     // Build child ConsoleHost sharing our GuestIoEngine (pipes & Unix sockets!), PosixShmRegistry, and HostFileMetaStore.
     ConsoleHost child_host(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
-        io_engine_->allow_external_network(), io_engine_, shm_registry_, file_meta_store_);
+        io_engine_->allow_external_network(), io_engine_, shm_registry_, file_meta_store_, sysv_ipc_registry_);
     child_host.current_directory_ = current_directory_;
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
@@ -5852,7 +5860,7 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
     macosarm::GuestAddressSpace child_vm = parent_address_space.clone();
     ConsoleHost child_host(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
-        io_engine_->allow_external_network(), io_engine_, shm_registry_, file_meta_store_);
+        io_engine_->allow_external_network(), io_engine_, shm_registry_, file_meta_store_, sysv_ipc_registry_);
     child_host.current_directory_ = current_directory_;
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
@@ -5870,6 +5878,10 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
 
     macosarm::MachContext child_mach;
     child_mach.copy_fork_state_from(parent_mach);
+    for (const auto& [addr, att] : child_mach.sysv_shm_attachments()) {
+        static_cast<void>(addr);
+        sysv_ipc_registry_->shmat_note_inherited(att.shmid);
+    }
     child_host.set_process_id(child_mach.process_id());
     if (spawn_env_->install_child_daemons) {
         spawn_env_->install_child_daemons(child_mach, child_host);
@@ -5928,7 +5940,7 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     // Close all FD_CLOEXEC descriptors and transfer surviving descriptors into the new image.
     ConsoleHost exec_host(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
-        io_engine_->allow_external_network(), io_engine_, shm_registry_, file_meta_store_);
+        io_engine_->allow_external_network(), io_engine_, shm_registry_, file_meta_store_, sysv_ipc_registry_);
     exec_host.current_directory_ = current_directory_;
     exec_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     exec_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;

@@ -45,6 +45,7 @@ add_library(macosarm_macho
     src/host_keychain.cpp
     src/host_dns.cpp
     src/host_file_meta.cpp
+    src/sysv_ipc.cpp
     src/host_fonts.cpp
     src/host_windowserver.cpp
     src/darwin_iokit.cpp
@@ -519,6 +520,14 @@ if(BUILD_TESTING)
         target_link_options(test_posix_sem_and_proc_info PRIVATE -static -static-libstdc++ -static-libgcc)
     endif()
     add_test(NAME posix-sem-and-proc-info COMMAND test_posix_sem_and_proc_info)
+
+    add_executable(test_sysv_ipc tests/test_sysv_ipc.cpp)
+    target_link_libraries(test_sysv_ipc PRIVATE macosarm_macho)
+    macosarm_enable_warnings(test_sysv_ipc)
+    if(MINGW)
+        target_link_options(test_sysv_ipc PRIVATE -static -static-libstdc++ -static-libgcc)
+    endif()
+    add_test(NAME sysv-ipc COMMAND test_sysv_ipc)
 
     add_executable(test_mach_host tests/test_mach_host.cpp)
     target_link_libraries(test_mach_host PRIVATE macosarm_macho)
