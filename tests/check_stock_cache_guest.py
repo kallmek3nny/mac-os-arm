@@ -222,6 +222,7 @@ def main():
     modes.add_argument("--multiprocess-ipc", action="store_true", help="Exercise unmodified stock Foundation NSTask/NSPipe child process sharing PosixShmRegistry (shm_open MAP_SHARED), CFPreferences/cfprefsd, notifyd state+posts, Keychain SecItemAdd/CopyMatching, opendirectoryd, and logd across processes")
     modes.add_argument("--fs-xattr-clone-lock", action="store_true", help="Exercise unmodified stock Darwin extended attributes (*xattr), APFS clonefile/clonefileat/fclonefileat, copyfile(3), Foundation NSFileManager copyItemAtURL, cross-fd/cross-process POSIX+OFD+flock advisory file locking, and shared multi-process Pasteboard")
     modes.add_argument("--kqueue-dispatch-ipc", action="store_true", help="Exercise unmodified stock BSD kqueue EVFILT_VNODE/EVFILT_PROC, libdispatch DISPATCH_SOURCE_TYPE_VNODE/PROC, POSIX waitid(WNOWAIT)+waitpid, and cross-process AF_UNIX SCM_RIGHTS FD passing")
+    modes.add_argument("--mach-vm", action="store_true", help="Exercise unmodified stock libsystem_kernel mach_vm_{region,region_recurse,read,read_overwrite,write,copy,inherit,behavior_set,msync,page_range_query} MIG RPCs")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -326,7 +327,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -466,6 +467,11 @@ def main():
         inspect_name = "/usr/lib/system/libdispatch.dylib"
         symbol = "_dispatch_source_create"
         expected_stdout = b"stock kqueue dispatch ipc ok\n"
+    elif args.mach_vm:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
+        symbol = "_mach_vm_region"
+        expected_stdout = b"stock mach vm ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -1188,6 +1194,18 @@ def main():
                     "_dispatch_source_set_event_handler", "_dispatch_source_get_data",
                     "_dispatch_source_cancel", "_dispatch_resume", "_dispatch_release",
                     "__dispatch_source_type_vnode", "__dispatch_source_type_proc"]),
+            ]
+        elif args.mach_vm:
+            test_source = Path(__file__).resolve().parent / "guest" / "mach_vm_probe.c"
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_memcmp", "_memcpy", "_memset",
+                    "_mach_task_self_",
+                    "_mach_vm_allocate", "_mach_vm_deallocate", "_mach_vm_protect",
+                    "_mach_vm_inherit", "_mach_vm_read", "_mach_vm_read_overwrite",
+                    "_mach_vm_write", "_mach_vm_copy", "_mach_vm_msync",
+                    "_mach_vm_behavior_set", "_mach_vm_region", "_mach_vm_region_recurse",
+                    "_mach_vm_page_range_query"]),
             ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"

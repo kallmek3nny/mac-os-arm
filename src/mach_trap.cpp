@@ -469,9 +469,19 @@ constexpr std::uint32_t kThreadSwapExceptionPortsMessageId = 3615U;
 constexpr std::uint32_t kThreadPolicySetMessageId = 3617U;
 constexpr std::uint32_t kThreadPolicyGetMessageId = 3618U;
 constexpr std::uint32_t kThreadAdoptExceptionHandlerMessageId = 3631U;
-constexpr std::uint32_t kVmMapMessageId = 4811U;
+constexpr std::uint32_t kVmInheritMessageId = 4803U;         // 0x12c3 -> reply 0x1327
+constexpr std::uint32_t kVmReadMessageId = 4804U;            // 0x12c4 -> reply 0x1328 (complex OOL)
+constexpr std::uint32_t kVmWriteMessageId = 4806U;           // 0x12c6 -> reply 0x132a (complex OOL req)
+constexpr std::uint32_t kVmCopyMessageId = 4807U;            // 0x12c7 -> reply 0x132b
+constexpr std::uint32_t kVmReadOverwriteMessageId = 4808U;   // 0x12c8 -> reply 0x132c
+constexpr std::uint32_t kVmMsyncMessageId = 4809U;           // 0x12c9 -> reply 0x132d
+constexpr std::uint32_t kVmBehaviorSetMessageId = 4810U;     // 0x12ca -> reply 0x132e
+constexpr std::uint32_t kVmMapMessageId = 4811U;             // 0x12cb -> reply 0x132f
+constexpr std::uint32_t kVmRemapMessageId = 4813U;           // 0x12cd -> reply 0x1331
+constexpr std::uint32_t kVmRegionRecurseMessageId = 4815U;   // 0x12cf -> reply 0x1333
+constexpr std::uint32_t kVmRegionMessageId = 4816U;          // 0x12d0 -> reply 0x1334 (complex port)
 constexpr std::uint32_t kVmMakeMemoryEntry64MessageId = 4817U; // 0x12d1 -> reply 0x1335
-constexpr std::uint32_t kVmRemapMessageId = 4813U;
+constexpr std::uint32_t kVmPageRangeQueryMessageId = 4820U;  // 0x12d4 -> reply 0x1338
 constexpr std::uint32_t kPortNamesMessageId = 3200U;
 constexpr std::uint32_t kPortTypeMessageId = 3201U;
 constexpr std::uint32_t kPortAllocateMessageId = 3204U;
@@ -776,6 +786,445 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
         const bool complex = (read_u32_le(bytes, 0) & kMachMsgBitsComplex) != 0;
         if (const auto error = validate_service_header(bytes, context, complex); error != 0) return {error};
         const auto id = read_u32_le(bytes, 20), reply_port = read_u32_le(bytes, 12);
+        if (id == kVmInheritMessageId) {
+            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+            std::uint32_t ret = kMigBadArguments;
+            if (!complex && bytes.size() == 52U &&
+                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                const std::uint64_t addr = read_u32_le(bytes, 32) | (std::uint64_t{read_u32_le(bytes, 36)} << 32);
+                const std::uint64_t sz = read_u32_le(bytes, 40) | (std::uint64_t{read_u32_le(bytes, 44)} << 32);
+                const std::uint32_t inh = read_u32_le(bytes, 48);
+                if (inh > 2U) {
+                    ret = kMachKernInvalidArgument;
+                } else if (sz == 0U) {
+                    ret = kMachKernSuccess;
+                } else {
+                    const std::uint64_t base = addr & ~(GuestAddressSpace::kPageSize - 1U);
+                    const std::uint64_t end_off = (addr - base) + sz;
+                    const auto rounded = round_up_guest_page(end_off);
+                    if (!rounded) {
+                        ret = kMachKernInvalidAddress;
+                    } else {
+                        const auto probed = address_space.probe_mapped(base, *rounded);
+                        ret = probed ? kMachKernSuccess : kMachKernInvalidAddress;
+                    }
+                }
+            }
+            std::vector<std::byte> reply(36U, std::byte{0});
+            write_service_reply_header(reply, reply_port, id);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32_le(reply, 32, ret);
+            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+            return {};
+        }
+        if (id == kVmReadMessageId) {
+            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+            std::uint32_t ret = kMigBadArguments;
+            std::vector<std::byte> read_bytes;
+            if (!complex && bytes.size() == 48U &&
+                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                const std::uint64_t addr = read_u32_le(bytes, 32) | (std::uint64_t{read_u32_le(bytes, 36)} << 32);
+                const std::uint64_t sz = read_u32_le(bytes, 40) | (std::uint64_t{read_u32_le(bytes, 44)} << 32);
+                if (sz > 64ULL * 1024ULL * 1024ULL) {
+                    ret = kMachKernInvalidArgument;
+                } else {
+                    read_bytes.resize(static_cast<std::size_t>(sz));
+                    const auto r = (sz == 0U) ? VmResult{} : address_space.read(addr, read_bytes);
+                    if (r) ret = kMachKernSuccess;
+                    else if (r.error == VmError::protection) ret = kMachKernProtectionFailure;
+                    else ret = kMachKernInvalidAddress;
+                }
+            }
+            if (ret == kMachKernSuccess) {
+                std::vector<std::byte> reply(56U, std::byte{0});
+                write_service_reply_header(reply, reply_port, id, true);
+                write_u32_le(reply, 24, 1U); // 1 OOL descriptor
+                const auto cnt = static_cast<std::uint32_t>(read_bytes.size());
+                std::vector<MachMessageOolMemory> arrays;
+                arrays.push_back({std::move(read_bytes), 28U});
+                write_ool_array_descriptor(reply, arrays.front());
+                std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 44);
+                write_u32_le(reply, 52, cnt);
+                if (!context.enqueue_ool_reply(reply_port, std::move(reply), std::move(arrays))) return {kMachSendNoBuffer};
+            } else {
+                std::vector<std::byte> reply(36U, std::byte{0});
+                write_service_reply_header(reply, reply_port, id);
+                std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                write_u32_le(reply, 32, ret);
+                if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+            }
+            return {};
+        }
+        if (id == kVmWriteMessageId) {
+            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+            std::uint32_t ret = kMigBadArguments;
+            if (complex && bytes.size() == 64U && read_u32_le(bytes, 24) == 1U &&
+                bytes[39] == std::byte{1} && // MACH_MSG_OOL_DESCRIPTOR
+                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 44)) {
+                const std::uint64_t src_addr = read_u32_le(bytes, 28) | (std::uint64_t{read_u32_le(bytes, 32)} << 32);
+                const std::uint32_t ool_size = read_u32_le(bytes, 40);
+                const std::uint64_t dst_addr = read_u32_le(bytes, 52) | (std::uint64_t{read_u32_le(bytes, 56)} << 32);
+                const std::uint32_t data_cnt = read_u32_le(bytes, 60);
+                if (ool_size != data_cnt || data_cnt > 64U * 1024U * 1024U) {
+                    ret = kMachKernInvalidArgument;
+                } else if (data_cnt == 0U) {
+                    ret = kMachKernSuccess;
+                } else {
+                    std::vector<std::byte> tmp(data_cnt);
+                    const auto rr = address_space.read(src_addr, tmp);
+                    if (!rr) {
+                        ret = (rr.error == VmError::protection) ? kMachKernProtectionFailure : kMachKernInvalidAddress;
+                    } else {
+                        const auto wr = address_space.write(dst_addr, tmp);
+                        if (wr) ret = kMachKernSuccess;
+                        else ret = (wr.error == VmError::protection) ? kMachKernProtectionFailure : kMachKernInvalidAddress;
+                    }
+                }
+            }
+            std::vector<std::byte> reply(36U, std::byte{0});
+            write_service_reply_header(reply, reply_port, id);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32_le(reply, 32, ret);
+            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+            return {};
+        }
+        if (id == kVmCopyMessageId) {
+            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+            std::uint32_t ret = kMigBadArguments;
+            if (!complex && bytes.size() == 56U &&
+                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                const std::uint64_t src_addr = read_u32_le(bytes, 32) | (std::uint64_t{read_u32_le(bytes, 36)} << 32);
+                const std::uint64_t sz = read_u32_le(bytes, 40) | (std::uint64_t{read_u32_le(bytes, 44)} << 32);
+                const std::uint64_t dst_addr = read_u32_le(bytes, 48) | (std::uint64_t{read_u32_le(bytes, 52)} << 32);
+                if (sz > 64ULL * 1024ULL * 1024ULL) {
+                    ret = kMachKernInvalidArgument;
+                } else if (sz == 0U) {
+                    ret = kMachKernSuccess;
+                } else {
+                    std::vector<std::byte> tmp(static_cast<std::size_t>(sz));
+                    const auto rr = address_space.read(src_addr, tmp);
+                    if (!rr) {
+                        ret = (rr.error == VmError::protection) ? kMachKernProtectionFailure : kMachKernInvalidAddress;
+                    } else {
+                        const auto wr = address_space.write(dst_addr, tmp);
+                        if (wr) ret = kMachKernSuccess;
+                        else ret = (wr.error == VmError::protection) ? kMachKernProtectionFailure : kMachKernInvalidAddress;
+                    }
+                }
+            }
+            std::vector<std::byte> reply(36U, std::byte{0});
+            write_service_reply_header(reply, reply_port, id);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32_le(reply, 32, ret);
+            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+            return {};
+        }
+        if (id == kVmReadOverwriteMessageId) {
+            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+            std::uint32_t ret = kMigBadArguments;
+            std::uint64_t out_size = 0U;
+            if (!complex && bytes.size() == 56U &&
+                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                const std::uint64_t src_addr = read_u32_le(bytes, 32) | (std::uint64_t{read_u32_le(bytes, 36)} << 32);
+                const std::uint64_t sz = read_u32_le(bytes, 40) | (std::uint64_t{read_u32_le(bytes, 44)} << 32);
+                const std::uint64_t dst_addr = read_u32_le(bytes, 48) | (std::uint64_t{read_u32_le(bytes, 52)} << 32);
+                if (sz > 64ULL * 1024ULL * 1024ULL) {
+                    ret = kMachKernInvalidArgument;
+                } else if (sz == 0U) {
+                    ret = kMachKernSuccess;
+                    out_size = 0U;
+                } else {
+                    std::vector<std::byte> tmp(static_cast<std::size_t>(sz));
+                    const auto rr = address_space.read(src_addr, tmp);
+                    if (!rr) {
+                        ret = (rr.error == VmError::protection) ? kMachKernProtectionFailure : kMachKernInvalidAddress;
+                    } else {
+                        const auto wr = address_space.write(dst_addr, tmp);
+                        if (wr) {
+                            ret = kMachKernSuccess;
+                            out_size = sz;
+                        } else {
+                            ret = (wr.error == VmError::protection) ? kMachKernProtectionFailure : kMachKernInvalidAddress;
+                        }
+                    }
+                }
+            }
+            std::vector<std::byte> reply(ret == kMachKernSuccess ? 44U : 36U, std::byte{0});
+            write_service_reply_header(reply, reply_port, id);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32_le(reply, 32, ret);
+            if (ret == kMachKernSuccess) {
+                write_u32_le(reply, 36, static_cast<std::uint32_t>(out_size));
+                write_u32_le(reply, 40, static_cast<std::uint32_t>(out_size >> 32));
+            }
+            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+            return {};
+        }
+        if (id == kVmMsyncMessageId) {
+            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+            std::uint32_t ret = kMigBadArguments;
+            if (!complex && bytes.size() == 52U &&
+                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                const std::uint64_t addr = read_u32_le(bytes, 32) | (std::uint64_t{read_u32_le(bytes, 36)} << 32);
+                const std::uint64_t sz = read_u32_le(bytes, 40) | (std::uint64_t{read_u32_le(bytes, 44)} << 32);
+                const std::uint32_t flags = read_u32_le(bytes, 48);
+                if (sz == 0U) {
+                    ret = kMachKernSuccess;
+                } else {
+                    const std::uint64_t base = addr & ~(GuestAddressSpace::kPageSize - 1U);
+                    const auto rounded = round_up_guest_page((addr - base) + sz);
+                    if (!rounded) {
+                        ret = kMachKernInvalidAddress;
+                    } else {
+                        const auto sr = address_space.sync_range(base, *rounded, (flags & 2U) != 0U, (flags & 4U) != 0U);
+                        ret = sr ? kMachKernSuccess : kMachKernInvalidAddress;
+                    }
+                }
+            }
+            std::vector<std::byte> reply(36U, std::byte{0});
+            write_service_reply_header(reply, reply_port, id);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32_le(reply, 32, ret);
+            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+            return {};
+        }
+        if (id == kVmBehaviorSetMessageId) {
+            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+            std::uint32_t ret = kMigBadArguments;
+            if (!complex && bytes.size() == 52U &&
+                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                const std::uint64_t addr = read_u32_le(bytes, 32) | (std::uint64_t{read_u32_le(bytes, 36)} << 32);
+                const std::uint64_t sz = read_u32_le(bytes, 40) | (std::uint64_t{read_u32_le(bytes, 44)} << 32);
+                const std::uint32_t beh = read_u32_le(bytes, 48);
+                std::optional<MemoryAdvice> adv;
+                switch (beh) {
+                case 0U: adv = MemoryAdvice::normal; break;
+                case 1U: adv = MemoryAdvice::random; break;
+                case 2U: case 3U: adv = MemoryAdvice::sequential; break;
+                case 4U: adv = MemoryAdvice::will_need; break;
+                case 5U: adv = MemoryAdvice::dont_need; break;
+                case 6U: adv = MemoryAdvice::free; break;
+                case 7U: adv = MemoryAdvice::zero; break;
+                case 8U: adv = MemoryAdvice::reusable; break;
+                case 9U: adv = MemoryAdvice::reuse; break;
+                case 10U: adv = MemoryAdvice::can_reuse; break;
+                case 11U: adv = MemoryAdvice::dont_need; break;
+                default: break;
+                }
+                if (!adv) {
+                    ret = kMachKernInvalidArgument;
+                } else if (sz == 0U) {
+                    ret = kMachKernSuccess;
+                } else {
+                    const std::uint64_t base = addr & ~(GuestAddressSpace::kPageSize - 1U);
+                    const auto rounded = round_up_guest_page((addr - base) + sz);
+                    if (!rounded) {
+                        ret = kMachKernInvalidAddress;
+                    } else {
+                        const auto ar = address_space.advise_range(base, *rounded, *adv);
+                        ret = ar ? kMachKernSuccess : kMachKernInvalidAddress;
+                    }
+                }
+            }
+            std::vector<std::byte> reply(36U, std::byte{0});
+            write_service_reply_header(reply, reply_port, id);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32_le(reply, 32, ret);
+            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+            return {};
+        }
+        if (id == kVmRegionMessageId || id == kVmRegionRecurseMessageId) {
+            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+            const bool recurse = (id == kVmRegionRecurseMessageId);
+            std::uint32_t ret = kMigBadArguments;
+            std::optional<Mapping> found;
+            std::uint32_t flavor = 9U;
+            std::uint32_t req_count = 0U;
+            if (!complex && bytes.size() == 48U &&
+                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                const std::uint64_t query_addr = read_u32_le(bytes, 32) | (std::uint64_t{read_u32_le(bytes, 36)} << 32);
+                flavor = read_u32_le(bytes, 40);
+                req_count = read_u32_le(bytes, 44);
+                const auto maps = address_space.mappings();
+                for (const auto& m : maps) {
+                    if (m.base + m.size > query_addr) {
+                        found = m;
+                        break;
+                    }
+                }
+                ret = found ? kMachKernSuccess : kMachKernInvalidAddress;
+            }
+            if (ret == kMachKernSuccess && found) {
+                const auto prot_bits = [](Protection p) noexcept -> std::uint32_t {
+                    std::uint32_t b = 0U;
+                    if (has_protection(p, Protection::read)) b |= kMachVmProtRead;
+                    if (has_protection(p, Protection::write)) b |= kMachVmProtWrite;
+                    if (has_protection(p, Protection::execute)) b |= kMachVmProtExecute;
+                    return b;
+                };
+                const auto beh_val = [](AccessPattern a) noexcept -> std::uint32_t {
+                    if (a == AccessPattern::random) return 1U;
+                    if (a == AccessPattern::sequential) return 2U;
+                    return 0U;
+                };
+                std::uint32_t resident_pages = 0U, dirty_pages = 0U;
+                const std::uint64_t max_scan = std::min<std::uint64_t>(found->size / GuestAddressSpace::kPageSize, 4096U);
+                for (std::uint64_t p = 0U; p < max_scan; ++p) {
+                    const auto ps = address_space.page_status(found->base + p * GuestAddressSpace::kPageSize);
+                    if (ps.resident) ++resident_pages;
+                    if (ps.modified) ++dirty_pages;
+                }
+                if (recurse) {
+                    const std::uint32_t out_cnt = (req_count >= 19U) ? 19U : std::min<std::uint32_t>(req_count, 12U);
+                    if (out_cnt < 12U) {
+                        ret = kMachKernInvalidArgument;
+                    } else {
+                        std::vector<std::byte> reply(60U + out_cnt * 4U, std::byte{0});
+                        write_service_reply_header(reply, reply_port, id);
+                        std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                        write_u32_le(reply, 32, kMachKernSuccess);
+                        write_u32_le(reply, 36, static_cast<std::uint32_t>(found->base));
+                        write_u32_le(reply, 40, static_cast<std::uint32_t>(found->base >> 32));
+                        write_u32_le(reply, 44, static_cast<std::uint32_t>(found->size));
+                        write_u32_le(reply, 48, static_cast<std::uint32_t>(found->size >> 32));
+                        write_u32_le(reply, 52, 0U); // nesting_depth
+                        write_u32_le(reply, 56, out_cnt);
+                        // vm_region_submap_info_64 (starts at offset 60):
+                        write_u32_le(reply, 60 + 0U, prot_bits(found->protection));
+                        write_u32_le(reply, 60 + 4U, prot_bits(found->maximum_protection));
+                        write_u32_le(reply, 60 + 8U, 1U); // VM_INHERIT_COPY
+                        write_u32_le(reply, 60 + 12U, static_cast<std::uint32_t>(found->backing_offset));
+                        write_u32_le(reply, 60 + 16U, static_cast<std::uint32_t>(found->backing_offset >> 32));
+                        write_u32_le(reply, 60 + 20U, 0U); // user_tag
+                        write_u32_le(reply, 60 + 24U, resident_pages);
+                        write_u32_le(reply, 60 + 36U, dirty_pages);
+                        write_u32_le(reply, 60 + 40U, 1U); // ref_count
+                        const std::uint8_t ext_pager = (found->source != MappingSource::anonymous) ? 1U : 0U;
+                        const std::uint8_t share_mode = (found->backing != nullptr) ? 4U /* SM_SHARED */ : 3U /* SM_PRIVATE */;
+                        reply[60 + 46U] = std::byte{ext_pager};
+                        reply[60 + 47U] = std::byte{share_mode};
+                        if (out_cnt >= 19U) {
+                            write_u32_le(reply, 60 + 48U, 0U); // is_submap = false
+                            write_u32_le(reply, 60 + 52U, beh_val(found->access_pattern));
+                            write_u32_le(reply, 60 + 56U, static_cast<std::uint32_t>(found->allocation_id));
+                            write_u32_le(reply, 60 + 68U, static_cast<std::uint32_t>(found->allocation_id));
+                            write_u32_le(reply, 60 + 72U, static_cast<std::uint32_t>(found->allocation_id >> 32));
+                        }
+                        if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+                        return {};
+                    }
+                } else {
+                    std::uint32_t out_cnt = 0U;
+                    if (flavor == 9U /* VM_REGION_BASIC_INFO_64 */) out_cnt = 9U;
+                    else if (flavor == 10U /* VM_REGION_BASIC_INFO */ || flavor == 13U /* VM_REGION_EXTENDED_INFO */) out_cnt = 8U;
+                    else if (flavor == 12U /* VM_REGION_TOP_INFO */) out_cnt = 6U;
+                    else ret = kMachKernInvalidArgument;
+                    if (ret == kMachKernSuccess && req_count < out_cnt) ret = kMachKernInvalidArgument;
+                    if (ret == kMachKernSuccess) {
+                        std::vector<std::byte> reply(68U + out_cnt * 4U, std::byte{0});
+                        write_service_reply_header(reply, reply_port, id, true);
+                        write_u32_le(reply, 24, 1U); // 1 port descriptor (object_name = MACH_PORT_NULL)
+                        write_u32_le(reply, 28, 0U); // MACH_PORT_NULL
+                        reply[38] = std::byte{0x11}; // MACH_MSG_TYPE_PORT_SEND (required by libsystem_kernel!)
+                        reply[39] = std::byte{0x00}; // MACH_MSG_PORT_DESCRIPTOR
+                        std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 40);
+                        write_u32_le(reply, 48, static_cast<std::uint32_t>(found->base));
+                        write_u32_le(reply, 52, static_cast<std::uint32_t>(found->base >> 32));
+                        write_u32_le(reply, 56, static_cast<std::uint32_t>(found->size));
+                        write_u32_le(reply, 60, static_cast<std::uint32_t>(found->size >> 32));
+                        write_u32_le(reply, 64, out_cnt);
+                        if (flavor == 9U) {
+                            write_u32_le(reply, 68 + 0U, prot_bits(found->protection));
+                            write_u32_le(reply, 68 + 4U, prot_bits(found->maximum_protection));
+                            write_u32_le(reply, 68 + 8U, 1U); // VM_INHERIT_COPY
+                            write_u32_le(reply, 68 + 12U, found->backing != nullptr ? 1U : 0U);
+                            write_u32_le(reply, 68 + 16U, 0U); // reserved
+                            write_u32_le(reply, 68 + 20U, static_cast<std::uint32_t>(found->backing_offset));
+                            write_u32_le(reply, 68 + 24U, static_cast<std::uint32_t>(found->backing_offset >> 32));
+                            write_u32_le(reply, 68 + 28U, beh_val(found->access_pattern));
+                            write_u32_le(reply, 68 + 32U, 0U); // user_wired_count
+                        } else if (flavor == 10U) {
+                            write_u32_le(reply, 68 + 0U, prot_bits(found->protection));
+                            write_u32_le(reply, 68 + 4U, prot_bits(found->maximum_protection));
+                            write_u32_le(reply, 68 + 8U, 1U);
+                            write_u32_le(reply, 68 + 12U, found->backing != nullptr ? 1U : 0U);
+                            write_u32_le(reply, 68 + 16U, 0U);
+                            write_u32_le(reply, 68 + 20U, static_cast<std::uint32_t>(found->backing_offset));
+                            write_u32_le(reply, 68 + 24U, beh_val(found->access_pattern));
+                            write_u32_le(reply, 68 + 28U, 0U);
+                        } else if (flavor == 13U) {
+                            write_u32_le(reply, 68 + 0U, prot_bits(found->protection));
+                            write_u32_le(reply, 68 + 4U, 0U); // user_tag
+                            write_u32_le(reply, 68 + 8U, resident_pages);
+                            write_u32_le(reply, 68 + 20U, dirty_pages);
+                            write_u32_le(reply, 68 + 24U, 1U); // ref_count
+                            const std::uint8_t share_mode = (found->backing != nullptr) ? 4U : 3U;
+                            reply[68 + 31U] = std::byte{share_mode};
+                        } else {
+                            write_u32_le(reply, 68 + 0U, static_cast<std::uint32_t>(found->allocation_id));
+                            write_u32_le(reply, 68 + 4U, 1U);
+                            write_u32_le(reply, 68 + 8U, found->backing == nullptr ? resident_pages : 0U);
+                            write_u32_le(reply, 68 + 12U, found->backing != nullptr ? resident_pages : 0U);
+                            reply[68 + 16U] = std::byte{found->backing != nullptr ? std::uint8_t{4} : std::uint8_t{3}};
+                        }
+                        if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+                        return {};
+                    }
+                }
+            }
+            std::vector<std::byte> reply(36U, std::byte{0});
+            write_service_reply_header(reply, reply_port, id);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32_le(reply, 32, ret);
+            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+            return {};
+        }
+        if (id == kVmPageRangeQueryMessageId) {
+            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+            std::uint32_t ret = kMigBadArguments;
+            std::uint64_t written_count = 0U;
+            if (!complex && bytes.size() == 64U &&
+                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                const std::uint64_t addr = read_u32_le(bytes, 32) | (std::uint64_t{read_u32_le(bytes, 36)} << 32);
+                const std::uint64_t sz = read_u32_le(bytes, 40) | (std::uint64_t{read_u32_le(bytes, 44)} << 32);
+                const std::uint64_t disp_addr = read_u32_le(bytes, 48) | (std::uint64_t{read_u32_le(bytes, 52)} << 32);
+                const std::uint64_t disp_cap = read_u32_le(bytes, 56) | (std::uint64_t{read_u32_le(bytes, 60)} << 32);
+                const std::uint64_t base = addr & ~(GuestAddressSpace::kPageSize - 1U);
+                const auto rounded = (sz == 0U) ? std::optional<std::uint64_t>{0U} : round_up_guest_page((addr - base) + sz);
+                if (!rounded) {
+                    ret = kMachKernInvalidAddress;
+                } else {
+                    const std::uint64_t total_pages = *rounded / GuestAddressSpace::kPageSize;
+                    const std::uint64_t n = std::min<std::uint64_t>(total_pages, std::min<std::uint64_t>(disp_cap, 65536U));
+                    std::vector<std::byte> out_buf(static_cast<std::size_t>(n * 4U), std::byte{0});
+                    for (std::uint64_t p = 0U; p < n; ++p) {
+                        const std::uint64_t va = base + p * GuestAddressSpace::kPageSize;
+                        const auto ps = address_space.page_status(va);
+                        std::uint32_t d = 0U;
+                        if (ps.resident) d |= 0x01U;  // VM_PAGE_QUERY_PAGE_PRESENT
+                        if (ps.referenced) d |= 0x08U; // VM_PAGE_QUERY_PAGE_REF
+                        if (ps.modified) d |= 0x10U;   // VM_PAGE_QUERY_PAGE_DIRTY
+                        write_u32_le(out_buf, static_cast<std::size_t>(p * 4U), d);
+                    }
+                    if (n == 0U || address_space.write(disp_addr, out_buf)) {
+                        written_count = n;
+                        ret = kMachKernSuccess;
+                    } else {
+                        ret = kMachKernInvalidAddress;
+                    }
+                }
+            }
+            std::vector<std::byte> reply(ret == kMachKernSuccess ? 44U : 36U, std::byte{0});
+            write_service_reply_header(reply, reply_port, id);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32_le(reply, 32, ret);
+            if (ret == kMachKernSuccess) {
+                write_u32_le(reply, 36, static_cast<std::uint32_t>(written_count));
+                write_u32_le(reply, 40, static_cast<std::uint32_t>(written_count >> 32));
+            }
+            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+            return {};
+        }
         if (id == kVmRemapMessageId) {
             GuestAddressSpace prepared;
             std::uint64_t target{}, size{};
@@ -1665,6 +2114,7 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
         const bool is_thread_target = context.has_thread_port(destination_port);
         const bool complex_task_message = (destination_port == context.task_self_port() &&
             (message_id == kSemaphoreDestroyMessageId || message_id == kVmMapMessageId ||
+             message_id == kVmWriteMessageId ||
              message_id == kVmMakeMemoryEntry64MessageId ||
              message_id == kVmRemapMessageId || message_id == kTaskSetExceptionPortsMessageId ||
              message_id == kTaskSwapExceptionPortsMessageId ||
