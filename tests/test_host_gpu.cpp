@@ -1293,6 +1293,184 @@ kernel void ml_activate(
     chk(math_ok, "structured MSL exp/mix/smoothstep/sin/cos exact (" + tag + ")");
 }
 
+void test_msl_custom_vertex_fragment(bool enable_hw) {
+    GuestAddressSpace vm;
+    HostGpuDevice gpu({}, enable_hw);
+    const std::string tag = enable_hw ? "hw-d3d11" : "sw-ir";
+    const auto chk = [&](bool cond, const std::string& msg) { expect(cond, msg.c_str()); };
+
+    // 1. Custom struct-returning vertex shader (explicit mvp * pos + BGR channel swap)
+    //    + procedural SDF circle fragment shader (FragIn [[stage_in]], distance, smoothstep, mix, .rgb swizzle)!
+    static constexpr const char* kSdfMsl = R"(
+struct VSOut {
+    float4 position [[position]];
+    float4 color;
+    float2 uv;
+};
+
+vertex VSOut swap_vs(float4 pos, float4 col, float2 uv, constant float4x4& mvp) {
+    VSOut o;
+    o.position = mvp * pos;
+    o.color = float4(col.b, col.g, col.r, col.a);
+    o.uv = uv;
+    return o;
+}
+
+struct FragIn {
+    float4 position [[position]];
+    float4 color;
+    float2 uv;
+};
+
+fragment float4 sdf_circle_fs(FragIn in [[stage_in]], constant float4& tint [[buffer(0)]]) {
+    float d = distance(in.uv, float2(0.5f, 0.5f));
+    float mask = 1.0f - smoothstep(0.28f, 0.32f, d);
+    float3 bg = float3(0.1f, 0.2f, 0.8f);
+    float3 fg = in.color.rgb * tint.rgb;
+    float3 rgb = mix(bg, fg, mask);
+    return float4(rgb, 1.0f);
+}
+)";
+    const auto vs_id = gpu.compile_msl_shader(kSdfMsl, "swap_vs", 1U);
+    const auto ps_id = gpu.compile_msl_shader(kSdfMsl, "sdf_circle_fs", 2U);
+    chk(vs_id != 0U && ps_id != 0U, "compile custom MSL struct VS + procedural SDF FS (" + tag + ")");
+    const auto pipe_id = gpu.create_render_pipeline(vs_id, ps_id, 0U);
+    chk(pipe_id != 0U, "link custom MSL VS+FS render pipeline (" + tag + ")");
+
+    std::uint64_t tva = 0U;
+    std::uint32_t tbpr = 0U;
+    const auto tid = gpu.create_texture(vm, 64U, 64U, GpuPixelFormat::rgba8_unorm, 0U, 0U, 0U, 0U, tva, tbpr);
+    chk(tid != 0U, "create 64x64 target texture (" + tag + ")");
+
+    // Vertex color is (R=0.0, G=0.5, B=1.0, A=1.0) -> swap_vs turns it into (R=1.0, G=0.5, B=0.0, A=1.0)!
+    // Combined with tint=(0.8, 1.0, 1.0, 1.0): center circle pixel = (0.8, 0.5, 0.0, 1.0) -> (204, 128, 0, 255)!
+    // Corner pixel (d > 0.32, mask == 0): bg = (0.1, 0.2, 0.8, 1.0) -> (26, 51, 204, 255)!
+    struct V { float x, y, z, w, r, g, b, a, u, v; };
+    const std::array<V, 6> quad{{
+        {-1.0f,  1.0f, 0.2f, 1.0f,  0.0f, 0.5f, 1.0f, 1.0f,  0.0f, 0.0f},
+        { 1.0f,  1.0f, 0.2f, 1.0f,  0.0f, 0.5f, 1.0f, 1.0f,  1.0f, 0.0f},
+        { 1.0f, -1.0f, 0.2f, 1.0f,  0.0f, 0.5f, 1.0f, 1.0f,  1.0f, 1.0f},
+        {-1.0f,  1.0f, 0.2f, 1.0f,  0.0f, 0.5f, 1.0f, 1.0f,  0.0f, 0.0f},
+        { 1.0f, -1.0f, 0.2f, 1.0f,  0.0f, 0.5f, 1.0f, 1.0f,  1.0f, 1.0f},
+        {-1.0f, -1.0f, 0.2f, 1.0f,  0.0f, 0.5f, 1.0f, 1.0f,  0.0f, 1.0f},
+    }};
+    std::uint64_t vb_va = 0U;
+    const auto vb = gpu.create_buffer(vm, sizeof(quad), vb_va);
+    expect(static_cast<bool>(vm.write(vb_va, std::as_bytes(std::span{quad}))), "upload quad vb");
+
+    std::vector<std::byte> cmd;
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_begin_pass));
+    append_u32(cmd, 8U + 32U);
+    append_u32(cmd, tid);
+    append_u32(cmd, static_cast<std::uint32_t>(GpuLoadAction::clear));
+    append_f32(cmd, 0.0f); append_f32(cmd, 0.0f); append_f32(cmd, 0.0f); append_f32(cmd, 1.0f);
+    append_u32(cmd, 0U); append_f32(cmd, 1.0f);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_set_fragment_state));
+    append_u32(cmd, 8U + 28U);
+    append_u32(cmd, pipe_id);
+    append_u32(cmd, 0U);
+    append_u32(cmd, 0U);
+    append_f32(cmd, 0.8f); append_f32(cmd, 1.0f); append_f32(cmd, 1.0f); append_f32(cmd, 1.0f);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_draw_primitives));
+    append_u32(cmd, 8U + 28U);
+    append_u32(cmd, static_cast<std::uint32_t>(GpuPrimitiveType::triangle));
+    append_u32(cmd, vb);
+    append_u32(cmd, 40U);
+    append_u32(cmd, 0U);
+    append_u32(cmd, 6U);
+    append_u32(cmd, 0U);
+    append_u32(cmd, 0U);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_end_pass));
+    append_u32(cmd, 8U);
+    chk(gpu.submit_command_stream(vm, cmd) == 0U, "draw custom MSL VS+SDF FS (" + tag + ")");
+
+    std::vector<std::byte> fb(static_cast<std::size_t>(tbpr) * 64U);
+    expect(static_cast<bool>(vm.read(tva, fb)), "readback SDF render target");
+    const auto px_at = [&](std::uint32_t x, std::uint32_t y) {
+        const std::size_t o = static_cast<std::size_t>(y) * tbpr + static_cast<std::size_t>(x) * 4U;
+        return std::array<int, 4>{
+            std::to_integer<int>(fb[o + 0U]), std::to_integer<int>(fb[o + 1U]),
+            std::to_integer<int>(fb[o + 2U]), std::to_integer<int>(fb[o + 3U])};
+    };
+    const auto center = px_at(32U, 32U);
+    const auto corner = px_at(2U, 2U);
+    chk(std::abs(center[0] - 204) <= 3 && std::abs(center[1] - 128) <= 3 &&
+        std::abs(center[2] - 0) <= 3 && center[3] == 255,
+        "custom MSL VS swap + SDF FS center pixel exact (" + tag + ")");
+    chk(std::abs(corner[0] - 26) <= 3 && std::abs(corner[1] - 51) <= 3 &&
+        std::abs(corner[2] - 204) <= 3 && corner[3] == 255,
+        "custom MSL SDF FS background corner pixel exact (" + tag + ")");
+
+    // 2. Custom textured luminance/color-grading fragment shader using tex.sample + dot + mix!
+    static constexpr const char* kGradeMsl = R"(
+vertex float4 pass_vs(float4 pos, float4 col, float2 uv) {
+    return pos;
+}
+fragment float4 luma_grade_fs(texture2d<float> tex, sampler samp, float4 col, float2 uv, constant float4& tint) {
+    float4 s = tex.sample(samp, uv);
+    float luma = dot(s.rgb, float3(0.25f, 0.5f, 0.25f));
+    float3 graded = mix(s.rgb, float3(luma), tint.x);
+    return float4(graded, 1.0f);
+}
+)";
+    const auto vs2 = gpu.compile_msl_shader(kGradeMsl, "pass_vs", 1U);
+    const auto ps2 = gpu.compile_msl_shader(kGradeMsl, "luma_grade_fs", 2U);
+    const auto pipe2 = gpu.create_render_pipeline(vs2, ps2, 0U);
+    chk(pipe2 != 0U, "link textured luma-grade pipeline (" + tag + ")");
+
+    std::uint64_t sva = 0U;
+    std::uint32_t sbpr = 0U;
+    const auto stid = gpu.create_texture(vm, 4U, 4U, GpuPixelFormat::rgba8_unorm, 0U, 0U, 0U, 0U, sva, sbpr);
+    std::vector<std::byte> solid(static_cast<std::size_t>(sbpr) * 4U, std::byte{0});
+    for (std::uint32_t y = 0U; y < 4U; ++y) {
+        for (std::uint32_t x = 0U; x < 4U; ++x) {
+            const std::size_t o = static_cast<std::size_t>(y) * sbpr + static_cast<std::size_t>(x) * 4U;
+            solid[o + 0U] = std::byte{200}; // R = 0.784
+            solid[o + 1U] = std::byte{100}; // G = 0.392
+            solid[o + 2U] = std::byte{40};  // B = 0.157 -> luma = 0.25*200+0.5*100+0.25*40 = 110
+            solid[o + 3U] = std::byte{255};
+        }
+    }
+    expect(static_cast<bool>(vm.write(sva, solid)), "upload solid source texture");
+
+    cmd.clear();
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_begin_pass));
+    append_u32(cmd, 8U + 32U);
+    append_u32(cmd, tid);
+    append_u32(cmd, static_cast<std::uint32_t>(GpuLoadAction::clear));
+    append_f32(cmd, 0.0f); append_f32(cmd, 0.0f); append_f32(cmd, 0.0f); append_f32(cmd, 1.0f);
+    append_u32(cmd, 0U); append_f32(cmd, 1.0f);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_set_fragment_state));
+    append_u32(cmd, 8U + 28U);
+    append_u32(cmd, pipe2);
+    append_u32(cmd, stid);
+    append_u32(cmd, 0U);
+    append_f32(cmd, 1.0f); append_f32(cmd, 0.0f); append_f32(cmd, 0.0f); append_f32(cmd, 1.0f); // tint.x = 1.0 -> full luma
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_draw_primitives));
+    append_u32(cmd, 8U + 28U);
+    append_u32(cmd, static_cast<std::uint32_t>(GpuPrimitiveType::triangle));
+    append_u32(cmd, vb);
+    append_u32(cmd, 40U);
+    append_u32(cmd, 0U);
+    append_u32(cmd, 6U);
+    append_u32(cmd, 0U);
+    append_u32(cmd, 0U);
+
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_end_pass));
+    append_u32(cmd, 8U);
+    chk(gpu.submit_command_stream(vm, cmd) == 0U, "draw textured luma-grade FS (" + tag + ")");
+    expect(static_cast<bool>(vm.read(tva, fb)), "readback luma-grade target");
+    const auto gpx = px_at(32U, 32U);
+    chk(std::abs(gpx[0] - 110) <= 3 && std::abs(gpx[1] - 110) <= 3 &&
+        std::abs(gpx[2] - 110) <= 3 && gpx[3] == 255,
+        "custom MSL textured dot/mix luma-grade exact (" + tag + ")");
+}
+
 } // namespace
 
 int main() {
@@ -1300,6 +1478,8 @@ int main() {
     test_host_gpu_blit_compute_and_render(true);  // Hardware D3D11 + MSL->HLSL->DXBC (when available)
     test_msl_structured_compute(false);           // Structured MSL (GEMM/loops/textures/bitwise/math) -> Portable IR
     test_msl_structured_compute(true);            // Structured MSL (GEMM/loops/textures/bitwise/math) -> D3D11 HLSL DXBC
+    test_msl_custom_vertex_fragment(false);       // Custom MSL VS + procedural/textured FS -> Portable IR
+    test_msl_custom_vertex_fragment(true);        // Custom MSL VS + procedural/textured FS -> D3D11 HLSL DXBC
     test_metallib_and_air_bitcode(false);         // Portable software reference + MTLB/AIR->IR
     test_metallib_and_air_bitcode(true);          // Hardware D3D11 + MTLB/AIR->HLSL->DXBC (when available)
     test_textured_indexed_blended_render(false);  // Portable software reference textured/indexed/blended

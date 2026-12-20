@@ -9,6 +9,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -32,7 +33,7 @@ struct MslStructDef {
 
 struct MslParam {
     std::string name;
-    std::string base_type; // "float", "uint", "int", "float4", struct name, etc.
+    std::string base_type; // "float", "uint", "int", "float4", "float4x4", struct name, etc.
     bool is_device_ptr{};
     bool is_const{};
     bool is_constant_ref{};
@@ -40,6 +41,8 @@ struct MslParam {
     bool is_grid{};
     bool is_tex_read{};
     bool is_tex_write{};
+    bool is_sampler{};
+    bool is_stage_in{};
     std::uint32_t buffer_index{};
     std::uint32_t texture_index{};
 };
@@ -112,7 +115,6 @@ struct MslParam {
             std::string decl = trim(body.substr(fpos, semi - fpos));
             fpos = semi + 1U;
             if (decl.empty()) continue;
-            // Strip any [[...]] attributes inside struct fields.
             while (true) {
                 const auto a = decl.find("[[");
                 if (a == std::string::npos) break;
@@ -122,7 +124,6 @@ struct MslParam {
             }
             decl = trim(decl);
             if (decl.empty()) continue;
-            // Parse "<type> <field_name>"
             std::size_t t_end = 0U;
             while (t_end < decl.size() && !std::isspace(static_cast<unsigned char>(decl[t_end]))) ++t_end;
             const std::string ftype = decl.substr(0U, t_end);
@@ -135,6 +136,7 @@ struct MslParam {
             else if (ftype == "int" || ftype == "int32_t") { sf.scalar_type = ScalarType::i32; sf.components = 1U; }
             else if (ftype == "float" || ftype == "half") { sf.scalar_type = ScalarType::f32; sf.components = 1U; }
             else if (ftype == "float2" || ftype == "half2") { sf.scalar_type = ScalarType::f32; sf.components = 2U; }
+            else if (ftype == "float3" || ftype == "half3") { sf.scalar_type = ScalarType::f32; sf.components = 3U; }
             else if (ftype == "float4" || ftype == "half4") { sf.scalar_type = ScalarType::f32; sf.components = 4U; }
             else if (ftype == "uint2") { sf.scalar_type = ScalarType::u32; sf.components = 2U; }
             else if (ftype == "uint4") { sf.scalar_type = ScalarType::u32; sf.components = 4U; }
@@ -151,6 +153,7 @@ struct MslParam {
 [[nodiscard]] bool extract_function(
     std::string_view src,
     std::string_view entry_name,
+    std::string& out_return_type,
     std::string& out_params,
     std::string& out_body) {
     std::size_t pos = 0U;
@@ -171,6 +174,12 @@ struct MslParam {
                     if (b < src.size() && src[b] == '{') {
                         const auto close_brace = find_matching(src, b, '{', '}');
                         if (close_brace != std::string_view::npos) {
+                            // Extract identifier immediately before entry_name as return type.
+                            std::size_t re = found;
+                            while (re > 0U && std::isspace(static_cast<unsigned char>(src[re - 1U]))) --re;
+                            std::size_t rs = re;
+                            while (rs > 0U && is_ident_char(src[rs - 1U])) --rs;
+                            out_return_type = std::string(src.substr(rs, re - rs));
                             out_params = std::string(src.substr(p + 1U, close_paren - p - 1U));
                             out_body = std::string(src.substr(b + 1U, close_brace - b - 1U));
                             return true;
@@ -206,6 +215,8 @@ struct MslParam {
                 p.is_tid = true;
             } else if (seg.find("[[threads_per_grid]]") != std::string::npos) {
                 p.is_grid = true;
+            } else if (seg.find("[[stage_in]]") != std::string::npos) {
+                p.is_stage_in = true;
             }
             if (const auto bpos = seg.find("[[buffer("); bpos != std::string::npos) {
                 p.buffer_index = static_cast<std::uint32_t>(std::strtoul(seg.c_str() + bpos + 9U, nullptr, 10));
@@ -235,14 +246,12 @@ struct MslParam {
             if (const auto attr = head.find("[["); attr != std::string::npos) {
                 head = trim(head.substr(0U, attr));
             }
-            // Extract trailing identifier as parameter name.
             std::size_t end = head.size();
             while (end > 0U && std::isspace(static_cast<unsigned char>(head[end - 1U]))) --end;
             std::size_t id_start = end;
             while (id_start > 0U && is_ident_char(head[id_start - 1U])) --id_start;
             p.name = head.substr(id_start, end - id_start);
 
-            // Extract type identifier before name (ignoring pointer/ref qualifiers).
             std::string type_part = trim(head.substr(0U, id_start));
             while (!type_part.empty() &&
                    (type_part.back() == '*' || type_part.back() == '&' ||
@@ -252,15 +261,16 @@ struct MslParam {
             if (p.is_tex_read || p.is_tex_write) {
                 p.base_type = "texture2d";
             } else {
-                // Take the last identifier token in type_part as base_type (handles custom struct names too!).
                 std::size_t te = type_part.size();
                 while (te > 0U && std::isspace(static_cast<unsigned char>(type_part[te - 1U]))) --te;
                 std::size_t ts = te;
                 while (ts > 0U && is_ident_char(type_part[ts - 1U])) --ts;
                 p.base_type = type_part.substr(ts, te - ts);
-                if (p.base_type == "half") p.base_type = "float";
-                else if (p.base_type == "half4") p.base_type = "float4";
+                if (p.base_type == "sampler") p.is_sampler = true;
+                else if (p.base_type == "half") p.base_type = "float";
                 else if (p.base_type == "half2") p.base_type = "float2";
+                else if (p.base_type == "half3") p.base_type = "float3";
+                else if (p.base_type == "half4") p.base_type = "float4";
                 else if (p.base_type.empty()) p.base_type = "float";
             }
             if (!p.name.empty()) out.push_back(std::move(p));
@@ -338,7 +348,6 @@ struct UniformBinding {
 
 struct UniformLayout {
     std::unordered_map<std::string, UniformBinding> scalars;
-    // key: "param.field"
     std::unordered_map<std::string, UniformBinding> struct_fields;
     std::uint32_t total_slots{};
 };
@@ -375,14 +384,34 @@ struct UniformLayout {
     return raw;
 }
 
-// Token-aware MSL -> HLSL 5.0 compute body translator.
+struct GraphicsHlslContext {
+    GpuShaderStage stage{GpuShaderStage::compute};
+    std::unordered_set<std::string> sample_texs;
+    std::unordered_set<std::string> stage_in_structs;
+    std::string mvp_param;
+    bool explicit_mvp{};
+    bool returns_struct{};
+    std::string vs_out_struct_type;
+    std::unordered_set<std::string> vs_out_vars;
+    std::unordered_map<std::string, std::string> direct_aliases;
+};
+
+[[nodiscard]] std::string map_graphics_field(std::string_view f) {
+    if (f == "position") return "pos";
+    if (f == "color") return "col";
+    if (f == "texcoord" || f == "texCoord") return "uv";
+    return std::string(f);
+}
+
+// Unified token-aware MSL -> HLSL 5.0 body translator (compute, vertex, & fragment).
 [[nodiscard]] std::string lower_msl_tokens_to_hlsl(
     const std::vector<Tok>& toks,
     std::size_t begin,
     std::size_t end,
     const UniformLayout& uniforms,
     const std::unordered_map<std::string, std::uint32_t>& read_texs,
-    const std::unordered_map<std::string, std::uint32_t>& write_texs) {
+    const std::unordered_map<std::string, std::uint32_t>& write_texs,
+    const GraphicsHlslContext& gfx = {}) {
     auto find_close_paren = [&](std::size_t open_idx) -> std::size_t {
         int depth = 0;
         for (std::size_t k = open_idx; k < end; ++k) {
@@ -400,11 +429,100 @@ struct UniformLayout {
         const auto& t = toks[i];
         if (t.kind == Tok::Kind::eof) break;
 
-        // tex.read(coord) -> tex.Load(int3(int2(coord), 0))
+        // Vertex shader return rewriting
+        if (gfx.stage == GpuShaderStage::vertex && t.kind == Tok::Kind::ident && t.text == "return") {
+            std::size_t semi = i + 1U;
+            while (semi < end && toks[semi].text != ";") ++semi;
+            const std::string expr = lower_msl_tokens_to_hlsl(
+                toks, i + 1U, semi, uniforms, read_texs, write_texs, gfx);
+            if (prev_alnum) out << ' ';
+            if (gfx.returns_struct) {
+                if (!gfx.explicit_mvp) {
+                    out << "{ VSOut _vr = " << expr << "; _vr.pos = mul(_mvp, _vr.pos); return _vr; }";
+                } else {
+                    out << "return " << expr << ";";
+                }
+            } else {
+                out << "{ VSOut _vr; ";
+                if (gfx.explicit_mvp) out << "_vr.pos = (float4)(" << expr << "); ";
+                else out << "_vr.pos = mul(_mvp, (float4)(" << expr << ")); ";
+                out << "_vr.col = input.col; _vr.uv = input.uv; return _vr; }";
+            }
+            i = semi;
+            prev_alnum = false;
+            continue;
+        }
+
+        // Fragment shader return rewriting (casts scalar `return 0;` cleanly to float4)
+        if (gfx.stage == GpuShaderStage::fragment && t.kind == Tok::Kind::ident && t.text == "return") {
+            std::size_t semi = i + 1U;
+            while (semi < end && toks[semi].text != ";") ++semi;
+            const std::string expr = lower_msl_tokens_to_hlsl(
+                toks, i + 1U, semi, uniforms, read_texs, write_texs, gfx);
+            if (prev_alnum) out << ' ';
+            out << "return (float4)(" << expr << ");";
+            i = semi;
+            prev_alnum = false;
+            continue;
+        }
+
+        // Vertex shader matrix multiply: mvp * <rhs> -> mul(_mvp, <rhs>)
+        if (gfx.stage == GpuShaderStage::vertex && !gfx.mvp_param.empty() &&
+            t.kind == Tok::Kind::ident && t.text == gfx.mvp_param &&
+            i + 2U < end && toks[i + 1U].text == "*") {
+            std::size_t rhs_start = i + 2U;
+            std::size_t rhs_end = rhs_start;
+            if (rhs_start < end && toks[rhs_start].text == "(") {
+                rhs_end = std::min(end, find_close_paren(rhs_start) + 1U);
+            } else if (rhs_start < end) {
+                rhs_end = rhs_start + 1U;
+                while (rhs_end < end) {
+                    if (toks[rhs_end].text == "(") {
+                        rhs_end = std::min(end, find_close_paren(rhs_end) + 1U);
+                    } else if (toks[rhs_end].text == "." && rhs_end + 1U < end) {
+                        rhs_end += 2U;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            const std::string rhs = lower_msl_tokens_to_hlsl(
+                toks, rhs_start, rhs_end, uniforms, read_texs, write_texs, gfx);
+            if (prev_alnum) out << ' ';
+            out << "mul(_mvp, " << rhs << ")";
+            i = rhs_end - 1U;
+            prev_alnum = false;
+            continue;
+        }
+
+        // Fragment shader texture sample: tex.sample(samp, uv_expr) -> _tex0.Sample(_samp0, uv_expr)
+        if (t.kind == Tok::Kind::ident && gfx.sample_texs.count(t.text) &&
+            i + 3U < end && toks[i + 1U].text == "." && toks[i + 2U].text == "sample" && toks[i + 3U].text == "(") {
+            const std::size_t close_p = find_close_paren(i + 3U);
+            int depth = 0;
+            std::size_t comma = end;
+            for (std::size_t k = i + 4U; k < close_p; ++k) {
+                if (toks[k].text == "(") ++depth;
+                else if (toks[k].text == ")") --depth;
+                else if (toks[k].text == "," && depth == 0) { comma = k; break; }
+            }
+            if (comma < close_p) {
+                const std::string uv = lower_msl_tokens_to_hlsl(
+                    toks, comma + 1U, close_p, uniforms, read_texs, write_texs, gfx);
+                if (prev_alnum) out << ' ';
+                out << "_tex0.Sample(_samp0, " << uv << ")";
+                i = close_p;
+                prev_alnum = false;
+                continue;
+            }
+        }
+
+        // Compute tex.read(coord) -> tex.Load(int3(int2(coord), 0))
         if (t.kind == Tok::Kind::ident && read_texs.count(t.text) &&
             i + 3U < end && toks[i + 1U].text == "." && toks[i + 2U].text == "read" && toks[i + 3U].text == "(") {
             const std::size_t close_p = find_close_paren(i + 3U);
-            const std::string coord = lower_msl_tokens_to_hlsl(toks, i + 4U, close_p, uniforms, read_texs, write_texs);
+            const std::string coord = lower_msl_tokens_to_hlsl(
+                toks, i + 4U, close_p, uniforms, read_texs, write_texs, gfx);
             if (prev_alnum) out << ' ';
             out << t.text << ".Load(int3(int2(" << coord << "), 0))";
             i = close_p;
@@ -412,7 +530,7 @@ struct UniformLayout {
             continue;
         }
 
-        // tex.write(val, coord) -> tex[uint2(coord)] = (val)
+        // Compute tex.write(val, coord) -> tex[uint2(coord)] = (val)
         if (t.kind == Tok::Kind::ident && write_texs.count(t.text) &&
             i + 3U < end && toks[i + 1U].text == "." && toks[i + 2U].text == "write" && toks[i + 3U].text == "(") {
             const std::size_t close_p = find_close_paren(i + 3U);
@@ -424,8 +542,10 @@ struct UniformLayout {
                 else if (toks[k].text == "," && depth == 0) { comma = k; break; }
             }
             if (comma < close_p) {
-                const std::string val = lower_msl_tokens_to_hlsl(toks, i + 4U, comma, uniforms, read_texs, write_texs);
-                const std::string coord = lower_msl_tokens_to_hlsl(toks, comma + 1U, close_p, uniforms, read_texs, write_texs);
+                const std::string val = lower_msl_tokens_to_hlsl(
+                    toks, i + 4U, comma, uniforms, read_texs, write_texs, gfx);
+                const std::string coord = lower_msl_tokens_to_hlsl(
+                    toks, comma + 1U, close_p, uniforms, read_texs, write_texs, gfx);
                 if (prev_alnum) out << ' ';
                 out << t.text << "[uint2(" << coord << ")] = (" << val << ")";
                 i = close_p;
@@ -434,7 +554,40 @@ struct UniformLayout {
             }
         }
 
-        // Uniform struct field access: params.field
+        // Stage-in struct field access: in.color -> input.col, in.uv -> input.uv
+        if (t.kind == Tok::Kind::ident && gfx.stage_in_structs.count(t.text) &&
+            i + 2U < end && toks[i + 1U].text == "." && toks[i + 2U].kind == Tok::Kind::ident) {
+            if (prev_alnum) out << ' ';
+            out << "input." << map_graphics_field(toks[i + 2U].text);
+            i += 2U;
+            prev_alnum = true;
+            continue;
+        }
+
+        // Vertex output struct declaration: `VSOut o;` -> `VSOut o; o.pos = input.pos; o.col = input.col; o.uv = input.uv;`
+        if (gfx.stage == GpuShaderStage::vertex && !gfx.vs_out_struct_type.empty() &&
+            t.kind == Tok::Kind::ident && t.text == gfx.vs_out_struct_type &&
+            i + 2U < end && toks[i + 1U].kind == Tok::Kind::ident && toks[i + 2U].text == ";") {
+            const std::string vname = toks[i + 1U].text;
+            if (prev_alnum) out << ' ';
+            out << "VSOut " << vname << "; " << vname << ".pos = input.pos; "
+                << vname << ".col = input.col; " << vname << ".uv = input.uv;";
+            i += 2U;
+            prev_alnum = false;
+            continue;
+        }
+
+        // Vertex output struct field alias: out.position -> out.pos, out.color -> out.col
+        if (gfx.stage == GpuShaderStage::vertex && t.kind == Tok::Kind::ident && gfx.vs_out_vars.count(t.text) &&
+            i + 2U < end && toks[i + 1U].text == "." && toks[i + 2U].kind == Tok::Kind::ident) {
+            if (prev_alnum) out << ' ';
+            out << t.text << "." << map_graphics_field(toks[i + 2U].text);
+            i += 2U;
+            prev_alnum = true;
+            continue;
+        }
+
+        // Compute uniform struct field access: params.field
         if (t.kind == Tok::Kind::ident && i + 2U < end && toks[i + 1U].text == "." && toks[i + 2U].kind == Tok::Kind::ident) {
             const std::string key = t.text + "." + toks[i + 2U].text;
             if (const auto fit = uniforms.struct_fields.find(key); fit != uniforms.struct_fields.end()) {
@@ -446,13 +599,56 @@ struct UniformLayout {
             }
         }
 
-        // Scalar uniform identifier (not preceded by '.')
+        // Single-argument MSL vector broadcast constructor: float3(x) -> ((float3)(x))
+        // (HLSL 5.0 rejects 1-arg vector constructors like float3(s), requiring a cast).
+        if (t.kind == Tok::Kind::ident && (i == begin || toks[i - 1U].text != ".") &&
+            i + 1U < end && toks[i + 1U].text == "(") {
+            std::string hlsl_vec;
+            if (t.text == "float2" || t.text == "half2") hlsl_vec = "float2";
+            else if (t.text == "float3" || t.text == "half3") hlsl_vec = "float3";
+            else if (t.text == "float4" || t.text == "half4") hlsl_vec = "float4";
+            else if (t.text == "uint2") hlsl_vec = "uint2";
+            else if (t.text == "uint3") hlsl_vec = "uint3";
+            else if (t.text == "uint4") hlsl_vec = "uint4";
+            else if (t.text == "int2") hlsl_vec = "int2";
+            else if (t.text == "int3") hlsl_vec = "int3";
+            else if (t.text == "int4") hlsl_vec = "int4";
+            if (!hlsl_vec.empty()) {
+                const std::size_t close_p = find_close_paren(i + 1U);
+                int depth = 0;
+                bool has_comma = false;
+                for (std::size_t k = i + 2U; k < close_p; ++k) {
+                    if (toks[k].text == "(") ++depth;
+                    else if (toks[k].text == ")") --depth;
+                    else if (toks[k].text == "," && depth == 0) { has_comma = true; break; }
+                }
+                if (!has_comma && close_p < end) {
+                    const std::string inner = lower_msl_tokens_to_hlsl(
+                        toks, i + 2U, close_p, uniforms, read_texs, write_texs, gfx);
+                    if (prev_alnum) out << ' ';
+                    out << "((" << hlsl_vec << ")(" << inner << "))";
+                    i = close_p;
+                    prev_alnum = false;
+                    continue;
+                }
+            }
+        }
+
+        // Direct parameter alias (graphics stage) or scalar uniform (compute stage)
         if (t.kind == Tok::Kind::ident && (i == begin || toks[i - 1U].text != ".")) {
-            if (const auto sit = uniforms.scalars.find(t.text); sit != uniforms.scalars.end()) {
+            if (const auto ait = gfx.direct_aliases.find(t.text); ait != gfx.direct_aliases.end()) {
                 if (prev_alnum) out << ' ';
-                out << hlsl_uniform_expr(sit->second);
+                out << ait->second;
                 prev_alnum = true;
                 continue;
+            }
+            if (gfx.stage == GpuShaderStage::compute) {
+                if (const auto sit = uniforms.scalars.find(t.text); sit != uniforms.scalars.end()) {
+                    if (prev_alnum) out << ' ';
+                    out << hlsl_uniform_expr(sit->second);
+                    prev_alnum = true;
+                    continue;
+                }
             }
         }
 
@@ -464,7 +660,12 @@ struct UniformLayout {
             else if (text == "fabs") text = "abs";
             else if (text == "half") text = "float";
             else if (text == "half2") text = "float2";
+            else if (text == "half3") text = "float3";
             else if (text == "half4") text = "float4";
+            else if (gfx.stage == GpuShaderStage::vertex && !gfx.vs_out_struct_type.empty() &&
+                     text == gfx.vs_out_struct_type) {
+                text = "VSOut";
+            }
         }
         const bool cur_alnum = (t.kind == Tok::Kind::ident || t.kind == Tok::Kind::number);
         if (prev_alnum && cur_alnum) out << ' ';
@@ -474,14 +675,20 @@ struct UniformLayout {
     return out.str();
 }
 
-// ---------- Structured Portable MSL Compute Compiler -> GpuIrInstruction ----------
-class ComputeIrCompiler {
+// ---------- Structured Portable MSL Compiler -> GpuIrInstruction (Compute, Vertex, Fragment) ----------
+class MslIrCompiler {
 public:
-    enum class ValKind : std::uint8_t { f32, u32, i32, vec4, uvec2 };
+    enum class ValKind : std::uint8_t { f32, u32, i32, vec2, vec3, vec4, uvec2, mat4, vs_out };
 
     struct Val {
         ValKind kind{ValKind::f32};
-        std::uint8_t reg{}; // vec4: f[reg..reg+3]; uvec2: r[reg..reg+1]
+        std::uint8_t reg{}; // vec2/3/4: f[reg..reg+N-1]; uvec2: r[reg..reg+1]; mat4: buf slot
+    };
+
+    struct VsOutRegs {
+        std::uint8_t pos_reg{}; // vec4
+        std::uint8_t col_reg{}; // vec4
+        std::uint8_t uv_reg{};  // vec2
     };
 
     struct BufInfo {
@@ -494,35 +701,83 @@ public:
         std::vector<std::size_t> continue_jmps;
     };
 
-    ComputeIrCompiler(
+    MslIrCompiler(
+        GpuShaderStage stage,
         const std::vector<MslParam>& params,
         const UniformLayout& uniforms,
+        std::string return_type,
+        bool explicit_mvp,
         std::vector<Tok> toks)
-        : uniforms_(uniforms), toks_(std::move(toks)) {
-        // Reserve r0..r2 = tid.xyz, r3..r5 = grid.xyz
-        ir_.push_back({GpuIrOp::get_tid_x, 0, 0, 0, 0});
-        ir_.push_back({GpuIrOp::get_tid_y, 1, 0, 0, 0});
-        ir_.push_back({GpuIrOp::get_tid_z, 2, 0, 0, 0});
-        ir_.push_back({GpuIrOp::get_grid_x, 3, 0, 0, 0});
-        ir_.push_back({GpuIrOp::get_grid_y, 4, 0, 0, 0});
-        ir_.push_back({GpuIrOp::get_grid_z, 5, 0, 0, 0});
+        : stage_(stage), uniforms_(uniforms), return_type_(std::move(return_type)),
+          explicit_mvp_(explicit_mvp), toks_(std::move(toks)) {
+        if (stage_ == GpuShaderStage::compute) {
+            ir_.push_back({GpuIrOp::get_tid_x, 0, 0, 0, 0});
+            ir_.push_back({GpuIrOp::get_tid_y, 1, 0, 0, 0});
+            ir_.push_back({GpuIrOp::get_tid_z, 2, 0, 0, 0});
+            ir_.push_back({GpuIrOp::get_grid_x, 3, 0, 0, 0});
+            ir_.push_back({GpuIrOp::get_grid_y, 4, 0, 0, 0});
+            ir_.push_back({GpuIrOp::get_grid_z, 5, 0, 0, 0});
 
-        for (const auto& p : params) {
-            if (p.is_tid) {
-                tid_name_ = p.name;
-                tid_is_vec_ = (p.base_type == "uint2" || p.base_type == "uint3");
-            } else if (p.is_grid) {
-                grid_name_ = p.name;
-                grid_is_vec_ = (p.base_type == "uint2" || p.base_type == "uint3");
-            } else if (p.is_device_ptr && p.buffer_index < 8U) {
-                ScalarType st = ScalarType::f32;
-                if (p.base_type == "uint" || p.base_type == "uint32_t") st = ScalarType::u32;
-                else if (p.base_type == "int" || p.base_type == "int32_t") st = ScalarType::i32;
-                buf_slots_[p.name] = {static_cast<std::uint8_t>(p.buffer_index & 7U), st};
-            } else if (p.is_tex_read && p.texture_index < 4U) {
-                read_tex_slots_[p.name] = static_cast<std::uint8_t>(p.texture_index & 3U);
-            } else if (p.is_tex_write && p.texture_index < 4U) {
-                write_tex_slots_[p.name] = static_cast<std::uint8_t>(p.texture_index & 3U);
+            for (const auto& p : params) {
+                if (p.is_tid) {
+                    tid_name_ = p.name;
+                    tid_is_vec_ = (p.base_type == "uint2" || p.base_type == "uint3");
+                } else if (p.is_grid) {
+                    grid_name_ = p.name;
+                    grid_is_vec_ = (p.base_type == "uint2" || p.base_type == "uint3");
+                } else if (p.is_device_ptr && p.buffer_index < 8U) {
+                    ScalarType st = ScalarType::f32;
+                    if (p.base_type == "uint" || p.base_type == "uint32_t") st = ScalarType::u32;
+                    else if (p.base_type == "int" || p.base_type == "int32_t") st = ScalarType::i32;
+                    buf_slots_[p.name] = {static_cast<std::uint8_t>(p.buffer_index & 7U), st};
+                } else if (p.is_tex_read && p.texture_index < 4U) {
+                    read_tex_slots_[p.name] = static_cast<std::uint8_t>(p.texture_index & 3U);
+                } else if (p.is_tex_write && p.texture_index < 4U) {
+                    write_tex_slots_[p.name] = static_cast<std::uint8_t>(p.texture_index & 3U);
+                }
+            }
+        } else if (stage_ == GpuShaderStage::vertex) {
+            // HostGpuDevice vertex IR slots: 0=in_pos(4), 1=in_col(4), 2=in_uv(2), 3=mvp(16), 4=out_pos(4), 5=out_col(4), 6=out_uv(2)
+            in_pos_reg_ = load_vec_from_slot(0U, 4U);
+            in_col_reg_ = load_vec_from_slot(1U, 4U);
+            in_uv_reg_ = load_vec_from_slot(2U, 2U);
+            if (!return_type_.empty() && return_type_ != "float4" && return_type_ != "half4" && return_type_ != "void") {
+                vs_out_struct_type_ = return_type_;
+            }
+            for (const auto& p : params) {
+                if (p.is_stage_in || (p.base_type != "float4" && p.base_type != "float2" &&
+                                      p.base_type != "float4x4" && !p.is_constant_ref && !p.is_device_ptr)) {
+                    stage_in_names_.insert(p.name);
+                } else if (p.base_type == "float4x4" || p.name == "mvp") {
+                    local_vars_[p.name] = {ValKind::mat4, 3U};
+                } else if (p.name == "pos" || p.name == "position") {
+                    local_vars_[p.name] = {ValKind::vec4, in_pos_reg_};
+                } else if (p.name == "col" || p.name == "color") {
+                    local_vars_[p.name] = {ValKind::vec4, in_col_reg_};
+                } else if (p.name == "uv" || p.name == "texcoord" || p.base_type == "float2") {
+                    local_vars_[p.name] = {ValKind::vec2, in_uv_reg_};
+                }
+            }
+        } else if (stage_ == GpuShaderStage::fragment) {
+            // HostGpuDevice fragment IR slots: 0=in_col(4), 1=in_uv(2), 2=tint(4), 3=out_col(4)
+            in_col_reg_ = load_vec_from_slot(0U, 4U);
+            in_uv_reg_ = load_vec_from_slot(1U, 2U);
+            in_tint_reg_ = load_vec_from_slot(2U, 4U);
+            for (const auto& p : params) {
+                if (p.is_tex_read) {
+                    sample_tex_names_.insert(p.name);
+                } else if (p.is_sampler) {
+                    // sampler parameter accepted silently
+                } else if (p.is_stage_in || (p.base_type != "float4" && p.base_type != "float2" &&
+                                             p.base_type != "float3" && p.base_type != "float" && !p.is_constant_ref)) {
+                    stage_in_names_.insert(p.name);
+                } else if (p.is_constant_ref || p.name == "tint") {
+                    local_vars_[p.name] = {ValKind::vec4, in_tint_reg_};
+                } else if (p.name == "col" || p.name == "color" || p.base_type == "float4") {
+                    local_vars_[p.name] = {ValKind::vec4, in_col_reg_};
+                } else if (p.name == "uv" || p.name == "texcoord" || p.base_type == "float2") {
+                    local_vars_[p.name] = {ValKind::vec2, in_uv_reg_};
+                }
             }
         }
     }
@@ -578,20 +833,56 @@ private:
         return r;
     }
     std::uint8_t alloc_temp_ureg(std::uint8_t count = 1U) noexcept {
-        if (next_temp_ureg_ + count - 1U > kMaxTempUreg) {
-            next_temp_ureg_ = kFirstTempUreg;
-        }
+        if (next_temp_ureg_ + count - 1U > kMaxTempUreg) next_temp_ureg_ = kFirstTempUreg;
         const std::uint8_t r = next_temp_ureg_;
         next_temp_ureg_ = static_cast<std::uint8_t>(next_temp_ureg_ + count);
         return r;
     }
     std::uint8_t alloc_temp_freg(std::uint8_t count = 1U) noexcept {
-        if (next_temp_freg_ + count - 1U > kMaxTempFreg) {
-            next_temp_freg_ = kFirstTempFreg;
-        }
+        if (next_temp_freg_ + count - 1U > kMaxTempFreg) next_temp_freg_ = kFirstTempFreg;
         const std::uint8_t r = next_temp_freg_;
         next_temp_freg_ = static_cast<std::uint8_t>(next_temp_freg_ + count);
         return r;
+    }
+
+    std::uint8_t load_vec_from_slot(std::uint8_t slot, std::uint8_t count) {
+        const std::uint8_t base = alloc_var_freg(count);
+        for (std::uint8_t c = 0U; c < count; ++c) {
+            const std::uint8_t idx = emit_imm_u32(c);
+            ir_.push_back({GpuIrOp::load_f32, static_cast<std::uint8_t>(base + c), slot, idx, 0});
+        }
+        return base;
+    }
+
+    void store_vec_to_slot(std::uint8_t slot, std::uint8_t base_freg, std::uint8_t count) {
+        for (std::uint8_t c = 0U; c < count; ++c) {
+            const std::uint8_t idx = emit_imm_u32(c);
+            ir_.push_back({GpuIrOp::store_f32, slot, idx, static_cast<std::uint8_t>(base_freg + c), 0});
+        }
+    }
+
+    std::uint8_t emit_mvp_mul_vec4(std::uint8_t mat_slot, std::uint8_t v_base) {
+        // Column-major 4x4: out[row] = sum_{col=0..3} m[col*4 + row] * v[col]
+        const std::uint8_t out_base = alloc_temp_freg(4U);
+        for (std::uint8_t row = 0U; row < 4U; ++row) {
+            std::uint8_t acc = 0U;
+            for (std::uint8_t col = 0U; col < 4U; ++col) {
+                const std::uint8_t midx = emit_imm_u32(static_cast<std::uint32_t>(col * 4U + row));
+                const std::uint8_t mval = alloc_temp_freg();
+                ir_.push_back({GpuIrOp::load_f32, mval, mat_slot, midx, 0});
+                const std::uint8_t prod = alloc_temp_freg();
+                ir_.push_back({GpuIrOp::mul_f32, prod, mval, static_cast<std::uint8_t>(v_base + col), 0});
+                if (col == 0U) {
+                    acc = prod;
+                } else {
+                    const std::uint8_t sum = alloc_temp_freg();
+                    ir_.push_back({GpuIrOp::add_f32, sum, acc, prod, 0});
+                    acc = sum;
+                }
+            }
+            ir_.push_back({GpuIrOp::mov_f32, static_cast<std::uint8_t>(out_base + row), acc, 0, 0});
+        }
+        return out_base;
     }
 
     std::uint8_t emit_imm_u32(std::uint32_t v) {
@@ -605,13 +896,25 @@ private:
         return r;
     }
 
-    static bool is_int_kind(ValKind k) noexcept {
-        return k == ValKind::u32 || k == ValKind::i32;
+    static bool is_int_kind(ValKind k) noexcept { return k == ValKind::u32 || k == ValKind::i32; }
+    static bool is_fvec_kind(ValKind k) noexcept {
+        return k == ValKind::vec2 || k == ValKind::vec3 || k == ValKind::vec4;
+    }
+    static std::uint8_t fvec_len(ValKind k) noexcept {
+        if (k == ValKind::vec2) return 2U;
+        if (k == ValKind::vec3) return 3U;
+        if (k == ValKind::vec4) return 4U;
+        return 1U;
+    }
+    static ValKind fvec_kind_for_len(std::uint8_t n) noexcept {
+        if (n == 2U) return ValKind::vec2;
+        if (n == 3U) return ValKind::vec3;
+        if (n == 4U) return ValKind::vec4;
+        return ValKind::f32;
     }
 
     std::uint8_t to_f32(Val v) {
-        if (v.kind == ValKind::f32) return v.reg;
-        if (v.kind == ValKind::vec4) return v.reg;
+        if (v.kind == ValKind::f32 || is_fvec_kind(v.kind)) return v.reg;
         const std::uint8_t f = alloc_temp_freg();
         ir_.push_back({v.kind == ValKind::i32 ? GpuIrOp::i32_to_f32 : GpuIrOp::u32_to_f32, f, v.reg, 0, 0});
         return f;
@@ -628,15 +931,25 @@ private:
         ir_.push_back({GpuIrOp::f32_to_i32, r, v.reg, 0, 0});
         return r;
     }
-    std::uint8_t to_vec4(Val v) {
-        if (v.kind == ValKind::vec4) return v.reg;
+    std::uint8_t to_fvec(Val v, std::uint8_t n) {
+        if (fvec_len(v.kind) == n && is_fvec_kind(v.kind)) return v.reg;
+        const std::uint8_t base = alloc_temp_freg(n);
+        if (is_fvec_kind(v.kind)) {
+            const std::uint8_t avail = fvec_len(v.kind);
+            for (std::uint8_t c = 0U; c < n; ++c) {
+                ir_.push_back({GpuIrOp::mov_f32, static_cast<std::uint8_t>(base + c),
+                    static_cast<std::uint8_t>(v.reg + std::min<std::uint8_t>(c, avail - 1U)), 0, 0});
+            }
+            return base;
+        }
         const std::uint8_t s = to_f32(v);
-        const std::uint8_t base = alloc_temp_freg(4U);
-        for (std::uint8_t c = 0U; c < 4U; ++c) {
+        for (std::uint8_t c = 0U; c < n; ++c) {
             ir_.push_back({GpuIrOp::mov_f32, static_cast<std::uint8_t>(base + c), s, 0, 0});
         }
         return base;
     }
+    std::uint8_t to_vec4(Val v) { return to_fvec(v, 4U); }
+    std::uint8_t to_vec2(Val v) { return to_fvec(v, 2U); }
     std::uint8_t to_uvec2(Val v) {
         if (v.kind == ValKind::uvec2) return v.reg;
         const std::uint8_t s = to_u32(v);
@@ -650,7 +963,7 @@ private:
         if (v.kind == ValKind::f32) {
             const std::uint8_t z = emit_imm_f32(0.0f);
             const std::uint8_t dst = alloc_temp_ureg();
-            ir_.push_back({GpuIrOp::cmp_f32, dst, v.reg, z, 1U}); // != 0
+            ir_.push_back({GpuIrOp::cmp_f32, dst, v.reg, z, 1U});
             return dst;
         }
         const std::uint8_t z = emit_imm_u32(0U);
@@ -659,16 +972,18 @@ private:
         return dst;
     }
 
-    static bool is_type_keyword(std::string_view t) noexcept {
+    bool is_type_keyword(std::string_view t) const noexcept {
+        if (!vs_out_struct_type_.empty() && t == vs_out_struct_type_) return true;
         return t == "const" || t == "float" || t == "half" || t == "uint" || t == "int" ||
-               t == "uint32_t" || t == "int32_t" || t == "float4" || t == "half4" || t == "uint2";
+               t == "uint32_t" || t == "int32_t" || t == "float2" || t == "half2" ||
+               t == "float3" || t == "half3" || t == "float4" || t == "half4" || t == "uint2";
     }
 
-    static int swizzle_index(std::string_view comp) noexcept {
-        if (comp == "x" || comp == "r") return 0;
-        if (comp == "y" || comp == "g") return 1;
-        if (comp == "z" || comp == "b") return 2;
-        if (comp == "w" || comp == "a") return 3;
+    static int swizzle_char(char ch) noexcept {
+        if (ch == 'x' || ch == 'r') return 0;
+        if (ch == 'y' || ch == 'g') return 1;
+        if (ch == 'z' || ch == 'b') return 2;
+        if (ch == 'w' || ch == 'a') return 3;
         return -1;
     }
 
@@ -685,7 +1000,30 @@ private:
             return true;
         }
         if (match("return")) {
-            if (!match(";")) return false;
+            if (match(";")) {
+                ir_.push_back({GpuIrOp::ret, 0, 0, 0, 0});
+                return true;
+            }
+            Val ret_v{};
+            if (!parse_expr(ret_v) || !match(";")) return false;
+            if (stage_ == GpuShaderStage::fragment) {
+                const std::uint8_t c4 = to_vec4(ret_v);
+                store_vec_to_slot(3U, c4, 4U);
+            } else if (stage_ == GpuShaderStage::vertex) {
+                if (ret_v.kind == ValKind::vs_out) {
+                    const auto& o = vs_out_vars_[ret_v.reg];
+                    const std::uint8_t p4 = explicit_mvp_ ? o.pos_reg : emit_mvp_mul_vec4(3U, o.pos_reg);
+                    store_vec_to_slot(4U, p4, 4U);
+                    store_vec_to_slot(5U, o.col_reg, 4U);
+                    store_vec_to_slot(6U, o.uv_reg, 2U);
+                } else {
+                    const std::uint8_t raw = to_vec4(ret_v);
+                    const std::uint8_t p4 = explicit_mvp_ ? raw : emit_mvp_mul_vec4(3U, raw);
+                    store_vec_to_slot(4U, p4, 4U);
+                    store_vec_to_slot(5U, in_col_reg_, 4U);
+                    store_vec_to_slot(6U, in_uv_reg_, 2U);
+                }
+            }
             ir_.push_back({GpuIrOp::ret, 0, 0, 0, 0});
             return true;
         }
@@ -746,17 +1084,14 @@ private:
         if (match("for")) {
             if (!match("(")) return false;
             const auto saved_vars = local_vars_;
-            // Init clause
             reset_temps();
             if (!match(";")) {
                 if (peek().kind == Tok::Kind::ident && is_type_keyword(peek().text)) {
                     if (!parse_var_decl(true)) return false;
                 } else {
-                    if (!parse_simple_stmt()) return false;
-                    if (!match(";")) return false;
+                    if (!parse_simple_stmt() || !match(";")) return false;
                 }
             }
-            // Condition clause
             const std::uint32_t cond_pc = static_cast<std::uint32_t>(ir_.size());
             std::optional<std::size_t> jz_exit;
             reset_temps();
@@ -767,7 +1102,6 @@ private:
                 jz_exit = ir_.size();
                 ir_.push_back({GpuIrOp::jmp_if_z, 0, c, 0, 0});
             }
-            // Capture step clause token range without executing yet (execute after body!)
             const std::size_t step_start = pos_;
             int depth = 0;
             while (peek().kind != Tok::Kind::eof && !(peek().text == ")" && depth == 0)) {
@@ -790,8 +1124,7 @@ private:
                 const std::size_t after_body = pos_;
                 pos_ = step_start;
                 reset_temps();
-                if (!parse_simple_stmt()) return false;
-                if (pos_ != step_end) return false;
+                if (!parse_simple_stmt() || pos_ != step_end) return false;
                 pos_ = after_body;
             }
             ir_.push_back({GpuIrOp::jmp, 0, 0, 0, cond_pc});
@@ -811,9 +1144,34 @@ private:
     bool parse_var_decl(bool expect_semi) {
         if (match("const")) { /* optional */ }
         const std::string t = consume().text;
+        if (!vs_out_struct_type_.empty() && t == vs_out_struct_type_) {
+            if (peek().kind != Tok::Kind::ident) return false;
+            const std::string var = consume().text;
+            VsOutRegs regs{};
+            regs.pos_reg = alloc_var_freg(4U);
+            regs.col_reg = alloc_var_freg(4U);
+            regs.uv_reg = alloc_var_freg(2U);
+            for (std::uint8_t c = 0U; c < 4U; ++c) {
+                ir_.push_back({GpuIrOp::mov_f32, static_cast<std::uint8_t>(regs.pos_reg + c),
+                    static_cast<std::uint8_t>(in_pos_reg_ + c), 0, 0});
+                ir_.push_back({GpuIrOp::mov_f32, static_cast<std::uint8_t>(regs.col_reg + c),
+                    static_cast<std::uint8_t>(in_col_reg_ + c), 0, 0});
+            }
+            for (std::uint8_t c = 0U; c < 2U; ++c) {
+                ir_.push_back({GpuIrOp::mov_f32, static_cast<std::uint8_t>(regs.uv_reg + c),
+                    static_cast<std::uint8_t>(in_uv_reg_ + c), 0, 0});
+            }
+            const auto idx = static_cast<std::uint8_t>(vs_out_vars_.size());
+            vs_out_vars_.push_back(regs);
+            local_vars_[var] = {ValKind::vs_out, idx};
+            return !expect_semi || match(";");
+        }
+
         ValKind vk = ValKind::f32;
         if (t == "uint" || t == "uint32_t") vk = ValKind::u32;
         else if (t == "int" || t == "int32_t") vk = ValKind::i32;
+        else if (t == "float2" || t == "half2") vk = ValKind::vec2;
+        else if (t == "float3" || t == "half3") vk = ValKind::vec3;
         else if (t == "float4" || t == "half4") vk = ValKind::vec4;
         else if (t == "uint2") vk = ValKind::uvec2;
         else if (t == "float" || t == "half") vk = ValKind::f32;
@@ -822,7 +1180,7 @@ private:
         if (peek().kind != Tok::Kind::ident) return false;
         const std::string var = consume().text;
         std::uint8_t reg = 0U;
-        if (vk == ValKind::vec4) reg = alloc_var_freg(4U);
+        if (is_fvec_kind(vk)) reg = alloc_var_freg(fvec_len(vk));
         else if (vk == ValKind::f32) reg = alloc_var_freg(1U);
         else if (vk == ValKind::uvec2) reg = alloc_var_ureg(2U);
         else reg = alloc_var_ureg(1U);
@@ -832,9 +1190,8 @@ private:
             if (!parse_expr(rhs)) return false;
             emit_store_to_var({vk, reg}, rhs);
         } else {
-            // Default-zero initialize declared variable.
-            if (vk == ValKind::vec4) {
-                for (std::uint8_t c = 0U; c < 4U; ++c) {
+            if (is_fvec_kind(vk)) {
+                for (std::uint8_t c = 0U; c < fvec_len(vk); ++c) {
                     ir_.push_back({GpuIrOp::mov_imm_f32, static_cast<std::uint8_t>(reg + c), 0, 0, 0U});
                 }
             } else if (vk == ValKind::f32) {
@@ -851,9 +1208,10 @@ private:
     }
 
     void emit_store_to_var(Val dst_var, Val rhs) {
-        if (dst_var.kind == ValKind::vec4) {
-            const std::uint8_t src = to_vec4(rhs);
-            for (std::uint8_t c = 0U; c < 4U; ++c) {
+        if (is_fvec_kind(dst_var.kind)) {
+            const std::uint8_t n = fvec_len(dst_var.kind);
+            const std::uint8_t src = to_fvec(rhs, n);
+            for (std::uint8_t c = 0U; c < n; ++c) {
                 ir_.push_back({GpuIrOp::mov_f32,
                     static_cast<std::uint8_t>(dst_var.reg + c),
                     static_cast<std::uint8_t>(src + c), 0, 0});
@@ -873,12 +1231,13 @@ private:
     }
 
     void emit_compound_into_var(Val var, std::string_view op, Val rhs) {
-        if (var.kind == ValKind::vec4) {
-            const std::uint8_t s = to_vec4(rhs);
+        if (is_fvec_kind(var.kind)) {
+            const std::uint8_t n = fvec_len(var.kind);
+            const std::uint8_t s = to_fvec(rhs, n);
             const GpuIrOp irop = (op == "+=") ? GpuIrOp::add_f32
                                : (op == "-=") ? GpuIrOp::sub_f32
                                : (op == "*=") ? GpuIrOp::mul_f32 : GpuIrOp::div_f32;
-            for (std::uint8_t c = 0U; c < 4U; ++c) {
+            for (std::uint8_t c = 0U; c < n; ++c) {
                 const auto r = static_cast<std::uint8_t>(var.reg + c);
                 ir_.push_back({irop, r, r, static_cast<std::uint8_t>(s + c), 0});
             }
@@ -898,7 +1257,6 @@ private:
     }
 
     bool parse_simple_stmt() {
-        // Prefix ++var / --var
         if (peek().text == "++" || peek().text == "--") {
             const bool inc = (consume().text == "++");
             if (peek().kind != Tok::Kind::ident) return false;
@@ -912,7 +1270,6 @@ private:
         if (peek().kind != Tok::Kind::ident) return false;
         const std::string lhs = consume().text;
 
-        // outTex.write(val_vec4, coord_uvec2)
         if (const auto wtit = write_tex_slots_.find(lhs); wtit != write_tex_slots_.end() && match(".")) {
             if (!match("write") || !match("(")) return false;
             Val color{}, coord{};
@@ -923,7 +1280,6 @@ private:
             return true;
         }
 
-        // Buffer store: buf[idx] (= | += | -= | *= | /=) expr
         if (match("[")) {
             const auto bit = buf_slots_.find(lhs);
             if (bit == buf_slots_.end()) return false;
@@ -964,47 +1320,73 @@ private:
             return true;
         }
 
-        // Local variable component assignment: v.x = expr;
         const auto vit = local_vars_.find(lhs);
         if (vit == local_vars_.end()) return false;
+        Val target = vit->second;
+
+        // Struct member / swizzle field resolution on LHS (e.g. out.pos, out.pos.y, v.rgb)
+        if (target.kind == ValKind::vs_out && match(".")) {
+            const std::string field = map_graphics_field(consume().text);
+            const auto& o = vs_out_vars_[target.reg];
+            if (field == "pos") target = {ValKind::vec4, o.pos_reg};
+            else if (field == "col") target = {ValKind::vec4, o.col_reg};
+            else if (field == "uv") target = {ValKind::vec2, o.uv_reg};
+            else return false;
+        }
+
         if (match(".")) {
-            const int comp = swizzle_index(consume().text);
-            if (comp < 0) return false;
+            const std::string swiz = consume().text;
             const std::string op = consume().text;
             if (op != "=" && op != "+=" && op != "-=" && op != "*=" && op != "/=") return false;
             Val rhs{};
             if (!parse_expr(rhs)) return false;
-            if (vit->second.kind == ValKind::vec4 && comp < 4) {
-                Val comp_var{ValKind::f32, static_cast<std::uint8_t>(vit->second.reg + comp)};
-                if (op == "=") emit_store_to_var(comp_var, rhs);
-                else emit_compound_into_var(comp_var, op, rhs);
-                return true;
+            if (swiz.size() == 1U) {
+                const int comp = swizzle_char(swiz[0]);
+                if (comp < 0) return false;
+                if (is_fvec_kind(target.kind) && comp < fvec_len(target.kind)) {
+                    Val comp_var{ValKind::f32, static_cast<std::uint8_t>(target.reg + comp)};
+                    if (op == "=") emit_store_to_var(comp_var, rhs);
+                    else emit_compound_into_var(comp_var, op, rhs);
+                    return true;
+                }
+                if (target.kind == ValKind::uvec2 && comp < 2) {
+                    Val comp_var{ValKind::u32, static_cast<std::uint8_t>(target.reg + comp)};
+                    if (op == "=") emit_store_to_var(comp_var, rhs);
+                    else emit_compound_into_var(comp_var, op, rhs);
+                    return true;
+                }
+                return false;
             }
-            if (vit->second.kind == ValKind::uvec2 && comp < 2) {
-                Val comp_var{ValKind::u32, static_cast<std::uint8_t>(vit->second.reg + comp)};
-                if (op == "=") emit_store_to_var(comp_var, rhs);
-                else emit_compound_into_var(comp_var, op, rhs);
+            if (is_fvec_kind(target.kind) && swiz.size() <= 4U) {
+                const auto n = static_cast<std::uint8_t>(swiz.size());
+                const std::uint8_t src = to_fvec(rhs, n);
+                for (std::uint8_t c = 0U; c < n; ++c) {
+                    const int comp = swizzle_char(swiz[c]);
+                    if (comp < 0 || comp >= fvec_len(target.kind)) return false;
+                    Val comp_var{ValKind::f32, static_cast<std::uint8_t>(target.reg + comp)};
+                    Val comp_rhs{ValKind::f32, static_cast<std::uint8_t>(src + c)};
+                    if (op == "=") emit_store_to_var(comp_var, comp_rhs);
+                    else emit_compound_into_var(comp_var, op, comp_rhs);
+                }
                 return true;
             }
             return false;
         }
 
-        // Postfix var++ / var--
         if (peek().text == "++" || peek().text == "--") {
             const bool inc = (consume().text == "++");
-            if (!is_int_kind(vit->second.kind)) return false;
+            if (!is_int_kind(target.kind)) return false;
             const std::uint8_t one = emit_imm_u32(1U);
-            ir_.push_back({inc ? GpuIrOp::add_u32 : GpuIrOp::sub_u32, vit->second.reg, vit->second.reg, one, 0});
+            ir_.push_back({inc ? GpuIrOp::add_u32 : GpuIrOp::sub_u32, target.reg, target.reg, one, 0});
             return true;
         }
 
-        // Variable assignment / compound assignment
         const std::string op = consume().text;
         if (op != "=" && op != "+=" && op != "-=" && op != "*=" && op != "/=") return false;
         Val rhs{};
         if (!parse_expr(rhs)) return false;
-        if (op == "=") emit_store_to_var(vit->second, rhs);
-        else emit_compound_into_var(vit->second, op, rhs);
+        if (op == "=") emit_store_to_var(target, rhs);
+        else emit_compound_into_var(target, op, rhs);
         return true;
     }
 
@@ -1015,14 +1397,15 @@ private:
             const std::uint8_t cond = to_bool_u32(out);
             Val tval{}, fval{};
             if (!parse_expr(tval) || !match(":") || !parse_expr(fval)) return false;
-            if (tval.kind == ValKind::vec4 || fval.kind == ValKind::vec4) {
-                const std::uint8_t a = to_vec4(tval), b = to_vec4(fval);
-                const std::uint8_t d = alloc_temp_freg(4U);
-                for (std::uint8_t c = 0U; c < 4U; ++c) {
+            if (is_fvec_kind(tval.kind) || is_fvec_kind(fval.kind)) {
+                const std::uint8_t n = std::max(fvec_len(tval.kind), fvec_len(fval.kind));
+                const std::uint8_t a = to_fvec(tval, n), b = to_fvec(fval, n);
+                const std::uint8_t d = alloc_temp_freg(n);
+                for (std::uint8_t c = 0U; c < n; ++c) {
                     ir_.push_back({GpuIrOp::select_f32, static_cast<std::uint8_t>(d + c),
                         static_cast<std::uint8_t>(a + c), static_cast<std::uint8_t>(b + c), cond});
                 }
-                out = {ValKind::vec4, d};
+                out = {fvec_kind_for_len(n), d};
             } else if (tval.kind == ValKind::f32 || fval.kind == ValKind::f32) {
                 const std::uint8_t d = alloc_temp_freg();
                 ir_.push_back({GpuIrOp::select_f32, d, to_f32(tval), to_f32(fval), cond});
@@ -1158,16 +1541,17 @@ private:
             const bool add = (consume().text == "+");
             Val rhs{};
             if (!parse_mul(rhs)) return false;
-            if (out.kind == ValKind::vec4 || rhs.kind == ValKind::vec4) {
-                const std::uint8_t a = to_vec4(out), b = to_vec4(rhs);
-                const std::uint8_t d = alloc_temp_freg(4U);
-                for (std::uint8_t c = 0U; c < 4U; ++c) {
+            if (is_fvec_kind(out.kind) || is_fvec_kind(rhs.kind)) {
+                const std::uint8_t n = std::max(fvec_len(out.kind), fvec_len(rhs.kind));
+                const std::uint8_t a = to_fvec(out, n), b = to_fvec(rhs, n);
+                const std::uint8_t d = alloc_temp_freg(n);
+                for (std::uint8_t c = 0U; c < n; ++c) {
                     ir_.push_back({add ? GpuIrOp::add_f32 : GpuIrOp::sub_f32,
                         static_cast<std::uint8_t>(d + c),
                         static_cast<std::uint8_t>(a + c),
                         static_cast<std::uint8_t>(b + c), 0});
                 }
-                out = {ValKind::vec4, d};
+                out = {fvec_kind_for_len(n), d};
             } else if (out.kind == ValKind::f32 || rhs.kind == ValKind::f32) {
                 const std::uint8_t d = alloc_temp_freg();
                 ir_.push_back({add ? GpuIrOp::add_f32 : GpuIrOp::sub_f32, d, to_f32(out), to_f32(rhs), 0});
@@ -1187,20 +1571,24 @@ private:
             const std::string op = consume().text;
             Val rhs{};
             if (!parse_unary(rhs)) return false;
-            if (op == "%") {
+            if (op == "*" && out.kind == ValKind::mat4) {
+                const std::uint8_t v4 = to_vec4(rhs);
+                out = {ValKind::vec4, emit_mvp_mul_vec4(out.reg, v4)};
+            } else if (op == "%") {
                 const std::uint8_t d = alloc_temp_ureg();
                 ir_.push_back({GpuIrOp::mod_u32, d, to_u32(out), to_u32(rhs), 0});
                 out = {ValKind::u32, d};
-            } else if (out.kind == ValKind::vec4 || rhs.kind == ValKind::vec4) {
-                const std::uint8_t a = to_vec4(out), b = to_vec4(rhs);
-                const std::uint8_t d = alloc_temp_freg(4U);
-                for (std::uint8_t c = 0U; c < 4U; ++c) {
+            } else if (is_fvec_kind(out.kind) || is_fvec_kind(rhs.kind)) {
+                const std::uint8_t n = std::max(fvec_len(out.kind), fvec_len(rhs.kind));
+                const std::uint8_t a = to_fvec(out, n), b = to_fvec(rhs, n);
+                const std::uint8_t d = alloc_temp_freg(n);
+                for (std::uint8_t c = 0U; c < n; ++c) {
                     ir_.push_back({op == "*" ? GpuIrOp::mul_f32 : GpuIrOp::div_f32,
                         static_cast<std::uint8_t>(d + c),
                         static_cast<std::uint8_t>(a + c),
                         static_cast<std::uint8_t>(b + c), 0});
                 }
-                out = {ValKind::vec4, d};
+                out = {fvec_kind_for_len(n), d};
             } else if (out.kind == ValKind::f32 || rhs.kind == ValKind::f32) {
                 const std::uint8_t d = alloc_temp_freg();
                 ir_.push_back({op == "*" ? GpuIrOp::mul_f32 : GpuIrOp::div_f32, d, to_f32(out), to_f32(rhs), 0});
@@ -1218,13 +1606,14 @@ private:
         if (match("-")) {
             Val inner{};
             if (!parse_unary(inner)) return false;
-            if (inner.kind == ValKind::vec4) {
-                const std::uint8_t d = alloc_temp_freg(4U);
-                for (std::uint8_t c = 0U; c < 4U; ++c) {
+            if (is_fvec_kind(inner.kind)) {
+                const std::uint8_t n = fvec_len(inner.kind);
+                const std::uint8_t d = alloc_temp_freg(n);
+                for (std::uint8_t c = 0U; c < n; ++c) {
                     ir_.push_back({GpuIrOp::neg_f32, static_cast<std::uint8_t>(d + c),
                         static_cast<std::uint8_t>(inner.reg + c), 0, 0});
                 }
-                out = {ValKind::vec4, d};
+                out = {inner.kind, d};
             } else if (inner.kind == ValKind::f32) {
                 const std::uint8_t d = alloc_temp_freg();
                 ir_.push_back({GpuIrOp::neg_f32, d, inner.reg, 0, 0});
@@ -1243,7 +1632,7 @@ private:
             const std::uint8_t b = to_bool_u32(inner);
             const std::uint8_t z = emit_imm_u32(0U);
             const std::uint8_t d = alloc_temp_ureg();
-            ir_.push_back({GpuIrOp::cmp_u32, d, b, z, 0U}); // == 0
+            ir_.push_back({GpuIrOp::cmp_u32, d, b, z, 0U});
             out = {ValKind::u32, d};
             return true;
         }
@@ -1263,12 +1652,35 @@ private:
         if (!parse_primary(out)) return false;
         while (match(".")) {
             const std::string comp = consume().text;
-            const int idx = swizzle_index(comp);
-            if (idx < 0) return false;
-            if (out.kind == ValKind::vec4 && idx < 4) {
-                out = {ValKind::f32, static_cast<std::uint8_t>(out.reg + idx)};
-            } else if (out.kind == ValKind::uvec2 && idx < 2) {
-                out = {ValKind::u32, static_cast<std::uint8_t>(out.reg + idx)};
+            if (out.kind == ValKind::vs_out) {
+                const std::string f = map_graphics_field(comp);
+                const auto& o = vs_out_vars_[out.reg];
+                if (f == "pos") out = {ValKind::vec4, o.pos_reg};
+                else if (f == "col") out = {ValKind::vec4, o.col_reg};
+                else if (f == "uv") out = {ValKind::vec2, o.uv_reg};
+                else return false;
+                continue;
+            }
+            if (comp.size() == 1U) {
+                const int idx = swizzle_char(comp[0]);
+                if (idx < 0) return false;
+                if (is_fvec_kind(out.kind) && idx < fvec_len(out.kind)) {
+                    out = {ValKind::f32, static_cast<std::uint8_t>(out.reg + idx)};
+                } else if (out.kind == ValKind::uvec2 && idx < 2) {
+                    out = {ValKind::u32, static_cast<std::uint8_t>(out.reg + idx)};
+                } else {
+                    return false;
+                }
+            } else if (is_fvec_kind(out.kind) && comp.size() >= 2U && comp.size() <= 4U) {
+                const auto n = static_cast<std::uint8_t>(comp.size());
+                const std::uint8_t d = alloc_temp_freg(n);
+                for (std::uint8_t c = 0U; c < n; ++c) {
+                    const int idx = swizzle_char(comp[c]);
+                    if (idx < 0 || idx >= fvec_len(out.kind)) return false;
+                    ir_.push_back({GpuIrOp::mov_f32, static_cast<std::uint8_t>(d + c),
+                        static_cast<std::uint8_t>(out.reg + idx), 0, 0});
+                }
+                out = {fvec_kind_for_len(n), d};
             } else {
                 return false;
             }
@@ -1287,19 +1699,58 @@ private:
         }
     }
 
-    bool emit_unary_f32_or_vec4(GpuIrOp op, Val arg, Val& out) {
-        if (arg.kind == ValKind::vec4) {
-            const std::uint8_t d = alloc_temp_freg(4U);
-            for (std::uint8_t c = 0U; c < 4U; ++c) {
+    bool flatten_fvec_args(const std::vector<Val>& args, std::uint8_t target_n, std::uint8_t& out_base) {
+        std::vector<std::uint8_t> regs;
+        for (const auto& a : args) {
+            if (is_fvec_kind(a.kind)) {
+                for (std::uint8_t c = 0U; c < fvec_len(a.kind); ++c) {
+                    regs.push_back(static_cast<std::uint8_t>(a.reg + c));
+                }
+            } else {
+                regs.push_back(to_f32(a));
+            }
+        }
+        if (regs.size() == 1U) {
+            out_base = alloc_temp_freg(target_n);
+            for (std::uint8_t c = 0U; c < target_n; ++c) {
+                ir_.push_back({GpuIrOp::mov_f32, static_cast<std::uint8_t>(out_base + c), regs[0], 0, 0});
+            }
+            return true;
+        }
+        if (regs.size() < target_n) return false;
+        out_base = alloc_temp_freg(target_n);
+        for (std::uint8_t c = 0U; c < target_n; ++c) {
+            ir_.push_back({GpuIrOp::mov_f32, static_cast<std::uint8_t>(out_base + c), regs[c], 0, 0});
+        }
+        return true;
+    }
+
+    bool emit_unary_f32_or_vec(GpuIrOp op, Val arg, Val& out) {
+        if (is_fvec_kind(arg.kind)) {
+            const std::uint8_t n = fvec_len(arg.kind);
+            const std::uint8_t d = alloc_temp_freg(n);
+            for (std::uint8_t c = 0U; c < n; ++c) {
                 ir_.push_back({op, static_cast<std::uint8_t>(d + c), static_cast<std::uint8_t>(arg.reg + c), 0, 0});
             }
-            out = {ValKind::vec4, d};
+            out = {arg.kind, d};
         } else {
             const std::uint8_t d = alloc_temp_freg();
             ir_.push_back({op, d, to_f32(arg), 0, 0});
             out = {ValKind::f32, d};
         }
         return true;
+    }
+
+    std::uint8_t emit_dot_fvec(std::uint8_t a, std::uint8_t b, std::uint8_t n) {
+        std::uint8_t acc = alloc_temp_freg();
+        ir_.push_back({GpuIrOp::mul_f32, acc, a, b, 0});
+        for (std::uint8_t c = 1U; c < n; ++c) {
+            const std::uint8_t p = alloc_temp_freg(), sum = alloc_temp_freg();
+            ir_.push_back({GpuIrOp::mul_f32, p, static_cast<std::uint8_t>(a + c), static_cast<std::uint8_t>(b + c), 0});
+            ir_.push_back({GpuIrOp::add_f32, sum, acc, p, 0});
+            acc = sum;
+        }
+        return acc;
     }
 
     bool parse_primary(Val& out) {
@@ -1314,18 +1765,36 @@ private:
                 (num.find('.') != std::string::npos || num.find('e') != std::string::npos ||
                  num.find('E') != std::string::npos || num.back() == 'f' || num.back() == 'F');
             if (is_float) {
-                const float v = std::strtof(num.c_str(), nullptr);
-                out = {ValKind::f32, emit_imm_f32(v)};
+                out = {ValKind::f32, emit_imm_f32(std::strtof(num.c_str(), nullptr))};
             } else {
-                const auto v = static_cast<std::uint32_t>(std::strtoul(num.c_str(), nullptr, 0));
-                out = {ValKind::u32, emit_imm_u32(v)};
+                out = {ValKind::u32, emit_imm_u32(static_cast<std::uint32_t>(std::strtoul(num.c_str(), nullptr, 0)))};
             }
             return true;
         }
         if (peek().kind != Tok::Kind::ident) return false;
         const std::string id = consume().text;
 
-        // Read texture method: inTex.read(coord)
+        // Fragment shader texture sample: tex.sample(samp, uv_expr)
+        if (sample_tex_names_.count(id) && match(".")) {
+            if (!match("sample") || !match("(")) return false;
+            // Skip sampler argument (first arg up to ',')
+            int depth = 0;
+            while (peek().kind != Tok::Kind::eof && !(peek().text == "," && depth == 0)) {
+                if (peek().text == "(") ++depth;
+                else if (peek().text == ")") --depth;
+                consume();
+            }
+            if (!match(",")) return false;
+            Val uv{};
+            if (!parse_expr(uv) || !match(")")) return false;
+            const std::uint8_t uv2 = to_vec2(uv);
+            const std::uint8_t dst = alloc_temp_freg(4U);
+            ir_.push_back({GpuIrOp::sample_2d_rgba, dst, uv2, static_cast<std::uint8_t>(uv2 + 1U), 0});
+            out = {ValKind::vec4, dst};
+            return true;
+        }
+
+        // Compute read texture: inTex.read(coord)
         if (const auto rtit = read_tex_slots_.find(id); rtit != read_tex_slots_.end() && match(".")) {
             if (!match("read") || !match("(")) return false;
             Val coord{};
@@ -1337,12 +1806,21 @@ private:
             return true;
         }
 
-        // Uniform struct field: params.field
-        if (peek().text == "." && peek(1U).kind == Tok::Kind::ident) {
+        // Stage-in struct field access: in.pos / in.col / in.uv
+        if (stage_in_names_.count(id) && match(".")) {
+            const std::string field = map_graphics_field(consume().text);
+            if (field == "pos" && stage_ == GpuShaderStage::vertex) { out = {ValKind::vec4, in_pos_reg_}; return true; }
+            if (field == "col") { out = {ValKind::vec4, in_col_reg_}; return true; }
+            if (field == "uv") { out = {ValKind::vec2, in_uv_reg_}; return true; }
+            return false;
+        }
+
+        // Compute uniform struct field: params.field
+        if (stage_ == GpuShaderStage::compute && peek().text == "." && peek(1U).kind == Tok::Kind::ident) {
             const std::string key = id + "." + peek(1U).text;
             if (const auto fit = uniforms_.struct_fields.find(key); fit != uniforms_.struct_fields.end()) {
-                consume(); // '.'
-                consume(); // field
+                consume();
+                consume();
                 if (fit->second.scalar_type == ScalarType::f32) {
                     const std::uint8_t f = alloc_temp_freg();
                     ir_.push_back({GpuIrOp::load_uniform_f32, f, 0, 0, fit->second.slot});
@@ -1381,44 +1859,56 @@ private:
                 out = {ValKind::uvec2, base};
                 return true;
             }
-            if ((id == "float4" || id == "half4") && (args.size() == 1U || args.size() == 4U)) {
-                if (args.size() == 1U) {
-                    out = {ValKind::vec4, to_vec4(args[0])};
-                    return true;
-                }
-                const std::uint8_t base = alloc_temp_freg(4U);
-                for (std::uint8_t c = 0U; c < 4U; ++c) {
-                    ir_.push_back({GpuIrOp::mov_f32, static_cast<std::uint8_t>(base + c), to_f32(args[c]), 0, 0});
-                }
+            if ((id == "float2" || id == "half2") && !args.empty()) {
+                std::uint8_t base = 0U;
+                if (!flatten_fvec_args(args, 2U, base)) return false;
+                out = {ValKind::vec2, base};
+                return true;
+            }
+            if ((id == "float3" || id == "half3") && !args.empty()) {
+                std::uint8_t base = 0U;
+                if (!flatten_fvec_args(args, 3U, base)) return false;
+                out = {ValKind::vec3, base};
+                return true;
+            }
+            if ((id == "float4" || id == "half4") && !args.empty()) {
+                std::uint8_t base = 0U;
+                if (!flatten_fvec_args(args, 4U, base)) return false;
                 out = {ValKind::vec4, base};
                 return true;
             }
-            if (id == "sqrt" && args.size() == 1U) return emit_unary_f32_or_vec4(GpuIrOp::sqrt_f32, args[0], out);
-            if (id == "rsqrt" && args.size() == 1U) return emit_unary_f32_or_vec4(GpuIrOp::rsqrt_f32, args[0], out);
-            if ((id == "abs" || id == "fabs") && args.size() == 1U) return emit_unary_f32_or_vec4(GpuIrOp::abs_f32, args[0], out);
-            if (id == "sin" && args.size() == 1U) return emit_unary_f32_or_vec4(GpuIrOp::sin_f32, args[0], out);
-            if (id == "cos" && args.size() == 1U) return emit_unary_f32_or_vec4(GpuIrOp::cos_f32, args[0], out);
-            if (id == "floor" && args.size() == 1U) return emit_unary_f32_or_vec4(GpuIrOp::floor_f32, args[0], out);
-            if (id == "ceil" && args.size() == 1U) return emit_unary_f32_or_vec4(GpuIrOp::ceil_f32, args[0], out);
-            if (id == "fract" && args.size() == 1U) return emit_unary_f32_or_vec4(GpuIrOp::fract_f32, args[0], out);
-            if (id == "exp2" && args.size() == 1U) return emit_unary_f32_or_vec4(GpuIrOp::exp2_f32, args[0], out);
-            if (id == "log2" && args.size() == 1U) return emit_unary_f32_or_vec4(GpuIrOp::log2_f32, args[0], out);
+            if (id == "sqrt" && args.size() == 1U) return emit_unary_f32_or_vec(GpuIrOp::sqrt_f32, args[0], out);
+            if (id == "rsqrt" && args.size() == 1U) return emit_unary_f32_or_vec(GpuIrOp::rsqrt_f32, args[0], out);
+            if ((id == "abs" || id == "fabs") && args.size() == 1U) return emit_unary_f32_or_vec(GpuIrOp::abs_f32, args[0], out);
+            if (id == "sin" && args.size() == 1U) return emit_unary_f32_or_vec(GpuIrOp::sin_f32, args[0], out);
+            if (id == "cos" && args.size() == 1U) return emit_unary_f32_or_vec(GpuIrOp::cos_f32, args[0], out);
+            if (id == "floor" && args.size() == 1U) return emit_unary_f32_or_vec(GpuIrOp::floor_f32, args[0], out);
+            if (id == "ceil" && args.size() == 1U) return emit_unary_f32_or_vec(GpuIrOp::ceil_f32, args[0], out);
+            if (id == "fract" && args.size() == 1U) return emit_unary_f32_or_vec(GpuIrOp::fract_f32, args[0], out);
+            if (id == "exp2" && args.size() == 1U) return emit_unary_f32_or_vec(GpuIrOp::exp2_f32, args[0], out);
+            if (id == "log2" && args.size() == 1U) return emit_unary_f32_or_vec(GpuIrOp::log2_f32, args[0], out);
             if (id == "exp" && args.size() == 1U) {
-                const std::uint8_t x = to_f32(args[0]);
-                const std::uint8_t k = emit_imm_f32(1.4426950408889634f); // log2(e)
-                const std::uint8_t scaled = alloc_temp_freg();
-                ir_.push_back({GpuIrOp::mul_f32, scaled, x, k, 0});
-                const std::uint8_t d = alloc_temp_freg();
-                ir_.push_back({GpuIrOp::exp2_f32, d, scaled, 0, 0});
-                out = {ValKind::f32, d};
+                const std::uint8_t k = emit_imm_f32(1.4426950408889634f);
+                if (is_fvec_kind(args[0].kind)) {
+                    const std::uint8_t n = fvec_len(args[0].kind), d = alloc_temp_freg(n);
+                    for (std::uint8_t c = 0U; c < n; ++c) {
+                        const std::uint8_t s = alloc_temp_freg();
+                        ir_.push_back({GpuIrOp::mul_f32, s, static_cast<std::uint8_t>(args[0].reg + c), k, 0});
+                        ir_.push_back({GpuIrOp::exp2_f32, static_cast<std::uint8_t>(d + c), s, 0, 0});
+                    }
+                    out = {args[0].kind, d};
+                } else {
+                    const std::uint8_t s = alloc_temp_freg(), d = alloc_temp_freg();
+                    ir_.push_back({GpuIrOp::mul_f32, s, to_f32(args[0]), k, 0});
+                    ir_.push_back({GpuIrOp::exp2_f32, d, s, 0, 0});
+                    out = {ValKind::f32, d};
+                }
                 return true;
             }
             if (id == "log" && args.size() == 1U) {
-                const std::uint8_t x = to_f32(args[0]);
-                const std::uint8_t l2 = alloc_temp_freg();
-                ir_.push_back({GpuIrOp::log2_f32, l2, x, 0, 0});
-                const std::uint8_t k = emit_imm_f32(0.6931471805599453f); // ln(2)
-                const std::uint8_t d = alloc_temp_freg();
+                const std::uint8_t k = emit_imm_f32(0.6931471805599453f);
+                const std::uint8_t l2 = alloc_temp_freg(), d = alloc_temp_freg();
+                ir_.push_back({GpuIrOp::log2_f32, l2, to_f32(args[0]), 0, 0});
                 ir_.push_back({GpuIrOp::mul_f32, d, l2, k, 0});
                 out = {ValKind::f32, d};
                 return true;
@@ -1433,33 +1923,41 @@ private:
                 return true;
             }
             if (id == "pow" && args.size() == 2U) {
-                const std::uint8_t d = alloc_temp_freg();
-                ir_.push_back({GpuIrOp::pow_f32, d, to_f32(args[0]), to_f32(args[1]), 0});
-                out = {ValKind::f32, d};
+                if (is_fvec_kind(args[0].kind) || is_fvec_kind(args[1].kind)) {
+                    const std::uint8_t n = std::max(fvec_len(args[0].kind), fvec_len(args[1].kind));
+                    const std::uint8_t a = to_fvec(args[0], n), b = to_fvec(args[1], n), d = alloc_temp_freg(n);
+                    for (std::uint8_t c = 0U; c < n; ++c) {
+                        ir_.push_back({GpuIrOp::pow_f32, static_cast<std::uint8_t>(d + c),
+                            static_cast<std::uint8_t>(a + c), static_cast<std::uint8_t>(b + c), 0});
+                    }
+                    out = {fvec_kind_for_len(n), d};
+                } else {
+                    const std::uint8_t d = alloc_temp_freg();
+                    ir_.push_back({GpuIrOp::pow_f32, d, to_f32(args[0]), to_f32(args[1]), 0});
+                    out = {ValKind::f32, d};
+                }
                 return true;
             }
             if ((id == "min" || id == "max") && args.size() == 2U) {
                 const bool is_min = (id == "min");
-                if (args[0].kind == ValKind::vec4 || args[1].kind == ValKind::vec4) {
-                    const std::uint8_t a = to_vec4(args[0]), b = to_vec4(args[1]);
-                    const std::uint8_t d = alloc_temp_freg(4U);
-                    for (std::uint8_t c = 0U; c < 4U; ++c) {
+                if (is_fvec_kind(args[0].kind) || is_fvec_kind(args[1].kind)) {
+                    const std::uint8_t n = std::max(fvec_len(args[0].kind), fvec_len(args[1].kind));
+                    const std::uint8_t a = to_fvec(args[0], n), b = to_fvec(args[1], n), d = alloc_temp_freg(n);
+                    for (std::uint8_t c = 0U; c < n; ++c) {
                         ir_.push_back({is_min ? GpuIrOp::min_f32 : GpuIrOp::max_f32,
                             static_cast<std::uint8_t>(d + c),
                             static_cast<std::uint8_t>(a + c),
                             static_cast<std::uint8_t>(b + c), 0});
                     }
-                    out = {ValKind::vec4, d};
+                    out = {fvec_kind_for_len(n), d};
                 } else if (args[0].kind == ValKind::f32 || args[1].kind == ValKind::f32) {
                     const std::uint8_t d = alloc_temp_freg();
                     ir_.push_back({is_min ? GpuIrOp::min_f32 : GpuIrOp::max_f32, d, to_f32(args[0]), to_f32(args[1]), 0});
                     out = {ValKind::f32, d};
                 } else {
                     const bool is_signed = (args[0].kind == ValKind::i32 || args[1].kind == ValKind::i32);
-                    const std::uint8_t a = to_u32(args[0]), b = to_u32(args[1]);
-                    const std::uint8_t cmp = alloc_temp_ureg();
+                    const std::uint8_t a = to_u32(args[0]), b = to_u32(args[1]), cmp = alloc_temp_ureg(), d = alloc_temp_ureg();
                     ir_.push_back({is_signed ? GpuIrOp::cmp_i32 : GpuIrOp::cmp_u32, cmp, a, b, is_min ? 2U : 4U});
-                    const std::uint8_t d = alloc_temp_ureg();
                     ir_.push_back({GpuIrOp::select_u32, d, a, b, cmp});
                     out = {is_signed ? ValKind::i32 : ValKind::u32, d};
                 }
@@ -1473,15 +1971,16 @@ private:
                 return true;
             }
             if (id == "clamp" && args.size() == 3U) {
-                if (args[0].kind == ValKind::vec4) {
-                    const std::uint8_t x = to_vec4(args[0]), lo = to_vec4(args[1]), hi = to_vec4(args[2]);
-                    const std::uint8_t d = alloc_temp_freg(4U);
-                    for (std::uint8_t c = 0U; c < 4U; ++c) {
+                if (is_fvec_kind(args[0].kind)) {
+                    const std::uint8_t n = fvec_len(args[0].kind);
+                    const std::uint8_t x = to_fvec(args[0], n), lo = to_fvec(args[1], n), hi = to_fvec(args[2], n);
+                    const std::uint8_t d = alloc_temp_freg(n);
+                    for (std::uint8_t c = 0U; c < n; ++c) {
                         const std::uint8_t t = alloc_temp_freg();
                         ir_.push_back({GpuIrOp::max_f32, t, static_cast<std::uint8_t>(x + c), static_cast<std::uint8_t>(lo + c), 0});
                         ir_.push_back({GpuIrOp::min_f32, static_cast<std::uint8_t>(d + c), t, static_cast<std::uint8_t>(hi + c), 0});
                     }
-                    out = {ValKind::vec4, d};
+                    out = {args[0].kind, d};
                 } else if (args[0].kind == ValKind::f32 || args[1].kind == ValKind::f32 || args[2].kind == ValKind::f32) {
                     const std::uint8_t t = alloc_temp_freg(), d = alloc_temp_freg();
                     ir_.push_back({GpuIrOp::max_f32, t, to_f32(args[0]), to_f32(args[1]), 0});
@@ -1503,14 +2002,14 @@ private:
             }
             if (id == "saturate" && args.size() == 1U) {
                 const std::uint8_t z = emit_imm_f32(0.0f), one = emit_imm_f32(1.0f);
-                if (args[0].kind == ValKind::vec4) {
-                    const std::uint8_t d = alloc_temp_freg(4U);
-                    for (std::uint8_t c = 0U; c < 4U; ++c) {
+                if (is_fvec_kind(args[0].kind)) {
+                    const std::uint8_t n = fvec_len(args[0].kind), d = alloc_temp_freg(n);
+                    for (std::uint8_t c = 0U; c < n; ++c) {
                         const std::uint8_t t = alloc_temp_freg();
                         ir_.push_back({GpuIrOp::max_f32, t, static_cast<std::uint8_t>(args[0].reg + c), z, 0});
                         ir_.push_back({GpuIrOp::min_f32, static_cast<std::uint8_t>(d + c), t, one, 0});
                     }
-                    out = {ValKind::vec4, d};
+                    out = {args[0].kind, d};
                 } else {
                     const std::uint8_t t = alloc_temp_freg(), d = alloc_temp_freg();
                     ir_.push_back({GpuIrOp::max_f32, t, to_f32(args[0]), z, 0});
@@ -1520,16 +2019,17 @@ private:
                 return true;
             }
             if (id == "mix" && args.size() == 3U) {
-                if (args[0].kind == ValKind::vec4 || args[1].kind == ValKind::vec4) {
-                    const std::uint8_t a = to_vec4(args[0]), b = to_vec4(args[1]), t = to_vec4(args[2]);
-                    const std::uint8_t d = alloc_temp_freg(4U);
-                    for (std::uint8_t c = 0U; c < 4U; ++c) {
+                if (is_fvec_kind(args[0].kind) || is_fvec_kind(args[1].kind)) {
+                    const std::uint8_t n = std::max(fvec_len(args[0].kind), fvec_len(args[1].kind));
+                    const std::uint8_t a = to_fvec(args[0], n), b = to_fvec(args[1], n), t = to_fvec(args[2], n);
+                    const std::uint8_t d = alloc_temp_freg(n);
+                    for (std::uint8_t c = 0U; c < n; ++c) {
                         const std::uint8_t diff = alloc_temp_freg(), prod = alloc_temp_freg();
                         ir_.push_back({GpuIrOp::sub_f32, diff, static_cast<std::uint8_t>(b + c), static_cast<std::uint8_t>(a + c), 0});
                         ir_.push_back({GpuIrOp::mul_f32, prod, diff, static_cast<std::uint8_t>(t + c), 0});
                         ir_.push_back({GpuIrOp::add_f32, static_cast<std::uint8_t>(d + c), static_cast<std::uint8_t>(a + c), prod, 0});
                     }
-                    out = {ValKind::vec4, d};
+                    out = {fvec_kind_for_len(n), d};
                 } else {
                     const std::uint8_t a = to_f32(args[0]), b = to_f32(args[1]), t = to_f32(args[2]);
                     const std::uint8_t diff = alloc_temp_freg(), prod = alloc_temp_freg(), d = alloc_temp_freg();
@@ -1542,7 +2042,7 @@ private:
             }
             if (id == "step" && args.size() == 2U) {
                 const std::uint8_t cmp = alloc_temp_ureg();
-                ir_.push_back({GpuIrOp::cmp_f32, cmp, to_f32(args[1]), to_f32(args[0]), 5U}); // x >= edge
+                ir_.push_back({GpuIrOp::cmp_f32, cmp, to_f32(args[1]), to_f32(args[0]), 5U});
                 const std::uint8_t d = alloc_temp_freg();
                 ir_.push_back({GpuIrOp::select_f32, d, emit_imm_f32(1.0f), emit_imm_f32(0.0f), cmp});
                 out = {ValKind::f32, d};
@@ -1557,7 +2057,6 @@ private:
                 const std::uint8_t t0 = alloc_temp_freg(), t = alloc_temp_freg();
                 ir_.push_back({GpuIrOp::max_f32, t0, q, emit_imm_f32(0.0f), 0});
                 ir_.push_back({GpuIrOp::min_f32, t, t0, emit_imm_f32(1.0f), 0});
-                // t * t * (3 - 2 * t)
                 const std::uint8_t t2 = alloc_temp_freg(), two_t = alloc_temp_freg(), m = alloc_temp_freg(), d = alloc_temp_freg();
                 ir_.push_back({GpuIrOp::mul_f32, t2, t, t, 0});
                 ir_.push_back({GpuIrOp::mul_f32, two_t, emit_imm_f32(2.0f), t, 0});
@@ -1567,31 +2066,44 @@ private:
                 return true;
             }
             if (id == "dot" && args.size() == 2U) {
-                const std::uint8_t a = to_vec4(args[0]), b = to_vec4(args[1]);
-                std::uint8_t acc = alloc_temp_freg();
-                ir_.push_back({GpuIrOp::mul_f32, acc, a, b, 0});
-                for (std::uint8_t c = 1U; c < 4U; ++c) {
-                    const std::uint8_t p = alloc_temp_freg(), sum = alloc_temp_freg();
-                    ir_.push_back({GpuIrOp::mul_f32, p, static_cast<std::uint8_t>(a + c), static_cast<std::uint8_t>(b + c), 0});
-                    ir_.push_back({GpuIrOp::add_f32, sum, acc, p, 0});
-                    acc = sum;
-                }
-                out = {ValKind::f32, acc};
+                const std::uint8_t n = std::max(fvec_len(args[0].kind), fvec_len(args[1].kind));
+                out = {ValKind::f32, emit_dot_fvec(to_fvec(args[0], n), to_fvec(args[1], n), n)};
                 return true;
             }
             if (id == "length" && args.size() == 1U) {
-                const std::uint8_t a = to_vec4(args[0]);
-                std::uint8_t acc = alloc_temp_freg();
-                ir_.push_back({GpuIrOp::mul_f32, acc, a, a, 0});
-                for (std::uint8_t c = 1U; c < 4U; ++c) {
-                    const std::uint8_t p = alloc_temp_freg(), sum = alloc_temp_freg();
-                    ir_.push_back({GpuIrOp::mul_f32, p, static_cast<std::uint8_t>(a + c), static_cast<std::uint8_t>(a + c), 0});
-                    ir_.push_back({GpuIrOp::add_f32, sum, acc, p, 0});
-                    acc = sum;
-                }
+                const std::uint8_t n = fvec_len(args[0].kind);
+                const std::uint8_t a = to_fvec(args[0], n);
+                const std::uint8_t sq = emit_dot_fvec(a, a, n);
                 const std::uint8_t d = alloc_temp_freg();
-                ir_.push_back({GpuIrOp::sqrt_f32, d, acc, 0, 0});
+                ir_.push_back({GpuIrOp::sqrt_f32, d, sq, 0, 0});
                 out = {ValKind::f32, d};
+                return true;
+            }
+            if (id == "distance" && args.size() == 2U) {
+                const std::uint8_t n = std::max(fvec_len(args[0].kind), fvec_len(args[1].kind));
+                const std::uint8_t a = to_fvec(args[0], n), b = to_fvec(args[1], n);
+                const std::uint8_t diff = alloc_temp_freg(n);
+                for (std::uint8_t c = 0U; c < n; ++c) {
+                    ir_.push_back({GpuIrOp::sub_f32, static_cast<std::uint8_t>(diff + c),
+                        static_cast<std::uint8_t>(a + c), static_cast<std::uint8_t>(b + c), 0});
+                }
+                const std::uint8_t sq = emit_dot_fvec(diff, diff, n);
+                const std::uint8_t d = alloc_temp_freg();
+                ir_.push_back({GpuIrOp::sqrt_f32, d, sq, 0, 0});
+                out = {ValKind::f32, d};
+                return true;
+            }
+            if (id == "normalize" && args.size() == 1U && is_fvec_kind(args[0].kind)) {
+                const std::uint8_t n = fvec_len(args[0].kind);
+                const std::uint8_t sq = emit_dot_fvec(args[0].reg, args[0].reg, n);
+                const std::uint8_t inv = alloc_temp_freg();
+                ir_.push_back({GpuIrOp::rsqrt_f32, inv, sq, 0, 0});
+                const std::uint8_t d = alloc_temp_freg(n);
+                for (std::uint8_t c = 0U; c < n; ++c) {
+                    ir_.push_back({GpuIrOp::mul_f32, static_cast<std::uint8_t>(d + c),
+                        static_cast<std::uint8_t>(args[0].reg + c), inv, 0});
+                }
+                out = {args[0].kind, d};
                 return true;
             }
             return false;
@@ -1616,43 +2128,39 @@ private:
             return true;
         }
 
-        // Thread position / grid size
-        if (id == tid_name_) {
-            if (match(".")) {
-                const std::string c = consume().text;
-                const std::uint8_t r = (c == "y") ? 1U : (c == "z" ? 2U : 0U);
-                out = {ValKind::u32, r};
-            } else {
-                out = tid_is_vec_ ? Val{ValKind::uvec2, 0U} : Val{ValKind::u32, 0U};
+        if (stage_ == GpuShaderStage::compute) {
+            if (id == tid_name_) {
+                if (match(".")) {
+                    const std::string c = consume().text;
+                    out = {ValKind::u32, static_cast<std::uint8_t>((c == "y") ? 1U : (c == "z" ? 2U : 0U))};
+                } else {
+                    out = tid_is_vec_ ? Val{ValKind::uvec2, 0U} : Val{ValKind::u32, 0U};
+                }
+                return true;
             }
-            return true;
-        }
-        if (id == grid_name_) {
-            if (match(".")) {
-                const std::string c = consume().text;
-                const std::uint8_t r = (c == "y") ? 4U : (c == "z" ? 5U : 3U);
-                out = {ValKind::u32, r};
-            } else {
-                out = grid_is_vec_ ? Val{ValKind::uvec2, 3U} : Val{ValKind::u32, 3U};
+            if (id == grid_name_) {
+                if (match(".")) {
+                    const std::string c = consume().text;
+                    out = {ValKind::u32, static_cast<std::uint8_t>((c == "y") ? 4U : (c == "z" ? 5U : 3U))};
+                } else {
+                    out = grid_is_vec_ ? Val{ValKind::uvec2, 3U} : Val{ValKind::u32, 3U};
+                }
+                return true;
             }
-            return true;
-        }
-
-        // Scalar uniform
-        if (const auto uit = uniforms_.scalars.find(id); uit != uniforms_.scalars.end()) {
-            if (uit->second.scalar_type == ScalarType::f32) {
-                const std::uint8_t f = alloc_temp_freg();
-                ir_.push_back({GpuIrOp::load_uniform_f32, f, 0, 0, uit->second.slot});
-                out = {ValKind::f32, f};
-            } else {
-                const std::uint8_t r = alloc_temp_ureg();
-                ir_.push_back({GpuIrOp::load_uniform_u32, r, 0, 0, uit->second.slot});
-                out = {uit->second.scalar_type == ScalarType::i32 ? ValKind::i32 : ValKind::u32, r};
+            if (const auto uit = uniforms_.scalars.find(id); uit != uniforms_.scalars.end()) {
+                if (uit->second.scalar_type == ScalarType::f32) {
+                    const std::uint8_t f = alloc_temp_freg();
+                    ir_.push_back({GpuIrOp::load_uniform_f32, f, 0, 0, uit->second.slot});
+                    out = {ValKind::f32, f};
+                } else {
+                    const std::uint8_t r = alloc_temp_ureg();
+                    ir_.push_back({GpuIrOp::load_uniform_u32, r, 0, 0, uit->second.slot});
+                    out = {uit->second.scalar_type == ScalarType::i32 ? ValKind::i32 : ValKind::u32, r};
+                }
+                return true;
             }
-            return true;
         }
 
-        // Local variable
         if (const auto lit = local_vars_.find(id); lit != local_vars_.end()) {
             out = lit->second;
             return true;
@@ -1660,13 +2168,24 @@ private:
         return false;
     }
 
+    GpuShaderStage stage_{GpuShaderStage::compute};
     const UniformLayout& uniforms_;
+    std::string return_type_;
+    bool explicit_mvp_{};
     std::vector<Tok> toks_;
     std::size_t pos_{0U};
     std::string tid_name_;
     bool tid_is_vec_{};
     std::string grid_name_;
     bool grid_is_vec_{};
+    std::uint8_t in_pos_reg_{};
+    std::uint8_t in_col_reg_{};
+    std::uint8_t in_uv_reg_{};
+    std::uint8_t in_tint_reg_{};
+    std::string vs_out_struct_type_;
+    std::vector<VsOutRegs> vs_out_vars_;
+    std::unordered_set<std::string> stage_in_names_;
+    std::unordered_set<std::string> sample_tex_names_;
     std::unordered_map<std::string, BufInfo> buf_slots_;
     std::unordered_map<std::string, std::uint8_t> read_tex_slots_;
     std::unordered_map<std::string, std::uint8_t> write_tex_slots_;
@@ -1692,8 +2211,8 @@ std::optional<MslTranslatedShader> translate_msl_shader(
     res.entry_name = std::string(entry_name);
 
     if (stage == GpuShaderStage::compute) {
-        std::string params_str, body_str;
-        if (!extract_function(msl_source, entry_name, params_str, body_str)) return std::nullopt;
+        std::string ret_type, params_str, body_str;
+        if (!extract_function(msl_source, entry_name, ret_type, params_str, body_str)) return std::nullopt;
         const auto structs = parse_structs(msl_source);
         const auto params = parse_params(params_str);
         const auto uniforms = build_uniform_layout(params, structs);
@@ -1702,7 +2221,6 @@ std::optional<MslTranslatedShader> translate_msl_shader(
         std::unordered_map<std::string, std::uint32_t> read_texs;
         std::unordered_map<std::string, std::uint32_t> write_texs;
 
-        // Emit HLSL Shader Model 5.0 compute shader!
         std::ostringstream hlsl;
         hlsl << "cbuffer _MslUniforms : register(b0) { float4 _u[4]; uint4 _grid; };\n";
         std::string tid_decl;
@@ -1716,13 +2234,11 @@ std::optional<MslTranslatedShader> translate_msl_shader(
             } else if (p.is_tex_read && p.texture_index < 4U) {
                 res.read_texture_mask |= (1U << p.texture_index);
                 read_texs[p.name] = p.texture_index;
-                hlsl << "Texture2D<float4> " << p.name
-                     << " : register(t" << p.texture_index << ");\n";
+                hlsl << "Texture2D<float4> " << p.name << " : register(t" << p.texture_index << ");\n";
             } else if (p.is_tex_write && p.texture_index < 4U) {
                 res.write_texture_mask |= (1U << p.texture_index);
                 write_texs[p.name] = p.texture_index;
-                hlsl << "RWTexture2D<float4> " << p.name
-                     << " : register(u" << (4U + p.texture_index) << ");\n";
+                hlsl << "RWTexture2D<float4> " << p.name << " : register(u" << (4U + p.texture_index) << ");\n";
             } else if (p.is_constant_ref) {
                 res.uses_uniform_scalar = true;
             } else if (p.is_tid) {
@@ -1749,8 +2265,7 @@ std::optional<MslTranslatedShader> translate_msl_shader(
         res.hlsl_entry = "CSMain";
         res.hlsl_target = "cs_5_0";
 
-        // Compile into portable GpuIrInstruction bytecode for software reference backend.
-        ComputeIrCompiler ir_comp(params, uniforms, body_toks);
+        MslIrCompiler ir_comp(GpuShaderStage::compute, params, uniforms, ret_type, false, body_toks);
         if (ir_comp.compile()) {
             res.portable_compute_ir = ir_comp.take_ir();
         }
@@ -1758,9 +2273,61 @@ std::optional<MslTranslatedShader> translate_msl_shader(
     }
 
     if (stage == GpuShaderStage::vertex) {
-        // Emit HLSL 5.0 vertex shader supporting 4x4 MVP matrix, RGBA vertex color, and UV coordinates.
         res.hlsl_entry = "VSMain";
         res.hlsl_target = "vs_5_0";
+        std::string ret_type, params_str, body_str;
+        const bool has_fn = extract_function(msl_source, entry_name, ret_type, params_str, body_str);
+        if (has_fn) {
+            const auto params = parse_params(params_str);
+            const auto body_toks = tokenize(body_str);
+            GraphicsHlslContext gfx{};
+            gfx.stage = GpuShaderStage::vertex;
+            gfx.returns_struct = (!ret_type.empty() && ret_type != "float4" && ret_type != "half4" && ret_type != "void");
+            if (gfx.returns_struct) gfx.vs_out_struct_type = ret_type;
+
+            for (const auto& p : params) {
+                if (p.base_type == "float4x4" || p.name == "mvp") {
+                    gfx.mvp_param = p.name;
+                    gfx.explicit_mvp = (body_str.find(p.name) != std::string::npos);
+                } else if (p.is_stage_in || (p.base_type != "float4" && p.base_type != "float2" &&
+                                             !p.is_constant_ref && !p.is_device_ptr)) {
+                    gfx.stage_in_structs.insert(p.name);
+                } else if (p.name == "pos" || p.name == "position") {
+                    gfx.direct_aliases[p.name] = "input.pos";
+                } else if (p.name == "col" || p.name == "color") {
+                    gfx.direct_aliases[p.name] = "input.col";
+                } else if (p.name == "uv" || p.name == "texcoord" || p.base_type == "float2") {
+                    gfx.direct_aliases[p.name] = "input.uv";
+                }
+            }
+            if (gfx.returns_struct) {
+                for (std::size_t i = 0U; i + 1U < body_toks.size(); ++i) {
+                    if (body_toks[i].kind == Tok::Kind::ident && body_toks[i].text == gfx.vs_out_struct_type &&
+                        body_toks[i + 1U].kind == Tok::Kind::ident) {
+                        gfx.vs_out_vars.insert(body_toks[i + 1U].text);
+                    }
+                }
+            }
+
+            const UniformLayout empty_u{};
+            const std::unordered_map<std::string, std::uint32_t> empty_t{};
+            const std::string body_hlsl = lower_msl_tokens_to_hlsl(
+                body_toks, 0U, body_toks.size(), empty_u, empty_t, empty_t, gfx);
+
+            std::ostringstream vs;
+            vs << "cbuffer _MvpBuf : register(b0) { float4x4 _mvp; float4 _tint; };\n"
+               << "struct VSIn { float4 pos : POSITION; float4 col : COLOR; float2 uv : TEXCOORD0; };\n"
+               << "struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR; float2 uv : TEXCOORD0; };\n"
+               << "VSOut VSMain(VSIn input) {\n"
+               << "    " << body_hlsl << "\n}\n";
+            res.hlsl_source = vs.str();
+
+            MslIrCompiler ir_comp(GpuShaderStage::vertex, params, empty_u, ret_type, gfx.explicit_mvp, body_toks);
+            if (ir_comp.compile()) {
+                res.portable_compute_ir = ir_comp.take_ir();
+            }
+            return res;
+        }
         res.hlsl_source =
             "cbuffer _MvpBuf : register(b0) { float4x4 _mvp; float4 _tint; };\n"
             "struct VSIn { float4 pos : POSITION; float4 col : COLOR; float2 uv : TEXCOORD0; };\n"
@@ -1776,35 +2343,57 @@ std::optional<MslTranslatedShader> translate_msl_shader(
     }
 
     if (stage == GpuShaderStage::fragment) {
-        std::string params_str, body_str;
-        const bool has_fn = extract_function(msl_source, entry_name, params_str, body_str);
-        const bool uses_tex = (has_fn && (body_str.find(".sample(") != std::string::npos ||
-                                          params_str.find("texture2d") != std::string::npos)) ||
-                              msl_source.find("texture2d") != std::string::npos;
-        const bool uses_tint = has_fn && (body_str.find("tint") != std::string::npos ||
-                                          params_str.find("tint") != std::string::npos);
         res.hlsl_entry = "PSMain";
         res.hlsl_target = "ps_5_0";
-        std::ostringstream ps;
-        ps << "cbuffer _MvpBuf : register(b0) { float4x4 _mvp; float4 _tint; };\n"
-           << "Texture2D _tex0 : register(t0);\n"
-           << "SamplerState _samp0 : register(s0);\n"
-           << "struct PSIn { float4 pos : SV_POSITION; float4 col : COLOR; float2 uv : TEXCOORD0; };\n"
-           << "float4 PSMain(PSIn input) : SV_TARGET {\n";
-        if (uses_tex) {
-            ps << "    float4 _s = _tex0.Sample(_samp0, input.uv);\n";
-            if (uses_tint) {
-                ps << "    return _s * input.col * _tint;\n";
-            } else {
-                ps << "    return _s * input.col;\n";
+        std::string ret_type, params_str, body_str;
+        const bool has_fn = extract_function(msl_source, entry_name, ret_type, params_str, body_str);
+        if (has_fn) {
+            const auto params = parse_params(params_str);
+            const auto body_toks = tokenize(body_str);
+            GraphicsHlslContext gfx{};
+            gfx.stage = GpuShaderStage::fragment;
+            for (const auto& p : params) {
+                if (p.is_tex_read) {
+                    gfx.sample_texs.insert(p.name);
+                } else if (p.is_sampler) {
+                    // handled inside .sample()
+                } else if (p.is_stage_in || (p.base_type != "float4" && p.base_type != "float2" &&
+                                             p.base_type != "float3" && p.base_type != "float" && !p.is_constant_ref)) {
+                    gfx.stage_in_structs.insert(p.name);
+                } else if (p.is_constant_ref || p.name == "tint") {
+                    gfx.direct_aliases[p.name] = "_tint";
+                } else if (p.name == "col" || p.name == "color" || p.base_type == "float4") {
+                    gfx.direct_aliases[p.name] = "input.col";
+                } else if (p.name == "uv" || p.name == "texcoord" || p.base_type == "float2") {
+                    gfx.direct_aliases[p.name] = "input.uv";
+                }
             }
-        } else if (uses_tint) {
-            ps << "    return input.col * _tint;\n";
-        } else {
-            ps << "    return input.col;\n";
+            const UniformLayout empty_u{};
+            const std::unordered_map<std::string, std::uint32_t> empty_t{};
+            const std::string body_hlsl = lower_msl_tokens_to_hlsl(
+                body_toks, 0U, body_toks.size(), empty_u, empty_t, empty_t, gfx);
+
+            std::ostringstream ps;
+            ps << "cbuffer _MvpBuf : register(b0) { float4x4 _mvp; float4 _tint; };\n"
+               << "Texture2D _tex0 : register(t0);\n"
+               << "SamplerState _samp0 : register(s0);\n"
+               << "struct PSIn { float4 pos : SV_POSITION; float4 col : COLOR; float2 uv : TEXCOORD0; };\n"
+               << "float4 PSMain(PSIn input) : SV_TARGET {\n"
+               << "    " << body_hlsl << "\n}\n";
+            res.hlsl_source = ps.str();
+
+            MslIrCompiler ir_comp(GpuShaderStage::fragment, params, empty_u, ret_type, false, body_toks);
+            if (ir_comp.compile()) {
+                res.portable_compute_ir = ir_comp.take_ir();
+            }
+            return res;
         }
-        ps << "}\n";
-        res.hlsl_source = ps.str();
+        res.hlsl_source =
+            "cbuffer _MvpBuf : register(b0) { float4x4 _mvp; float4 _tint; };\n"
+            "Texture2D _tex0 : register(t0);\n"
+            "SamplerState _samp0 : register(s0);\n"
+            "struct PSIn { float4 pos : SV_POSITION; float4 col : COLOR; float2 uv : TEXCOORD0; };\n"
+            "float4 PSMain(PSIn input) : SV_TARGET { return input.col; }\n";
         return res;
     }
 
