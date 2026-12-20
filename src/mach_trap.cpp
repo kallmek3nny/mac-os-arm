@@ -446,6 +446,7 @@ constexpr std::uint32_t kHostPageSizeMessageId = 202U;
 constexpr std::uint32_t kHostGetIoMainMessageId = 205U;
 constexpr std::uint32_t kHostGetClockServiceMessageId = 206U;
 constexpr std::uint32_t kClockGetTimeMessageId = 1000U;
+constexpr std::uint32_t kTaskThreadsMessageId = 3402U; // 0x0d4a -> reply 0x0dae (complex OOL ports)
 constexpr std::uint32_t kTaskInfoMessageId = 3405U;
 constexpr std::uint32_t kTaskSecurityTokenFlavor = 13U;
 constexpr std::uint32_t kTaskAuditTokenFlavor = 15U;
@@ -462,10 +463,15 @@ constexpr std::uint32_t kSemaphoreCreateMessageId = 3418U;
 constexpr std::uint32_t kSemaphoreDestroyMessageId = 3419U;
 constexpr std::uint32_t kTaskPolicySetMessageId = 3420U;
 constexpr std::uint32_t kTaskRegisterHardenedExceptionHandlerMessageId = 3465U;
-constexpr std::uint32_t kThreadPolicyLegacyMessageId = 3606U;
+constexpr std::uint32_t kThreadGetStateMessageId = 3603U;      // 0x0e13 -> reply 0x0e77
+constexpr std::uint32_t kThreadSetStateMessageId = 3604U;      // 0x0e14 -> reply 0x0e78
+constexpr std::uint32_t kThreadSuspendMessageId = 3605U;       // 0x0e15 -> reply 0x0e79
+constexpr std::uint32_t kThreadResumeMessageId = 3606U;        // 0x0e16 -> reply 0x0e7a
+constexpr std::uint32_t kThreadInfoMessageId = 3612U;          // 0x0e1c -> reply 0x0e80
 constexpr std::uint32_t kThreadSetExceptionPortsMessageId = 3613U;
 constexpr std::uint32_t kThreadGetExceptionPortsMessageId = 3614U;
 constexpr std::uint32_t kThreadSwapExceptionPortsMessageId = 3615U;
+constexpr std::uint32_t kThreadPolicyLegacyMessageId = 3616U;  // 0x0e20 -> reply 0x0e84
 constexpr std::uint32_t kThreadPolicySetMessageId = 3617U;
 constexpr std::uint32_t kThreadPolicyGetMessageId = 3618U;
 constexpr std::uint32_t kThreadAdoptExceptionHandlerMessageId = 3631U;
@@ -786,6 +792,33 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
         const bool complex = (read_u32_le(bytes, 0) & kMachMsgBitsComplex) != 0;
         if (const auto error = validate_service_header(bytes, context, complex); error != 0) return {error};
         const auto id = read_u32_le(bytes, 20), reply_port = read_u32_le(bytes, 12);
+        if (id == kTaskThreadsMessageId) {
+            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+            if (complex || bytes.size() != 24U) {
+                std::vector<std::byte> reply(36U, std::byte{0});
+                write_service_reply_header(reply, reply_port, id);
+                std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                write_u32_le(reply, 32, kMigBadArguments);
+                if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+                return {};
+            }
+            auto ports = context.active_thread_ports();
+            const auto count = static_cast<std::uint32_t>(ports.size());
+            std::vector<std::byte> reply(56U, std::byte{0});
+            write_service_reply_header(reply, reply_port, id, true);
+            write_u32_le(reply, 24, 1U); // msgh_descriptor_count = 1
+            // mach_msg_ool_ports_descriptor_t at offset 28 (16 bytes):
+            // address[28..35] & deallocate/copy/disposition[36..38] populated on delivery.
+            reply[38] = std::byte{kMachMsgTypeMoveSend}; // 0x11
+            reply[39] = std::byte{2};                    // MACH_MSG_OOL_PORTS_DESCRIPTOR (0x02)
+            write_u32_le(reply, 40, count);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 44);
+            write_u32_le(reply, 52, count);
+            if (!context.enqueue_ool_ports_reply(reply_port, std::move(reply), 28U, kMachMsgTypeMoveSend, std::move(ports))) {
+                return {kMachSendNoBuffer};
+            }
+            return {};
+        }
         if (id == kVmInheritMessageId) {
             if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
             std::uint32_t ret = kMigBadArguments;
@@ -2148,15 +2181,261 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 return guest_mach_return(state, trap_number, err);
             }
             const auto reply_port = read_u32_le(bytes, 12);
+            const auto caller_id = caller;
+            const auto write_u64 = [](std::span<std::byte> out, std::size_t off, std::uint64_t val) {
+                write_u32_le(out, off, static_cast<std::uint32_t>(val & 0xffffffffULL));
+                write_u32_le(out, off + 4U, static_cast<std::uint32_t>(val >> 32U));
+            };
+            const auto read_u64 = [](std::span<const std::byte> in, std::size_t off) -> std::uint64_t {
+                return static_cast<std::uint64_t>(read_u32_le(in, off)) |
+                       (static_cast<std::uint64_t>(read_u32_le(in, off + 4U)) << 32U);
+            };
             std::uint32_t ret = kMigBadId;
             bool replied = false;
-            if (message_id == kThreadPolicyLegacyMessageId || message_id == kThreadPolicySetMessageId) {
+            if (message_id == kThreadSuspendMessageId) {
+                if (complex || bytes.size() != 24U) {
+                    ret = kMigBadArguments;
+                } else {
+                    ret = context.suspend_thread(destination_port);
+                }
+            } else if (message_id == kThreadResumeMessageId) {
+                if (complex || bytes.size() != 24U) {
+                    ret = kMigBadArguments;
+                } else {
+                    ret = context.resume_thread(destination_port);
+                }
+            } else if (message_id == kThreadInfoMessageId) {
+                if (complex || bytes.size() != 40U ||
+                    !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                    ret = kMigBadArguments;
+                } else {
+                    const std::uint32_t flavor = read_u32_le(bytes, 32);
+                    const std::uint32_t max_count = std::min<std::uint32_t>(read_u32_le(bytes, 36), 32U);
+                    std::optional<GuestThreadInspection> insp;
+                    if (auto* inspector = context.thread_inspector()) {
+                        insp = inspector->inspect_thread(destination_port);
+                    }
+                    if (!insp) {
+                        if (const auto id_opt = context.find_thread_by_port(destination_port)) {
+                            GuestThreadInspection fallback{};
+                            fallback.identity = *id_opt;
+                            fallback.cpu = (destination_port == caller_id.thread_self_port) ? &state : nullptr;
+                            fallback.thread_handle = (fallback.cpu && fallback.cpu->tpidrro_el0 != 0U)
+                                ? fallback.cpu->tpidrro_el0 : id_opt->thread_id;
+                            fallback.run_state = context.thread_suspend_count(destination_port) != 0U ? 2U : 1U;
+                            insp = fallback;
+                        }
+                    }
+                    if (!insp) {
+                        ret = kMachKernInvalidArgument;
+                    } else if (flavor == 3U /* THREAD_BASIC_INFO */) {
+                        constexpr std::uint32_t kCount = 10U;
+                        if (max_count < kCount) {
+                            ret = kMachKernInvalidArgument;
+                        } else {
+                            std::vector<std::byte> reply(40U + kCount * 4U, std::byte{0});
+                            write_service_reply_header(reply, reply_port, message_id);
+                            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                            write_u32_le(reply, 32, kMachKernSuccess);
+                            write_u32_le(reply, 36, kCount);
+                            const std::uint64_t usec_total = insp->instructions / 1000ULL;
+                            write_u32_le(reply, 40U + 0U, static_cast<std::uint32_t>(usec_total / 1000000ULL));
+                            write_u32_le(reply, 40U + 4U, static_cast<std::uint32_t>(usec_total % 1000000ULL));
+                            write_u32_le(reply, 40U + 20U, 1U); // POLICY_TIMESHARE
+                            write_u32_le(reply, 40U + 24U, insp->run_state);
+                            write_u32_le(reply, 40U + 32U, context.thread_suspend_count(destination_port));
+                            if (!context.enqueue_message(reply_port, std::move(reply))) {
+                                return guest_mach_return(state, trap_number, kMachSendNoBuffer);
+                            }
+                            replied = true;
+                        }
+                    } else if (flavor == 4U /* THREAD_IDENTIFIER_INFO */) {
+                        constexpr std::uint32_t kCount = 6U;
+                        if (max_count < kCount) {
+                            ret = kMachKernInvalidArgument;
+                        } else {
+                            std::vector<std::byte> reply(40U + kCount * 4U, std::byte{0});
+                            write_service_reply_header(reply, reply_port, message_id);
+                            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                            write_u32_le(reply, 32, kMachKernSuccess);
+                            write_u32_le(reply, 36, kCount);
+                            write_u64(reply, 40U + 0U, insp->identity.thread_id);
+                            write_u64(reply, 40U + 8U, insp->thread_handle);
+                            write_u64(reply, 40U + 16U, insp->dispatch_qaddr);
+                            if (!context.enqueue_message(reply_port, std::move(reply))) {
+                                return guest_mach_return(state, trap_number, kMachSendNoBuffer);
+                            }
+                            replied = true;
+                        }
+                    } else if (flavor == 5U /* THREAD_EXTENDED_INFO */) {
+                        constexpr std::uint32_t kCount = 28U; // 112 bytes
+                        if (max_count < kCount) {
+                            ret = kMachKernInvalidArgument;
+                        } else {
+                            std::vector<std::byte> reply(40U + kCount * 4U, std::byte{0});
+                            write_service_reply_header(reply, reply_port, message_id);
+                            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                            write_u32_le(reply, 32, kMachKernSuccess);
+                            write_u32_le(reply, 36, kCount);
+                            write_u64(reply, 40U + 0U, insp->instructions); // pth_user_time (ns)
+                            write_u32_le(reply, 40U + 20U, 1U);             // pth_policy = POLICY_TIMESHARE
+                            write_u32_le(reply, 40U + 24U, insp->run_state);
+                            write_u32_le(reply, 40U + 36U, 31U);            // pth_curpri
+                            write_u32_le(reply, 40U + 40U, 31U);            // pth_priority
+                            write_u32_le(reply, 40U + 44U, 63U);            // pth_maxpriority
+                            if (!context.enqueue_message(reply_port, std::move(reply))) {
+                                return guest_mach_return(state, trap_number, kMachSendNoBuffer);
+                            }
+                            replied = true;
+                        }
+                    } else {
+                        ret = kMachKernInvalidArgument;
+                    }
+                }
+            } else if (message_id == kThreadGetStateMessageId) {
+                if (complex || bytes.size() != 40U ||
+                    !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                    ret = kMigBadArguments;
+                } else {
+                    const std::uint32_t flavor = read_u32_le(bytes, 32);
+                    const std::uint32_t max_count = std::min<std::uint32_t>(read_u32_le(bytes, 36), 0x510U);
+                    CpuState* target_cpu = nullptr;
+                    if (destination_port == caller_id.thread_self_port) {
+                        target_cpu = &state;
+                    } else if (auto* inspector = context.thread_inspector()) {
+                        if (const auto insp = inspector->inspect_thread(destination_port)) {
+                            target_cpu = insp->cpu;
+                        }
+                    }
+                    if (target_cpu == nullptr) {
+                        ret = kMachKernInvalidArgument;
+                    } else if (flavor == 6U /* ARM_THREAD_STATE64 */) {
+                        constexpr std::uint32_t kCount = 68U; // 272 bytes
+                        if (max_count < kCount) {
+                            ret = kMachKernInvalidArgument;
+                        } else {
+                            std::vector<std::byte> reply(40U + kCount * 4U, std::byte{0});
+                            write_service_reply_header(reply, reply_port, message_id);
+                            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                            write_u32_le(reply, 32, kMachKernSuccess);
+                            write_u32_le(reply, 36, kCount);
+                            for (std::size_t i = 0; i < 29U; ++i) write_u64(reply, 40U + i * 8U, target_cpu->x[i]);
+                            write_u64(reply, 40U + 232U, target_cpu->x[29]);
+                            write_u64(reply, 40U + 240U, target_cpu->x[30]);
+                            write_u64(reply, 40U + 248U, target_cpu->sp);
+                            write_u64(reply, 40U + 256U, target_cpu->pc);
+                            write_u32_le(reply, 40U + 264U, target_cpu->pstate);
+                            write_u32_le(reply, 40U + 268U, 1U); // __DARWIN_ARM_THREAD_STATE64_FLAGS_NO_PTRAUTH
+                            if (!context.enqueue_message(reply_port, std::move(reply))) {
+                                return guest_mach_return(state, trap_number, kMachSendNoBuffer);
+                            }
+                            replied = true;
+                        }
+                    } else if (flavor == 17U /* ARM_NEON_STATE64 */) {
+                        constexpr std::uint32_t kCount = 132U; // 528 bytes
+                        if (max_count < kCount) {
+                            ret = kMachKernInvalidArgument;
+                        } else {
+                            std::vector<std::byte> reply(40U + kCount * 4U, std::byte{0});
+                            write_service_reply_header(reply, reply_port, message_id);
+                            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                            write_u32_le(reply, 32, kMachKernSuccess);
+                            write_u32_le(reply, 36, kCount);
+                            for (std::size_t i = 0; i < 32U; ++i) {
+                                write_u64(reply, 40U + i * 16U, target_cpu->vectors[i].low);
+                                write_u64(reply, 40U + i * 16U + 8U, target_cpu->vectors[i].high);
+                            }
+                            write_u32_le(reply, 40U + 512U, target_cpu->fpsr);
+                            write_u32_le(reply, 40U + 516U, target_cpu->fpcr);
+                            if (!context.enqueue_message(reply_port, std::move(reply))) {
+                                return guest_mach_return(state, trap_number, kMachSendNoBuffer);
+                            }
+                            replied = true;
+                        }
+                    } else if (flavor == 7U /* ARM_EXCEPTION_STATE64 */ || flavor == 15U /* ARM_DEBUG_STATE64 */) {
+                        const std::uint32_t count = (flavor == 7U) ? 4U : 130U;
+                        if (max_count < count) {
+                            ret = kMachKernInvalidArgument;
+                        } else {
+                            std::vector<std::byte> reply(40U + static_cast<std::size_t>(count) * 4U, std::byte{0});
+                            write_service_reply_header(reply, reply_port, message_id);
+                            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                            write_u32_le(reply, 32, kMachKernSuccess);
+                            write_u32_le(reply, 36, count);
+                            if (!context.enqueue_message(reply_port, std::move(reply))) {
+                                return guest_mach_return(state, trap_number, kMachSendNoBuffer);
+                            }
+                            replied = true;
+                        }
+                    } else {
+                        ret = kMachKernInvalidArgument;
+                    }
+                }
+            } else if (message_id == kThreadSetStateMessageId) {
+                if (complex || bytes.size() < 40U ||
+                    !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                    ret = kMigBadArguments;
+                } else {
+                    const std::uint32_t flavor = read_u32_le(bytes, 32);
+                    const std::uint32_t count = read_u32_le(bytes, 36);
+                    if (count > 0x510U || bytes.size() != 40U + static_cast<std::size_t>(count) * 4U) {
+                        ret = kMigBadArguments;
+                    } else {
+                        const bool is_self = (destination_port == caller_id.thread_self_port);
+                        CpuState* target_cpu = nullptr;
+                        if (!is_self) {
+                            if (auto* inspector = context.thread_inspector()) {
+                                if (const auto insp = inspector->inspect_thread(destination_port)) {
+                                    target_cpu = insp->cpu;
+                                }
+                            }
+                        } else {
+                            target_cpu = &state;
+                        }
+                        if (target_cpu == nullptr) {
+                            ret = kMachKernInvalidArgument;
+                        } else if (flavor == 6U /* ARM_THREAD_STATE64 */) {
+                            if (is_self || count != 68U) {
+                                ret = kMachKernInvalidArgument;
+                            } else {
+                                for (std::size_t i = 0; i < 29U; ++i) target_cpu->x[i] = read_u64(bytes, 40U + i * 8U);
+                                target_cpu->x[29] = read_u64(bytes, 40U + 232U);
+                                target_cpu->x[30] = read_u64(bytes, 40U + 240U);
+                                target_cpu->sp = read_u64(bytes, 40U + 248U);
+                                target_cpu->pc = read_u64(bytes, 40U + 256U);
+                                target_cpu->pstate = read_u32_le(bytes, 40U + 264U) & 0xf0000000U;
+                                ret = kMachKernSuccess;
+                            }
+                        } else if (flavor == 17U /* ARM_NEON_STATE64 */) {
+                            if (count != 132U) {
+                                ret = kMachKernInvalidArgument;
+                            } else {
+                                for (std::size_t i = 0; i < 32U; ++i) {
+                                    target_cpu->vectors[i].low = read_u64(bytes, 40U + i * 16U);
+                                    target_cpu->vectors[i].high = read_u64(bytes, 40U + i * 16U + 8U);
+                                }
+                                target_cpu->fpsr = read_u32_le(bytes, 40U + 512U);
+                                target_cpu->fpcr = read_u32_le(bytes, 40U + 516U);
+                                ret = kMachKernSuccess;
+                            }
+                        } else if (flavor == 7U /* ARM_EXCEPTION_STATE64 */) {
+                            ret = (count == 4U) ? kMachKernSuccess : kMachKernInvalidArgument;
+                        } else if (flavor == 15U /* ARM_DEBUG_STATE64 */) {
+                            ret = (count == 130U) ? kMachKernSuccess : kMachKernInvalidArgument;
+                        } else {
+                            ret = kMachKernInvalidArgument;
+                        }
+                    }
+                }
+            } else if (message_id == kThreadPolicyLegacyMessageId || message_id == kThreadPolicySetMessageId) {
                 if (complex || bytes.size() < 40 ||
                     !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
                     ret = kMigBadArguments;
                 } else {
                     const auto count = read_u32_le(bytes, 36);
-                    ret = (count <= 16U && bytes.size() == 40U + static_cast<std::size_t>(count) * 4U)
+                    const std::size_t expected = (message_id == kThreadPolicyLegacyMessageId ? 44U : 40U) +
+                                                 static_cast<std::size_t>(count) * 4U;
+                    ret = (count <= 16U && bytes.size() == expected)
                         ? kMachKernSuccess : kMigBadArguments;
                 }
             } else if (message_id == kThreadPolicyGetMessageId) {
@@ -2380,6 +2659,47 @@ bool MachContext::has_thread_port(std::uint32_t port) const noexcept {
     });
 }
 
+std::vector<std::uint32_t> MachContext::active_thread_ports() const {
+    if (thread_inspector_ != nullptr) {
+        return thread_inspector_->list_active_thread_ports();
+    }
+    std::vector<std::uint32_t> ports;
+    ports.push_back(thread_self_port_);
+    for (const auto& thread : active_worker_threads_) {
+        if (thread) ports.push_back(thread->thread_self_port);
+    }
+    return ports;
+}
+
+std::uint32_t MachContext::thread_suspend_count(std::uint32_t port) const noexcept {
+    const auto it = thread_suspend_counts_.find(port);
+    return it == thread_suspend_counts_.end() ? 0U : it->second;
+}
+
+std::uint32_t MachContext::suspend_thread(std::uint32_t port) noexcept {
+    if (!has_thread_port(port)) return kMachKernInvalidArgument;
+    std::uint32_t& count = thread_suspend_counts_[port];
+    if (count == std::numeric_limits<std::uint32_t>::max()) return kMachKernResourceShortage;
+    ++count;
+    if (thread_inspector_ != nullptr) {
+        thread_inspector_->on_thread_suspend_changed(port, count);
+    }
+    return kMachKernSuccess;
+}
+
+std::uint32_t MachContext::resume_thread(std::uint32_t port) noexcept {
+    if (!has_thread_port(port)) return kMachKernInvalidArgument;
+    const auto it = thread_suspend_counts_.find(port);
+    if (it == thread_suspend_counts_.end() || it->second == 0U) return kMachKernFailure;
+    --it->second;
+    const std::uint32_t next = it->second;
+    if (next == 0U) thread_suspend_counts_.erase(it);
+    if (thread_inspector_ != nullptr) {
+        thread_inspector_->on_thread_suspend_changed(port, next);
+    }
+    return kMachKernSuccess;
+}
+
 bool MachContext::retire_worker_thread_identity(MachThreadIdentity identity) noexcept {
     const auto it = std::find_if(
         active_worker_threads_.begin(), active_worker_threads_.end(),
@@ -2390,6 +2710,8 @@ bool MachContext::retire_worker_thread_identity(MachThreadIdentity identity) noe
     if (it == active_worker_threads_.end()) return false;
     (void)discard_wait(identity);
     signals_.threads.erase(identity.thread_id);
+    thread_suspend_counts_.erase(identity.thread_self_port);
+    retired_thread_ports_[identity.thread_self_port] = true;
     for (auto& [name, port] : local_ports_) {
         if (port.special_reply_owner == identity) port.special_reply_owner.reset();
     }

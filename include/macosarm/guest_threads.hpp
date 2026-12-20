@@ -102,7 +102,7 @@ struct GuestThread {
 // Semaphore and clock waits park contexts. Callers can select individual slices or use
 // the bounded round-robin driver, including native idle deadline handling.
 // Native-dyld sessions can also deliver registered libpthread upcalls.
-class GuestThreadGroup : private GuestPthreadServices {
+class GuestThreadGroup : private GuestPthreadServices, private GuestThreadInspector {
 public:
     static constexpr std::uint64_t kStackArenaBase = 0x40000000000ULL;
     static constexpr std::uint64_t kStackSlotSize = 0x200000ULL;
@@ -113,7 +113,9 @@ public:
 
     GuestThreadGroup(GuestAddressSpace& vm, MachContext& mach,
                      std::uint64_t total_budget) noexcept
-        : vm_(vm), mach_(mach), remaining_(total_budget) {}
+        : vm_(vm), mach_(mach), remaining_(total_budget) {
+        mach_.set_thread_inspector(this);
+    }
 
     // Stack reservations belong to this group. Never double-reclaim them by
     // accidentally copying or moving the group that owns the leases.
@@ -123,6 +125,9 @@ public:
     GuestThreadGroup& operator=(GuestThreadGroup&&) = delete;
 
     ~GuestThreadGroup() noexcept override {
+        if (mach_.thread_inspector() == this) {
+            mach_.set_thread_inspector(nullptr);
+        }
         for (std::size_t i = 0; i < threads_.size(); ++i) {
             const GuestThread& thread = threads_[i];
             (void)mach_.discard_wait(thread.identity);
@@ -402,11 +407,60 @@ private:
         }
     }
 
+    [[nodiscard]] std::optional<GuestThreadInspection> inspect_thread(std::uint32_t thread_port) noexcept override {
+        for (auto& thread : threads_) {
+            if (thread.identity.thread_self_port != thread_port) continue;
+            if (thread.status == GuestThreadStatus::stopped) return std::nullopt;
+            GuestThreadInspection info{};
+            info.identity = thread.identity;
+            info.cpu = &thread.cpu;
+            info.instructions = thread.instructions_executed;
+            info.is_workloop = thread.workloop.has_value();
+            if (thread.owned_stack && thread.owned_stack->pthread_base != 0U) {
+                info.thread_handle = thread.owned_stack->pthread_base;
+            } else if (thread.cpu.tpidrro_el0 != 0U) {
+                info.thread_handle = thread.cpu.tpidrro_el0;
+            } else {
+                info.thread_handle = thread.identity.thread_id;
+            }
+            if (thread.cpu.tpidrro_el0 != 0U) {
+                info.dispatch_qaddr = thread.cpu.tpidrro_el0 + 0xa0U; // TSD slot 20 (__PTK_LIBDISPATCH_KEY0)
+            }
+            if (mach_.thread_suspend_count(thread_port) != 0U) {
+                info.run_state = 2U; // TH_STATE_STOPPED
+            } else if (const auto* wait = mach_.wait_continuation(thread.identity); wait && !wait->result) {
+                info.run_state = 3U; // TH_STATE_WAITING
+            } else {
+                info.run_state = 1U; // TH_STATE_RUNNING
+            }
+            return info;
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::vector<std::uint32_t> list_active_thread_ports() const override {
+        std::vector<std::uint32_t> ports;
+        ports.reserve(threads_.size());
+        for (const auto& thread : threads_) {
+            if (thread.status != GuestThreadStatus::stopped) {
+                ports.push_back(thread.identity.thread_self_port);
+            }
+        }
+        return ports;
+    }
+
+    void on_thread_suspend_changed(std::uint32_t, std::uint32_t) noexcept override {
+        refresh_thread_statuses();
+    }
+
     void refresh_thread_statuses() noexcept {
         for (auto& thread : threads_) {
             if (thread.status == GuestThreadStatus::stopped) continue;
             const auto* wait = mach_.wait_continuation(thread.identity);
-            thread.status = wait && !wait->result ? GuestThreadStatus::blocked : GuestThreadStatus::runnable;
+            const bool suspended = mach_.thread_suspend_count(thread.identity.thread_self_port) != 0U;
+            thread.status = (suspended || (wait && !wait->result))
+                ? GuestThreadStatus::blocked
+                : GuestThreadStatus::runnable;
         }
     }
 

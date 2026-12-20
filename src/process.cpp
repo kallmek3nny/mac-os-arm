@@ -298,6 +298,12 @@ ProcessResult run_process(
                         mach_dispatch.error,
                     };
                 }
+                if (cooperative) {
+                    const auto active_id = current_thread != nullptr ? *current_thread : mach_context.main_thread_identity();
+                    if (mach_context.thread_suspend_count(active_id.thread_self_port) != 0U) {
+                        return {ProcessStopReason::blocked, total_executed, 0, VmError::none, SyscallDispatchError::none, MachTrapDispatchError::none};
+                    }
+                }
             } else {
                 const SyscallDispatchResult dispatch =
                     dispatch_darwin_syscall(state, address_space, execution, host,

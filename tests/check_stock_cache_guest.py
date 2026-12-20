@@ -224,6 +224,7 @@ def main():
     modes.add_argument("--kqueue-dispatch-ipc", action="store_true", help="Exercise unmodified stock BSD kqueue EVFILT_VNODE/EVFILT_PROC, libdispatch DISPATCH_SOURCE_TYPE_VNODE/PROC, POSIX waitid(WNOWAIT)+waitpid, and cross-process AF_UNIX SCM_RIGHTS FD passing")
     modes.add_argument("--mach-vm", action="store_true", help="Exercise unmodified stock libsystem_kernel mach_vm_{region,region_recurse,read,read_overwrite,write,copy,inherit,behavior_set,msync,page_range_query} MIG RPCs")
     modes.add_argument("--fifo-sendfile-itimer", action="store_true", help="Exercise unmodified stock mkfifo named pipes across processes, Darwin sendfile(2) with sf_hdtr headers/trailers, and POSIX setitimer/getitimer SIGALRM delivery")
+    modes.add_argument("--mach-thread", action="store_true", help="Exercise unmodified stock task_threads, thread_suspend/resume, thread_info, and thread_get_state/thread_set_state GPR+NEON injection on a live pthread")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -328,7 +329,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -478,6 +479,11 @@ def main():
         inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
         symbol = "_sendfile"
         expected_stdout = b"stock fifo sendfile itimer ok\n"
+    elif args.mach_thread:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
+        symbol = "_task_threads"
+        expected_stdout = b"stock mach thread ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -1223,6 +1229,17 @@ def main():
                     "_poll", "_socketpair", "_recv", "_sendfile",
                     "_posix_spawn", "_waitpid", "_sigaction", "_sigsuspend", "_sigprocmask",
                     "_setitimer", "_getitimer", "_ualarm", "___error"]),
+            ]
+        elif args.mach_thread:
+            test_source = Path(__file__).resolve().parent / "guest" / "mach_thread_probe.c"
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_memset", "_sched_yield",
+                    "_pthread_create", "_pthread_join",
+                    "_mach_task_self_", "_mach_thread_self",
+                    "_mach_port_deallocate", "_mach_vm_deallocate",
+                    "_task_threads", "_thread_suspend", "_thread_resume",
+                    "_thread_info", "_thread_get_state", "_thread_set_state"]),
             ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"

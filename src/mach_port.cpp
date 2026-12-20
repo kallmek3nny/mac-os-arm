@@ -345,6 +345,7 @@ MachPortResult MachContext::port_type(std::uint32_t name) const noexcept {
     if (name == task_self_port_ || has_thread_port(name) || (name == host_self_port_ && has_host_self_send_right()) ||
         has_clock_send_right(name) || semaphore_status(name) == 0 || is_host_service_port(name)) return {0, send};
     if (is_exception_reply_port(name)) return {0, once};
+    if (retired_thread_ports_.find(name) != retired_thread_ports_.end()) return {0, dead};
     return {kMachKernInvalidName};
 }
 
@@ -864,6 +865,12 @@ std::uint32_t MachContext::mod_port_refs(std::uint32_t name, std::uint32_t right
             svc->second.send_refs = static_cast<std::uint32_t>(std::max<std::int64_t>(1, std::min<std::int64_t>(next, kMachPortUrefsMax)));
             return 0;
         }
+        if (name == task_self_port_ || has_thread_port(name)) {
+            if (right != kMachPortRightSend) return kMachKernInvalidRight;
+            if (delta < -static_cast<std::int32_t>(kMachPortUrefsMax) ||
+                delta > static_cast<std::int32_t>(kMachPortUrefsMax)) return kMachKernInvalidValue;
+            return 0;
+        }
         return port_type(name) ? kMachKernInvalidRight : kMachKernInvalidName;
     }
     auto& port = it->second;
@@ -921,6 +928,12 @@ std::uint32_t MachContext::deallocate_port(std::uint32_t name) noexcept {
     }
     if (is_exception_reply_port(name)) {
         (void)complete_exception_reply(name, {});
+        return 0;
+    }
+    if (name == task_self_port_ || has_thread_port(name)) {
+        return 0;
+    }
+    if (retired_thread_ports_.erase(name) > 0U) {
         return 0;
     }
     const bool released = name == host_self_port_ ? release_host_self_send_right() : release_clock_send_right(name) || release_semaphore(name);
@@ -1373,6 +1386,21 @@ bool MachContext::enqueue_ool_reply(std::uint32_t name, std::vector<std::byte> r
     if (it == local_ports_.end() || it->second.kind != PortKind::receive || it->second.messages.size() >= kMachMsgMaxQueueDepth) return false;
     QueuedMessage queued{std::move(reply), std::nullopt};
     queued.out_of_line_memory = std::move(arrays);
+    it->second.messages.push_back(std::move(queued));
+    offer_receive_message(name, it->second);
+    return true;
+}
+
+bool MachContext::enqueue_ool_ports_reply(std::uint32_t name, std::vector<std::byte> reply,
+    std::size_t descriptor_offset, std::uint32_t disposition, std::vector<std::uint32_t> targets) {
+    if (descriptor_offset > reply.size() || reply.size() - descriptor_offset < 16U) return false;
+    const auto it = local_ports_.find(name);
+    if (it == local_ports_.end() || it->second.kind != PortKind::receive ||
+        it->second.messages.size() >= kMachMsgMaxQueueDepth) {
+        return false;
+    }
+    QueuedMessage queued{std::move(reply), std::nullopt};
+    queued.out_of_line_ports.push_back({descriptor_offset, disposition, std::move(targets)});
     it->second.messages.push_back(std::move(queued));
     offer_receive_message(name, it->second);
     return true;
@@ -1949,7 +1977,7 @@ std::uint32_t MachContext::deliver_message(std::uint32_t member, std::uint32_t r
                 const auto target = grant.targets[name_index];
                 if (target == 0) {
                     write32(names, name_index * sizeof(std::uint32_t), 0);
-                } else if (is_host_service_port(target) && grant.disposition == kMachMsgTypeMoveSend) {
+                } else if ((is_host_service_port(target) || has_thread_port(target)) && grant.disposition == kMachMsgTypeMoveSend) {
                     write32(names, name_index * sizeof(std::uint32_t), target);
                 } else if (!live_endpoint(target)) {
                     write32(names, name_index * sizeof(std::uint32_t), kMachPortDead);

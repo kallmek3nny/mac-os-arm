@@ -511,6 +511,24 @@ struct MachPortReceiveStatus {
     bool no_senders_requested{};
 };
 
+struct GuestThreadInspection {
+    MachThreadIdentity identity{};
+    CpuState* cpu{};
+    std::uint64_t instructions{};
+    std::uint64_t thread_handle{};
+    std::uint64_t dispatch_qaddr{};
+    std::uint32_t run_state{1U}; // TH_STATE_RUNNING=1, STOPPED=2, WAITING=3
+    bool is_workloop{};
+};
+
+class GuestThreadInspector {
+public:
+    virtual ~GuestThreadInspector() = default;
+    [[nodiscard]] virtual std::optional<GuestThreadInspection> inspect_thread(std::uint32_t thread_port) noexcept = 0;
+    [[nodiscard]] virtual std::vector<std::uint32_t> list_active_thread_ports() const = 0;
+    virtual void on_thread_suspend_changed(std::uint32_t thread_port, std::uint32_t suspend_count) noexcept = 0;
+};
+
 class MachContext {
 public:
     // Synthetic POSIX pid namespace: one stable pid per translated process
@@ -632,6 +650,12 @@ public:
 
     [[nodiscard]] bool has_thread_port(std::uint32_t port) const noexcept;
     [[nodiscard]] std::optional<MachThreadIdentity> find_thread_by_port(std::uint32_t port) const noexcept;
+    void set_thread_inspector(GuestThreadInspector* inspector) noexcept { thread_inspector_ = inspector; }
+    [[nodiscard]] GuestThreadInspector* thread_inspector() const noexcept { return thread_inspector_; }
+    [[nodiscard]] std::vector<std::uint32_t> active_thread_ports() const;
+    [[nodiscard]] std::uint32_t thread_suspend_count(std::uint32_t port) const noexcept;
+    [[nodiscard]] std::uint32_t suspend_thread(std::uint32_t port) noexcept;
+    [[nodiscard]] std::uint32_t resume_thread(std::uint32_t port) noexcept;
     [[nodiscard]] GuestSignalState& signals() noexcept { return signals_; }
     [[nodiscard]] const GuestSignalState& signals() const noexcept { return signals_; }
     [[nodiscard]] GuestThreadSignalState& thread_signals(std::uint64_t thread_id);
@@ -908,6 +932,8 @@ public:
         GuestAddressSpace& memory, GuestAddressSpace&& prepared, std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool enqueue_ool_reply(std::uint32_t port, std::vector<std::byte> message,
         std::vector<MachMessageOolMemory> arrays);
+    [[nodiscard]] bool enqueue_ool_ports_reply(std::uint32_t port, std::vector<std::byte> message,
+        std::size_t descriptor_offset, std::uint32_t disposition, std::vector<std::uint32_t> targets);
     [[nodiscard]] const std::vector<std::byte>* peek_message(std::uint32_t port) const noexcept;
     [[nodiscard]] bool pop_message(std::uint32_t port) noexcept;
     [[nodiscard]] std::size_t queued_message_count(std::uint32_t port) const noexcept;
@@ -994,6 +1020,9 @@ private:
     std::uint64_t next_worker_serial_{};
     std::array<std::optional<MachThreadIdentity>, kMaxGuestThreads - 1U>
         active_worker_threads_{};
+    GuestThreadInspector* thread_inspector_{nullptr};
+    std::unordered_map<std::uint32_t, std::uint32_t> thread_suspend_counts_;
+    std::unordered_map<std::uint32_t, bool> retired_thread_ports_;
     struct QueuedMessage {
         struct ReplyRight {
             std::uint32_t target{};
