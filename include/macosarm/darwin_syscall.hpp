@@ -572,6 +572,13 @@ constexpr std::uint64_t kDarwinSysGetsid = 310;
 constexpr std::uint64_t kDarwinSysLchown = 364;
 constexpr std::uint64_t kDarwinSysShmOpen = 266;
 constexpr std::uint64_t kDarwinSysShmUnlink = 267;
+constexpr std::uint64_t kDarwinSysSemOpen = 268;
+constexpr std::uint64_t kDarwinSysSemClose = 269;
+constexpr std::uint64_t kDarwinSysSemUnlink = 270;
+constexpr std::uint64_t kDarwinSysSemWait = 271;
+constexpr std::uint64_t kDarwinSysSemTrywait = 272;
+constexpr std::uint64_t kDarwinSysSemPost = 273;
+constexpr std::uint64_t kDarwinSysSemWaitNocancel = 420;
 constexpr std::uint64_t kDarwinSysChmodExtended = 282;
 constexpr std::uint64_t kDarwinSysFchmodExtended = 283;
 constexpr std::uint64_t kDarwinSysStat64Extended = 341;
@@ -1408,6 +1415,80 @@ public:
     [[nodiscard]] virtual HostPathOperationResult shm_unlink_object(std::string_view name) {
         static_cast<void>(name);
         return {kDarwinErrnoEnosys};
+    }
+
+    struct HostPosixSemOpenResult {
+        std::uint64_t handle{};
+        std::uint64_t sem_id{};
+        std::uint32_t error{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0U; }
+    };
+    struct HostPosixSemOpResult {
+        std::uint64_t sem_id{};
+        bool acquired{};
+        std::uint32_t error{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0U; }
+    };
+    struct HostProcFdEntry {
+        std::int32_t fd{-1};
+        std::uint32_t fdtype{};
+    };
+    struct HostProcFdVnodeInfo {
+        std::uint32_t open_flags{};
+        std::int64_t offset{};
+        std::uint32_t guard_flags{};
+        HostFileStatus status{};
+        std::string path{};
+        std::uint32_t error{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0U; }
+    };
+
+    [[nodiscard]] virtual HostPosixSemOpenResult open_posix_sem(
+        std::string_view name, std::uint32_t flags, std::uint32_t mode, std::uint32_t value) {
+        static_cast<void>(name);
+        static_cast<void>(flags);
+        static_cast<void>(mode);
+        static_cast<void>(value);
+        return {0U, 0U, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult close_posix_sem(std::uint64_t handle) {
+        static_cast<void>(handle);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPathOperationResult unlink_posix_sem(std::string_view name) {
+        static_cast<void>(name);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostPosixSemOpResult trywait_posix_sem(std::uint64_t handle) {
+        static_cast<void>(handle);
+        return {0U, false, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual std::optional<std::uint64_t> resolve_posix_sem_id(std::uint64_t handle) {
+        static_cast<void>(handle);
+        return std::nullopt;
+    }
+
+    [[nodiscard]] virtual HostPosixSemOpResult post_posix_sem(std::uint64_t handle, bool consumed_by_waiter) {
+        static_cast<void>(handle);
+        static_cast<void>(consumed_by_waiter);
+        return {0U, false, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual std::string current_working_directory() {
+        return "/";
+    }
+
+    [[nodiscard]] virtual std::vector<HostProcFdEntry> list_open_descriptors() {
+        return {};
+    }
+
+    [[nodiscard]] virtual HostProcFdVnodeInfo describe_descriptor_vnode(std::int32_t fd) {
+        static_cast<void>(fd);
+        return {0U, 0, 0U, {}, {}, kDarwinErrnoEbadf};
     }
 
     [[nodiscard]] virtual HostPathOperationResult check_access(

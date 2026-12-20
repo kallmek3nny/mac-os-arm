@@ -143,6 +143,26 @@ std::uint32_t MachContext::begin_io_wait(const MachWaitContinuation& continuatio
         : (result == kMachKernResourceShortage ? kDarwinErrnoEnomem : kDarwinErrnoEinval);
 }
 
+std::uint32_t MachContext::begin_posix_sem_wait(const MachWaitContinuation& continuation) noexcept {
+    if (continuation.kind != MachWaitKind::posix_sem || continuation.arguments[0] == 0U) return kDarwinErrnoEinval;
+    const auto result = register_wait(continuation);
+    return result == kMachKernSuccess ? 0U
+        : (result == kMachKernResourceShortage ? kDarwinErrnoEnomem : kDarwinErrnoEinval);
+}
+
+bool MachContext::wake_posix_sem_waiter(std::uint64_t sem_id) noexcept {
+    if (sem_id == 0U) return false;
+    WaitRecord* selected = nullptr;
+    for (auto& wait : waits_) {
+        if (!wait || wait->continuation.result || wait->continuation.kind != MachWaitKind::posix_sem) continue;
+        if (wait->continuation.arguments[0] != sem_id) continue;
+        if (!selected || wait->sequence < selected->sequence) selected = &*wait;
+    }
+    if (selected == nullptr) return false;
+    selected->continuation.result = 0U;
+    return true;
+}
+
 bool MachContext::has_active_io_wait() const noexcept {
     for (const auto& wait : waits_) {
         if (wait && !wait->continuation.result && wait->continuation.kind == MachWaitKind::io_wait &&
@@ -291,6 +311,7 @@ bool MachContext::interrupt_wait(MachThreadIdentity thread) noexcept {
             case MachWaitKind::signal_wait:
             case MachWaitKind::io_wait:
             case MachWaitKind::workloop_sync:
+            case MachWaitKind::posix_sem:
                 wait->continuation.result = kDarwinErrnoEintr;
                 break;
             case MachWaitKind::psynch:
@@ -429,6 +450,7 @@ void MachContext::expire_waits(std::uint64_t now) noexcept {
                 wait->continuation.result = kMachKernFailure;
                 break;
             case MachWaitKind::workloop_sync:
+            case MachWaitKind::posix_sem:
                 wait->continuation.result = kDarwinErrnoEtimedout;
                 break;
             }

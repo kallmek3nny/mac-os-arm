@@ -110,6 +110,11 @@ ProcessResult run_process(
                 state.x[0] = error ? error : completed->arguments[2];
                 if (error) state.pstate |= kA64PstateCarry;
                 else state.pstate &= ~kA64PstateCarry;
+            } else if (completed->kind == MachWaitKind::posix_sem) {
+                const auto error = *completed->result;
+                state.x[0] = error;
+                if (error) state.pstate |= kA64PstateCarry;
+                else state.pstate &= ~kA64PstateCarry;
             } else if (completed->kind == MachWaitKind::io_wait) {
                 if (completed->io_wait.active && completed->io_wait.has_pselect_mask) {
                     mach_context.thread_signals(completed->thread.thread_id).mask = completed->io_wait.saved_sigmask;

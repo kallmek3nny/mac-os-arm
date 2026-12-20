@@ -1335,6 +1335,12 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     std::shared_ptr<macosarm::HostFSEventsBus> fsevents_bus_;
     std::uint32_t process_id_{1U};
     std::map<std::int32_t, GuestDescriptor> descriptors_;
+    struct OpenPosixSem {
+        std::shared_ptr<macosarm::PosixSemState> state;
+        std::uint32_t open_refs{1U};
+    };
+    std::unordered_map<std::uint64_t, OpenPosixSem> posix_sems_;
+    std::uint64_t next_sem_handle_{0x1000ULL};
     std::optional<SpawnEnvironment> spawn_env_;
     std::vector<ChildExitRecord> children_;
     // Includes descriptions retained solely by a live shared mapping.
@@ -2893,6 +2899,135 @@ public:
 
     macosarm::HostPathOperationResult shm_unlink_object(std::string_view name) override {
         return {shm_registry_->unlink_object(name)};
+    }
+
+    HostPosixSemOpenResult open_posix_sem(
+        std::string_view name, std::uint32_t flags, std::uint32_t mode, std::uint32_t value) override {
+        static_cast<void>(mode);
+        const auto opened = shm_registry_->semaphores().open_semaphore(name, flags, value);
+        if (opened.error != 0U) return {0U, 0U, opened.error};
+        // Per POSIX/XNU: repeated sem_open on the same named semaphore in one process returns the same handle.
+        for (auto& [handle, entry] : posix_sems_) {
+            if (entry.state && entry.state->id == opened.state->id) {
+                ++entry.open_refs;
+                return {handle, opened.state->id, 0U};
+            }
+        }
+        const std::uint64_t handle = next_sem_handle_++;
+        const std::uint64_t id = opened.state->id;
+        posix_sems_.emplace(handle, OpenPosixSem{opened.state, 1U});
+        return {handle, id, 0U};
+    }
+
+    macosarm::HostPathOperationResult close_posix_sem(std::uint64_t handle) override {
+        const auto it = posix_sems_.find(handle);
+        if (it == posix_sems_.end()) return {macosarm::kDarwinErrnoEinval};
+        if (it->second.open_refs > 1U) {
+            --it->second.open_refs;
+        } else {
+            posix_sems_.erase(it);
+        }
+        return {0U};
+    }
+
+    macosarm::HostPathOperationResult unlink_posix_sem(std::string_view name) override {
+        return {shm_registry_->semaphores().unlink_semaphore(name)};
+    }
+
+    HostPosixSemOpResult trywait_posix_sem(std::uint64_t handle) override {
+        const auto it = posix_sems_.find(handle);
+        if (it == posix_sems_.end() || !it->second.state) return {0U, false, macosarm::kDarwinErrnoEinval};
+        auto& st = *it->second.state;
+        std::lock_guard<std::mutex> lock(st.mutex);
+        if (st.value > 0U) {
+            --st.value;
+            return {st.id, true, 0U};
+        }
+        return {st.id, false, macosarm::kDarwinErrnoEagain};
+    }
+
+    std::optional<std::uint64_t> resolve_posix_sem_id(std::uint64_t handle) override {
+        const auto it = posix_sems_.find(handle);
+        if (it == posix_sems_.end() || !it->second.state) return std::nullopt;
+        return it->second.state->id;
+    }
+
+    HostPosixSemOpResult post_posix_sem(std::uint64_t handle, bool consumed_by_waiter) override {
+        const auto it = posix_sems_.find(handle);
+        if (it == posix_sems_.end() || !it->second.state) return {0U, false, macosarm::kDarwinErrnoEinval};
+        auto& st = *it->second.state;
+        std::lock_guard<std::mutex> lock(st.mutex);
+        if (!consumed_by_waiter) {
+            if (st.value >= macosarm::PosixSemRegistry::kSemValueMax) {
+                return {st.id, false, macosarm::kDarwinErrnoEoverflow};
+            }
+            ++st.value;
+        }
+        return {st.id, true, 0U};
+    }
+
+    std::string current_working_directory() override {
+        return current_directory_.empty() ? std::string("/") : current_directory_;
+    }
+
+    std::vector<HostProcFdEntry> list_open_descriptors() override {
+        std::vector<HostProcFdEntry> out;
+        out.reserve(descriptors_.size());
+        for (const auto& [fd, desc] : descriptors_) {
+            std::uint32_t fdtype = 1U; // PROX_FDTYPE_VNODE
+            if (desc.io) {
+                switch (desc.io->kind()) {
+                case macosarm::GuestIoKind::pipe_read:
+                case macosarm::GuestIoKind::pipe_write:
+                case macosarm::GuestIoKind::named_fifo:
+                    fdtype = 6U; // PROX_FDTYPE_PIPE
+                    break;
+                case macosarm::GuestIoKind::unix_socket:
+                case macosarm::GuestIoKind::inet_socket:
+                    fdtype = 2U; // PROX_FDTYPE_SOCKET
+                    break;
+                case macosarm::GuestIoKind::kqueue:
+                    fdtype = 5U; // PROX_FDTYPE_KQUEUE
+                    break;
+                default:
+                    fdtype = 1U; // PROX_FDTYPE_VNODE (char device / pty)
+                    break;
+                }
+            } else if (desc.file && desc.file->shm_backing) {
+                fdtype = 3U; // PROX_FDTYPE_PSHM
+            }
+            out.push_back({fd, fdtype});
+        }
+        return out;
+    }
+
+    HostProcFdVnodeInfo describe_descriptor_vnode(std::int32_t fd) override {
+        const auto it = descriptors_.find(fd);
+        if (it == descriptors_.end()) return {0U, 0, 0U, {}, {}, macosarm::kDarwinErrnoEbadf};
+        const auto st = file_status(fd);
+        if (!st) return {0U, 0, 0U, {}, {}, st.error};
+        HostProcFdVnodeInfo out{};
+        out.status = st.status;
+        out.guard_flags = it->second.guard_flags;
+        if (it->second.file) {
+            out.open_flags = it->second.file->status_flags;
+            out.offset = it->second.file->offset();
+            out.path = it->second.file->guest_path;
+        } else if (it->second.io) {
+            if (it->second.io->kind() == macosarm::GuestIoKind::unix_socket ||
+                it->second.io->kind() == macosarm::GuestIoKind::inet_socket ||
+                it->second.io->kind() == macosarm::GuestIoKind::kqueue ||
+                it->second.io->kind() == macosarm::GuestIoKind::pipe_read ||
+                it->second.io->kind() == macosarm::GuestIoKind::pipe_write) {
+                return {0U, 0, 0U, {}, {}, macosarm::kDarwinErrnoEnotsup};
+            }
+            out.open_flags = it->second.io->status_flags();
+            out.path = io_engine_->virtual_device_path(*it->second.io);
+        } else {
+            out.open_flags = (it->second.stream == 0) ? macosarm::kDarwinOpenReadOnly : macosarm::kDarwinOpenWriteOnly;
+            out.path = "/dev/tty";
+        }
+        return out;
     }
 
     macosarm::HostOpenResult open_file(std::string_view path, std::uint32_t flags, std::uint32_t mode) override {
@@ -5726,6 +5861,8 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
     child_host.virtual_cache_images_ = virtual_cache_images_;
     child_host.controlling_tty_ = controlling_tty_;
     child_host.descriptors_ = descriptors_; // fork preserves all descriptors including O_CLOEXEC
+    child_host.posix_sems_ = posix_sems_;
+    child_host.next_sem_handle_ = next_sem_handle_;
     SpawnEnvironment child_env = *spawn_env_;
     ++child_env.spawn_depth;
     child_env.parent_pid = parent_mach.process_id();

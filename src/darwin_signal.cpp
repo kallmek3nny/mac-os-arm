@@ -212,10 +212,14 @@ bool MachContext::wake_signal_waiters(std::uint32_t signum,
     }
 
     // Wake a thread parked in an interruptible I/O wait (poll/select/kevent/read/write)
-    // if it can take this unmasked, non-ignored signal.
+    // or POSIX sem_wait if it can take this unmasked, non-ignored signal.
     WaitRecord* selected_io = nullptr;
     for (auto& wait : waits_) {
-        if (!wait || wait->continuation.result || wait->continuation.kind != MachWaitKind::io_wait) continue;
+        if (!wait || wait->continuation.result) continue;
+        if (wait->continuation.kind != MachWaitKind::io_wait &&
+            wait->continuation.kind != MachWaitKind::posix_sem) {
+            continue;
+        }
         if (target_thread_id && wait->continuation.thread.thread_id != *target_thread_id) continue;
         const auto* tstate = find_thread_signals(wait->continuation.thread.thread_id);
         const std::uint32_t mask = tstate ? tstate->mask : 0U;

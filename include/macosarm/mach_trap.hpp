@@ -298,6 +298,7 @@ enum class MachWaitKind {
     psynch,
     exception_reply,
     workloop_sync,
+    posix_sem,
 };
 
 struct GuestExceptionHandler {
@@ -664,6 +665,8 @@ public:
     [[nodiscard]] std::uint32_t begin_signal_suspend_wait(const MachWaitContinuation& continuation) noexcept;
     [[nodiscard]] std::uint32_t begin_signal_wait(const MachWaitContinuation& continuation) noexcept;
     [[nodiscard]] std::uint32_t begin_io_wait(const MachWaitContinuation& continuation) noexcept;
+    [[nodiscard]] std::uint32_t begin_posix_sem_wait(const MachWaitContinuation& continuation) noexcept;
+    [[nodiscard]] bool wake_posix_sem_waiter(std::uint64_t sem_id) noexcept;
     [[nodiscard]] GuestPsynchState& psynch() noexcept { return psynch_; }
     [[nodiscard]] std::uint32_t begin_psynch_wait(const MachWaitContinuation& continuation) noexcept;
     [[nodiscard]] bool wake_psynch_waiter(MachThreadIdentity thread, std::uint32_t retval) noexcept;

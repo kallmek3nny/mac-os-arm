@@ -172,6 +172,60 @@ private:
 };
 
 // In-process POSIX shared memory namespace shared by guest syscalls and host daemons.
+struct PosixSemState {
+    std::uint64_t id{};
+    std::uint32_t value{};
+    std::mutex mutex;
+
+    PosixSemState(std::uint64_t sem_id, std::uint32_t initial_value) noexcept
+        : id(sem_id), value(initial_value) {}
+};
+
+class PosixSemRegistry {
+public:
+    static constexpr std::uint32_t kSemValueMax = 32767U;
+
+    struct OpenResult {
+        std::shared_ptr<PosixSemState> state{};
+        std::uint32_t error{};
+    };
+
+    [[nodiscard]] OpenResult open_semaphore(
+        std::string_view name, std::uint32_t flags, std::uint32_t initial_value) {
+        if (name.empty()) return {{}, kDarwinErrnoEinval};
+        if (name.size() > 255U) return {{}, kDarwinErrnoEnametoolong};
+        const bool create = (flags & kDarwinOpenCreate) != 0U;
+        const bool excl = (flags & kDarwinOpenExclusive) != 0U;
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::string key(name);
+        if (const auto it = named_.find(key); it != named_.end()) {
+            if (create && excl) return {{}, kDarwinErrnoEexist};
+            return {it->second, 0U};
+        }
+        if (!create) return {{}, kDarwinErrnoEnoent};
+        if (initial_value > kSemValueMax) return {{}, kDarwinErrnoEinval};
+        auto st = std::make_shared<PosixSemState>(next_id_++, initial_value);
+        named_.emplace(key, st);
+        return {std::move(st), 0U};
+    }
+
+    [[nodiscard]] std::uint32_t unlink_semaphore(std::string_view name) {
+        if (name.empty()) return kDarwinErrnoEinval;
+        if (name.size() > 255U) return kDarwinErrnoEnametoolong;
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = named_.find(std::string(name));
+        if (it == named_.end()) return kDarwinErrnoEnoent;
+        named_.erase(it);
+        return 0U;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string, std::shared_ptr<PosixSemState>> named_;
+    std::uint64_t next_id_{1ULL};
+};
+
 class PosixShmRegistry {
 public:
     struct OpenResult {
@@ -232,6 +286,9 @@ public:
         return 0U;
     }
 
+    [[nodiscard]] PosixSemRegistry& semaphores() noexcept { return semaphores_; }
+    [[nodiscard]] const PosixSemRegistry& semaphores() const noexcept { return semaphores_; }
+
 private:
     struct Entry {
         std::shared_ptr<PosixShmBacking> backing;
@@ -241,6 +298,7 @@ private:
     mutable std::mutex mutex_;
     std::unordered_map<std::string, Entry> objects_;
     std::uint64_t next_identity_{0x7000000000000001ULL};
+    PosixSemRegistry semaphores_;
 };
 
 } // namespace macosarm
