@@ -430,6 +430,7 @@ constexpr std::uint32_t kDarwinFcntlSetfd = 2; // F_SETFD
 constexpr std::uint32_t kDarwinFcntlGetfl = 3; // F_GETFL
 constexpr std::uint32_t kDarwinFcntlSetfl = 4; // F_SETFL
 constexpr std::uint32_t kDarwinFcntlGetpath = 50; // F_GETPATH
+constexpr std::uint32_t kDarwinFcntlGetpathNofirmlink = 102; // F_GETPATH_NOFIRMLINK
 constexpr std::uint32_t kDarwinFcntlDupfdCloexec = 67; // F_DUPFD_CLOEXEC
 constexpr std::uint32_t kDarwinFcntlSetnosigpipe = 73; // F_SETNOSIGPIPE
 constexpr std::uint32_t kDarwinFcntlGetnosigpipe = 74; // F_GETNOSIGPIPE
@@ -570,6 +571,8 @@ constexpr std::uint64_t kDarwinSysListxattr = 240;
 constexpr std::uint64_t kDarwinSysFlistxattr = 241;
 constexpr std::uint64_t kDarwinSysGetsid = 310;
 constexpr std::uint64_t kDarwinSysLchown = 364;
+constexpr std::uint64_t kDarwinSysMlock = 203;
+constexpr std::uint64_t kDarwinSysMunlock = 204;
 constexpr std::uint64_t kDarwinSysSemctl = 254;
 constexpr std::uint64_t kDarwinSysSemget = 255;
 constexpr std::uint64_t kDarwinSysSemop = 256;
@@ -598,6 +601,8 @@ constexpr std::uint64_t kDarwinSysStat64Extended = 341;
 constexpr std::uint64_t kDarwinSysLstat64Extended = 342;
 constexpr std::uint64_t kDarwinSysFstat64Extended = 343;
 constexpr std::uint64_t kDarwinSysFsgetpath = 427;
+constexpr std::uint64_t kDarwinSysFileportMakeport = 430;
+constexpr std::uint64_t kDarwinSysFileportMakefd = 431;
 constexpr std::uint64_t kDarwinSysGuardedOpenNp = 441;
 constexpr std::uint64_t kDarwinSysGuardedCloseNp = 442;
 constexpr std::uint64_t kDarwinSysChangeFdguardNp = 444;
@@ -670,6 +675,7 @@ constexpr std::int32_t kDarwinFcntlSetlk = 8;
 constexpr std::int32_t kDarwinFcntlSetlkw = 9;
 constexpr std::int32_t kDarwinFcntlSetlkwTimeout = 10;
 constexpr std::int32_t kDarwinFcntlPreallocate = 42;
+constexpr std::int32_t kDarwinFcntlSetsize = 43;
 constexpr std::int32_t kDarwinFcntlRdadvise = 44;
 constexpr std::int32_t kDarwinFcntlNocache = 48;
 constexpr std::int32_t kDarwinFcntlFullfsync = 51;
@@ -1504,6 +1510,22 @@ public:
     [[nodiscard]] virtual HostProcFdVnodeInfo describe_descriptor_vnode(std::int32_t fd) {
         static_cast<void>(fd);
         return {0U, 0, 0U, {}, {}, kDarwinErrnoEbadf};
+    }
+
+    struct HostFileportExportResult {
+        std::shared_ptr<void> object{};
+        std::uint32_t error{};
+        [[nodiscard]] explicit operator bool() const noexcept { return error == 0U && object != nullptr; }
+    };
+
+    [[nodiscard]] virtual HostFileportExportResult export_fileport_descriptor(std::int32_t fd) {
+        static_cast<void>(fd);
+        return {{}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostOpenResult adopt_fileport_descriptor(std::shared_ptr<void> object) {
+        static_cast<void>(object);
+        return {0, kDarwinErrnoEnosys};
     }
 
     [[nodiscard]] virtual SysvIpcRegistry* sysv_ipc_registry() {

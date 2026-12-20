@@ -315,6 +315,27 @@ std::uint32_t MachContext::create_task_voucher(GuestAddressSpace& memory, std::u
     }
 }
 
+std::optional<std::uint32_t> MachContext::create_fileport(std::shared_ptr<void> object) {
+    if (!object) return std::nullopt;
+    try {
+        LocalPort port;
+        port.kind = PortKind::fileport;
+        port.refs = 1;
+        port.fileport_object = std::move(object);
+        return allocate_local_name(std::move(port));
+    } catch (const std::bad_alloc&) {
+        return std::nullopt;
+    }
+}
+
+std::shared_ptr<void> MachContext::lookup_fileport(std::uint32_t name) const noexcept {
+    const auto it = local_ports_.find(name);
+    if (it == local_ports_.end() || it->second.kind != PortKind::fileport || it->second.refs == 0U) {
+        return nullptr;
+    }
+    return it->second.fileport_object;
+}
+
 bool MachContext::is_local_message_destination(std::uint32_t name) const noexcept {
     if (live_endpoint(name)) return true;
     const auto it = local_ports_.find(name);
@@ -336,7 +357,8 @@ MachPortResult MachContext::port_type(std::uint32_t name) const noexcept {
             if (it->second.receive_in_transit) return it->second.refs ? MachPortResult{0, send} : MachPortResult{kMachKernInvalidName};
             return {0, receive | (it->second.refs ? send : 0U)};
         case PortKind::send_once: return {0, once};
-        case PortKind::task_voucher: return {0, send};
+        case PortKind::task_voucher:
+        case PortKind::fileport: return {0, send};
         case PortKind::dead_name: return {0, dead};
         case PortKind::port_set: return {0, set};
         case PortKind::reserved_send_once: return {kMachKernInvalidName};
@@ -892,7 +914,8 @@ std::uint32_t MachContext::mod_port_refs(std::uint32_t name, std::uint32_t right
     if (count < 0) return kMachKernInvalidValue;
     port.refs = static_cast<std::uint32_t>(std::min(count, static_cast<std::int64_t>(kMachPortUrefsMax)));
     if (right == kMachPortRightSend && !port.refs) check_no_senders(name);
-    if (port.refs == 0 && (port.kind == PortKind::dead_name || port.kind == PortKind::task_voucher)) local_ports_.erase(it);
+    if (port.refs == 0 && (port.kind == PortKind::dead_name || port.kind == PortKind::task_voucher ||
+                           port.kind == PortKind::fileport)) local_ports_.erase(it);
     return 0;
 }
 
@@ -909,7 +932,8 @@ void MachContext::consume_local_send(std::uint32_t name) noexcept {
     else if (port.refs != kMachPortUrefsMax && port.refs != 0) {
         --port.refs;
         if (port.kind == PortKind::receive && !port.refs) check_no_senders(name);
-        if ((port.kind == PortKind::dead_name || port.kind == PortKind::task_voucher) && port.refs == 0) local_ports_.erase(it);
+        if ((port.kind == PortKind::dead_name || port.kind == PortKind::task_voucher ||
+             port.kind == PortKind::fileport) && port.refs == 0) local_ports_.erase(it);
     }
 }
 
@@ -1509,6 +1533,10 @@ std::uint32_t MachContext::send_local_message(MachMessageSend& send, bool nonblo
         } else if (port.kind == PortKind::receive) {
             const bool make = disposition == kMachMsgTypeMakeSend || disposition == kMachMsgTypeMakeSendOnce;
             if (make ? !port.receive_in_transit : port.refs != 0) return name;
+        } else if (port.kind == PortKind::fileport && reply &&
+                   (disposition == kMachMsgTypeCopySend || disposition == kMachMsgTypeMoveSend) &&
+                   port.refs != 0) {
+            return name;
         }
         return std::nullopt;
     };
@@ -1711,7 +1739,12 @@ std::uint32_t MachContext::send_local_message(MachMessageSend& send, bool nonblo
     try {
         port_grants.reserve(transfers.size());
         for (const auto& transfer : transfers) {
-            port_grants.push_back({transfer.target, transfer.delivered, transfer.name_offset});
+            std::shared_ptr<void> fp_obj;
+            if (const auto fit = local_ports_.find(transfer.target);
+                fit != local_ports_.end() && fit->second.kind == PortKind::fileport) {
+                fp_obj = fit->second.fileport_object;
+            }
+            port_grants.push_back({transfer.target, transfer.delivered, transfer.name_offset, std::move(fp_obj)});
         }
     } catch (const std::bad_alloc&) {
         return kMachSendNoBuffer;
@@ -1887,11 +1920,15 @@ std::uint32_t MachContext::deliver_message(std::uint32_t member, std::uint32_t r
     bool reserved_voucher = false;
     std::optional<std::uint32_t> send_target;
     std::vector<std::optional<std::uint32_t>> port_once_names;
+    std::vector<std::optional<std::uint32_t>> port_fileport_names;
     std::vector<std::vector<std::optional<std::uint32_t>>> ool_port_once_names;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> out_of_line_mappings;
     const auto rollback_aliases = [&]() noexcept {
         // Unwind reservations newest-first to restore the name allocator.
         if (reserved_voucher) rollback_local_name(voucher_name);
+        for (auto name = port_fileport_names.rbegin(); name != port_fileport_names.rend(); ++name) {
+            if (*name) rollback_local_name(**name);
+        }
         for (auto name = port_once_names.rbegin(); name != port_once_names.rend(); ++name) {
             if (*name) rollback_local_name(**name);
         }
@@ -1908,6 +1945,7 @@ std::uint32_t MachContext::deliver_message(std::uint32_t member, std::uint32_t r
     try {
         auto bytes = front.bytes;
         port_once_names.resize(front.port_grants.size());
+        port_fileport_names.resize(front.port_grants.size());
         out_of_line_mappings.reserve(front.out_of_line_memory.size() + front.out_of_line_ports.size());
         for (const auto& transfer : front.out_of_line_memory) {
             if (transfer.bytes.empty()) {
@@ -2040,6 +2078,23 @@ std::uint32_t MachContext::deliver_message(std::uint32_t member, std::uint32_t r
             const auto& grant = front.port_grants[index];
             if (grant.target == 0) {
                 write32(bytes, grant.offset, 0);
+            } else if (grant.fileport_object != nullptr) {
+                const auto fit = local_ports_.find(grant.target);
+                if (fit != local_ports_.end() && fit->second.kind == PortKind::fileport) {
+                    write32(bytes, grant.offset, grant.target);
+                } else {
+                    LocalPort fp;
+                    fp.kind = PortKind::reserved_send_once;
+                    fp.refs = 1;
+                    fp.fileport_object = grant.fileport_object;
+                    port_fileport_names[index] = allocate_local_name(std::move(fp));
+                    if (!port_fileport_names[index]) {
+                        rollback_aliases();
+                        rollback_out_of_line_mappings();
+                        return kMachRcvHeaderError | kMachMsgIpcSpace;
+                    }
+                    write32(bytes, grant.offset, *port_fileport_names[index]);
+                }
             } else if (is_host_service_port(grant.target) && grant.type == kMachMsgTypeMoveSend) {
                 write32(bytes, grant.offset, grant.target);
             } else if (!live_endpoint(grant.target)) {
@@ -2108,7 +2163,12 @@ std::uint32_t MachContext::deliver_message(std::uint32_t member, std::uint32_t r
     }
     for (std::size_t index = 0; index < front.port_grants.size(); ++index) {
         const auto& grant = front.port_grants[index];
-        if (port_once_names[index]) {
+        if (port_fileport_names[index]) {
+            local_ports_.at(*port_fileport_names[index]).kind = PortKind::fileport;
+        } else if (grant.fileport_object != nullptr) {
+            auto& refs = local_ports_.at(grant.target).refs;
+            if (refs < kMachPortUrefsMax) ++refs;
+        } else if (port_once_names[index]) {
             local_ports_.at(*port_once_names[index]).kind = PortKind::send_once;
         } else if (const auto svc = host_services_.find(grant.target); svc != host_services_.end()) {
             if (svc->second.send_refs < kMachPortUrefsMax) ++svc->second.send_refs;

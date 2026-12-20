@@ -2970,6 +2970,32 @@ public:
         return {st.id, true, 0U};
     }
 
+    HostFileportExportResult export_fileport_descriptor(std::int32_t fd) override {
+        const auto it = descriptors_.find(fd);
+        if (it == descriptors_.end()) return {{}, macosarm::kDarwinErrnoEbadf};
+        // XNU rejects creating a fileport for a kqueue descriptor (ENOTSUP).
+        if (it->second.io && it->second.io->kind() == macosarm::GuestIoKind::kqueue) {
+            return {{}, macosarm::kDarwinErrnoEnotsup};
+        }
+        auto copy = std::make_shared<GuestDescriptor>(it->second);
+        copy->close_on_exec = false;
+        copy->guard.reset();
+        copy->guard_flags = 0U;
+        return {std::move(copy), 0U};
+    }
+
+    macosarm::HostOpenResult adopt_fileport_descriptor(std::shared_ptr<void> object) override {
+        if (!object) return {0, macosarm::kDarwinErrnoEinval};
+        const auto desc = std::static_pointer_cast<GuestDescriptor>(std::move(object));
+        GuestDescriptor installed = *desc;
+        installed.close_on_exec = false;
+        installed.guard.reset();
+        installed.guard_flags = 0U;
+        const std::int32_t fd = allocate_descriptor(std::move(installed));
+        if (fd < 0) return {0, kGuestErrnoEmfile};
+        return {fd, 0U};
+    }
+
     macosarm::SysvIpcRegistry* sysv_ipc_registry() override {
         return sysv_ipc_registry_.get();
     }

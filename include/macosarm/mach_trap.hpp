@@ -606,6 +606,7 @@ public:
         executable_uuid_ = parent.executable_uuid_;
         executable_path_ = parent.executable_path_;
         umask_ = parent.umask_;
+        process_priority_ = parent.process_priority_;
         sysv_shm_attachments_ = parent.sysv_shm_attachments_;
         pthread_registration_ = parent.pthread_registration_;
         pthread_registration_preflight_ = parent.pthread_registration_preflight_;
@@ -631,6 +632,22 @@ public:
         umask_ = next & 0777U;
         return old;
     }
+    [[nodiscard]] std::int32_t process_priority() const noexcept { return process_priority_; }
+    void set_process_priority(std::int32_t prio) noexcept {
+        if (prio < -20) prio = -20;
+        if (prio > 20) prio = 20;
+        process_priority_ = prio;
+    }
+    void set_thread_name(std::uint64_t thread_id, std::string name) {
+        if (name.size() > 63U) name.resize(63U);
+        thread_names_[thread_id] = std::move(name);
+    }
+    [[nodiscard]] std::string thread_name(std::uint64_t thread_id) const {
+        const auto it = thread_names_.find(thread_id);
+        return it == thread_names_.end() ? std::string{} : it->second;
+    }
+    [[nodiscard]] std::optional<std::uint32_t> create_fileport(std::shared_ptr<void> object);
+    [[nodiscard]] std::shared_ptr<void> lookup_fileport(std::uint32_t name) const noexcept;
     [[nodiscard]] std::uint32_t task_self_port() const noexcept { return task_self_port_; }
     [[nodiscard]] std::uint32_t thread_self_port() const noexcept { return thread_self_port_; }
     [[nodiscard]] std::uint64_t thread_id() const noexcept { return thread_id_; }
@@ -977,6 +994,8 @@ private:
     std::array<std::uint8_t, 16> executable_uuid_{};
     std::string executable_path_{};
     std::uint32_t umask_{0022U};
+    std::int32_t process_priority_{0};
+    std::unordered_map<std::uint64_t, std::string> thread_names_;
     std::unordered_map<std::uint64_t, std::uint32_t> purgable_states_{};
     std::uint32_t task_self_port_{kDefaultTaskSelfPort};
     std::uint32_t thread_self_port_{kDefaultThreadSelfPort};
@@ -1055,6 +1074,7 @@ private:
             std::uint32_t target{};
             std::uint32_t type{};
             std::size_t offset{8};
+            std::shared_ptr<void> fileport_object{};
         };
         std::vector<std::byte> bytes;
         std::optional<std::uint32_t> clock_grant;
@@ -1075,12 +1095,13 @@ private:
         bool timer_expiration{};
         std::optional<std::uint32_t> host_sender_pid{};
     };
-    enum class PortKind { receive, send_once, dead_name, port_set, reserved_send_once, task_voucher };
+    enum class PortKind { receive, send_once, dead_name, port_set, reserved_send_once, task_voucher, fileport };
     struct LocalPort {
         PortKind kind{PortKind::receive};
         std::uint32_t refs{}; // Send urefs on receive entries; one on send-once entries.
         // Receive target for send-once; last successfully received member for sets.
         std::uint32_t target{};
+        std::shared_ptr<void> fileport_object{};
         std::uint32_t queue_limit{kMachPortDefaultQueueLimit};
         std::deque<QueuedMessage> messages;
         std::vector<std::uint32_t> member_sets;

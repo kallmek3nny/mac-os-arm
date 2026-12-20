@@ -2283,6 +2283,11 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                             write_u32_le(reply, 40U + 36U, 31U);            // pth_curpri
                             write_u32_le(reply, 40U + 40U, 31U);            // pth_priority
                             write_u32_le(reply, 40U + 44U, 63U);            // pth_maxpriority
+                            const std::string tname = context.thread_name(insp->identity.thread_id);
+                            const std::size_t n = std::min<std::size_t>(tname.size(), 63U);
+                            for (std::size_t i = 0; i < n; ++i) {
+                                reply[40U + 48U + i] = static_cast<std::byte>(static_cast<unsigned char>(tname[i]));
+                            }
                             if (!context.enqueue_message(reply_port, std::move(reply))) {
                                 return guest_mach_return(state, trap_number, kMachSendNoBuffer);
                             }
@@ -2710,6 +2715,7 @@ bool MachContext::retire_worker_thread_identity(MachThreadIdentity identity) noe
     if (it == active_worker_threads_.end()) return false;
     (void)discard_wait(identity);
     signals_.threads.erase(identity.thread_id);
+    thread_names_.erase(identity.thread_id);
     thread_suspend_counts_.erase(identity.thread_self_port);
     retired_thread_ports_[identity.thread_self_port] = true;
     for (auto& [name, port] : local_ports_) {

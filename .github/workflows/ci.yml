@@ -10,15 +10,15 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7.0.1
       - name: configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
         timeout-minutes: 2
       - name: build
-        run: cmake --build build --config Release --parallel 2
-        timeout-minutes: 3
+        run: cmake --build build --config Release --parallel
+        timeout-minutes: 8
       - name: test
         run: ctest --test-dir build --output-on-failure --timeout 30
         timeout-minutes: 3
