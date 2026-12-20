@@ -534,6 +534,18 @@ SessionResult run_macho_session(
     } else if (!config.startup.arguments.empty()) {
         mach_context.set_executable_path(std::string(config.startup.arguments.front()));
     }
+    if (!config.startup.arguments.empty()) {
+        std::vector<std::string> args;
+        args.reserve(config.startup.arguments.size());
+        for (const auto a : config.startup.arguments) args.emplace_back(a);
+        mach_context.set_executable_arguments(std::move(args));
+    }
+    if (!config.startup.environment.empty()) {
+        std::vector<std::string> env;
+        env.reserve(config.startup.environment.size());
+        for (const auto e : config.startup.environment) env.emplace_back(e);
+        mach_context.set_executable_environment(std::move(env));
+    }
     if (native_dyld) {
         if (!materialize_native_cache(*config.dyld, address_space, result)) {
             result.error = SessionError::dylinker_failure;

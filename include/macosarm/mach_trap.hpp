@@ -3,6 +3,7 @@
 #include "macosarm/address_space.hpp"
 #include "macosarm/execution.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -605,6 +606,8 @@ public:
         sid_ = parent.session_id();
         executable_uuid_ = parent.executable_uuid_;
         executable_path_ = parent.executable_path_;
+        executable_arguments_ = parent.executable_arguments_;
+        executable_environment_ = parent.executable_environment_;
         umask_ = parent.umask_;
         process_priority_ = parent.process_priority_;
         sysv_shm_attachments_ = parent.sysv_shm_attachments_;
@@ -626,6 +629,18 @@ public:
     [[nodiscard]] const std::array<std::uint8_t, 16>& executable_uuid() const noexcept { return executable_uuid_; }
     void set_executable_path(std::string path) { executable_path_ = std::move(path); }
     [[nodiscard]] std::string_view executable_path() const noexcept { return executable_path_; }
+    void set_executable_arguments(std::vector<std::string> args) { executable_arguments_ = std::move(args); }
+    [[nodiscard]] const std::vector<std::string>& executable_arguments() const noexcept { return executable_arguments_; }
+    void set_executable_environment(std::vector<std::string> env) { executable_environment_ = std::move(env); }
+    [[nodiscard]] const std::vector<std::string>& executable_environment() const noexcept { return executable_environment_; }
+    [[nodiscard]] std::vector<std::uint32_t> active_fileport_names() const {
+        std::vector<std::uint32_t> out;
+        for (const auto& [name, port] : local_ports_) {
+            if (port.kind == PortKind::fileport && port.refs > 0U) out.push_back(name);
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    }
     [[nodiscard]] std::uint32_t umask() const noexcept { return umask_; }
     [[nodiscard]] std::uint32_t set_umask(std::uint32_t next) noexcept {
         const auto old = umask_;
@@ -1016,6 +1031,8 @@ private:
     std::uint32_t sid_{};
     std::array<std::uint8_t, 16> executable_uuid_{};
     std::string executable_path_{};
+    std::vector<std::string> executable_arguments_{};
+    std::vector<std::string> executable_environment_{};
     std::uint32_t umask_{0022U};
     std::int32_t process_priority_{0};
     std::unordered_map<std::uint64_t, std::string> thread_names_;

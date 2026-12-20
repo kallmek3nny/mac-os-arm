@@ -235,6 +235,7 @@ def main():
     modes.add_argument("--posix-spawn-nstask", action="store_true", help="Exercise unmodified stock posix_spawn attributes (SETPGROUP/SETSID/SETSIGMASK/SETSIGDEF/CLOEXEC_DEFAULT), PSFA_FILEPORT_DUP2/CHDIR, and Foundation NSTask + NSPipe spawning stock /usr/bin/uname & /usr/bin/id")
     modes.add_argument("--vfs-creds-kdebug", action="store_true", help="Exercise unmodified stock utimensat/futimens, getattrlistat/setattrlistat, openbyid_np, getlogin_r, setuid/setgid/setreuid/setregid, sync, minherit, and kdebug_trace/kdebug_trace_string")
     modes.add_argument("--coreimage-crypto-audio", action="store_true", help="Exercise unmodified stock CoreImage (CIContext/CIImage/CIFilter CIColorInvert), libcompression (LZFSE/LZ4/ZLIB/LZMA), libz, CommonCrypto (SHA-256/HMAC/PBKDF2/AES-256-CBC), libxml2, and AudioToolboxCore ExtAudioFile WAV roundtrip")
+    modes.add_argument("--procargs-cpu-fdinfo", action="store_true", help="Exercise unmodified stock KERN_PROCARGS2, Apple Silicon hw.optional.arm.FEAT_* + cache/machdep sysctls, and libproc proc_pidfdinfo (VNODE/PIPE/KQUEUE) + PROC_PIDLISTFILEPORTS")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -339,7 +340,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.mach_host_task_stats or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.mach_host_task_stats or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -542,6 +543,11 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage"
         symbol = "_OBJC_CLASS_$_CIContext"
         expected_stdout = b"stock coreimage crypto audio ok\n"
+    elif args.procargs_cpu_fdinfo:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
+        symbol = "_proc_pidfdinfo"
+        expected_stdout = b"stock procargs cpu fdinfo ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -1454,6 +1460,15 @@ def main():
                     "_ExtAudioFileCreateWithURL", "_ExtAudioFileOpenURL",
                     "_ExtAudioFileWrite", "_ExtAudioFileRead", "_ExtAudioFileDispose"]),
             ]
+        elif args.procargs_cpu_fdinfo:
+            test_source = Path(__file__).resolve().parent / "guest" / "procargs_cpu_fdinfo_probe.c"
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_strcmp", "_strstr", "_strlen", "_memset", "_memcpy",
+                    "_getpid", "_mkdir", "_open", "_close", "_pipe", "_kqueue", "_write",
+                    "_sysctl", "_sysctlbyname", "_proc_pidinfo", "_proc_pidfdinfo",
+                    "_fileport_makeport", "_mach_task_self_", "_mach_port_deallocate"]),
+            ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
             compiler.extend(["-fno-objc-exceptions"])
@@ -2280,7 +2295,7 @@ def main():
                         if (src_root / asset).is_file():
                             shutil.copyfile(src_root / asset, root / asset)
             budget = 50000000 if args.graphics else 20000000
-            if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.vfs_creds_kdebug:
+            if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.vfs_creds_kdebug or args.procargs_cpu_fdinfo:
                 budget = 100000000
             elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or args.audio_security or args.coreaudio or args.http_net or args.system_stack or args.posix_spawn_nstask:
                 budget = 200000000
@@ -2301,7 +2316,7 @@ def main():
             elif args.view:
                 budget = 160000000
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
-            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio:
+            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo:
                 runner.append("--writable-files")
             if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.posix_spawn_nstask or args.coreimage_crypto_audio or args.ml_frameworks or args.avfoundation_media:
                 runner.append("--host-bootstrap")

@@ -5659,9 +5659,9 @@ SyscallDispatchResult dispatch_darwin_syscall(
                                 set_control = 5, pid_rusage = 9, set_dyld_images = 15;
         constexpr std::uint32_t list_fds = 1, task_all_info = 2, bsd_info = 3, task_info = 4,
                                 list_threads = 6, region_info = 7, vnode_path_info = 9,
-                                pid_path_info = 11, short_bsd_info = 13, unique_identifier = 17,
-                                arch_info = 19;
-        constexpr std::uint32_t fd_vnode_path_info = 2;
+                                pid_path_info = 11, short_bsd_info = 13, list_fileports = 14,
+                                unique_identifier = 17, arch_info = 19;
+        constexpr std::uint32_t fd_vnode_info = 1, fd_vnode_path_info = 2, fd_pipe_info = 6, fd_kqueue_info = 7;
         const auto callnum = static_cast<std::uint32_t>(state.x[0]);
         const auto pid = static_cast<std::uint32_t>(state.x[1]);
         const auto flavor = static_cast<std::uint32_t>(state.x[2]);
@@ -5783,22 +5783,77 @@ SyscallDispatchResult dispatch_darwin_syscall(
                 set_error(state, kDarwinErrnoEsrch);
                 return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
             }
-            if (flavor == fd_vnode_path_info) {
-                constexpr std::size_t kSize = 1200U; // 24 (proc_fileinfo) + 1176 (vnode_info_path)
+            const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(arg));
+            if (flavor == fd_vnode_info || flavor == fd_vnode_path_info) {
+                const bool with_path = (flavor == fd_vnode_path_info);
+                const std::size_t kSize = with_path ? 1200U : 176U; // 24 (proc_fileinfo) + 152 (vnode_info) [+ 1024 path]
                 if (bufsize < static_cast<std::int32_t>(kSize)) {
                     set_error(state, kDarwinErrnoEnomem);
                 } else {
-                    const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(arg));
                     const auto desc = host.describe_descriptor_vnode(fd);
                     if (!desc) {
                         set_error(state, desc.error);
                     } else {
+                        std::vector<std::byte> full_buf(1200U, std::byte{0});
+                        store_guest_word(full_buf, 0x00, desc.open_flags, 4);
+                        store_guest_word(full_buf, 0x08, static_cast<std::uint64_t>(desc.offset), 8);
+                        store_guest_word(full_buf, 0x10, 1U /* PROX_FDTYPE_VNODE */, 4);
+                        store_guest_word(full_buf, 0x14, desc.guard_flags, 4);
+                        fill_vnode_info_path(std::span{full_buf}.subspan(24U, 1176U), desc.status, desc.path);
+                        if (address_space.write(buffer, std::span{full_buf}.first(kSize))) set_success(state, kSize);
+                        else set_error(state, kDarwinErrnoEfault);
+                    }
+                }
+            } else if (flavor == fd_pipe_info) {
+                constexpr std::size_t kSize = 184U; // 24 (proc_fileinfo) + 160 (pipe_info: 136 vinfo_stat + 24)
+                if (bufsize < static_cast<std::int32_t>(kSize)) {
+                    set_error(state, kDarwinErrnoEnomem);
+                } else {
+                    const auto fds = host.list_open_descriptors();
+                    const bool is_pipe = std::any_of(fds.begin(), fds.end(), [&](const auto& e) {
+                        return e.fd == fd && e.fdtype == 6U;
+                    });
+                    const auto st = host.file_status(fd);
+                    if (!st) {
+                        set_error(state, st.error);
+                    } else if (!is_pipe && (st.status.mode & kDarwinModeTypeMask) != kDarwinModeFifo) {
+                        set_error(state, kDarwinErrnoEnotsup);
+                    } else {
                         std::vector<std::byte> out(kSize, std::byte{0});
-                        store_guest_word(out, 0x00, desc.open_flags, 4);
-                        store_guest_word(out, 0x08, static_cast<std::uint64_t>(desc.offset), 8);
-                        store_guest_word(out, 0x10, 1U /* PROX_FDTYPE_VNODE */, 4);
-                        store_guest_word(out, 0x14, desc.guard_flags, 4);
-                        fill_vnode_info_path(std::span{out}.subspan(24U, 1176U), desc.status, desc.path);
+                        const auto dflags = host.descriptor_flags(fd);
+                        store_guest_word(out, 0x00, dflags ? dflags.status_flags : 0U, 4);
+                        store_guest_word(out, 0x10, 6U /* PROX_FDTYPE_PIPE */, 4);
+                        std::uint32_t avail = 0U;
+                        (void)host.descriptor_bytes_available(fd, avail);
+                        HostFileStatus pst = st.status;
+                        pst.size = static_cast<std::int64_t>(avail);
+                        std::vector<std::byte> vtmp(1176U, std::byte{0});
+                        fill_vnode_info_path(vtmp, pst, {});
+                        std::copy_n(vtmp.begin(), 136U, out.begin() + 24U);
+                        store_guest_word(out, 24U + 136U, static_cast<std::uint64_t>(pst.inode ? pst.inode : static_cast<std::uint64_t>(fd) + 1U), 8);
+                        store_guest_word(out, 24U + 144U, static_cast<std::uint64_t>(pst.inode ? pst.inode : static_cast<std::uint64_t>(fd) + 1U), 8);
+                        if (address_space.write(buffer, out)) set_success(state, kSize);
+                        else set_error(state, kDarwinErrnoEfault);
+                    }
+                }
+            } else if (flavor == fd_kqueue_info) {
+                constexpr std::size_t kSize = 168U; // 24 (proc_fileinfo) + 144 (kqueue_info: 136 vinfo_stat + 8)
+                if (bufsize < static_cast<std::int32_t>(kSize)) {
+                    set_error(state, kDarwinErrnoEnomem);
+                } else {
+                    const auto fds = host.list_open_descriptors();
+                    const bool is_kq = std::any_of(fds.begin(), fds.end(), [&](const auto& e) {
+                        return e.fd == fd && e.fdtype == 5U;
+                    });
+                    const auto dflags = host.descriptor_flags(fd);
+                    if (!dflags) {
+                        set_error(state, dflags.error);
+                    } else if (!is_kq) {
+                        set_error(state, kDarwinErrnoEnotsup);
+                    } else {
+                        std::vector<std::byte> out(kSize, std::byte{0});
+                        store_guest_word(out, 0x00, dflags.status_flags, 4);
+                        store_guest_word(out, 0x10, 5U /* PROX_FDTYPE_KQUEUE */, 4);
                         if (address_space.write(buffer, out)) set_success(state, kSize);
                         else set_error(state, kDarwinErrnoEfault);
                     }
@@ -5907,6 +5962,21 @@ SyscallDispatchResult dispatch_darwin_syscall(
                 for (std::size_t i = 0; i < count; ++i) {
                     store_guest_word(out, i * 8U, static_cast<std::uint32_t>(fds[i].fd), 4);
                     store_guest_word(out, i * 8U + 4U, fds[i].fdtype, 4);
+                }
+                if (count == 0U || address_space.write(buffer, out)) set_success(state, out.size());
+                else set_error(state, kDarwinErrnoEfault);
+            }
+        } else if (flavor == list_fileports) {
+            const auto fports = context.active_fileport_names();
+            if (buffer == 0U || bufsize <= 0) {
+                set_success(state, fports.size() * 8U);
+            } else {
+                const std::size_t cap = static_cast<std::size_t>(bufsize) / 8U;
+                const std::size_t count = std::min(fports.size(), cap);
+                std::vector<std::byte> out(count * 8U, std::byte{0});
+                for (std::size_t i = 0; i < count; ++i) {
+                    store_guest_word(out, i * 8U, fports[i], 4);
+                    store_guest_word(out, i * 8U + 4U, 1U /* PROX_FDTYPE_VNODE */, 4);
                 }
                 if (count == 0U || address_space.write(buffer, out)) set_success(state, out.size());
                 else set_error(state, kDarwinErrnoEfault);

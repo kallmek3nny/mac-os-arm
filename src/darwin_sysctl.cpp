@@ -15,7 +15,7 @@ enum class Action { branch, name, next, name2oid, format, description, integer, 
 constexpr std::uint32_t readable = 0x80000000U, writable = 0x40000000U, anybody = 0x10000000U, masked = 0x04000000U;
 
 struct Node {
-    std::array<std::int32_t, 3> path;
+    std::array<std::int32_t, 4> path;
     std::size_t depth;
     std::string_view name;
     Action action;
@@ -56,6 +56,7 @@ constexpr Node nodes[] = {
     // The macOS 27 guest sees a Darwin 26 kernel and a virtual node name.
     {{1, 2}, 2, "kern.osrelease", Action::string, 0, "26.0.0", "Guest kernel release"},
     {{1, 4}, 2, "kern.version", Action::string, 0, "Darwin Kernel Version 26.0.0: macosarm/ARM64", "Guest kernel version"},
+    {{1, 8}, 2, "kern.argmax", Action::integer, 1048576, "", "Maximum bytes of arguments to exec"},
     {{1, 10}, 2, "kern.hostname", Action::string, 0, "macosarm", "Guest host name"},
     {{1, 18}, 2, "kern.ngroups", Action::integer, 16, "", "Maximum supplementary group IDs"},
     {{1, 21}, 2, "kern.boottime", Action::boottime, 0, "", "System boot time"},
@@ -70,6 +71,7 @@ constexpr Node nodes[] = {
     {{6, 3}, 2, "hw.ncpu", Action::integer, darwin_machine::cpu_count, "", "Configured virtual CPUs"},
     {{6, 4}, 2, "hw.byteorder", Action::integer, 1234, "", "Little-endian guest byte order"},
     {{6, 7}, 2, "hw.pagesize_compat", Action::integer, GuestAddressSpace::kPageSize, "", "Legacy 32-bit guest page size", true},
+    {{6, 12}, 2, "hw.cachelinesize_compat", Action::integer, 128, "", "Legacy 32-bit guest cache line size", true},
     {{6, 23}, 2, "hw.tbfrequency_compat", Action::integer, kGuestCounterFrequency, "", "Legacy 32-bit guest timebase frequency", true},
     {{6, 24}, 2, "hw.memsize", Action::physical_memory, 0, "", "Physical memory bytes reported by the host"},
     {{6, 25}, 2, "hw.activecpu", Action::integer, darwin_machine::cpu_count, "", "Active virtual CPUs"},
@@ -84,7 +86,35 @@ constexpr Node nodes[] = {
     {{6, 1008}, 2, "hw.optional", Action::branch, 0, "", "Guest instruction-set capabilities"},
     {{6, 1008, 1}, 3, "hw.optional.arm64", Action::integer, 1, "", "ARM64 guest execution"},
     {{6, 1008, 2}, 3, "hw.optional.floatingpoint", Action::integer, 1, "", "Guest floating-point execution"},
+    {{6, 1008, 3}, 3, "hw.optional.neon", Action::integer, 1, "", "Guest NEON SIMD execution"},
+    {{6, 1008, 4}, 3, "hw.optional.AdvSIMD", Action::integer, 1, "", "Guest Advanced SIMD execution"},
+    {{6, 1008, 5}, 3, "hw.optional.armv8_1_atomics", Action::integer, 1, "", "Guest ARMv8.1 LSE atomics"},
+    {{6, 1008, 6}, 3, "hw.optional.armv8_crc32", Action::integer, 1, "", "Guest ARMv8 CRC32 instructions"},
+    {{6, 1008, 7}, 3, "hw.optional.arm", Action::branch, 0, "", "Guest ARM architecture extensions"},
+    {{6, 1008, 7, 1}, 4, "hw.optional.arm.FEAT_FP16", Action::integer, 1, "", "Guest ARMv8.2 half-precision FP"},
+    {{6, 1008, 7, 2}, 4, "hw.optional.arm.FEAT_LSE", Action::integer, 1, "", "Guest ARMv8.1 LSE atomics"},
+    {{6, 1008, 7, 3}, 4, "hw.optional.arm.FEAT_AES", Action::integer, 1, "", "Guest ARMv8 AES crypto"},
+    {{6, 1008, 7, 4}, 4, "hw.optional.arm.FEAT_PMULL", Action::integer, 1, "", "Guest ARMv8 PMULL crypto"},
+    {{6, 1008, 7, 5}, 4, "hw.optional.arm.FEAT_SHA1", Action::integer, 1, "", "Guest ARMv8 SHA1 crypto"},
+    {{6, 1008, 7, 6}, 4, "hw.optional.arm.FEAT_SHA256", Action::integer, 1, "", "Guest ARMv8 SHA256 crypto"},
+    {{6, 1008, 7, 7}, 4, "hw.optional.arm.FEAT_CRC32", Action::integer, 1, "", "Guest ARMv8 CRC32"},
+    {{6, 1008, 7, 8}, 4, "hw.optional.arm.FEAT_DotProd", Action::integer, 1, "", "Guest ARMv8.2 DotProd"},
+    {{6, 1008, 7, 9}, 4, "hw.optional.arm.FEAT_JSCVT", Action::integer, 1, "", "Guest ARMv8.3 JS conversion"},
+    {{6, 1008, 7, 10}, 4, "hw.optional.arm.FEAT_FCMA", Action::integer, 1, "", "Guest ARMv8.3 complex numbers"},
+    {{6, 1008, 7, 11}, 4, "hw.optional.arm.FEAT_LRCPC", Action::integer, 1, "", "Guest ARMv8.3 release-consistent load"},
     {{6, 1009}, 2, "hw.tbfrequency", Action::quad, kGuestCounterFrequency, "", "Guest timebase ticks per second"},
+    {{6, 1010}, 2, "hw.cpufamily", Action::integer, 0x1b588bb3, "", "Guest Apple Silicon CPU family"},
+    {{6, 1011}, 2, "hw.cpusubfamily", Action::integer, 2, "", "Guest Apple Silicon CPU subfamily"},
+    {{6, 1012}, 2, "hw.cachelinesize", Action::quad, 128, "", "Guest cache line size in bytes"},
+    {{6, 1013}, 2, "hw.l1icachesize", Action::quad, 131072, "", "Guest L1 instruction cache size"},
+    {{6, 1014}, 2, "hw.l1dcachesize", Action::quad, 65536, "", "Guest L1 data cache size"},
+    {{6, 1015}, 2, "hw.l2cachesize", Action::quad, 4194304, "", "Guest L2 cache size"},
+    {{6, 1016}, 2, "hw.nperflevels", Action::integer, 1, "", "Number of performance levels"},
+    {{7}, 1, "machdep", Action::branch, 0, "", "Machine-dependent guest attributes"},
+    {{7, 1}, 2, "machdep.cpu", Action::branch, 0, "", "Guest CPU attributes"},
+    {{7, 1, 1}, 3, "machdep.cpu.brand_string", Action::string, 0, "Apple M1 (macosarm)", "Guest CPU brand string"},
+    {{7, 1, 2}, 3, "machdep.cpu.core_count", Action::integer, darwin_machine::cpu_count, "", "Guest CPU core count"},
+    {{7, 1, 3}, 3, "machdep.cpu.thread_count", Action::integer, darwin_machine::cpu_count, "", "Guest CPU thread count"},
 };
 
 consteval bool valid_registry() {
@@ -428,6 +458,42 @@ std::uint32_t write_oid_name(Output& output, std::span<const std::int32_t> oid) 
     return kp;
 }
 
+[[nodiscard]] std::vector<std::byte> build_darwin_procargs(const MachContext* context, bool include_argc) {
+    // XNU bsd/kern/kern_sysctl.c sysctl_procargsx:
+    //   [int32_t argc (KERN_PROCARGS2 only)]
+    //   exec_path\0 [zero-padding to 8-byte boundary, at least 1 NUL]
+    //   argv[0]\0 ... argv[argc-1]\0
+    //   envp[0]\0 ... envp[k-1]\0 \0
+    const std::string exec_path = (context && !context->executable_path().empty())
+        ? std::string(context->executable_path())
+        : std::string("/guest");
+    std::vector<std::string> args;
+    if (context && !context->executable_arguments().empty()) {
+        args = context->executable_arguments();
+    } else {
+        args.push_back(exec_path);
+    }
+    std::vector<std::byte> out;
+    const auto push_str = [&](std::string_view s) {
+        for (char c : s) out.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+        out.push_back(std::byte{0});
+    };
+    if (include_argc) {
+        const auto argc = static_cast<std::uint32_t>(args.size());
+        for (std::size_t i = 0; i < 4U; ++i) out.push_back(static_cast<std::byte>((argc >> (i * 8U)) & 0xffU));
+    }
+    push_str(exec_path);
+    // Align past exec_path\0 with at least one extra NUL padding byte (matching XNU).
+    out.push_back(std::byte{0});
+    while ((out.size() & 7U) != 0U) out.push_back(std::byte{0});
+    for (const auto& a : args) push_str(a);
+    if (context) {
+        for (const auto& e : context->executable_environment()) push_str(e);
+    }
+    out.push_back(std::byte{0});
+    return out;
+}
+
 } // namespace
 
 SyscallDispatchResult dispatch_darwin_sysctl(
@@ -472,6 +538,21 @@ SyscallDispatchResult dispatch_darwin_sysctl(
             count = node->depth;
             std::copy(node->oid().begin(), node->oid().end(), components.begin());
         } else {
+            // CTL_KERN (1) / KERN_PROCARGS (38) | KERN_PROCARGS2 (49) / pid
+            if (count == 3U && components[0] == 1 && (components[1] == 38 || components[1] == 49)) {
+                if (new_address != 0 && new_length != 0) return finish(kDarwinErrnoEperm);
+                const std::uint32_t self_pid = context ? context->process_id() : 0x10000U;
+                if (static_cast<std::uint32_t>(components[2]) != self_pid) return finish(kDarwinErrnoEinval);
+                const auto blob = build_darwin_procargs(context, components[1] == 49);
+                Output output{memory, old_address, capacity, 0};
+                const auto err = output.write(blob);
+                if (err != 0 && err != kDarwinErrnoEnomem) return finish(err);
+                if (length_address != 0) {
+                    const auto bytes = word_bytes(output.used);
+                    if (!memory.write(length_address, bytes)) return finish(kDarwinErrnoEfault);
+                }
+                return finish(err);
+            }
             // CTL_KERN (1) / KERN_PROC (14) / subtype / [arg] -> LP64 struct kinfo_proc (648B)
             if (count >= 3U && count <= 4U && components[0] == 1 && components[1] == 14) {
                 if (new_address != 0 && new_length != 0) return finish(kDarwinErrnoEperm);

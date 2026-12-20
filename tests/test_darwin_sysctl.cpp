@@ -194,7 +194,7 @@ int main() {
         std::vector<std::int32_t> query{0, 2}; query.insert(query.end(), previous.begin(), previous.end());
         expect(store_mib(query) && store_word(length, 48) && invoke(kDarwinSysSysctl, mib_address, query.size()), "NEXT query dispatches");
         if (error(kDarwinErrnoEnoent)) break;
-        expect(ok() && word(length) >= 8 && word(length) <= 12 && word(length) % 4 == 0, "NEXT returns a bounded callable OID");
+        expect(ok() && word(length) >= 8 && word(length) <= 16 && word(length) % 4 == 0, "NEXT returns a bounded callable OID");
         std::vector<std::int32_t> next;
         for (std::size_t i = 0; i < word(length) / 4; ++i) next.push_back(static_cast<std::int32_t>(word(output + 4 * i, 4)));
         expect(std::lexicographical_compare(previous.begin(), previous.end(), next.begin(), next.end()), "NEXT progresses monotonically");
