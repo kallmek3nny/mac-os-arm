@@ -443,19 +443,26 @@ private:
 constexpr std::size_t kHostInfoRequestSize = 40U;
 constexpr std::uint32_t kHostInfoMessageId = 200U;
 constexpr std::uint32_t kHostPageSizeMessageId = 202U;
+constexpr std::uint32_t kHostProcessorInfoMessageId = 204U; // 0x00cc -> reply 0x0130 (complex OOL)
 constexpr std::uint32_t kHostGetIoMainMessageId = 205U;
 constexpr std::uint32_t kHostGetClockServiceMessageId = 206U;
+constexpr std::uint32_t kHostStatisticsMessageId = 216U;    // 0x00d8 -> reply 0x013c
+constexpr std::uint32_t kHostStatistics64MessageId = 219U;  // 0x00db -> reply 0x013f
+constexpr std::uint32_t kHostGetBootInfoMessageId = 400U;   // 0x0190 -> reply 0x01f4
 constexpr std::uint32_t kClockGetTimeMessageId = 1000U;
 constexpr std::uint32_t kTaskThreadsMessageId = 3402U; // 0x0d4a -> reply 0x0dae (complex OOL ports)
 constexpr std::uint32_t kTaskInfoMessageId = 3405U;
+constexpr std::uint32_t kTaskEventsInfoFlavor = 2U;
+constexpr std::uint32_t kTaskThreadTimesInfoFlavor = 3U;
+constexpr std::uint32_t kTaskBasicInfo64Flavor = 5U;
 constexpr std::uint32_t kTaskSecurityTokenFlavor = 13U;
 constexpr std::uint32_t kTaskAuditTokenFlavor = 15U;
 constexpr std::uint32_t kTaskDyldInfoFlavor = 17U;
+constexpr std::uint32_t kTaskExtmodInfoFlavor = 19U;
 constexpr std::uint32_t kMachTaskBasicInfoFlavor = 20U;
 constexpr std::uint32_t kTaskVmInfoFlavor = 22U;
 constexpr std::uint32_t kTaskGetSpecialPortMessageId = 3409U;
-constexpr std::uint32_t kTaskBootstrapPort = 4U;
-constexpr std::uint32_t kTaskDebugControlPort = 10U;
+constexpr std::uint32_t kTaskSetSpecialPortMessageId = 3410U; // 0x0d52 -> reply 0x0db6 (complex port)
 constexpr std::uint32_t kTaskSetExceptionPortsMessageId = 3413U;
 constexpr std::uint32_t kTaskGetExceptionPortsMessageId = 3414U;
 constexpr std::uint32_t kTaskSwapExceptionPortsMessageId = 3415U;
@@ -576,7 +583,8 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
 [[nodiscard]] ServiceRequestResult dispatch_host_request(
     const std::vector<std::byte>& request,
     MachContext& context,
-    DarwinHostServices* host) {
+    DarwinHostServices* host,
+    const GuestAddressSpace& address_space) {
 
     try {
         const std::span<const std::byte> bytes{request};
@@ -674,6 +682,173 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                     if (!context.enqueue_clock_reply(reply_port, std::move(reply), clock)) return {kMachSendNoBuffer};
                     return {};
                 }
+            }
+        } else if (id == kHostStatisticsMessageId || id == kHostStatistics64MessageId) {
+            const std::uint32_t max_cap = (id == kHostStatistics64MessageId) ? 256U : 68U;
+            if (request.size() != 40U ||
+                !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), request.begin() + 24)) {
+                result = kMigBadArguments;
+            } else {
+                const std::uint32_t flavor = read_u32_le(bytes, 32U);
+                const std::uint32_t capacity = std::min(read_u32_le(bytes, 36U), max_cap);
+                std::vector<std::uint32_t> stat_words;
+                const auto compute_mem_pages = [&](std::uint32_t& free_pg, std::uint32_t& active_pg,
+                                                   std::uint32_t& inactive_pg, std::uint32_t& wire_pg) {
+                    std::uint64_t phys_bytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+                    if (host != nullptr) {
+                        if (const auto pm = host->physical_memory(); pm && pm.bytes >= GuestAddressSpace::kPageSize) {
+                            phys_bytes = pm.bytes;
+                        }
+                    }
+                    const std::uint64_t total_pages = phys_bytes / GuestAddressSpace::kPageSize;
+                    std::uint64_t rss_bytes = 0U;
+                    for (const auto& m : address_space.mappings()) {
+                        if (m.protection != Protection::none) rss_bytes += m.size;
+                    }
+                    const std::uint64_t active = std::max<std::uint64_t>(1U, rss_bytes / GuestAddressSpace::kPageSize);
+                    const std::uint64_t wired = std::min<std::uint64_t>(total_pages / 16U, 16384U);
+                    const std::uint64_t inactive = std::min<std::uint64_t>(total_pages / 8U, 32768U);
+                    const std::uint64_t used = active + wired + inactive;
+                    const std::uint64_t free_p = (total_pages > used) ? (total_pages - used) : 1024U;
+                    free_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(free_p, UINT32_MAX));
+                    active_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(active, UINT32_MAX));
+                    inactive_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(inactive, UINT32_MAX));
+                    wire_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(wired, UINT32_MAX));
+                };
+                if (flavor == 1U /* HOST_LOAD_INFO */) {
+                    if (capacity < 6U) result = kMachKernFailure;
+                    else stat_words = {500U, 400U, 300U, 900U, 900U, 900U};
+                } else if (flavor == 2U /* HOST_VM_INFO */) {
+                    if (capacity < 15U) {
+                        result = kMachKernFailure;
+                    } else {
+                        std::uint32_t free_pg = 0, active_pg = 0, inactive_pg = 0, wire_pg = 0;
+                        compute_mem_pages(free_pg, active_pg, inactive_pg, wire_pg);
+                        stat_words.assign(15U, 0U);
+                        stat_words[0] = free_pg;
+                        stat_words[1] = active_pg;
+                        stat_words[2] = inactive_pg;
+                        stat_words[3] = wire_pg;
+                        stat_words[4] = active_pg; // zero_fill_count
+                        stat_words[8] = active_pg; // faults
+                    }
+                } else if (flavor == 3U /* HOST_CPU_LOAD_INFO */) {
+                    if (capacity < 4U) {
+                        result = kMachKernFailure;
+                    } else {
+                        std::uint32_t ticks = 1000U;
+                        if (host != nullptr) {
+                            if (const auto t = host->monotonic_time(); t) {
+                                ticks = static_cast<std::uint32_t>(1000U + (t.nanoseconds / 10000000ULL));
+                            }
+                        }
+                        stat_words = {ticks, ticks / 4U, ticks * 8U, 0U}; // USER, SYSTEM, IDLE, NICE
+                    }
+                } else if (flavor == 4U /* HOST_VM_INFO64 */ && id == kHostStatistics64MessageId) {
+                    if (capacity < 15U) {
+                        result = kMachKernFailure;
+                    } else {
+                        const std::uint32_t out_cnt = std::min<std::uint32_t>(capacity, 38U);
+                        std::uint32_t free_pg = 0, active_pg = 0, inactive_pg = 0, wire_pg = 0;
+                        compute_mem_pages(free_pg, active_pg, inactive_pg, wire_pg);
+                        stat_words.assign(out_cnt, 0U);
+                        stat_words[0] = free_pg;
+                        stat_words[1] = active_pg;
+                        stat_words[2] = inactive_pg;
+                        stat_words[3] = wire_pg;
+                        stat_words[4] = active_pg; // zero_fill_count lo
+                        if (out_cnt > 12U) stat_words[12] = active_pg; // faults lo
+                        if (out_cnt > 35U) stat_words[35] = active_pg; // internal_page_count (offset 0x8c = word 35)
+                    }
+                } else if (flavor == 5U /* HOST_EXTMOD_INFO64 */ && id == kHostStatistics64MessageId) {
+                    if (capacity < 12U) result = kMachKernFailure;
+                    else stat_words.assign(12U, 0U);
+                } else if (flavor == 6U /* HOST_EXPIRED_TASK_INFO */ && id == kHostStatistics64MessageId) {
+                    if (capacity < 28U) result = kMachKernFailure;
+                    else stat_words.assign(28U, 0U);
+                } else {
+                    result = kMachKernInvalidArgument;
+                }
+                if (result == kMachKernSuccess) {
+                    std::vector<std::byte> reply(40U + stat_words.size() * 4U, std::byte{0});
+                    write_service_reply_header(reply, reply_port, id);
+                    std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                    write_u32_le(reply, 32U, kMachKernSuccess);
+                    write_u32_le(reply, 36U, static_cast<std::uint32_t>(stat_words.size()));
+                    for (std::size_t i = 0; i < stat_words.size(); ++i) {
+                        write_u32_le(reply, 40U + i * 4U, stat_words[i]);
+                    }
+                    if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+                    return {};
+                }
+            }
+        } else if (id == kHostProcessorInfoMessageId) {
+            if (request.size() != 36U ||
+                !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), request.begin() + 24)) {
+                result = kMigBadArguments;
+            } else {
+                if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+                const std::uint32_t flavor = read_u32_le(bytes, 32U);
+                const std::uint32_t ncpu = darwin_machine::cpu_count;
+                std::vector<std::uint32_t> words;
+                if (flavor == 1U /* PROCESSOR_BASIC_INFO */) {
+                    words.reserve(static_cast<std::size_t>(ncpu) * 5U);
+                    for (std::uint32_t i = 0; i < ncpu; ++i) {
+                        words.push_back(darwin_machine::cpu_type);
+                        words.push_back(darwin_machine::cpu_subtype);
+                        words.push_back(1U);             // running
+                        words.push_back(i);              // slot_num
+                        words.push_back(i == 0U ? 1U : 0U); // is_master
+                    }
+                } else if (flavor == 2U /* PROCESSOR_CPU_LOAD_INFO */) {
+                    words.reserve(static_cast<std::size_t>(ncpu) * 4U);
+                    for (std::uint32_t i = 0; i < ncpu; ++i) {
+                        words.push_back(1000U + i * 10U); // USER
+                        words.push_back(250U);            // SYSTEM
+                        words.push_back(50000U);          // IDLE
+                        words.push_back(0U);              // NICE
+                    }
+                } else if (flavor == 4U /* PROCESSOR_TEMPERATURE */) {
+                    words.assign(ncpu, 40U);
+                } else {
+                    result = kMachKernInvalidArgument;
+                }
+                if (result == kMachKernSuccess) {
+                    std::vector<std::byte> ool(words.size() * 4U, std::byte{0});
+                    for (std::size_t i = 0; i < words.size(); ++i) write_u32_le(ool, i * 4U, words[i]);
+                    std::vector<std::byte> reply(60U, std::byte{0});
+                    write_service_reply_header(reply, reply_port, id, true);
+                    write_u32_le(reply, 24U, 1U); // 1 OOL descriptor
+                    std::vector<MachMessageOolMemory> arrays;
+                    arrays.push_back({std::move(ool), 28U});
+                    write_ool_array_descriptor(reply, arrays.front());
+                    std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 44);
+                    write_u32_le(reply, 52U, ncpu);
+                    write_u32_le(reply, 56U, static_cast<std::uint32_t>(words.size()));
+                    if (!context.enqueue_ool_reply(reply_port, std::move(reply), std::move(arrays))) {
+                        return {kMachSendNoBuffer};
+                    }
+                    return {};
+                }
+            }
+        } else if (id == kHostGetBootInfoMessageId) {
+            if (request.size() != kMachMsgHeaderSize) {
+                result = kMigBadArguments;
+            } else {
+                constexpr std::string_view kBootInfo = "macOS 27 (mac-os-arm)";
+                const std::uint32_t str_len = static_cast<std::uint32_t>(kBootInfo.size() + 1U);
+                const std::uint32_t aligned_len = (str_len + 3U) & ~3U;
+                std::vector<std::byte> reply(44U + aligned_len, std::byte{0});
+                write_service_reply_header(reply, reply_port, id);
+                std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                write_u32_le(reply, 32U, kMachKernSuccess);
+                write_u32_le(reply, 36U, 0U);       // boot_infoOffset
+                write_u32_le(reply, 40U, str_len);  // boot_infoCnt
+                for (std::size_t i = 0; i < kBootInfo.size(); ++i) {
+                    reply[44U + i] = static_cast<std::byte>(static_cast<unsigned char>(kBootInfo[i]));
+                }
+                if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+                return {};
             }
         } else result = kMigBadId;
 
@@ -1494,28 +1669,66 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 if (flavor == kTaskAuditTokenFlavor) values = audit;
                 else if (flavor == kTaskSecurityTokenFlavor) values = std::span{audit}.subspan<1, 2>();
                 else if (flavor == kTaskDyldInfoFlavor) values = dyld_info;
-                else if (flavor == kMachTaskBasicInfoFlavor) {
-                    std::uint64_t total_vm = 0U;
-                    for (const auto& m : address_space.mappings()) total_vm += m.size;
+                else if (flavor == kTaskEventsInfoFlavor) {
+                    dynamic_values.assign(8U, 0U); // TASK_EVENTS_INFO_COUNT = 8
+                    dynamic_values[0] = static_cast<std::uint32_t>(address_space.mappings().size());
+                    values = dynamic_values;
+                } else if (flavor == kTaskThreadTimesInfoFlavor) {
+                    dynamic_values.assign(4U, 0U); // TASK_THREAD_TIMES_INFO_COUNT = 4 (user_time + system_time)
+                    dynamic_values[1] = 100U;      // 100 us non-zero user_time
+                    values = dynamic_values;
+                } else if (flavor == kTaskBasicInfo64Flavor) {
+                    std::uint64_t total_vm = 0U, rss_vm = 0U;
+                    for (const auto& m : address_space.mappings()) {
+                        total_vm += m.size;
+                        if (m.protection != Protection::none) rss_vm += m.size;
+                    }
+                    dynamic_values.assign(10U, 0U); // TASK_BASIC_INFO_64_COUNT = 10 (40 bytes)
+                    // suspend_count(0), virtual_size(1..2), resident_size(3..4), user_time(5..6), sys_time(7..8), policy(9)
+                    dynamic_values[1] = static_cast<std::uint32_t>(total_vm);
+                    dynamic_values[2] = static_cast<std::uint32_t>(total_vm >> 32U);
+                    dynamic_values[3] = static_cast<std::uint32_t>(rss_vm);
+                    dynamic_values[4] = static_cast<std::uint32_t>(rss_vm >> 32U);
+                    dynamic_values[6] = 100U;
+                    dynamic_values[9] = 1U; // POLICY_TIMESHARE
+                    values = dynamic_values;
+                } else if (flavor == kTaskExtmodInfoFlavor) {
+                    dynamic_values.assign(12U, 0U); // TASK_EXTMOD_INFO_COUNT = 12
+                    values = dynamic_values;
+                } else if (flavor == kMachTaskBasicInfoFlavor) {
+                    std::uint64_t total_vm = 0U, rss_vm = 0U;
+                    for (const auto& m : address_space.mappings()) {
+                        total_vm += m.size;
+                        if (m.protection != Protection::none) rss_vm += m.size;
+                    }
                     dynamic_values.assign(12U, 0U); // MACH_TASK_BASIC_INFO_COUNT = 12 (48 bytes)
                     dynamic_values[0] = static_cast<std::uint32_t>(total_vm);
                     dynamic_values[1] = static_cast<std::uint32_t>(total_vm >> 32U);
-                    dynamic_values[2] = static_cast<std::uint32_t>(total_vm);
-                    dynamic_values[3] = static_cast<std::uint32_t>(total_vm >> 32U);
-                    dynamic_values[4] = static_cast<std::uint32_t>(total_vm);
-                    dynamic_values[5] = static_cast<std::uint32_t>(total_vm >> 32U);
+                    dynamic_values[2] = static_cast<std::uint32_t>(rss_vm);
+                    dynamic_values[3] = static_cast<std::uint32_t>(rss_vm >> 32U);
+                    dynamic_values[4] = static_cast<std::uint32_t>(rss_vm);
+                    dynamic_values[5] = static_cast<std::uint32_t>(rss_vm >> 32U);
+                    dynamic_values[10] = 1U; // POLICY_TIMESHARE
                     values = dynamic_values;
                 } else if (flavor == kTaskVmInfoFlavor && requested >= 38U) {
                     const std::uint32_t count = std::min<std::uint32_t>(requested, 95U);
-                    std::uint64_t total_vm = 0U;
-                    for (const auto& m : address_space.mappings()) total_vm += m.size;
+                    std::uint64_t total_vm = 0U, rss_vm = 0U;
+                    for (const auto& m : address_space.mappings()) {
+                        total_vm += m.size;
+                        if (m.protection != Protection::none) rss_vm += m.size;
+                    }
                     dynamic_values.assign(count, 0U);
                     dynamic_values[0] = static_cast<std::uint32_t>(total_vm);
                     dynamic_values[1] = static_cast<std::uint32_t>(total_vm >> 32U);
                     dynamic_values[2] = static_cast<std::uint32_t>(address_space.mappings().size());
                     dynamic_values[3] = static_cast<std::uint32_t>(GuestAddressSpace::kPageSize);
-                    dynamic_values[4] = static_cast<std::uint32_t>(total_vm);
-                    dynamic_values[5] = static_cast<std::uint32_t>(total_vm >> 32U);
+                    dynamic_values[4] = static_cast<std::uint32_t>(rss_vm);
+                    dynamic_values[5] = static_cast<std::uint32_t>(rss_vm >> 32U);
+                    if (count > 31U) {
+                        // phys_footprint at offset 120 (words 30..31 in task_vm_info_data_t)
+                        dynamic_values[30] = static_cast<std::uint32_t>(rss_vm);
+                        dynamic_values[31] = static_cast<std::uint32_t>(rss_vm >> 32U);
+                    }
                     values = dynamic_values;
                 }
                 if (values.empty() || requested < values.size()) {
@@ -1534,21 +1747,29 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
             if (complex || bytes.size() != 36 ||
                 !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
                 result = kMigBadArguments;
-            } else if (read_u32_le(bytes, 32) != kTaskBootstrapPort &&
-                       read_u32_le(bytes, 32) != kTaskDebugControlPort) {
-                result = kMachKernInvalidArgument;
             } else {
-                // Standalone tasks return MACH_PORT_NULL; when a host bootstrap
-                // service is installed, TASK_BOOTSTRAP_PORT returns its send right.
                 const auto selector = read_u32_le(bytes, 32);
-                const std::uint32_t port = (selector == kTaskBootstrapPort) ? context.bootstrap_port() : 0U;
-                std::vector<std::byte> reply(40);
-                write_service_reply_header(reply, reply_port, id, true);
-                write_u32_le(reply, 24, 1);
-                write_u32_le(reply, 28, port);
-                reply[38] = std::byte{kMachMsgTypeMoveSend};
-                if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
-                return {};
+                const auto found = context.task_special_port(selector);
+                if (!found) {
+                    result = kMachKernInvalidArgument;
+                } else {
+                    std::vector<std::byte> reply(40);
+                    write_service_reply_header(reply, reply_port, id, true);
+                    write_u32_le(reply, 24, 1);
+                    write_u32_le(reply, 28, *found);
+                    reply[38] = std::byte{kMachMsgTypeMoveSend};
+                    if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+                    return {};
+                }
+            }
+        } else if (id == kTaskSetSpecialPortMessageId) {
+            if (!complex || bytes.size() != 52U || read_u32_le(bytes, 24) != 1U ||
+                !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 40)) {
+                result = kMigBadArguments;
+            } else {
+                const std::uint32_t new_port = read_u32_le(bytes, 28);
+                const std::uint32_t which = read_u32_le(bytes, 48);
+                result = context.set_task_special_port(which, new_port) ? kMachKernSuccess : kMachKernInvalidArgument;
             }
         } else if (id == kPortNamesMessageId) {
             if (complex || request.size() != kMachMsgHeaderSize) {
@@ -2149,7 +2370,8 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
             (message_id == kSemaphoreDestroyMessageId || message_id == kVmMapMessageId ||
              message_id == kVmWriteMessageId ||
              message_id == kVmMakeMemoryEntry64MessageId ||
-             message_id == kVmRemapMessageId || message_id == kTaskSetExceptionPortsMessageId ||
+             message_id == kVmRemapMessageId || message_id == kTaskSetSpecialPortMessageId ||
+             message_id == kTaskSetExceptionPortsMessageId ||
              message_id == kTaskSwapExceptionPortsMessageId ||
              message_id == kTaskRegisterHardenedExceptionHandlerMessageId)) ||
             (is_thread_target && (message_id == kThreadSetExceptionPortsMessageId ||
@@ -2526,7 +2748,9 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
             if (clock ? !context.has_clock_send_right(destination_port) : !context.has_host_self_send_right()) {
                 return guest_mach_return(state, trap_number, kMachSendInvalidDest);
             }
-            const auto host_result = clock ? dispatch_clock_request(message, context, host, *clock) : dispatch_host_request(message, context, host);
+            const auto host_result = clock
+                ? dispatch_clock_request(message, context, host, *clock)
+                : dispatch_host_request(message, context, host, address_space);
             if (host_result.error != MachTrapDispatchError::none) {
                 return {host_result.error, trap_number, 0};
             }

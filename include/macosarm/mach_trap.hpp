@@ -820,6 +820,25 @@ public:
 
     void set_bootstrap_port(std::uint32_t port) noexcept { bootstrap_port_ = port; }
     [[nodiscard]] std::uint32_t bootstrap_port() const noexcept { return bootstrap_port_; }
+    [[nodiscard]] std::optional<std::uint32_t> task_special_port(std::uint32_t which) const noexcept {
+        if (which == 0U || which > 10U) return std::nullopt;
+        if (const auto it = task_special_ports_.find(which); it != task_special_ports_.end()) {
+            return it->second;
+        }
+        switch (which) {
+        case 1U: return task_self_port_; // TASK_KERNEL_PORT
+        case 2U: return host_self_port_; // TASK_HOST_PORT
+        case 3U: return task_self_port_; // TASK_NAME_PORT
+        case 4U: return bootstrap_port_; // TASK_BOOTSTRAP_PORT
+        default: return 0U;
+        }
+    }
+    [[nodiscard]] bool set_task_special_port(std::uint32_t which, std::uint32_t port) {
+        if (which == 0U || which > 10U) return false;
+        if (which == 4U) bootstrap_port_ = port;
+        task_special_ports_[which] = port;
+        return true;
+    }
     void set_io_main_port(std::uint32_t port) noexcept { io_main_port_ = port; }
     [[nodiscard]] std::uint32_t io_main_port() const noexcept { return io_main_port_; }
     void set_csr_active_config(std::uint32_t config) noexcept { csr_active_config_ = config; }
@@ -1003,6 +1022,7 @@ private:
     std::uint32_t host_self_port_{kDefaultHostSelfPort};
     std::uint32_t host_self_send_refs_{0};
     std::uint32_t bootstrap_port_{0};
+    std::unordered_map<std::uint32_t, std::uint32_t> task_special_ports_;
     std::uint32_t io_main_port_{0};
     std::uint32_t csr_active_config_{0};
     std::shared_ptr<void> iokit_state_{};

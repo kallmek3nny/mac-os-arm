@@ -228,6 +228,7 @@ def main():
     modes.add_argument("--posix-sem-proc-info", action="store_true", help="Exercise unmodified stock cross-process & multi-threaded POSIX named semaphores (sem_open/wait/trywait/post/close/unlink) and expanded libproc proc_listpids/proc_pidinfo/proc_pidfdinfo")
     modes.add_argument("--sysv-ipc", action="store_true", help="Exercise unmodified stock cross-process & multi-threaded System V IPC (ftok, shmget/shmat/shmdt/shmctl, semget/semop/semctl, msgget/msgsnd/msgrcv/msgctl)")
     modes.add_argument("--fileport-misc", action="store_true", help="Exercise unmodified stock Darwin Mach fileports (fileport_makeport/makefd + mach_msg transfer + xpc_dictionary_set_fd/dup_fd), pthread_setname_np/getname_np + THREAD_EXTENDED_INFO, mlock/munlock, fcntl F_PREALLOCATE/F_SETSIZE/F_GETPATH_NOFIRMLINK, getrusage, and get/setpriority")
+    modes.add_argument("--mach-host-task-stats", action="store_true", help="Exercise unmodified stock host_statistics, host_statistics64, host_processor_info, host_get_boot_info, expanded task_info, and task_get/set_special_port MIG RPCs")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -332,7 +333,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.mach_host_task_stats or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -502,6 +503,11 @@ def main():
         inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
         symbol = "_fileport_makeport"
         expected_stdout = b"stock fileport misc ok\n"
+    elif args.mach_host_task_stats:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
+        symbol = "_host_statistics64"
+        expected_stdout = b"stock mach host task stats ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -1298,6 +1304,18 @@ def main():
                     "_fileport_makeport", "_fileport_makefd",
                     "_xpc_dictionary_create", "_xpc_dictionary_set_fd", "_xpc_dictionary_dup_fd", "_xpc_release",
                     "___error"]),
+            ]
+        elif args.mach_host_task_stats:
+            test_source = Path(__file__).resolve().parent / "guest" / "mach_host_task_stats_probe.c"
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_strcmp", "_memset",
+                    "_mach_task_self_", "_mach_host_self",
+                    "_mach_port_allocate", "_mach_port_insert_right", "_mach_port_deallocate",
+                    "_mach_vm_deallocate",
+                    "_host_statistics", "_host_statistics64", "_host_processor_info", "_host_get_boot_info",
+                    "_task_info", "_task_get_special_port", "_task_set_special_port",
+                    "_pid_for_task", "_task_for_pid", "_getpid"]),
             ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
