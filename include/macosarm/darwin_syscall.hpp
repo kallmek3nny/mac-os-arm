@@ -534,6 +534,8 @@ constexpr std::uint64_t kDarwinSysPselect = 394;
 constexpr std::uint64_t kDarwinSysPselectNocancel = 395;
 constexpr std::uint64_t kDarwinSysRecvmsgNocancel = 401;
 constexpr std::uint64_t kDarwinSysSendmsgNocancel = 402;
+constexpr std::uint64_t kDarwinSysRecvmsgX = 480;
+constexpr std::uint64_t kDarwinSysSendmsgX = 481;
 constexpr std::uint64_t kDarwinSysRecvfromNocancel = 403;
 constexpr std::uint64_t kDarwinSysAcceptNocancel = 404;
 constexpr std::uint64_t kDarwinSysSelectNocancel = 407;
@@ -834,6 +836,8 @@ constexpr std::uint32_t kDarwinMsgTrunc = 0x0010;
 constexpr std::uint32_t kDarwinMsgCtrunc = 0x0020;
 constexpr std::uint32_t kDarwinMsgWaitall = 0x0040;
 constexpr std::uint32_t kDarwinMsgDontwait = 0x0080;
+constexpr std::uint32_t kDarwinMsgNbio = 0x20000;
+constexpr std::uint32_t kDarwinMsgSkipcfil = 0x40000;
 constexpr std::uint32_t kDarwinMsgNosignal = 0x80000;
 constexpr std::int32_t kDarwinScmRights = 1;
 

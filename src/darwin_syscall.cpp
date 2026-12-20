@@ -7591,8 +7591,10 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysRecvfromNocancel:
     case kDarwinSysSendmsg:
     case kDarwinSysSendmsgNocancel:
+    case kDarwinSysSendmsgX:
     case kDarwinSysRecvmsg:
     case kDarwinSysRecvmsgNocancel:
+    case kDarwinSysRecvmsgX:
     case kDarwinSysShutdown:
     case kDarwinSysGetsockname:
     case kDarwinSysGetpeername:

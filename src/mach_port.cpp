@@ -994,6 +994,83 @@ std::uint32_t MachContext::unguard_port(std::uint32_t name, std::uint64_t guard)
     return kMachKernSuccess;
 }
 
+std::uint32_t MachContext::swap_port_guard(std::uint32_t name, std::uint64_t old_guard, std::uint64_t new_guard) noexcept {
+    if (name == 0 || name == kMachPortDead) return kMachKernInvalidName;
+    const auto it = local_ports_.find(name);
+    if (it == local_ports_.end()) return kMachKernInvalidName;
+    auto& port = it->second;
+    if (port.kind != PortKind::receive) return kMachKernInvalidRight;
+    if (!port.guard.has_value() || (port.options & kMachPortOptionsStrict) != 0U || *port.guard != old_guard) {
+        return kMachKernInvalidArgument;
+    }
+    port.guard = new_guard;
+    return kMachKernSuccess;
+}
+
+MachPortResult MachContext::port_send_rights(std::uint32_t name) const noexcept {
+    if (const auto error = receive_right_status(name)) return {error};
+    const auto& port = local_ports_.at(name);
+    std::uint32_t srights = (port.refs != 0U ? 1U : 0U) + (port.timer ? 1U : 0U);
+    for (const auto& [queue_name, entry] : local_ports_) {
+        for (const auto& message : entry.messages) {
+            if (queue_name == name && message.bytes.size() >= kMachMsgHeaderSize) {
+                const auto destination_type = (read32(message.bytes, 0) & kMachMsgBitsLocalMask) >> 8;
+                if (destination_type == kMachMsgTypeMoveSend) ++srights;
+            }
+            if (message.reply_grant && message.reply_grant->target == name &&
+                message.reply_grant->type == kMachMsgTypeMoveSend) {
+                ++srights;
+            }
+            for (const auto& grant : message.port_grants) {
+                if (grant.target == name && grant.type == kMachMsgTypeMoveSend) ++srights;
+            }
+            for (const auto& array : message.out_of_line_ports) {
+                if (array.disposition == kMachMsgTypeMoveSend) {
+                    srights += static_cast<std::uint32_t>(std::count(array.targets.begin(), array.targets.end(), name));
+                }
+            }
+        }
+    }
+    return {kMachKernSuccess, srights};
+}
+
+std::uint32_t MachContext::port_dnrequest_info(std::uint32_t name, std::uint32_t& total, std::uint32_t& used) const noexcept {
+    if (const auto error = receive_right_status(name)) return error;
+    std::uint32_t count = 0U;
+    const auto& port = local_ports_.at(name);
+    if (port.dead_name_notify != 0U) ++count;
+    for (const auto& [alias, entry] : local_ports_) {
+        static_cast<void>(alias);
+        if (entry.kind == PortKind::send_once && entry.target == name && entry.dead_name_notify != 0U) ++count;
+    }
+    used = count;
+    total = count > 0U ? std::max<std::uint32_t>(count, 16U) : 0U;
+    return kMachKernSuccess;
+}
+
+MachPortSpaceBasicInfo MachContext::port_space_basic_info() const noexcept {
+    std::uint32_t inuse = 0U;
+    const auto count_if_valid = [&](std::uint32_t n) noexcept {
+        if (port_type(n)) ++inuse;
+    };
+    count_if_valid(task_self_port_);
+    count_if_valid(thread_self_port_);
+    count_if_valid(host_self_port_);
+    count_if_valid(kSystemClockPort);
+    count_if_valid(kCalendarClockPort);
+    for (const auto& thread : active_worker_threads_) {
+        if (thread) count_if_valid(thread->thread_self_port);
+    }
+    for (const auto& entry : local_ports_) count_if_valid(entry.first);
+    for (const auto& entry : semaphores_) count_if_valid(entry.first);
+    return MachPortSpaceBasicInfo{
+        0x3U,
+        static_cast<std::uint32_t>(kMaxReplyPorts),
+        0U,
+        inuse,
+    };
+}
+
 std::uint32_t MachContext::destroy_port(std::uint32_t name) noexcept {
     const auto error = port_destroy_status(name);
     if (error || name == 0 || name == kMachPortDead) return error;

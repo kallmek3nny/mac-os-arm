@@ -519,6 +519,13 @@ struct MachPortReceiveStatus {
     bool no_senders_requested{};
 };
 
+struct MachPortSpaceBasicInfo {
+    std::uint32_t genno_mask{};
+    std::uint32_t table_size{};
+    std::uint32_t table_next{};
+    std::uint32_t table_inuse{};
+};
+
 struct GuestThreadInspection {
     MachThreadIdentity identity{};
     CpuState* cpu{};
@@ -824,6 +831,10 @@ public:
     [[nodiscard]] std::uint32_t destruct_port(std::uint32_t name, std::int32_t send_delta, std::uint64_t guard = 0) noexcept;
     [[nodiscard]] std::uint32_t guard_port(std::uint32_t name, std::uint64_t guard, bool strict) noexcept;
     [[nodiscard]] std::uint32_t unguard_port(std::uint32_t name, std::uint64_t guard) noexcept;
+    [[nodiscard]] std::uint32_t swap_port_guard(std::uint32_t name, std::uint64_t old_guard, std::uint64_t new_guard) noexcept;
+    [[nodiscard]] MachPortResult port_send_rights(std::uint32_t name) const noexcept;
+    [[nodiscard]] std::uint32_t port_dnrequest_info(std::uint32_t name, std::uint32_t& total, std::uint32_t& used) const noexcept;
+    [[nodiscard]] MachPortSpaceBasicInfo port_space_basic_info() const noexcept;
     [[nodiscard]] std::uint32_t deallocate_port(std::uint32_t name) noexcept;
     struct HostMachRequest {
         std::uint32_t destination_port{};

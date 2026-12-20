@@ -1084,6 +1084,226 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
         return finish();
     }
 
+    case kDarwinSysSendmsgX: {
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const std::uint64_t msgp = state.x[1];
+        const auto cnt = static_cast<std::uint32_t>(state.x[2]);
+        const auto flags = static_cast<std::uint32_t>(state.x[3]);
+        if (fd < 0) return reject(kDarwinErrnoEbadf);
+        if ((flags & kDarwinMsgSkipcfil) != 0U) return reject(kDarwinErrnoEperm);
+        if (cnt > kMaxIovCount) return reject(kDarwinErrnoEinval);
+        if (cnt == 0U) {
+            const auto check = host.socket_address(fd, false);
+            if (!check) return reject(check.error);
+            set_success(state, 0U);
+            return finish();
+        }
+        const bool nonblocking = ((flags & (kDarwinMsgDontwait | kDarwinMsgNbio)) != 0U) || fd_is_nonblocking(host, fd);
+        std::uint32_t sent_msgs = 0U;
+        for (std::uint32_t idx = 0U; idx < cnt; ++idx) {
+            std::array<std::byte, 56> hdr{};
+            if (!address_space.read(msgp + static_cast<std::uint64_t>(idx) * 56U, hdr)) {
+                return sent_msgs > 0U ? (set_success(state, sent_msgs), finish()) : reject(kDarwinErrnoEfault);
+            }
+            const std::uint64_t name_ptr = read_u64_le(hdr, 0);
+            const std::uint32_t name_len = read_u32_le(hdr, 8);
+            const std::uint64_t iov_ptr = read_u64_le(hdr, 16);
+            const auto iov_len = static_cast<std::int32_t>(read_u32_le(hdr, 24));
+            const std::uint64_t ctrl_ptr = read_u64_le(hdr, 32);
+            const std::uint32_t ctrl_len = read_u32_le(hdr, 40);
+            if (iov_len <= 0 || static_cast<std::size_t>(iov_len) > kMaxIovCount) {
+                return sent_msgs > 0U ? (set_success(state, sent_msgs), finish()) : reject(kDarwinErrnoEmsgsize);
+            }
+            std::vector<std::byte> dest_bytes;
+            if (name_ptr != 0U && name_len > 0U) {
+                if (name_len > kMaxSockaddrSize) return reject(kDarwinErrnoEinval);
+                dest_bytes.resize(name_len);
+                if (!address_space.read(name_ptr, dest_bytes)) return reject(kDarwinErrnoEfault);
+            }
+            std::vector<std::byte> payload;
+            for (std::int32_t i = 0; i < iov_len; ++i) {
+                std::array<std::byte, 16> iov{};
+                if (!address_space.read(iov_ptr + static_cast<std::uint64_t>(i) * 16U, iov)) {
+                    return reject(kDarwinErrnoEfault);
+                }
+                const std::uint64_t base = read_u64_le(iov, 0);
+                const std::uint64_t ilen = read_u64_le(iov, 8);
+                if (ilen > kMaxSocketIoChunk - payload.size()) return reject(kDarwinErrnoEmsgsize);
+                if (ilen > 0U) {
+                    const auto old_size = payload.size();
+                    payload.resize(old_size + static_cast<std::size_t>(ilen));
+                    if (!address_space.read(base, std::span{payload}.subspan(old_size, static_cast<std::size_t>(ilen)))) {
+                        return reject(kDarwinErrnoEfault);
+                    }
+                }
+            }
+            std::vector<std::int32_t> pass_fds;
+            if (ctrl_ptr != 0U && ctrl_len > 0U) {
+                if (ctrl_len > kMaxControlSize) return reject(kDarwinErrnoEinval);
+                std::vector<std::byte> ctrl_bytes(ctrl_len);
+                if (!address_space.read(ctrl_ptr, ctrl_bytes)) return reject(kDarwinErrnoEfault);
+                std::uint32_t parse_err = 0;
+                if (!parse_scm_rights(ctrl_bytes, pass_fds, parse_err)) return reject(parse_err);
+            }
+            const std::uint32_t call_flags = idx > 0U ? (flags | kDarwinMsgDontwait) : flags;
+            const auto sent = host.send_socket(fd, payload, call_flags, dest_bytes, pass_fds);
+            if (!sent) {
+                if (sent_msgs > 0U &&
+                    (sent.error == kDarwinErrnoEagain || sent.error == kDarwinErrnoEintr ||
+                     sent.error == kDarwinErrnoEnobufs || sent.error == kDarwinErrnoEmsgsize)) {
+                    break;
+                }
+                if (sent_msgs == 0U && sent.error == kDarwinErrnoEagain && !nonblocking && cooperative) {
+                    const std::uint64_t tmo_ns = host.socket_timeout_ns(fd, true);
+                    if (from_io_resume && tmo_ns > 0U) return reject(kDarwinErrnoEagain);
+                    const std::uint64_t deadline = tmo_ns > 0U ? add_saturated(current_time_ns(host), tmo_ns) : 0U;
+                    DarwinHostServices::HostPollQuery q{};
+                    q.fd = fd;
+                    q.events = kDarwinPollOut;
+                    std::array<DarwinHostServices::HostPollQuery, 1> arr{q};
+                    (void)host.query_descriptor_readiness(arr);
+                    GuestIoWaitSpec spec{};
+                    spec.mode = GuestIoWaitMode::fd_write;
+                    spec.fd = fd;
+                    spec.has_host_socket = arr[0].is_host_socket;
+                    return park_io(state, context, current_thread, syscall_number, std::move(spec), deadline);
+                }
+                if (sent.error == kDarwinErrnoEpipe) {
+                    post_sigpipe_if_enabled(host, context, current_thread, fd, (flags & kDarwinMsgNosignal) != 0U);
+                }
+                return sent_msgs > 0U ? (set_success(state, sent_msgs), finish()) : reject(sent.error);
+            }
+            ++sent_msgs;
+        }
+        set_success(state, sent_msgs);
+        return finish();
+    }
+
+    case kDarwinSysRecvmsgX: {
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const std::uint64_t msgp = state.x[1];
+        const auto cnt = static_cast<std::uint32_t>(state.x[2]);
+        const auto flags = static_cast<std::uint32_t>(state.x[3]);
+        if (fd < 0) return reject(kDarwinErrnoEbadf);
+        if (cnt == 0U || cnt > kMaxIovCount) return reject(kDarwinErrnoEinval);
+        if ((flags & ~(kDarwinMsgDontwait | kDarwinMsgNbio | kDarwinMsgPeek | kDarwinMsgWaitall)) != 0U) {
+            return reject(kDarwinErrnoEinval);
+        }
+        const bool nonblocking = ((flags & (kDarwinMsgDontwait | kDarwinMsgNbio)) != 0U) || fd_is_nonblocking(host, fd);
+        std::uint32_t recvd_msgs = 0U;
+        for (std::uint32_t idx = 0U; idx < cnt; ++idx) {
+            std::array<std::byte, 56> hdr{};
+            const std::uint64_t entry_addr = msgp + static_cast<std::uint64_t>(idx) * 56U;
+            if (!address_space.read(entry_addr, hdr)) {
+                return recvd_msgs > 0U ? (set_success(state, recvd_msgs), finish()) : reject(kDarwinErrnoEfault);
+            }
+            const std::uint64_t name_ptr = read_u64_le(hdr, 0);
+            const std::uint32_t name_len = read_u32_le(hdr, 8);
+            const std::uint64_t iov_ptr = read_u64_le(hdr, 16);
+            const auto iov_len = static_cast<std::int32_t>(read_u32_le(hdr, 24));
+            const std::uint64_t ctrl_ptr = read_u64_le(hdr, 32);
+            const std::uint32_t ctrl_len = read_u32_le(hdr, 40);
+            if (iov_len <= 0 || static_cast<std::size_t>(iov_len) > kMaxIovCount) {
+                return recvd_msgs > 0U ? (set_success(state, recvd_msgs), finish()) : reject(kDarwinErrnoEmsgsize);
+            }
+            struct IovEntry { std::uint64_t base; std::size_t len; };
+            std::vector<IovEntry> iovs;
+            std::size_t total_cap = 0U;
+            for (std::int32_t i = 0; i < iov_len; ++i) {
+                std::array<std::byte, 16> iov{};
+                if (!address_space.read(iov_ptr + static_cast<std::uint64_t>(i) * 16U, iov)) {
+                    return reject(kDarwinErrnoEfault);
+                }
+                const std::uint64_t base = read_u64_le(iov, 0);
+                const std::uint64_t ilen = read_u64_le(iov, 8);
+                const std::size_t clamped = static_cast<std::size_t>(std::min<std::uint64_t>(ilen, kMaxSocketIoChunk - total_cap));
+                if (clamped > 0U && !address_space.probe_write(base, clamped)) return reject(kDarwinErrnoEfault);
+                iovs.push_back({base, clamped});
+                total_cap += clamped;
+            }
+            std::vector<std::byte> buf(total_cap);
+            const std::uint32_t call_flags = idx > 0U ? (flags | kDarwinMsgDontwait) : flags;
+            const auto recvd = host.recv_socket(
+                fd, buf, call_flags, name_ptr != 0U && name_len > 0U, ctrl_ptr != 0U && ctrl_len >= 12U);
+            if (!recvd) {
+                if (recvd_msgs > 0U && (recvd.error == kDarwinErrnoEagain || recvd.error == kDarwinErrnoEintr)) {
+                    break;
+                }
+                if (recvd_msgs == 0U && recvd.error == kDarwinErrnoEagain && !nonblocking && cooperative) {
+                    const std::uint64_t tmo_ns = host.socket_timeout_ns(fd, false);
+                    if (from_io_resume && tmo_ns > 0U) return reject(kDarwinErrnoEagain);
+                    const std::uint64_t deadline = tmo_ns > 0U ? add_saturated(current_time_ns(host), tmo_ns) : 0U;
+                    DarwinHostServices::HostPollQuery q{};
+                    q.fd = fd;
+                    q.events = kDarwinPollIn;
+                    std::array<DarwinHostServices::HostPollQuery, 1> arr{q};
+                    (void)host.query_descriptor_readiness(arr);
+                    GuestIoWaitSpec spec{};
+                    spec.mode = GuestIoWaitMode::fd_read;
+                    spec.fd = fd;
+                    spec.has_host_socket = arr[0].is_host_socket;
+                    return park_io(state, context, current_thread, syscall_number, std::move(spec), deadline);
+                }
+                return recvd_msgs > 0U ? (set_success(state, recvd_msgs), finish()) : reject(recvd.error);
+            }
+
+            if (recvd_msgs > 0U && recvd.bytes == 0U && recvd.received_fds.empty()) {
+                break;
+            }
+
+            std::size_t remaining = static_cast<std::size_t>(recvd.bytes);
+            std::size_t offset = 0U;
+            for (const auto& iov : iovs) {
+                if (remaining == 0U) break;
+                const std::size_t n = std::min(remaining, iov.len);
+                if (n > 0U && !address_space.write(iov.base, std::span{buf}.subspan(offset, n))) {
+                    return reject(kDarwinErrnoEfault);
+                }
+                offset += n;
+                remaining -= n;
+            }
+
+            std::uint32_t out_flags = recvd.msg_flags;
+            std::uint32_t out_namelen = 0U;
+            if (name_ptr != 0U && !recvd.address.empty()) {
+                const std::size_t n = std::min<std::size_t>(name_len, recvd.address.size());
+                if (n > 0U && !address_space.write(name_ptr, std::span{recvd.address}.first(n))) {
+                    return reject(kDarwinErrnoEfault);
+                }
+                out_namelen = static_cast<std::uint32_t>(n);
+            }
+
+            std::uint32_t out_ctrllen = 0U;
+            if (ctrl_ptr != 0U && !recvd.received_fds.empty()) {
+                const std::size_t needed = 12U + recvd.received_fds.size() * 4U;
+                if (ctrl_len >= needed) {
+                    std::vector<std::byte> cmsg(needed, std::byte{0});
+                    write_u32_le(cmsg, 0, static_cast<std::uint32_t>(needed));
+                    write_u32_le(cmsg, 4, static_cast<std::uint32_t>(kDarwinSolSocket));
+                    write_u32_le(cmsg, 8, static_cast<std::uint32_t>(kDarwinScmRights));
+                    for (std::size_t i = 0; i < recvd.received_fds.size(); ++i) {
+                        write_u32_le(cmsg, 12U + i * 4U, static_cast<std::uint32_t>(recvd.received_fds[i]));
+                    }
+                    if (!address_space.write(ctrl_ptr, cmsg)) return reject(kDarwinErrnoEfault);
+                    out_ctrllen = static_cast<std::uint32_t>(needed);
+                } else {
+                    out_flags |= kDarwinMsgCtrunc;
+                    for (const auto leaked : recvd.received_fds) (void)host.close(leaked);
+                }
+            }
+
+            if (name_ptr != 0U) write_u32_le(hdr, 8, out_namelen);
+            write_u32_le(hdr, 40, out_ctrllen);
+            write_u32_le(hdr, 44, out_flags);
+            write_u64_le(hdr, 48, recvd.bytes);
+            if (!address_space.write(entry_addr, hdr)) return reject(kDarwinErrnoEfault);
+            ++recvd_msgs;
+            if (recvd.bytes == 0U && recvd.received_fds.empty()) break;
+        }
+        set_success(state, recvd_msgs);
+        return finish();
+    }
+
     case kDarwinSysShutdown: {
         const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
         const auto how = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
