@@ -2390,12 +2390,13 @@ public:
     }
 
     struct HostSpawnFileAction {
-        std::uint32_t type{}; // 0=OPEN, 1=CLOSE, 2=DUP2, 3=INHERIT, 5=CHDIR, 6=FCHDIR
+        std::uint32_t type{}; // 0=OPEN, 1=CLOSE, 2=DUP2, 3=INHERIT, 4=FILEPORT_DUP2, 5=CHDIR, 6=FCHDIR
         std::int32_t fd{-1};
         std::int32_t new_fd{-1};
         std::uint32_t open_flags{};
         std::uint32_t open_mode{};
         std::string path{};
+        std::shared_ptr<void> fileport_object{};
     };
 
     struct HostSpawnRequest {
@@ -2404,6 +2405,13 @@ public:
         std::vector<std::string> environment;
         std::vector<HostSpawnFileAction> file_actions;
         std::uint16_t flags{};
+        std::uint32_t sigdefault{};
+        std::uint32_t sigmask{};
+        std::uint32_t pgroup{};
+        std::uint32_t parent_pgroup{};
+        std::uint32_t parent_sid{};
+        std::uint32_t parent_sigmask{};
+        std::uint32_t parent_ignored_signals{};
     };
 
     struct HostSpawnResult {

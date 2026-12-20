@@ -5798,6 +5798,14 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
                 child_host.descriptors_.erase(opened.descriptor);
                 child_host.descriptors_.insert_or_assign(act.fd, std::move(moved));
             }
+        } else if (act.type == 4U) { // PSFA_FILEPORT_DUP2
+            if (act.new_fd < 0 || !act.fileport_object) return {0, kGuestErrnoEbadf};
+            const auto desc = std::static_pointer_cast<GuestDescriptor>(act.fileport_object);
+            GuestDescriptor installed = *desc;
+            installed.close_on_exec = false;
+            installed.guard.reset();
+            installed.guard_flags = 0;
+            child_host.descriptors_.insert_or_assign(act.new_fd, std::move(installed));
         } else if (act.type == 5U) { // PSFA_CHDIR
             const auto ch = child_host.change_directory(act.path);
             if (!ch) return {0, ch.error};
@@ -5816,11 +5824,36 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
 
     macosarm::MachContext child_mach;
     child_mach.set_parent_process_id(process_id_);
-    child_host.set_process_id(child_mach.process_id());
+    const std::uint32_t child_pid = child_mach.process_id();
+    if ((request.flags & 0x0400U) != 0U) { // POSIX_SPAWN_SETSID
+        child_mach.set_session_id(child_pid);
+        child_mach.set_process_group_id(child_pid);
+    } else if ((request.flags & 0x0002U) != 0U) { // POSIX_SPAWN_SETPGROUP
+        if (request.parent_sid != 0U) child_mach.set_session_id(request.parent_sid);
+        child_mach.set_process_group_id(request.pgroup == 0U ? child_pid : request.pgroup);
+    } else {
+        if (request.parent_sid != 0U) child_mach.set_session_id(request.parent_sid);
+        if (request.parent_pgroup != 0U) child_mach.set_process_group_id(request.parent_pgroup);
+    }
+    {
+        constexpr std::uint32_t kCantMask = (1U << 8U) | (1U << 16U); // SIGKILL=9, SIGSTOP=17
+        const std::uint32_t eff_mask = ((request.flags & 0x0008U) != 0U)
+            ? (request.sigmask & ~kCantMask)
+            : (request.parent_sigmask & ~kCantMask);
+        child_mach.thread_signals(child_mach.main_thread_identity().thread_id).mask = eff_mask;
+        for (std::uint32_t sig = 1U; sig < 32U; ++sig) {
+            const std::uint32_t bit = 1U << (sig - 1U);
+            const bool parent_ignored = (request.parent_ignored_signals & bit) != 0U;
+            const bool reset_default = ((request.flags & 0x0004U) != 0U) && ((request.sigdefault & bit) != 0U);
+            if (parent_ignored && !reset_default) {
+                child_mach.signals().actions[sig].handler = 1U; // SIG_IGN
+            }
+        }
+    }
+    child_host.set_process_id(child_pid);
     if (spawn_env_->install_child_daemons) {
         spawn_env_->install_child_daemons(child_mach, child_host);
     }
-    const std::uint32_t child_pid = child_mach.process_id();
     macosarm::SessionConfig child_cfg{};
     child_cfg.instruction_budget = spawn_env_->instruction_budget;
     child_cfg.startup.arguments = arg_views;
@@ -5982,15 +6015,68 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     exec_host.virtual_cache_images_ = virtual_cache_images_;
     exec_host.controlling_tty_ = controlling_tty_;
     exec_host.descriptors_.clear();
-    for (auto it = descriptors_.begin(); it != descriptors_.end();) {
-        if (it->second.close_on_exec) {
-            it = descriptors_.erase(it);
-        } else {
-            GuestDescriptor copy = it->second;
+    const bool exec_cloexec_default = (request.flags & 0x4000U) != 0U;
+    if (!exec_cloexec_default) {
+        for (const auto& [fd, desc] : descriptors_) {
+            if (!desc.close_on_exec) {
+                GuestDescriptor copy = desc;
+                copy.close_on_exec = false;
+                copy.guard.reset();
+                copy.guard_flags = 0;
+                exec_host.descriptors_.emplace(fd, std::move(copy));
+            }
+        }
+    }
+    const auto lookup_exec_src = [&](std::int32_t fd) -> const GuestDescriptor* {
+        if (const auto it = exec_host.descriptors_.find(fd); it != exec_host.descriptors_.end()) return &it->second;
+        if (exec_cloexec_default) {
+            if (const auto it = descriptors_.find(fd); it != descriptors_.end()) return &it->second;
+        }
+        return nullptr;
+    };
+    for (const auto& act : request.file_actions) {
+        if (act.type == 1U) {
+            exec_host.descriptors_.erase(act.fd);
+        } else if (act.type == 2U) {
+            const auto* src = lookup_exec_src(act.fd);
+            if (!src || act.new_fd < 0) return {kGuestErrnoEbadf, false, 0, 0};
+            GuestDescriptor copy = *src;
+            copy.close_on_exec = false;
             copy.guard.reset();
             copy.guard_flags = 0;
-            exec_host.descriptors_.emplace(it->first, std::move(copy));
-            ++it;
+            exec_host.descriptors_.insert_or_assign(act.new_fd, std::move(copy));
+        } else if (act.type == 3U) {
+            const auto* src = lookup_exec_src(act.fd);
+            if (!src) return {kGuestErrnoEbadf, false, 0, 0};
+            GuestDescriptor copy = *src;
+            copy.close_on_exec = false;
+            copy.guard.reset();
+            copy.guard_flags = 0;
+            exec_host.descriptors_.insert_or_assign(act.fd, std::move(copy));
+        } else if (act.type == 0U) {
+            if (act.fd < 0) return {kGuestErrnoEbadf, false, 0, 0};
+            const auto opened = exec_host.open_file(act.path, act.open_flags & ~0x08020000U, act.open_mode);
+            if (!opened) return {opened.error, false, 0, 0};
+            if (opened.descriptor != act.fd) {
+                auto moved = std::move(exec_host.descriptors_.at(opened.descriptor));
+                moved.close_on_exec = false;
+                exec_host.descriptors_.erase(opened.descriptor);
+                exec_host.descriptors_.insert_or_assign(act.fd, std::move(moved));
+            }
+        } else if (act.type == 4U) {
+            if (act.new_fd < 0 || !act.fileport_object) return {kGuestErrnoEbadf, false, 0, 0};
+            const auto desc = std::static_pointer_cast<GuestDescriptor>(act.fileport_object);
+            GuestDescriptor installed = *desc;
+            installed.close_on_exec = false;
+            installed.guard.reset();
+            installed.guard_flags = 0;
+            exec_host.descriptors_.insert_or_assign(act.new_fd, std::move(installed));
+        } else if (act.type == 5U) {
+            const auto ch = exec_host.change_directory(act.path);
+            if (!ch) return {ch.error, false, 0, 0};
+        } else if (act.type == 6U) {
+            const auto ch = exec_host.change_directory_fd(act.fd);
+            if (!ch) return {ch.error, false, 0, 0};
         }
     }
 
@@ -6003,6 +6089,31 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
 
     macosarm::MachContext exec_mach;
     exec_mach.set_parent_process_id(spawn_env_->parent_pid);
+    if ((request.flags & 0x0400U) != 0U) {
+        exec_mach.set_session_id(exec_mach.process_id());
+        exec_mach.set_process_group_id(exec_mach.process_id());
+    } else if ((request.flags & 0x0002U) != 0U) {
+        if (request.parent_sid != 0U) exec_mach.set_session_id(request.parent_sid);
+        exec_mach.set_process_group_id(request.pgroup == 0U ? exec_mach.process_id() : request.pgroup);
+    } else {
+        if (request.parent_sid != 0U) exec_mach.set_session_id(request.parent_sid);
+        if (request.parent_pgroup != 0U) exec_mach.set_process_group_id(request.parent_pgroup);
+    }
+    {
+        constexpr std::uint32_t kCantMask = (1U << 8U) | (1U << 16U);
+        const std::uint32_t eff_mask = ((request.flags & 0x0008U) != 0U)
+            ? (request.sigmask & ~kCantMask)
+            : (request.parent_sigmask & ~kCantMask);
+        exec_mach.thread_signals(exec_mach.main_thread_identity().thread_id).mask = eff_mask;
+        for (std::uint32_t sig = 1U; sig < 32U; ++sig) {
+            const std::uint32_t bit = 1U << (sig - 1U);
+            const bool parent_ignored = (request.parent_ignored_signals & bit) != 0U;
+            const bool reset_default = ((request.flags & 0x0004U) != 0U) && ((request.sigdefault & bit) != 0U);
+            if (parent_ignored && !reset_default) {
+                exec_mach.signals().actions[sig].handler = 1U;
+            }
+        }
+    }
     exec_host.set_process_id(exec_mach.process_id());
     if (spawn_env_->install_child_daemons) {
         spawn_env_->install_child_daemons(exec_mach, exec_host);

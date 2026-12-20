@@ -5327,6 +5327,19 @@ SyscallDispatchResult dispatch_darwin_syscall(
         };
         DarwinHostServices::HostSpawnRequest req{};
         req.path = copied_path.path;
+        req.parent_pgroup = context.process_group_id();
+        req.parent_sid = context.session_id();
+        {
+            const auto caller = current_thread != nullptr ? *current_thread : context.main_thread_identity();
+            if (const auto* ts = context.find_thread_signals(caller.thread_id)) {
+                req.parent_sigmask = ts->mask;
+            }
+            for (std::uint32_t sig = 1U; sig < 32U; ++sig) {
+                if (context.signals().actions[sig].handler == 1U /* SIG_IGN */) {
+                    req.parent_ignored_signals |= (1U << (sig - 1U));
+                }
+            }
+        }
         if (const auto err = read_string_array(state.x[1], 128U, req.arguments)) {
             set_error(state, err);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
@@ -5390,6 +5403,19 @@ SyscallDispatchResult dispatch_darwin_syscall(
 
         DarwinHostServices::HostSpawnRequest req{};
         req.path = copied_path.path;
+        req.parent_pgroup = context.process_group_id();
+        req.parent_sid = context.session_id();
+        {
+            const auto caller = current_thread != nullptr ? *current_thread : context.main_thread_identity();
+            if (const auto* ts = context.find_thread_signals(caller.thread_id)) {
+                req.parent_sigmask = ts->mask;
+            }
+            for (std::uint32_t sig = 1U; sig < 32U; ++sig) {
+                if (context.signals().actions[sig].handler == 1U /* SIG_IGN */) {
+                    req.parent_ignored_signals |= (1U << (sig - 1U));
+                }
+            }
+        }
         if (const auto err = read_string_array(argv_ptr, 128U, req.arguments)) {
             set_error(state, err);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
@@ -5411,14 +5437,18 @@ SyscallDispatchResult dispatch_darwin_syscall(
             const std::uint64_t fa_size = guest_record_u64(adesc, 16);
             const std::uint64_t fa_ptr = guest_record_u64(adesc, 24);
             if (attr_size >= 2U && attr_ptr != 0U) {
-                std::array<std::byte, 2> fbytes{};
-                if (!address_space.read(attr_ptr, fbytes)) {
+                const std::size_t to_read = static_cast<std::size_t>(std::min<std::uint64_t>(attr_size, 16U));
+                std::array<std::byte, 16> abytes{};
+                if (!address_space.read(attr_ptr, std::span{abytes}.first(to_read))) {
                     set_error(state, kDarwinErrnoEfault);
                     return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
                 }
                 req.flags = static_cast<std::uint16_t>(
-                    std::to_integer<unsigned char>(fbytes[0]) |
-                    (static_cast<std::uint16_t>(std::to_integer<unsigned char>(fbytes[1])) << 8U));
+                    std::to_integer<unsigned char>(abytes[0]) |
+                    (static_cast<std::uint16_t>(std::to_integer<unsigned char>(abytes[1])) << 8U));
+                if (to_read >= 8U) req.sigdefault = pthread_record_u32(abytes, 4U);
+                if (to_read >= 12U) req.sigmask = pthread_record_u32(abytes, 8U);
+                if (to_read >= 16U) req.pgroup = pthread_record_u32(abytes, 12U);
             }
             if (fa_size >= 8U && fa_ptr != 0U) {
                 std::array<std::byte, 8> fa_hdr{};
@@ -5453,6 +5483,14 @@ SyscallDispatchResult dispatch_darwin_syscall(
                         fa.path.assign(reinterpret_cast<const char*>(act.data() + 14U), len);
                     } else if (fa.type == 2U) { // PSFA_DUP2
                         fa.new_fd = static_cast<std::int32_t>(pthread_record_u32(act, 8));
+                    } else if (fa.type == 4U) { // PSFA_FILEPORT_DUP2
+                        const std::uint32_t fport = pthread_record_u32(act, 4);
+                        fa.new_fd = static_cast<std::int32_t>(pthread_record_u32(act, 8));
+                        fa.fileport_object = context.lookup_fileport(fport);
+                        if (!fa.fileport_object || fa.new_fd < 0) {
+                            set_error(state, kDarwinErrnoEbadf);
+                            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                        }
                     } else if (fa.type == 5U) { // PSFA_CHDIR
                         std::size_t len = 0;
                         while (len < 1024U && act[8U + len] != std::byte{0}) ++len;
@@ -5461,6 +5499,18 @@ SyscallDispatchResult dispatch_darwin_syscall(
                     req.file_actions.push_back(std::move(fa));
                 }
             }
+        }
+
+        if ((req.flags & 0x0040U) != 0U) { // POSIX_SPAWN_SETEXEC
+            const auto exec_res = host.exec_image(req);
+            if (!exec_res.executed || exec_res.error != 0U) {
+                set_error(state, exec_res.error ? exec_res.error : kDarwinErrnoEnoexec);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            const std::int32_t exit_code = exec_res.terminating_signal != 0U
+                ? static_cast<std::int32_t>(128U + (exec_res.terminating_signal & 0x7fU))
+                : exec_res.exit_status;
+            return {SyscallDispatchError::none, SyscallAction::exit_process, syscall_number, exit_code};
         }
 
         const auto spawned = host.spawn_process(req);
