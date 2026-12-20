@@ -441,12 +441,14 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirEntrycou
     constexpr auto volume_common_mask = kDarwinAttrCmnName | kDarwinAttrCmnDevid | kDarwinAttrCmnFsid |
         kDarwinAttrCmnError | kDarwinAttrCmnReturned;
     const bool bulk = number == kDarwinSysGetattrlistbulk;
+    const bool at = number == kDarwinSysGetattrlistat;
     const bool by_fd = bulk || number == kDarwinSysFgetattrlist;
     const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
-    const auto output = state.x[2], capacity = state.x[3], options = state.x[4];
+    const auto alist_addr = state.x[at ? 2 : 1];
+    const auto output = state.x[at ? 3 : 2], capacity = state.x[at ? 4 : 3], options = state.x[at ? 5 : 4];
     try {
         HostAttributesResult info;
-        // fgetattrlist resolves its vnode before copyin; getattrlist copies the
+        // fgetattrlist resolves its vnode before copyin; getattrlist/getattrlistat copies the
         // request first, then resolves its path before validating the layout.
         if (bulk) {
             if (fd < 0) return finish(kDarwinErrnoEbadf);
@@ -462,17 +464,27 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirEntrycou
             if (!info) return finish(info.error);
         }
         std::array<std::byte, kDarwinAttrlistSize> request{};
-        if (!memory.read(state.x[1], request)) return finish(kDarwinErrnoEfault);
-        const auto word = [&](std::size_t at, std::size_t width = 4) {
+        if (!memory.read(alist_addr, request)) return finish(kDarwinErrnoEfault);
+        const auto word = [&](std::size_t at_off, std::size_t width = 4) {
             std::uint32_t value = 0;
-            for (std::size_t i = 0; i < width; ++i) value |= std::to_integer<std::uint32_t>(request[at + i]) << (8 * i);
+            for (std::size_t i = 0; i < width; ++i) value |= std::to_integer<std::uint32_t>(request[at_off + i]) << (8 * i);
             return value;
         };
         std::string path;
         if (!by_fd) {
-            const auto copied = copy_guest_path(memory, state.x[0]);
+            const auto copied = copy_guest_path(memory, state.x[at ? 1 : 0]);
             if (copied.error != 0) return finish(copied.error);
             path = copied.path;
+            if (at && !path.empty() && path.front() != '/' && fd != kDarwinAtFdcwd) {
+                if (fd < 0) return finish(kDarwinErrnoEbadf);
+                const auto dir_st = host.file_status(fd);
+                if (!dir_st) return finish(dir_st.error);
+                if ((dir_st.status.mode & kDarwinModeTypeMask) != kDarwinModeDirectory) return finish(kDarwinErrnoEnotdir);
+                const auto dir_path = host.descriptor_path(fd);
+                if (!dir_path) return finish(dir_path.error);
+                if (dir_path.path.empty() || dir_path.path.back() == '/') path = dir_path.path + path;
+                else path = dir_path.path + "/" + path;
+            }
             if ((options & kDarwinFsoptResolveBeneath) != 0) return finish(kDarwinErrnoEnotsup);
             info = host.attributes_path(path, (options & kDarwinFsoptNofollow) != 0, (options & kDarwinFsoptNofollowAny) != 0);
             if (!info) return finish(info.error);
@@ -702,23 +714,37 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirEntrycou
         return SyscallDispatchResult{SyscallDispatchError::none, SyscallAction::resume, number, 0};
     };
     const bool by_fd = number == kDarwinSysFsetattrlist;
-    const std::int32_t fd = by_fd ? static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0])) : -1;
+    const bool at = number == kDarwinSysSetattrlistat;
+    const std::int32_t fd = (by_fd || at) ? static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0])) : -1;
     std::string path;
     if (!by_fd) {
-        const auto copied = copy_guest_path(address_space, state.x[0]);
+        const auto copied = copy_guest_path(address_space, state.x[at ? 1 : 0]);
         if (copied.error != 0U) {
             set_error(state, copied.error);
             return finish();
         }
         path = std::move(copied.path);
+        if (at && !path.empty() && path.front() != '/' && fd != kDarwinAtFdcwd) {
+            if (fd < 0) { set_error(state, kDarwinErrnoEbadf); return finish(); }
+            const auto dir_st = host.file_status(fd);
+            if (!dir_st) { set_error(state, dir_st.error); return finish(); }
+            if ((dir_st.status.mode & kDarwinModeTypeMask) != kDarwinModeDirectory) {
+                set_error(state, kDarwinErrnoEnotdir);
+                return finish();
+            }
+            const auto dir_path = host.descriptor_path(fd);
+            if (!dir_path) { set_error(state, dir_path.error); return finish(); }
+            if (dir_path.path.empty() || dir_path.path.back() == '/') path = dir_path.path + path;
+            else path = dir_path.path + "/" + path;
+        }
     } else if (fd < 0) {
         set_error(state, kDarwinErrnoEbadf);
         return finish();
     }
-    const auto alist_addr = state.x[1];
-    const auto buf_addr = state.x[2];
-    const auto buf_size = state.x[3];
-    const auto options = static_cast<std::uint32_t>(state.x[4]);
+    const auto alist_addr = state.x[at ? 2 : 1];
+    const auto buf_addr = state.x[at ? 3 : 2];
+    const auto buf_size = state.x[at ? 4 : 3];
+    const auto options = static_cast<std::uint32_t>(state.x[at ? 5 : 4]);
     constexpr std::uint32_t kAllowedOpts = 0x00000001U /* FSOPT_NOFOLLOW */ | 0x00000800U /* FSOPT_NOFOLLOW_ANY */;
     if ((options & ~kAllowedOpts) != 0U || buf_size > kDarwinAttrMaxBuffer) {
         set_error(state, kDarwinErrnoEinval);
@@ -851,6 +877,10 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirEntrycou
         const auto r = by_fd ? host.change_fd_flags(fd, *new_flags)
                              : host.change_path_flags(path, *new_flags, follow);
         if (!r) { set_error(state, r.error); return finish(); }
+    }
+    if (!has_mod && !has_acc && !new_uid && !new_gid && !new_mode && !new_flags) {
+        const auto cur = by_fd ? host.file_status(fd) : (follow ? host.path_status(path) : host.link_status(path));
+        if (!cur) { set_error(state, cur.error); return finish(); }
     }
     set_success(state, 0U);
     return finish();
@@ -4385,6 +4415,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysGetattrlist:
     case kDarwinSysFgetattrlist:
     case kDarwinSysGetattrlistbulk:
+    case kDarwinSysGetattrlistat:
         return dispatch_attributes(state, address_space, host, syscall_number);
     case kDarwinSysChdir:
     case kDarwinSysFchdir:
@@ -4402,6 +4433,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
         return dispatch_rename(state, address_space, host, syscall_number);
     case kDarwinSysSetattrlist:
     case kDarwinSysFsetattrlist:
+    case kDarwinSysSetattrlistat:
         return dispatch_setattrlist(state, address_space, host, syscall_number);
     case kDarwinSysLink:
     case kDarwinSysLinkat:
@@ -6412,6 +6444,145 @@ SyscallDispatchResult dispatch_darwin_syscall(
             if (!address_space.write(buf_addr, out)) set_error(state, kDarwinErrnoEfault);
             else set_success(state, out.size());
         }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysOpenbyidNp: {
+        // XNU syscalls.master #479: int openbyid_np(fsid_t *fsid, fsobj_id_t *objid, int oflags)
+        const std::uint64_t fsid_addr = state.x[0];
+        const std::uint64_t objid_addr = state.x[1];
+        const auto oflags = static_cast<std::uint32_t>(state.x[2]);
+        std::array<std::byte, 8> fsid_bytes{};
+        std::array<std::byte, 8> objid_bytes{};
+        if (!address_space.read(fsid_addr, fsid_bytes) || !address_space.read(objid_addr, objid_bytes)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto fsid0 = static_cast<std::int32_t>(pthread_record_u32(fsid_bytes, 0));
+        const auto fsid1 = static_cast<std::int32_t>(pthread_record_u32(fsid_bytes, 4));
+        const std::uint64_t objid = guest_record_u64(objid_bytes, 0);
+        const auto found = host.path_by_object_id(fsid0, fsid1, objid);
+        if (!found) {
+            set_error(state, found.error);
+        } else {
+            const auto opened = host.open_file(found.path, oflags & ~kDarwinOpenCreate, 0U);
+            if (!opened) set_error(state, opened.error);
+            else set_success(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(opened.descriptor)));
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysGetlogin: {
+        // XNU #49: int getlogin(char *namebuf, u_int namelen)
+        const std::uint64_t namebuf = state.x[0];
+        const auto namelen = static_cast<std::uint32_t>(state.x[1]);
+        constexpr std::string_view kLogin = "macosarm";
+        if (namelen == 0U) {
+            set_success(state, 0U);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const std::size_t out_len = std::min<std::size_t>(namelen, kLogin.size() + 1U);
+        std::vector<std::byte> out(out_len, std::byte{0});
+        const std::size_t copy_n = std::min<std::size_t>(out_len - 1U, kLogin.size());
+        for (std::size_t i = 0U; i < copy_n; ++i) {
+            out[i] = static_cast<std::byte>(static_cast<unsigned char>(kLogin[i]));
+        }
+        if (!address_space.write(namebuf, out)) set_error(state, kDarwinErrnoEfault);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysSetlogin: {
+        // Non-root synthetic uid 501 cannot change session login name (EPERM).
+        const auto copied = copy_guest_path(address_space, state.x[0]);
+        set_error(state, copied.error != 0U ? copied.error : kDarwinErrnoEperm);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysSetuid:
+    case kDarwinSysSeteuid: {
+        const auto uid = static_cast<std::uint32_t>(state.x[0]);
+        if (uid == kDarwinSyntheticUserId) set_success(state, 0U);
+        else set_error(state, kDarwinErrnoEperm);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysSetreuid: {
+        const auto ruid = static_cast<std::uint32_t>(state.x[0]);
+        const auto euid = static_cast<std::uint32_t>(state.x[1]);
+        if ((ruid == kDarwinSyntheticUserId || ruid == 0xffffffffU) &&
+            (euid == kDarwinSyntheticUserId || euid == 0xffffffffU)) {
+            set_success(state, 0U);
+        } else {
+            set_error(state, kDarwinErrnoEperm);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysSetgid:
+    case kDarwinSysSetegid: {
+        const auto gid = static_cast<std::uint32_t>(state.x[0]);
+        if (gid == kDarwinSyntheticGroupId) set_success(state, 0U);
+        else set_error(state, kDarwinErrnoEperm);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysSetregid: {
+        const auto rgid = static_cast<std::uint32_t>(state.x[0]);
+        const auto egid = static_cast<std::uint32_t>(state.x[1]);
+        if ((rgid == kDarwinSyntheticGroupId || rgid == 0xffffffffU) &&
+            (egid == kDarwinSyntheticGroupId || egid == 0xffffffffU)) {
+            set_success(state, 0U);
+        } else {
+            set_error(state, kDarwinErrnoEperm);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysSetgroups: {
+        const auto ngroups = static_cast<std::uint32_t>(state.x[0]);
+        if (ngroups > 16U) {
+            set_error(state, kDarwinErrnoEinval);
+        } else {
+            std::array<std::byte, 64> gids{};
+            if (ngroups > 0U && !address_space.read(state.x[1], std::span{gids}.first(static_cast<std::size_t>(ngroups) * 4U))) {
+                set_error(state, kDarwinErrnoEfault);
+            } else {
+                set_error(state, kDarwinErrnoEperm);
+            }
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysSync:
+        set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysMinherit: {
+        // XNU #250: int minherit(caddr_t addr, size_t len, int inherit)
+        const std::uint64_t addr = state.x[0];
+        const std::uint64_t len = state.x[1];
+        const auto inherit = static_cast<std::uint32_t>(state.x[2]);
+        if (inherit > 3U) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (len == 0U) {
+            set_success(state, 0U);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        constexpr std::uint64_t kPageMask = GuestAddressSpace::kPageSize - 1U;
+        const std::uint64_t base = addr & ~kPageMask;
+        const std::uint64_t off = addr - base;
+        if (len > std::numeric_limits<std::uint64_t>::max() - off - kPageMask) {
+            set_error(state, kDarwinErrnoEnomem);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const std::uint64_t rounded = (len + off + kPageMask) & ~kPageMask;
+        if (!address_space.probe_mapped(base, rounded)) {
+            set_error(state, kDarwinErrnoEnomem);
+        } else {
+            set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysKdebugTrace:
+    case kDarwinSysKdebugTrace64:
+        set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysKdebugTraceString: {
+        const std::uint64_t str_id = state.x[1];
+        set_success(state, str_id != 0U ? str_id : 1U);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
     case kDarwinSysCsops:
