@@ -267,6 +267,15 @@ constexpr std::uint64_t kDarwinIoctlFiosetown = 0x8004667c; // _IOW('f', 124, in
 constexpr std::uint64_t kDarwinIoctlFioasync = 0x8004667d;  // _IOW('f', 125, int)
 constexpr std::uint64_t kDarwinIoctlFionbio = 0x8004667e;   // _IOW('f', 126, int)
 constexpr std::uint64_t kDarwinIoctlFionread = 0x4004667f;  // _IOR('f', 127, int)
+// XNU bsd/sys/sockio.h interface configuration ioctls (LP64 arm64: sizeof(struct ifreq)=32,
+// #pragma pack(4) sizeof(struct ifconf)=12).
+constexpr std::uint64_t kDarwinIoctlSiocgifflags = 0xc0206911;   // _IOWR('i', 17, struct ifreq)
+constexpr std::uint64_t kDarwinIoctlSiocgifaddr = 0xc0206921;    // _IOWR('i', 33, struct ifreq)
+constexpr std::uint64_t kDarwinIoctlSiocgifdstaddr = 0xc0206922; // _IOWR('i', 34, struct ifreq)
+constexpr std::uint64_t kDarwinIoctlSiocgifbrdaddr = 0xc0206923; // _IOWR('i', 35, struct ifreq)
+constexpr std::uint64_t kDarwinIoctlSiocgifconf = 0xc00c6924;    // _IOWR('i', 36, struct ifconf)
+constexpr std::uint64_t kDarwinIoctlSiocgifnetmask = 0xc0206925; // _IOWR('i', 37, struct ifreq)
+constexpr std::uint64_t kDarwinIoctlSiocgifmtu = 0xc0206933;     // _IOWR('i', 51, struct ifreq)
 // XNU syscalls.master #121: user_ssize_t writev(int fd, struct iovec *iovp,
 // u_int iovcnt). #412 writev_nocancel shares its argument and error
 // contract; only the pthread cancellation point differs. iovcnt is a u_int,

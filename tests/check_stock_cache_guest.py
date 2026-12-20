@@ -230,6 +230,7 @@ def main():
     modes.add_argument("--fileport-misc", action="store_true", help="Exercise unmodified stock Darwin Mach fileports (fileport_makeport/makefd + mach_msg transfer + xpc_dictionary_set_fd/dup_fd), pthread_setname_np/getname_np + THREAD_EXTENDED_INFO, mlock/munlock, fcntl F_PREALLOCATE/F_SETSIZE/F_GETPATH_NOFIRMLINK, getrusage, and get/setpriority")
     modes.add_argument("--mach-host-task-stats", action="store_true", help="Exercise unmodified stock host_statistics, host_statistics64, host_processor_info, host_get_boot_info, expanded task_info, and task_get/set_special_port MIG RPCs")
     modes.add_argument("--socket-peercred-timeo", action="store_true", help="Exercise unmodified stock AF_UNIX SOL_LOCAL peer credentials (getpeereid/LOCAL_PEERPID/LOCAL_PEERTOKEN) across processes, cooperative SO_RCVTIMEO timeout, extended IP/TCP sockopts, and multi-interface getifaddrs/if_nametoindex (lo0 + en0)")
+    modes.add_argument("--arm64e-proc-ioctl", action="store_true", help="Exercise unmodified stock ARM64e CLI execution (/usr/bin/true, /usr/bin/uname, /usr/bin/id via posix_spawn), expanded libproc (PROC_PIDT_SHORTBSDINFO/REGIONINFO/ARCHINFO, proc_pid_rusage V4/V6), and BSD SIOCGIF*/FIONREAD ioctls")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -334,7 +335,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.mach_host_task_stats or args.socket_peercred_timeo or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.mach_host_task_stats or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -514,6 +515,11 @@ def main():
         inspect_name = "/usr/lib/system/libsystem_c.dylib"
         symbol = "_getpeereid"
         expected_stdout = b"stock socket peercred timeo ok\n"
+    elif args.arm64e_proc_ioctl:
+        install_name = "/usr/lib/libSystem.B.dylib"
+        inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
+        symbol = "_proc_pid_rusage"
+        expected_stdout = b"stock arm64e proc ioctl ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -1334,6 +1340,17 @@ def main():
                     "_getifaddrs", "_freeifaddrs", "_if_nametoindex", "_if_indextoname",
                     "_posix_spawn", "_waitpid", "___error"]),
             ]
+        elif args.arm64e_proc_ioctl:
+            test_source = Path(__file__).resolve().parent / "guest" / "arm64e_proc_ioctl_probe.c"
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_strcmp", "_strncmp", "_strlen", "_memset", "_memcpy", "___error",
+                    "_getpid", "_close", "_pipe", "_read", "_write", "_socket", "_ioctl",
+                    "_proc_pidinfo", "_proc_pid_rusage",
+                    "_posix_spawn_file_actions_init", "_posix_spawn_file_actions_destroy",
+                    "_posix_spawn_file_actions_adddup2", "_posix_spawn_file_actions_addclose",
+                    "_posix_spawn", "_waitpid"]),
+            ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
             compiler.extend(["-fno-objc-exceptions"])
@@ -2090,6 +2107,14 @@ def main():
                  "-fixup_chains", "-e", "_main", "-o", str(helper_bin), str(helper_obj), *stubs],
                 check=True, timeout=30,
             )
+        if args.arm64e_proc_ioctl and args.dylinker:
+            src_usr_bin = args.dylinker.resolve().parent.parent / "bin"
+            dst_usr_bin = root / "usr" / "bin"
+            dst_usr_bin.mkdir(parents=True, exist_ok=True)
+            for tool in ("true", "uname", "id"):
+                src_tool = src_usr_bin / tool
+                if src_tool.is_file():
+                    shutil.copyfile(src_tool, dst_usr_bin / tool)
         runner = [str(args.runner.resolve()), "--shared-cache", str(args.cache.resolve()), "--trace-syscalls"]
         guest_image = str(image)
         if args.dylinker:
@@ -2131,7 +2156,7 @@ def main():
                         if (src_root / asset).is_file():
                             shutil.copyfile(src_root / asset, root / asset)
             budget = 50000000 if args.graphics else 20000000
-            if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc:
+            if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc or args.arm64e_proc_ioctl:
                 budget = 100000000
             elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or args.audio_security or args.coreaudio or args.http_net or args.system_stack:
                 budget = 200000000
@@ -2152,11 +2177,11 @@ def main():
             elif args.view:
                 budget = 160000000
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
-            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.socket_peercred_timeo:
+            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.socket_peercred_timeo or args.arm64e_proc_ioctl:
                 runner.append("--writable-files")
-            if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.socket_peercred_timeo or args.ml_frameworks or args.avfoundation_media:
+            if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.ml_frameworks or args.avfoundation_media:
                 runner.append("--host-bootstrap")
-            if args.avfoundation_media or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.socket_peercred_timeo:
+            if args.avfoundation_media or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.socket_peercred_timeo or args.arm64e_proc_ioctl:
                 runner.extend(["--wait-budget-ms", "5000"])
             if args.opendirectory_logd:
                 runner.append("--trace-oslog")

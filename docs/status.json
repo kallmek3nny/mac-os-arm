@@ -1,8 +1,8 @@
 {
-  "verified_date": "2026-12-19",
-  "source_revision": "d390edf8320bc322217fbcd8e2e9b2bc04540fd2",
+  "verified_date": "2026-12-20",
+  "source_revision": "fc1f70870684603df40f9384cf5970a4212a9bb8",
   "platform": "Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3",
-  "core_test_count": 78,
+  "core_test_count": 79,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
   "tests": [
     "macos-system-boot-control",
@@ -70,6 +70,7 @@
     "fileport-threadname-mlock",
     "mach-host-task-stats",
     "socket-peercred-timeo-ifaddrs",
+    "arm64e-proc-ioctl",
     "mach-host-discovery",
     "mach-clock-services",
     "mach-deadline-waits",
