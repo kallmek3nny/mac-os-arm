@@ -3599,10 +3599,158 @@ void deliver_mach_event(MachContext& context, GuestAddressSpace& memory, const M
     case kDarwinFcntlNocache:
     case kDarwinFcntlNocacheExt:
     case kDarwinFcntlSingleWriter:
-    case kDarwinFcntlRdadvise: {
+    case kDarwinFcntlRdadvise:
+    case kDarwinFcntlRdahead: {
         const HostDescriptorFlagsResult described = host.descriptor_flags(fd);
         if (!described) set_error(state, described.error);
         else set_success(state, 0U);
+        return finish();
+    }
+    case kDarwinFcntlLog2phys:
+    case kDarwinFcntlLog2physExt: {
+        const HostStatResult st = host.file_status(fd);
+        if (!st) {
+            set_error(state, st.error);
+            return finish();
+        }
+        if ((st.status.mode & kDarwinModeTypeMask) != kDarwinModeRegular) {
+            set_error(state, kDarwinErrnoEnotty);
+            return finish();
+        }
+        // XNU bsd/sys/fcntl.h: #pragma pack(4) struct log2phys (20 bytes: u32 flags, i64 contigbytes, i64 devoffset).
+        std::array<std::byte, 20> l2p{};
+        if (argument == 0U || !address_space.read(argument, l2p)) {
+            set_error(state, kDarwinErrnoEfault);
+            return finish();
+        }
+        std::int64_t file_offset = 0;
+        std::int64_t query_len = 0;
+        if (command == kDarwinFcntlLog2physExt) {
+            query_len = static_cast<std::int64_t>(guest_record_u64(l2p, 4U));
+            file_offset = static_cast<std::int64_t>(guest_record_u64(l2p, 12U));
+            if (file_offset < 0 || query_len < 0) {
+                set_error(state, kDarwinErrnoEinval);
+                return finish();
+            }
+        } else {
+            const HostSeekResult pos = host.seek_status(fd);
+            if (!pos) {
+                set_error(state, pos.error);
+                return finish();
+            }
+            file_offset = pos.offset;
+        }
+        const std::int64_t fsize = std::max<std::int64_t>(st.status.size, 0);
+        const std::int64_t rem = file_offset < fsize ? (fsize - file_offset) : 0;
+        const std::int64_t contig = (command == kDarwinFcntlLog2physExt && query_len > 0)
+            ? std::min<std::int64_t>(query_len, std::max<std::int64_t>(rem, 4096))
+            : std::max<std::int64_t>(rem, 4096);
+        const std::uint64_t dev_base = (st.status.inode != 0U ? (st.status.inode & 0x0fffffffULL) : 1ULL) * 4096ULL;
+        const std::int64_t dev_off = static_cast<std::int64_t>(dev_base) + file_offset;
+        store_guest_word(l2p, 0U, 0U, 4U);
+        store_guest_word(l2p, 4U, static_cast<std::uint64_t>(contig), 8U);
+        store_guest_word(l2p, 12U, static_cast<std::uint64_t>(dev_off), 8U);
+        if (!address_space.write(argument, l2p)) {
+            set_error(state, kDarwinErrnoEfault);
+            return finish();
+        }
+        set_success(state, 0U);
+        return finish();
+    }
+    case kDarwinFcntlPunchhole: {
+        const HostDescriptorFlagsResult described = host.descriptor_flags(fd);
+        if (!described) {
+            set_error(state, described.error);
+            return finish();
+        }
+        if ((described.status_flags & kDarwinOpenAccessMode) == kDarwinOpenReadOnly) {
+            set_error(state, kDarwinErrnoEbadf);
+            return finish();
+        }
+        // XNU bsd/sys/fcntl.h: struct fpunchhole (24 bytes: u32 fp_flags, u32 reserved, i64 fp_offset, i64 fp_length).
+        std::array<std::byte, 24> ph{};
+        if (argument == 0U || !address_space.read(argument, ph)) {
+            set_error(state, kDarwinErrnoEfault);
+            return finish();
+        }
+        const auto off = static_cast<std::int64_t>(guest_record_u64(ph, 8U));
+        const auto len = static_cast<std::int64_t>(guest_record_u64(ph, 16U));
+        if (off < 0 || len < 0) {
+            set_error(state, kDarwinErrnoEinval);
+            return finish();
+        }
+        const HostStatResult st = host.file_status(fd);
+        if (!st) {
+            set_error(state, st.error);
+            return finish();
+        }
+        if ((st.status.mode & kDarwinModeTypeMask) != kDarwinModeRegular) {
+            set_error(state, kDarwinErrnoEinval);
+            return finish();
+        }
+        const std::int64_t fsize = std::max<std::int64_t>(st.status.size, 0);
+        if (off < fsize && len > 0) {
+            std::int64_t remaining = std::min<std::int64_t>(len, fsize - off);
+            std::int64_t cursor = off;
+            constexpr std::size_t kZeroChunk = 4096U;
+            const std::array<std::byte, kZeroChunk> zeros{};
+            while (remaining > 0) {
+                const auto chunk = static_cast<std::size_t>(std::min<std::int64_t>(remaining, kZeroChunk));
+                const HostWriteResult wr = host.write_at(fd, std::span<const std::byte>(zeros.data(), chunk), cursor);
+                if (!wr) {
+                    set_error(state, wr.error);
+                    return finish();
+                }
+                if (wr.bytes_written == 0U) break;
+                cursor += static_cast<std::int64_t>(wr.bytes_written);
+                remaining -= static_cast<std::int64_t>(wr.bytes_written);
+            }
+        }
+        set_success(state, 0U);
+        return finish();
+    }
+    case kDarwinFcntlTrimActiveFile: {
+        const HostDescriptorFlagsResult described = host.descriptor_flags(fd);
+        if (!described) {
+            set_error(state, described.error);
+            return finish();
+        }
+        if ((described.status_flags & kDarwinOpenAccessMode) == kDarwinOpenReadOnly) {
+            set_error(state, kDarwinErrnoEbadf);
+            return finish();
+        }
+        std::array<std::byte, 16> trim{};
+        if (argument == 0U || !address_space.read(argument, trim)) {
+            set_error(state, kDarwinErrnoEfault);
+            return finish();
+        }
+        const auto off = static_cast<std::int64_t>(guest_record_u64(trim, 0U));
+        const auto len = static_cast<std::int64_t>(guest_record_u64(trim, 8U));
+        if (off < 0 || len < 0) {
+            set_error(state, kDarwinErrnoEinval);
+            return finish();
+        }
+        set_success(state, 0U);
+        return finish();
+    }
+    case kDarwinFcntlSpeculativeRead: {
+        const HostDescriptorFlagsResult described = host.descriptor_flags(fd);
+        if (!described) {
+            set_error(state, described.error);
+            return finish();
+        }
+        std::array<std::byte, 24> sr{};
+        if (argument == 0U || !address_space.read(argument, sr)) {
+            set_error(state, kDarwinErrnoEfault);
+            return finish();
+        }
+        const auto off = static_cast<std::int64_t>(guest_record_u64(sr, 8U));
+        const auto len = static_cast<std::int64_t>(guest_record_u64(sr, 16U));
+        if (off < 0 || len < 0) {
+            set_error(state, kDarwinErrnoEinval);
+            return finish();
+        }
+        set_success(state, 0U);
         return finish();
     }
     case kDarwinFcntlPreallocate: {

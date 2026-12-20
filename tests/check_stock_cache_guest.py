@@ -237,6 +237,7 @@ def main():
     modes.add_argument("--coreimage-crypto-audio", action="store_true", help="Exercise unmodified stock CoreImage (CIContext/CIImage/CIFilter CIColorInvert), libcompression (LZFSE/LZ4/ZLIB/LZMA), libz, CommonCrypto (SHA-256/HMAC/PBKDF2/AES-256-CBC), libxml2, and AudioToolboxCore ExtAudioFile WAV roundtrip")
     modes.add_argument("--procargs-cpu-fdinfo", action="store_true", help="Exercise unmodified stock KERN_PROCARGS2, Apple Silicon hw.optional.arm.FEAT_* + cache/machdep sysctls, and libproc proc_pidfdinfo (VNODE/PIPE/KQUEUE) + PROC_PIDLISTFILEPORTS")
     modes.add_argument("--jobcontrol-frameworks", action="store_true", help="Exercise unmodified stock writev SIGPIPE/F_SETNOSIGPIPE, PTY tcgetpgrp/tcsetpgrp/tcgetsid, posix_spawn SETPGROUP + waitid(P_PGID)/wait4(-pgid)/kill(-pgid), Foundation NSJSONSerialization/NSRegularExpression/NSKeyedArchiver, UniformTypeIdentifiers UTType, NaturalLanguage NLTagger, and AudioToolboxCore")
+    modes.add_argument("--mach-notify-vm-iconv", action="store_true", help="Exercise live MACH_NOTIFY_DEAD_NAME & MACH_NOTIFY_SEND_POSSIBLE, mach_vm_remap_new/page_query/page_info/machine_attribute, fcntl F_PUNCHHOLE/F_LOG2PHYS_EXT/F_RDAHEAD/F_TRIM_ACTIVE_FILE/F_SPECULATIVE_READ, and stock libicucore + libexpat + libxslt")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -341,7 +342,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.mach_host_task_stats or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo or args.jobcontrol_frameworks or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.mach_host_task_stats or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo or args.jobcontrol_frameworks or args.mach_notify_vm_iconv or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -553,6 +554,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/UniformTypeIdentifiers.framework/Versions/A/UniformTypeIdentifiers"
         symbol = "_UTTypePNG"
         expected_stdout = b"stock jobcontrol frameworks ok\n"
+    elif args.mach_notify_vm_iconv:
+        install_name = inspect_name = "/usr/lib/libxslt.1.dylib"
+        symbol = "_xsltApplyStylesheet"
+        expected_stdout = b"stock mach notify vm iconv ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -1502,6 +1507,28 @@ def main():
                 write_stub(root, "/System/Library/PrivateFrameworks/AudioToolboxCore.framework/Versions/A/AudioToolboxCore", [
                     "_AudioComponentFindNext", "_AudioFormatGetProperty"]),
             ]
+        elif args.mach_notify_vm_iconv:
+            test_source = Path(__file__).resolve().parent / "guest" / "mach_notify_vm_iconv_probe.c"
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_strcmp", "_strstr", "_memcmp", "_memset", "_memcpy", "_strlen", "_free",
+                    "_mkdir", "_open", "_close", "_write", "_pread", "_fcntl",
+                    "_mach_task_self_", "_mach_port_allocate", "_mach_port_insert_right",
+                    "_mach_port_mod_refs", "_mach_port_deallocate", "_mach_port_type",
+                    "_mach_port_request_notification", "_mach_msg",
+                    "_mach_vm_allocate", "_mach_vm_deallocate", "_mach_vm_machine_attribute",
+                    "_mach_vm_page_query", "_mach_vm_page_info", "_mach_vm_remap_new"]),
+                write_stub(root, "/usr/lib/libicucore.A.dylib", [
+                    "_ucnv_convert"]),
+                write_stub(root, "/usr/lib/libexpat.1.dylib", [
+                    "_XML_ParserCreate", "_XML_SetUserData", "_XML_SetElementHandler",
+                    "_XML_Parse", "_XML_ParserFree"]),
+                write_stub(root, "/usr/lib/libxml2.2.dylib", [
+                    "_xmlReadMemory", "_xmlFreeDoc", "_xmlFree"]),
+                write_stub(root, "/usr/lib/libxslt.1.dylib", [
+                    "_xsltParseStylesheetDoc", "_xsltApplyStylesheet",
+                    "_xsltSaveResultToString", "_xsltFreeStylesheet"]),
+            ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
             compiler.extend(["-fno-objc-exceptions"])
@@ -2336,7 +2363,7 @@ def main():
                         if (src_root / asset).is_file():
                             shutil.copyfile(src_root / asset, root / asset)
             budget = 50000000 if args.graphics else 20000000
-            if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.vfs_creds_kdebug or args.procargs_cpu_fdinfo:
+            if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.vfs_creds_kdebug or args.procargs_cpu_fdinfo or args.mach_notify_vm_iconv:
                 budget = 100000000
             elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or args.audio_security or args.coreaudio or args.http_net or args.system_stack or args.posix_spawn_nstask:
                 budget = 200000000
@@ -2357,7 +2384,7 @@ def main():
             elif args.view:
                 budget = 160000000
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
-            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo or args.jobcontrol_frameworks:
+            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo or args.jobcontrol_frameworks or args.mach_notify_vm_iconv:
                 runner.append("--writable-files")
             if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.posix_spawn_nstask or args.coreimage_crypto_audio or args.jobcontrol_frameworks or args.ml_frameworks or args.avfoundation_media:
                 runner.append("--host-bootstrap")

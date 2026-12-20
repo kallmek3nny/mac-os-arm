@@ -349,16 +349,18 @@ bool MachContext::is_port_set(std::uint32_t name) const noexcept {
 }
 
 MachPortResult MachContext::port_type(std::uint32_t name) const noexcept {
-    constexpr auto send = 1U << 16, receive = 1U << 17, once = 1U << 18, set = 1U << 19, dead = 1U << 20;
+    constexpr auto send = 1U << 16, receive = 1U << 17, once = 1U << 18, set = 1U << 19, dead = 1U << 20,
+                   dnreq = 0x80000000U;
     if (name == kMachPortDead) return {0, dead};
     if (const auto it = local_ports_.find(name); it != local_ports_.end()) {
+        const std::uint32_t dn = it->second.dead_name_notify != 0U ? dnreq : 0U;
         switch (it->second.kind) {
         case PortKind::receive:
-            if (it->second.receive_in_transit) return it->second.refs ? MachPortResult{0, send} : MachPortResult{kMachKernInvalidName};
-            return {0, receive | (it->second.refs ? send : 0U)};
-        case PortKind::send_once: return {0, once};
+            if (it->second.receive_in_transit) return it->second.refs ? MachPortResult{0, send | dn} : MachPortResult{kMachKernInvalidName};
+            return {0, receive | (it->second.refs ? send : 0U) | dn};
+        case PortKind::send_once: return {0, once | dn};
         case PortKind::task_voucher:
-        case PortKind::fileport: return {0, send};
+        case PortKind::fileport: return {0, send | dn};
         case PortKind::dead_name: return {0, dead};
         case PortKind::port_set: return {0, set};
         case PortKind::reserved_send_once: return {kMachKernInvalidName};
@@ -552,6 +554,7 @@ std::uint32_t MachContext::port_receive_status(std::uint32_t name, MachPortRecei
         if (entry.kind == PortKind::send_once && entry.target == name) ++status.send_once_rights;
         if (entry.destroyed_notify == name) ++status.send_once_rights;
         if (entry.no_senders_notify == name) ++status.send_once_rights;
+        if (entry.dead_name_notify == name) ++status.send_once_rights;
         for (const auto& message : entry.messages) {
             if (queue_name == name && message.bytes.size() >= kMachMsgHeaderSize) {
                 const auto destination_type = (read32(message.bytes, 0) & kMachMsgBitsLocalMask) >> 8;
@@ -715,6 +718,115 @@ std::uint32_t MachContext::request_no_senders(std::uint32_t name, std::uint32_t 
     return 0;
 }
 
+std::uint32_t MachContext::request_dead_name(std::uint32_t name, std::uint32_t msgid, std::uint32_t sync,
+                                             std::uint32_t notify, std::uint32_t notify_poly,
+                                             std::uint32_t& previous_out) {
+    previous_out = 0U;
+    if (notify_poly != kMachMsgTypeMakeSendOnce && notify_poly != kMachMsgTypeMoveSendOnce) {
+        return kMachKernInvalidValue;
+    }
+    if (name == 0U || name == kMachPortDead) return kMachKernInvalidArgument;
+    if (notify == kMachPortDead) return kMachKernInvalidCapability;
+
+    std::uint32_t resolved_notify = 0U;
+    bool consume_notify_once = false;
+    if (notify != 0U) {
+        if (notify_poly == kMachMsgTypeMakeSendOnce) {
+            if (const auto err = receive_right_status(notify)) return err;
+            resolved_notify = notify;
+        } else {
+            const auto nit = local_ports_.find(notify);
+            if (nit == local_ports_.end() || nit->second.kind != PortKind::send_once) {
+                return kMachKernInvalidRight;
+            }
+            if (!is_receive_port(nit->second.target)) return kMachKernInvalidCapability;
+            resolved_notify = nit->second.target;
+            consume_notify_once = true;
+        }
+    }
+
+    const auto it = local_ports_.find(name);
+    if (it == local_ports_.end()) {
+        // Host/task/service send rights are live immortal endpoints; allow registration/cancel.
+        if (!port_type(name)) return kMachKernInvalidName;
+        if (consume_notify_once) local_ports_.erase(notify);
+        if (msgid == kMachNotifySendPossible && sync != 0U && resolved_notify != 0U) {
+            try {
+                std::vector<std::byte> msg(36U, std::byte{0});
+                write32(msg, 0, kMachMsgTypeMoveSendOnce << 8);
+                write32(msg, 4, 36U);
+                write32(msg, 12, resolved_notify);
+                write32(msg, 20, kMachNotifySendPossible);
+                msg[28] = std::byte{1};
+                write32(msg, 32, name);
+                (void)enqueue_message(resolved_notify, std::move(msg));
+            } catch (const std::bad_alloc&) {}
+        }
+        return kMachKernSuccess;
+    }
+
+    auto& port = it->second;
+    if (port.kind == PortKind::reserved_send_once) return kMachKernInvalidName;
+    if (resolved_notify == 0U && port.dead_name_notify == 0U) {
+        return kMachKernSuccess;
+    }
+    if (port.kind == PortKind::port_set) return kMachKernInvalidRight;
+
+    const auto send_immediate_notify = [&](std::uint32_t target_recv, std::uint32_t notif_id, std::uint32_t port_name) -> bool {
+        try {
+            std::vector<std::byte> msg(36U, std::byte{0});
+            write32(msg, 0, kMachMsgTypeMoveSendOnce << 8);
+            write32(msg, 4, 36U);
+            write32(msg, 12, target_recv);
+            write32(msg, 20, notif_id);
+            msg[28] = std::byte{1}; // little-endian NDR
+            write32(msg, 32, port_name);
+            return enqueue_message(target_recv, std::move(msg));
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    };
+
+    if (port.kind == PortKind::dead_name) {
+        if (msgid == kMachNotifySendPossible && resolved_notify != 0U) {
+            if (consume_notify_once) local_ports_.erase(notify);
+            if (port.refs < kMachPortUrefsMax) ++port.refs;
+            (void)send_immediate_notify(resolved_notify, kMachNotifyDeadName, name);
+            return kMachKernSuccess;
+        }
+        return kMachKernInvalidArgument;
+    }
+
+    if (port.dead_name_notify != 0U) {
+        try {
+            LocalPort once;
+            once.kind = PortKind::send_once;
+            once.target = port.dead_name_notify;
+            once.refs = 1U;
+            const auto prev = allocate_local_name(std::move(once));
+            if (!prev) return kMachKernResourceShortage;
+            previous_out = *prev;
+        } catch (const std::bad_alloc&) {
+            return kMachKernResourceShortage;
+        }
+    }
+    // Re-lookup port after potential local_ports_ insertion above!
+    auto& refreshed = local_ports_.at(name);
+    if (consume_notify_once) local_ports_.erase(notify);
+
+    if (msgid == kMachNotifySendPossible && sync != 0U && resolved_notify != 0U) {
+        const bool can_send_now = (refreshed.kind != PortKind::receive) ||
+                                  (refreshed.messages.size() < refreshed.queue_limit);
+        if (can_send_now) {
+            refreshed.dead_name_notify = 0U;
+            (void)send_immediate_notify(resolved_notify, kMachNotifySendPossible, name);
+            return kMachKernSuccess;
+        }
+    }
+    refreshed.dead_name_notify = resolved_notify;
+    return kMachKernSuccess;
+}
+
 void MachContext::check_no_senders(std::uint32_t name) noexcept {
     if (!is_receive_port(name)) return;
     auto& port = local_ports_.at(name);
@@ -782,18 +894,51 @@ void MachContext::drop_receive(std::uint32_t name, bool retain_dead_refs) noexce
     }
     // Retire all incoming routes before releasing queued rights. Dropping a
     // nested right can itself generate notifications, including to this port.
+    const auto dn_notify = std::exchange(port.dead_name_notify, 0U);
     port.kind = PortKind::dead_name;
     port.timer_deadline.reset();
     port.timer = false;
     port.no_senders_notify = 0;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> dead_once_notifs;
     for (auto& [alias, other] : local_ports_) {
-        static_cast<void>(alias);
         if (other.destroyed_notify == name) other.destroyed_notify = 0;
         if (other.no_senders_notify == name) other.no_senders_notify = 0;
+        if (other.dead_name_notify == name) other.dead_name_notify = 0;
         if (other.kind == PortKind::send_once && other.target == name) {
+            const auto odn = std::exchange(other.dead_name_notify, 0U);
             other.kind = PortKind::dead_name;
             other.target = 0;
             other.refs = 1;
+            if (odn != 0U && odn != name) {
+                try { dead_once_notifs.emplace_back(alias, odn); } catch (const std::bad_alloc&) {}
+            }
+        }
+    }
+    const auto enqueue_dead_name = [&](std::uint32_t target_recv, std::uint32_t dead_port_name) noexcept -> bool {
+        if (target_recv == 0U || target_recv == name || !is_receive_port(target_recv)) return false;
+        try {
+            std::vector<std::byte> msg(36U, std::byte{0});
+            write32(msg, 0, kMachMsgTypeMoveSendOnce << 8);
+            write32(msg, 4, 36U);
+            write32(msg, 12, target_recv);
+            write32(msg, 20, kMachNotifyDeadName);
+            msg[28] = std::byte{1};
+            write32(msg, 32, dead_port_name);
+            return enqueue_message(target_recv, std::move(msg));
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    };
+    bool dn_fired = false;
+    if (retain_dead_refs && dn_notify != 0U && enqueue_dead_name(dn_notify, name)) {
+        if (port.refs < kMachPortUrefsMax) ++port.refs;
+        dn_fired = true;
+    }
+    for (const auto& [alias, odn] : dead_once_notifs) {
+        if (enqueue_dead_name(odn, alias)) {
+            if (const auto oit = local_ports_.find(alias); oit != local_ports_.end() && oit->second.refs < kMachPortUrefsMax) {
+                ++oit->second.refs;
+            }
         }
     }
     for (const auto& message : port.messages) {
@@ -809,7 +954,7 @@ void MachContext::drop_receive(std::uint32_t name, bool retain_dead_refs) noexce
     port.receive_in_transit = false;
     port.special_reply_owner.reset();
     port.options = 0;
-    if (!retain_dead_refs || !port.refs) local_ports_.erase(it);
+    if (!dn_fired && (!retain_dead_refs || !port.refs)) local_ports_.erase(it);
     for (const auto& [other, entry] : local_ports_) {
         if (entry.no_senders_notify) check_no_senders(other);
     }
@@ -2212,14 +2357,30 @@ MachTrapDispatchResult dispatch_mach_port(CpuState& state, GuestAddressSpace& me
     if (static_cast<std::uint32_t>(state.x[0]) != context.task_self_port()) return finish(kMachSendInvalidDest);
     const auto name = static_cast<std::uint32_t>(state.x[1]);
     if (number == kMachTrapPortRequestNotification) {
-        if (static_cast<std::uint32_t>(state.x[5]) != kMachMsgTypeMakeSendOnce) return finish(kMachKernNotSupported);
-        if (static_cast<std::uint32_t>(state.x[2]) == kMachNotifyNoSenders) {
-            return finish(context.request_no_senders(name, static_cast<std::uint32_t>(state.x[3]),
-                static_cast<std::uint32_t>(state.x[4]), memory, state.x[6]));
+        const auto msgid = static_cast<std::uint32_t>(state.x[2]);
+        const auto sync = static_cast<std::uint32_t>(state.x[3]);
+        const auto notify = static_cast<std::uint32_t>(state.x[4]);
+        const auto poly = static_cast<std::uint32_t>(state.x[5]);
+        const std::uint64_t prev_addr = state.x[6];
+        if (msgid == kMachNotifyDeadName || msgid == kMachNotifySendPossible) {
+            if (!memory.probe_write(prev_addr, 4U)) return finish(kMachKernInvalidAddress);
+            std::uint32_t prev_port = 0U;
+            const auto kr = context.request_dead_name(name, msgid, sync, notify, poly, prev_port);
+            if (kr != 0U) return finish(kr);
+            std::array<std::byte, 4> out{};
+            write32(out, 0, prev_port);
+            if (!memory.write(prev_addr, out)) return finish(kMachKernInvalidAddress);
+            return finish(0U);
         }
-        if (static_cast<std::uint32_t>(state.x[2]) != kMachNotifyPortDestroyed) return finish(kMachKernNotSupported);
-        if (static_cast<std::uint32_t>(state.x[3]) != 0) return finish(kMachKernInvalidValue);
-        return finish(context.request_port_destroyed(name, static_cast<std::uint32_t>(state.x[4]), memory, state.x[6]));
+        if (poly != kMachMsgTypeMakeSendOnce && !(poly == kMachMsgTypeMoveSendOnce && notify == 0U)) {
+            return finish(kMachKernNotSupported);
+        }
+        if (msgid == kMachNotifyNoSenders) {
+            return finish(context.request_no_senders(name, sync, notify, memory, prev_addr));
+        }
+        if (msgid != kMachNotifyPortDestroyed) return finish(kMachKernNotSupported);
+        if (sync != 0) return finish(kMachKernInvalidValue);
+        return finish(context.request_port_destroyed(name, notify, memory, prev_addr));
     }
     if (number == kMachTrapPortDeallocate) return finish(context.deallocate_port(name));
     if (number == kMachTrapPortModRefs) return finish(context.mod_port_refs(name, static_cast<std::uint32_t>(state.x[2]),

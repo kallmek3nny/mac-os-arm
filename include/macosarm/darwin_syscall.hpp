@@ -704,10 +704,13 @@ constexpr std::int32_t kDarwinFcntlSetlkwTimeout = 10;
 constexpr std::int32_t kDarwinFcntlPreallocate = 42;
 constexpr std::int32_t kDarwinFcntlSetsize = 43;
 constexpr std::int32_t kDarwinFcntlRdadvise = 44;
+constexpr std::int32_t kDarwinFcntlRdahead = 45;
 constexpr std::int32_t kDarwinFcntlNocache = 48;
+constexpr std::int32_t kDarwinFcntlLog2phys = 49;
 constexpr std::int32_t kDarwinFcntlFullfsync = 51;
 constexpr std::int32_t kDarwinFcntlGetProtectionClass = 63;
 constexpr std::int32_t kDarwinFcntlSetProtectionClass = 64;
+constexpr std::int32_t kDarwinFcntlLog2physExt = 65;
 constexpr std::int32_t kDarwinFcntlGetlkpid = 66;
 constexpr std::int32_t kDarwinFcntlSingleWriter = 76;
 constexpr std::int32_t kDarwinFcntlBarrierfsync = 85;
@@ -715,6 +718,9 @@ constexpr std::int32_t kDarwinFcntlOfdSetlk = 90;
 constexpr std::int32_t kDarwinFcntlOfdSetlkw = 91;
 constexpr std::int32_t kDarwinFcntlOfdGetlk = 92;
 constexpr std::int32_t kDarwinFcntlOfdSetlkwTimeout = 93;
+constexpr std::int32_t kDarwinFcntlPunchhole = 99;
+constexpr std::int32_t kDarwinFcntlTrimActiveFile = 100;
+constexpr std::int32_t kDarwinFcntlSpeculativeRead = 101;
 constexpr std::int32_t kDarwinFcntlNocacheExt = 112;
 
 // XNU bsd/sys/poll.h

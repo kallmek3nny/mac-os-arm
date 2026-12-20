@@ -43,8 +43,12 @@ constexpr std::int64_t kMachTrapPortGuard = -41;
 constexpr std::int64_t kMachTrapPortUnguard = -42;
 constexpr std::int64_t kMachTrapPortType = -76;
 constexpr std::int64_t kMachTrapPortRequestNotification = -77;
+constexpr std::uint32_t kMachNotifyPortDeleted = 0x41;
+constexpr std::uint32_t kMachNotifySendPossible = 0x42;
 constexpr std::uint32_t kMachNotifyPortDestroyed = 0x45;
 constexpr std::uint32_t kMachNotifyNoSenders = 0x46;
+constexpr std::uint32_t kMachNotifySendOnce = 0x47;
+constexpr std::uint32_t kMachNotifyDeadName = 0x48;
 constexpr std::int64_t kMachTrapReplyPort = -26;
 constexpr std::int64_t kMachTrapThreadSelf = -27;
 constexpr std::int64_t kMachTrapTaskSelf = -28;
@@ -814,6 +818,8 @@ public:
         GuestAddressSpace& memory, std::uint64_t previous);
     [[nodiscard]] std::uint32_t request_no_senders(std::uint32_t name, std::uint32_t sync, std::uint32_t notify,
         GuestAddressSpace& memory, std::uint64_t previous);
+    [[nodiscard]] std::uint32_t request_dead_name(std::uint32_t name, std::uint32_t msgid, std::uint32_t sync,
+        std::uint32_t notify, std::uint32_t notify_poly, std::uint32_t& previous_out);
     [[nodiscard]] std::uint32_t destroy_port(std::uint32_t name) noexcept;
     [[nodiscard]] std::uint32_t destruct_port(std::uint32_t name, std::int32_t send_delta, std::uint64_t guard = 0) noexcept;
     [[nodiscard]] std::uint32_t guard_port(std::uint32_t name, std::uint64_t guard, bool strict) noexcept;
@@ -1155,6 +1161,7 @@ private:
         std::uint32_t connection_service_port{};
         std::uint32_t destroyed_notify{};
         std::uint32_t no_senders_notify{};
+        std::uint32_t dead_name_notify{};
         bool awaiting_sender{};
         bool receive_in_transit{};
         std::optional<MachThreadIdentity> special_reply_owner;
