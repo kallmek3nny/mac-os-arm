@@ -1050,7 +1050,8 @@ const std::vector<std::byte>* MachContext::host_memory_entry(std::uint32_t port)
 }
 
 std::uint32_t MachContext::register_guest_memory_entry(
-    std::uint64_t guest_address, std::uint64_t size, std::shared_ptr<MemoryBacking> backing) {
+    std::uint64_t guest_address, std::uint64_t size, std::shared_ptr<MemoryBacking> backing,
+    std::uint64_t backing_offset, std::uint32_t max_permission) {
     const auto port = register_host_service(
         {}, [](MachContext& ctx, const HostMachRequest& req) -> std::uint32_t {
             if (req.reply_port != 0U) {
@@ -1066,7 +1067,8 @@ std::uint32_t MachContext::register_guest_memory_entry(
             return kMachMsgSuccess;
         });
     if (port == 0U) return 0U;
-    guest_memory_entries_[port] = GuestMemoryEntry{guest_address, size, std::move(backing)};
+    guest_memory_entries_[port] = GuestMemoryEntry{
+        guest_address, size, std::move(backing), backing_offset, max_permission};
     return port;
 }
 

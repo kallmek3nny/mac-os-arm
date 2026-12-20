@@ -868,6 +868,8 @@ public:
         std::uint64_t address{};
         std::uint64_t size{};
         std::shared_ptr<MemoryBacking> backing{};
+        std::uint64_t backing_offset{};
+        std::uint32_t max_permission{kMachVmProtRead | kMachVmProtWrite};
     };
     struct GuestIoSurfaceEntry {
         std::uint32_t surface_id{};
@@ -887,7 +889,9 @@ public:
         return it != host_memory_mapped_addresses_.end() ? it->second : 0U;
     }
     [[nodiscard]] std::uint32_t register_guest_memory_entry(
-        std::uint64_t guest_address, std::uint64_t size, std::shared_ptr<MemoryBacking> backing = {});
+        std::uint64_t guest_address, std::uint64_t size, std::shared_ptr<MemoryBacking> backing = {},
+        std::uint64_t backing_offset = 0U,
+        std::uint32_t max_permission = kMachVmProtRead | kMachVmProtWrite);
     [[nodiscard]] std::optional<GuestMemoryEntry> guest_memory_entry(std::uint32_t port) const noexcept;
     void register_guest_iosurface(GuestIoSurfaceEntry entry) {
         guest_iosurfaces_[entry.surface_id] = entry;
