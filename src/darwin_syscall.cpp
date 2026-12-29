@@ -6843,9 +6843,184 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysVfsPurge:
     case kDarwinSysProcTraceLog:
     case kDarwinSysLogData:
+    case kDarwinSysRevoke:
+    case kDarwinSysChroot:
+    case kDarwinSysSettimeofday:
+    case kDarwinSysAdjtime:
         // Require root / driver-extension privileges per XNU.
         set_error(state, kDarwinErrnoEperm);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysInitgroups: {
+        const auto gidsetsize = static_cast<std::uint32_t>(state.x[0]);
+        set_error(state, gidsetsize > 16U ? kDarwinErrnoEinval : kDarwinErrnoEperm);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysLedger: {
+        // XNU #373: int ledger(int cmd, caddr_t arg1, caddr_t arg2, caddr_t arg3)
+        const auto cmd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const std::uint64_t arg1 = state.x[1];
+        const std::uint64_t arg2 = state.x[2];
+        const std::uint64_t arg3 = state.x[3];
+        constexpr std::int32_t kEntryCount = 3;
+        if (cmd < 0 || cmd > kDarwinLedgerEntryInfoV2 || cmd == kDarwinLedgerLimit) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (cmd == kDarwinLedgerTemplateInfo) {
+            std::array<std::byte, 4> lenb{};
+            if (!address_space.read(arg2, lenb)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            const auto req_len = static_cast<std::int32_t>(pthread_record_u32(lenb, 0U));
+            if (req_len < 0) {
+                set_error(state, kDarwinErrnoEinval);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            const std::int32_t n = std::min(req_len, kEntryCount);
+            struct TemplateSpec { const char* name; const char* group; const char* units; };
+            constexpr std::array<TemplateSpec, 3> kSpecs{{
+                {"cpu_time", "sched", "ns"},
+                {"phys_footprint", "vm", "bytes"},
+                {"phys_mem", "vm", "bytes"},
+            }};
+            std::vector<std::byte> out(static_cast<std::size_t>(n) * kDarwinLedgerTemplateInfoSize, std::byte{0});
+            const auto copy_str = [](std::span<std::byte> dst, std::size_t off, const char* s) {
+                for (std::size_t i = 0U; s[i] != '\0' && i < 31U; ++i) {
+                    dst[off + i] = static_cast<std::byte>(static_cast<unsigned char>(s[i]));
+                }
+            };
+            for (std::int32_t i = 0; i < n; ++i) {
+                const std::size_t base_off = static_cast<std::size_t>(i) * kDarwinLedgerTemplateInfoSize;
+                copy_str(out, base_off + 0U, kSpecs[static_cast<std::size_t>(i)].name);
+                copy_str(out, base_off + 32U, kSpecs[static_cast<std::size_t>(i)].group);
+                copy_str(out, base_off + 64U, kSpecs[static_cast<std::size_t>(i)].units);
+            }
+            store_guest_word(lenb, 0U, static_cast<std::uint32_t>(n), 4U);
+            if ((n > 0 && !address_space.write(arg1, out)) || !address_space.write(arg2, lenb)) {
+                set_error(state, kDarwinErrnoEfault);
+            } else {
+                set_success(state, 0U);
+            }
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(arg1));
+        if (pid != static_cast<std::int32_t>(context.process_id())) {
+            set_error(state, kDarwinErrnoEsrch);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (cmd == kDarwinLedgerInfo) {
+            std::array<std::byte, kDarwinLedgerInfoSize> info{};
+            constexpr std::string_view kName = "task";
+            for (std::size_t i = 0U; i < kName.size(); ++i) info[i] = static_cast<std::byte>(static_cast<unsigned char>(kName[i]));
+            store_guest_word(info, 32U, context.process_id(), 8U);
+            store_guest_word(info, 40U, static_cast<std::uint64_t>(kEntryCount), 8U);
+            if (!address_space.write(arg2, info)) set_error(state, kDarwinErrnoEfault);
+            else set_success(state, 0U);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        // LEDGER_ENTRY_INFO (1) or LEDGER_ENTRY_INFO_V2 (4)
+        std::array<std::byte, 4> lenb{};
+        if (!address_space.read(arg3, lenb)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto req_len = static_cast<std::int32_t>(pthread_record_u32(lenb, 0U));
+        if (req_len < 0) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const bool v2 = (cmd == kDarwinLedgerEntryInfoV2);
+        const std::size_t esize = v2 ? kDarwinLedgerEntryInfoV2Size : kDarwinLedgerEntryInfoSize;
+        const std::int32_t n = std::min(req_len, kEntryCount);
+        const std::uint32_t self_port = current_thread ? current_thread->thread_self_port : context.thread_self_port();
+        std::uint64_t retired = context.slice_instructions();
+        if (auto* inspector = context.thread_inspector()) {
+            if (const auto info = inspector->inspect_thread(self_port)) retired = info->instructions;
+        }
+        std::uint64_t resident = 0U;
+        for (const auto& m : address_space.mappings()) {
+            if (m.protection != Protection::none) resident += m.size;
+        }
+        const std::array<std::uint64_t, 3> balances{retired, resident, resident};
+        constexpr std::uint64_t kLimitInf = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        std::vector<std::byte> out(static_cast<std::size_t>(n) * esize, std::byte{0});
+        for (std::int32_t i = 0; i < n; ++i) {
+            const std::size_t off = static_cast<std::size_t>(i) * esize;
+            const std::uint64_t bal = balances[static_cast<std::size_t>(i)];
+            store_guest_word(out, off + 0U, bal, 8U);       // lei_balance
+            store_guest_word(out, off + 8U, bal, 8U);       // lei_credit
+            store_guest_word(out, off + 24U, kLimitInf, 8U); // lei_limit
+            if (v2) store_guest_word(out, off + 48U, bal, 8U); // lei_lifetime_max
+        }
+        store_guest_word(lenb, 0U, static_cast<std::uint32_t>(n), 4U);
+        if ((n > 0 && !address_space.write(arg2, out)) || !address_space.write(arg3, lenb)) {
+            set_error(state, kDarwinErrnoEfault);
+        } else {
+            set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysNtpGettime: {
+        // XNU #528: int ntp_gettime(struct ntptimeval *ntvp) -> returns TIME_OK (0)
+        std::array<std::byte, kDarwinNtptimeval64Size> ntv{};
+        std::int64_t sec = 1735430400LL;
+        std::int64_t nsec = 0LL;
+        if (const auto w = host.wall_clock()) {
+            sec = w.seconds;
+            nsec = static_cast<std::int64_t>(w.microseconds) * 1000LL;
+        }
+        store_guest_word(ntv, 0U, static_cast<std::uint64_t>(sec), 8U);
+        store_guest_word(ntv, 8U, static_cast<std::uint64_t>(nsec), 8U);
+        store_guest_word(ntv, 16U, 500000ULL, 8U); // maxerror (us)
+        store_guest_word(ntv, 24U, 500000ULL, 8U); // esterror (us)
+        store_guest_word(ntv, 32U, 37ULL, 8U);     // tai offset
+        store_guest_word(ntv, 40U, 0U, 4U);        // TIME_OK
+        if (!address_space.write(state.x[0], ntv)) set_error(state, kDarwinErrnoEfault);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysNtpAdjtime: {
+        // XNU #527: int ntp_adjtime(struct timex *tp)
+        std::array<std::byte, kDarwinTimex64Size> tx{};
+        if (!address_space.read(state.x[0], tx)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const std::uint32_t modes = pthread_record_u32(tx, 0U);
+        if (modes != 0U) {
+            set_error(state, kDarwinErrnoEperm);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        tx.fill(std::byte{0});
+        store_guest_word(tx, 24U, 500000ULL, 8U); // maxerror
+        store_guest_word(tx, 32U, 500000ULL, 8U); // esterror
+        store_guest_word(tx, 56U, 1000ULL, 8U);   // precision
+        if (!address_space.write(state.x[0], tx)) set_error(state, kDarwinErrnoEfault);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysNecpMatchPolicy: {
+        // XNU #460: int necp_match_policy(parameters, parameters_size, returned_result)
+        const std::uint64_t params_va = state.x[0];
+        const std::uint64_t params_sz = state.x[1];
+        const std::uint64_t result_va = state.x[2];
+        if (params_va == 0U || params_sz == 0U || params_sz > 1024U || result_va == 0U) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        std::vector<std::byte> in_params(static_cast<std::size_t>(params_sz));
+        if (!address_space.read(params_va, in_params)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        std::array<std::byte, kDarwinNecpAggregateResultSize> res{};
+        store_guest_word(res, 0U, 1U, 4U);  // NECP_KERNEL_POLICY_RESULT_PASS
+        store_guest_word(res, 16U, 1U, 4U); // routed_interface_index = 1
+        if (!address_space.write(result_va, res)) set_error(state, kDarwinErrnoEfault);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysSetsgroups:
     case kDarwinSysGetsgroups:
     case kDarwinSysSetwgroups:

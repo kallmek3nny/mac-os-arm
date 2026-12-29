@@ -245,6 +245,7 @@ def main():
     modes.add_argument("--iopolicy-cancel-vdsp", action="store_true", help="Exercise iopolicysys (#322), open_dprotected_np (#216/#218), mknod/mknodat (#14/#554), proc_rlimit_control (#446), pthread_cancel (#332/#333), and stock libedit + libsasl2 + libresolv + Accelerate libvDSP")
     modes.add_argument("--policy-fsctl-network-tk", action="store_true", help="Exercise memorystatus_control (#440), process_policy (#323), fsctl/ffsctl (#242/#245), vm_pressure_monitor (#296), proc_uuid_policy (#452), vfs_purge (#455), and stock Network + CryptoTokenKit + Accelerate libvMisc")
     modes.add_argument("--accessx-contacts-blas", action="store_true", help="Exercise access_extended (#284), proc_info_extended_id (#545), pid_suspend/resume/hibernate/shutdown_sockets (#433-#436), mach_bridge_remote_time (#531), Mach traps -58/-63/-72/-96, and stock Contacts + CoreSpotlight + BLAS + LAPACK")
+    modes.add_argument("--ledger-ntp-gameplay-quartz", action="store_true", help="Exercise ledger (#373), ntp_gettime/ntp_adjtime (#528/#527), necp_match_policy (#460), and stock GameplayKit + QuartzCore")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -349,7 +350,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.mach_host_task_stats or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo or args.jobcontrol_frameworks or args.mach_notify_vm_iconv or args.sendmsgx_portinfo_pcap or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync or args.iopolicy_cancel_vdsp or args.policy_fsctl_network_tk or args.accessx_contacts_blas or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.mach_host_task_stats or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo or args.jobcontrol_frameworks or args.mach_notify_vm_iconv or args.sendmsgx_portinfo_pcap or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync or args.iopolicy_cancel_vdsp or args.policy_fsctl_network_tk or args.accessx_contacts_blas or args.ledger_ntp_gameplay_quartz or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -593,6 +594,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/Contacts.framework/Versions/A/Contacts"
         symbol = "_OBJC_CLASS_$_CNMutableContact"
         expected_stdout = b"stock accessx contacts blas ok\n"
+    elif args.ledger_ntp_gameplay_quartz:
+        install_name = inspect_name = "/System/Library/Frameworks/GameplayKit.framework/Versions/A/GameplayKit"
+        symbol = "_OBJC_CLASS_$_GKARC4RandomSource"
+        expected_stdout = b"stock ledger ntp gameplay quartz ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -1742,6 +1747,25 @@ def main():
                 write_stub(root, "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libLAPACK.dylib", [
                     "_dgesv_"]),
             ]
+        elif args.ledger_ntp_gameplay_quartz:
+            test_source = Path(__file__).resolve().parent / "guest" / "ledger_ntp_gameplay_quartz_probe.m"
+            compiler.extend(["-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_strcmp", "_memset", "_getpid", "___error",
+                    "_ledger", "_ntp_gettime", "_ntp_adjtime", "_necp_match_policy"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_msgSend", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop",
+                    "_objc_alloc", "_objc_alloc_init", "_objc_opt_new", "_objc_release", "_objc_retain"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSObject", "_OBJC_CLASS_$_NSData"]),
+                write_stub(root, "/System/Library/Frameworks/GameplayKit.framework/Versions/A/GameplayKit", [
+                    "_OBJC_CLASS_$_GKARC4RandomSource", "_OBJC_CLASS_$_GKPerlinNoiseSource",
+                    "_OBJC_CLASS_$_GKNoise"]),
+                write_stub(root, "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore", [
+                    "_CATransform3DMakeRotation", "_CATransform3DConcat",
+                    "_OBJC_CLASS_$_CAMediaTimingFunction"]),
+            ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
             compiler.extend(["-fno-objc-exceptions"])
@@ -2576,7 +2600,7 @@ def main():
                         if (src_root / asset).is_file():
                             shutil.copyfile(src_root / asset, root / asset)
             budget = 50000000 if args.graphics else 20000000
-            if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.vfs_creds_kdebug or args.procargs_cpu_fdinfo or args.mach_notify_vm_iconv or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync or args.iopolicy_cancel_vdsp or args.policy_fsctl_network_tk or args.accessx_contacts_blas:
+            if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.vfs_creds_kdebug or args.procargs_cpu_fdinfo or args.mach_notify_vm_iconv or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync or args.iopolicy_cancel_vdsp or args.policy_fsctl_network_tk or args.accessx_contacts_blas or args.ledger_ntp_gameplay_quartz:
                 budget = 100000000
             elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or args.audio_security or args.coreaudio or args.http_net or args.system_stack or args.posix_spawn_nstask:
                 budget = 200000000
