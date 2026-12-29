@@ -314,12 +314,16 @@ public:
         if (last_scheduled_thread_ != thread_id) {
             backend.clear_exclusive_reservation();
         }
+        mach_.set_slice_instructions(0);
+        running_thread_ = thread_id;
         const ProcessResult process = run_process(
             it->cpu, vm_, backend, host, mach_,
             std::min(remaining_, quantum), &it->identity, trace_sink, true,
             service_workqueues_ ? this : nullptr);
         remaining_ -= process.instructions_executed;
         it->instructions_executed += process.instructions_executed;
+        running_thread_ = 0;
+        mach_.set_slice_instructions(0);
         if (process.instructions_executed != 0) last_scheduled_thread_ = thread_id;
         if (process.reason == ProcessStopReason::thread_exited) {
             // bsdthread_terminate ends this context. Other contexts remain
@@ -414,7 +418,8 @@ private:
             GuestThreadInspection info{};
             info.identity = thread.identity;
             info.cpu = &thread.cpu;
-            info.instructions = thread.instructions_executed;
+            info.instructions = thread.instructions_executed +
+                (thread.identity.thread_id == running_thread_ ? mach_.slice_instructions() : 0U);
             info.is_workloop = thread.workloop.has_value();
             if (thread.owned_stack && thread.owned_stack->pthread_base != 0U) {
                 info.thread_handle = thread.owned_stack->pthread_base;
@@ -589,6 +594,7 @@ private:
     std::uint64_t remaining_{};
     // Identity rather than a vector index keeps ordering stable after reaping.
     std::uint64_t last_scheduled_thread_{};
+    std::uint64_t running_thread_{};
     std::optional<ProcessResult> terminal_result_{};
     bool stopped_{};
 };

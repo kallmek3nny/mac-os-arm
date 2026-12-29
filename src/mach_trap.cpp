@@ -818,26 +818,11 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 std::vector<std::uint32_t> stat_words;
                 const auto compute_mem_pages = [&](std::uint32_t& free_pg, std::uint32_t& active_pg,
                                                    std::uint32_t& inactive_pg, std::uint32_t& wire_pg) {
-                    std::uint64_t phys_bytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
-                    if (host != nullptr) {
-                        if (const auto pm = host->physical_memory(); pm && pm.bytes >= GuestAddressSpace::kPageSize) {
-                            phys_bytes = pm.bytes;
-                        }
-                    }
-                    const std::uint64_t total_pages = phys_bytes / GuestAddressSpace::kPageSize;
-                    std::uint64_t rss_bytes = 0U;
-                    for (const auto& m : address_space.mappings()) {
-                        if (m.protection != Protection::none) rss_bytes += m.size;
-                    }
-                    const std::uint64_t active = std::max<std::uint64_t>(1U, rss_bytes / GuestAddressSpace::kPageSize);
-                    const std::uint64_t wired = std::min<std::uint64_t>(total_pages / 16U, 16384U);
-                    const std::uint64_t inactive = std::min<std::uint64_t>(total_pages / 8U, 32768U);
-                    const std::uint64_t used = active + wired + inactive;
-                    const std::uint64_t free_p = (total_pages > used) ? (total_pages - used) : 1024U;
-                    free_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(free_p, UINT32_MAX));
-                    active_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(active, UINT32_MAX));
-                    inactive_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(inactive, UINT32_MAX));
-                    wire_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(wired, UINT32_MAX));
+                    const auto pages = darwin_machine::memory_pages(address_space, host);
+                    free_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(pages.free, UINT32_MAX));
+                    active_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(pages.active, UINT32_MAX));
+                    inactive_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(pages.inactive, UINT32_MAX));
+                    wire_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(pages.wired, UINT32_MAX));
                 };
                 if (flavor == 1U /* HOST_LOAD_INFO */) {
                     if (capacity < 6U) result = kMachKernFailure;

@@ -325,6 +325,52 @@ int test_sendmsg_x_recvmsg_x() {
         return fail("recvmsg_x empty DONTWAIT EAGAIN");
     }
 
+    // Only MSG_DONTWAIT and MSG_NBIO are accepted; counts above UIO_MAXIOV are rejected and above 256 clamped.
+    for (const std::uint32_t flag : {kDarwinMsgPeek, kDarwinMsgWaitall}) {
+        if (!run_bsd(vm, host, ctx, kDarwinSysRecvmsgX, {static_cast<std::uint64_t>(fd1), r_msgs, 1U, flag}, ret, err) || !err || ret != kDarwinErrnoEinval) {
+            return fail("recvmsg_x PEEK/WAITALL EINVAL");
+        }
+    }
+    if (!run_bsd(vm, host, ctx, kDarwinSysRecvmsgX, {static_cast<std::uint64_t>(fd1), r_msgs, 1025U, kDarwinMsgDontwait}, ret, err) || !err || ret != kDarwinErrnoEinval) {
+        return fail("recvmsg_x cnt=1025 EINVAL");
+    }
+    if (!run_bsd(vm, host, ctx, kDarwinSysRecvmsgX, {static_cast<std::uint64_t>(fd1), r_msgs, 1024U, kDarwinMsgDontwait}, ret, err) || !err || ret != kDarwinErrnoEagain) {
+        return fail("recvmsg_x cnt=1024 empty EAGAIN");
+    }
+
+    // A zero-length datagram is a message, not the end of the batch.
+    {
+        const std::uint64_t batch = base + 0x8000U;
+        const std::uint64_t batch_iov = base + 0x7000U;
+        std::array<std::byte, 56 * 3> hdrs{};
+        for (std::uint32_t i = 0U; i < 3U; ++i) {
+            put_u64(iov, 0U, s_data);
+            put_u64(iov, 8U, i == 1U ? 0U : 3U);
+            if (!vm.write(batch_iov + i * 16U, iov)) return fail("w batch iov");
+            put_u64(hdrs, i * 56U + 16U, batch_iov + i * 16U);
+            put_u32(hdrs, i * 56U + 24U, 1U);
+        }
+        if (!vm.write(batch, hdrs)) return fail("w batch hdrs");
+        if (!run_bsd(vm, host, ctx, kDarwinSysSendmsgX, {static_cast<std::uint64_t>(fd0), batch, 3U, 0U}, ret, err) || err || ret != 3U) {
+            return fail("sendmsg_x with empty datagram");
+        }
+        if (!vm.write(r_msgs, recv_hdrs)) return fail("reset recv_hdrs");
+        if (!run_bsd(vm, host, ctx, kDarwinSysRecvmsgX, {static_cast<std::uint64_t>(fd1), r_msgs, 4U, 0U}, ret, err) || err || ret != 3U) {
+            return fail("recvmsg_x with empty datagram");
+        }
+        std::array<std::byte, 56 * 4> got{};
+        if (!vm.read(r_msgs, got)) return fail("r batch hdrs");
+        if (get_u64(got, 48U) != 3U || get_u64(got, 56U + 48U) != 0U || get_u64(got, 112U + 48U) != 3U) {
+            return fail("empty datagram lengths");
+        }
+        // A copyin failure is reported even after a partial batch.
+        const std::uint64_t edge = base + 0x20000U - 56U;
+        if (!vm.write(edge, std::span{hdrs}.first(56U))) return fail("w edge hdr");
+        if (!run_bsd(vm, host, ctx, kDarwinSysSendmsgX, {static_cast<std::uint64_t>(fd0), edge, 2U, 0U}, ret, err) || !err || ret != kDarwinErrnoEfault) {
+            return fail("sendmsg_x partial EFAULT");
+        }
+    }
+
     (void)host.close(passed_fd);
     (void)host.close(p_res.read_fd);
     (void)host.close(p_res.write_fd);
@@ -362,6 +408,7 @@ int test_mach_port_introspection_and_guards() {
         if (!mach_rpc(vm, ctx, msg_addr, req, 80U, reply)) return fail("rpc 3235 before");
         if (get_u32(reply, 20U) != 3335U || get_u32(reply, 32U) != 0U) return fail("3235 before reply");
         const std::uint32_t table_size = get_u32(reply, 40U);
+        if (get_u32(reply, 36U) != 0xffU) return fail("3235 genno_mask");
         inuse_before = get_u32(reply, 48U);
         if (table_size < inuse_before || inuse_before == 0U) return fail("3235 before values");
     }

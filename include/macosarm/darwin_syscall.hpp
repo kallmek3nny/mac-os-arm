@@ -57,6 +57,17 @@ constexpr std::uint64_t kDarwinSysGetattrlistbulk = 461;
 constexpr std::uint64_t kDarwinSysFgetattrlist = 228;
 constexpr std::uint64_t kDarwinSysGetattrlistat = 476;
 constexpr std::uint64_t kDarwinSysOpenbyidNp = 479;
+constexpr std::uint64_t kDarwinSysThreadSelfcounts = 186;
+constexpr std::uint64_t kDarwinSysFsgetpathExt = 217;
+constexpr std::uint64_t kDarwinSysMemorystatusGetLevel = 453;
+constexpr std::uint64_t kDarwinSysThreadSelfusage = 482;
+constexpr std::uint64_t kDarwinSysAbortWithPayload = 521;
+constexpr std::uint64_t kDarwinSysOsFaultWithPayload = 529;
+constexpr std::uint64_t kDarwinSysMemorystatusAvailableMemory = 534;
+constexpr std::uint64_t kDarwinSysTaskInspectForPid = 538;
+constexpr std::uint64_t kDarwinSysTaskReadForPid = 539;
+constexpr std::uint64_t kDarwinSysFreadlink = 551;
+constexpr std::uint64_t kDarwinSysMkfifoat = 553;
 constexpr std::uint64_t kDarwinSysSetattrlistat = 524;
 constexpr std::uint64_t kDarwinSysSysctl = 202;
 constexpr std::uint64_t kDarwinSysSysctlbyname = 274;
@@ -75,6 +86,7 @@ constexpr std::uint64_t kDarwinFsoptNofollow = 0x0001;
 constexpr std::uint64_t kDarwinFsoptReportFullsize = 0x0004;
 constexpr std::uint64_t kDarwinFsoptPackInvalid = 0x0008;
 constexpr std::uint64_t kDarwinFsoptExtended = 0x0020;
+constexpr std::uint64_t kDarwinFsoptNofirmlinkpath = 0x0080;
 constexpr std::uint64_t kDarwinFsoptRealdev = 0x0200;
 constexpr std::uint64_t kDarwinFsoptNofollowAny = 0x0800;
 constexpr std::uint64_t kDarwinFsoptResolveBeneath = 0x1000;
@@ -467,6 +479,7 @@ constexpr std::uint32_t kDarwinOpenExclusive = 0x0800;  // O_EXCL
 constexpr std::uint32_t kDarwinOpenEvtOnly = 0x00008000; // O_EVTONLY
 constexpr std::uint32_t kDarwinOpenNoctty = 0x00020000; // O_NOCTTY
 constexpr std::uint32_t kDarwinOpenDirectory = 0x00100000; // O_DIRECTORY
+constexpr std::uint32_t kDarwinOpenSymlink = 0x00200000;   // O_SYMLINK
 constexpr std::uint32_t kDarwinOpenNoFollowAny = 0x20000000; // O_NOFOLLOW_ANY
 constexpr std::uint32_t kDarwinOpenCloseOnExec = 0x01000000; // O_CLOEXEC
 constexpr std::uint32_t kDarwinOpenDsync = 0x400000;    // O_DSYNC
@@ -924,6 +937,7 @@ constexpr std::uint32_t kDarwinErrnoEisdir = 21;
 constexpr std::uint32_t kDarwinErrnoEinval = 22;
 constexpr std::uint32_t kDarwinErrnoEmfile = 24;
 constexpr std::uint32_t kDarwinErrnoEfbig = 27;
+constexpr std::uint32_t kDarwinErrnoEnospc = 28;
 constexpr std::uint32_t kDarwinErrnoEspipe = 29;
 constexpr std::uint32_t kDarwinErrnoErofs = 30;
 constexpr std::uint32_t kDarwinErrnoEpipe = 32;
@@ -957,6 +971,7 @@ constexpr std::uint32_t kDarwinErrnoEdom = 33;
 constexpr std::uint32_t kDarwinErrnoErange = 34;
 constexpr std::uint32_t kDarwinErrnoEalready = 37;
 constexpr std::uint32_t kDarwinErrnoEownerdead = 105;
+constexpr std::uint32_t kDarwinErrnoEqfull = 106;
 constexpr std::uint32_t kDarwinErrnoEnotty = 25;
 constexpr std::uint32_t kDarwinErrnoEfault = 14;
 constexpr std::uint32_t kDarwinErrnoEnosys = 78;
@@ -1650,6 +1665,11 @@ public:
         return {kDarwinErrnoEnosys};
     }
 
+    [[nodiscard]] virtual HostPathOperationResult make_fifo_at(std::int32_t dirfd, std::string_view path, std::uint32_t mode) {
+        if (dirfd == kDarwinAtFdcwd || path.starts_with('/')) return make_fifo(path, mode);
+        return {kDarwinErrnoEnosys};
+    }
+
     [[nodiscard]] virtual HostPathOperationResult remove_directory(std::string_view path) {
         static_cast<void>(path);
         return {kDarwinErrnoEnosys};
@@ -1901,6 +1921,11 @@ public:
 
     [[nodiscard]] virtual HostReadlinkResult read_link_at(std::int32_t dirfd, std::string_view path) {
         if (dirfd == kDarwinAtFdcwd || path.starts_with('/')) return read_link(path);
+        return {{}, kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostReadlinkResult read_link_fd(std::int32_t fd) {
+        static_cast<void>(fd);
         return {{}, kDarwinErrnoEnosys};
     }
 
@@ -2245,6 +2270,8 @@ public:
         std::vector<std::int32_t> received_fds{};
         std::vector<std::byte> option_value{};
         std::uint32_t error{};
+        // Separates end-of-file from a zero-length datagram.
+        bool end_of_stream{};
         [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
     };
 

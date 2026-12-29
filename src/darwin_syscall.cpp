@@ -6456,18 +6456,50 @@ SyscallDispatchResult dispatch_darwin_syscall(
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
     case kDarwinSysMkfifo:
-    case kDarwinSysMkfifoExtended: {
-        // XNU #132 mkfifo(path, mode) and #291 mkfifo_extended(path, uid, gid, mode, xsecurity).
-        const auto copied = copy_guest_path(address_space, state.x[0]);
+    case kDarwinSysMkfifoExtended:
+    case kDarwinSysMkfifoat: {
+        // XNU #132 mkfifo(path, mode), #291 mkfifo_extended(path, uid, gid, mode, xsecurity),
+        // and #553 mkfifoat(dirfd, path, mode).
+        const bool is_at = (syscall_number == kDarwinSysMkfifoat);
+        const auto copied = copy_guest_path(address_space, state.x[is_at ? 1U : 0U]);
         if (copied.error != 0U) {
             set_error(state, copied.error);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
         const auto mode = static_cast<std::uint32_t>(
-            syscall_number == kDarwinSysMkfifo ? state.x[1] : state.x[3]) & 07777U;
-        const auto res = host.make_fifo(copied.path, mode);
+            is_at ? state.x[2] : (syscall_number == kDarwinSysMkfifo ? state.x[1] : state.x[3])) & 07777U & ~context.umask();
+        const auto res = is_at
+            ? host.make_fifo_at(static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0])), copied.path, mode)
+            : host.make_fifo(copied.path, mode);
         if (!res) set_error(state, res.error);
         else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysFreadlink: {
+        // XNU #551: int freadlink(int fd, user_addr_t buf, user_size_t bufsize)
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const std::uint64_t output = state.x[1];
+        const std::uint64_t count = state.x[2];
+        if (fd < 0) {
+            set_error(state, kDarwinErrnoEbadf);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto link = host.read_link_fd(fd);
+        if (!link) {
+            set_error(state, link.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (count > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto size = std::min(link.target.size(), static_cast<std::size_t>(count));
+        if (size != 0U && (!address_space.probe_write(output, size) ||
+            !address_space.write(output, std::as_bytes(std::span{link.target.data(), size})))) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        set_success(state, size);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
     case kDarwinSysSetitimer:
@@ -6699,14 +6731,25 @@ SyscallDispatchResult dispatch_darwin_syscall(
         }
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
-    case kDarwinSysFsgetpath: {
+    case kDarwinSysFsgetpath:
+    case kDarwinSysFsgetpathExt: {
+        // XNU #427 fsgetpath(buf, bufsize, fsid, objid) & #217 fsgetpath_ext(..., options)
         const std::uint64_t buf_addr = state.x[0];
         const std::uint64_t buf_size = state.x[1];
         const std::uint64_t fsid_addr = state.x[2];
         const std::uint64_t objid = state.x[3];
+        if (syscall_number == kDarwinSysFsgetpathExt &&
+            (static_cast<std::uint32_t>(state.x[4]) & ~(kDarwinFsoptNofirmlinkpath | kDarwinFsoptRealdev)) != 0U) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
         std::array<std::byte, 8> fsid_bytes{};
         if (!address_space.read(fsid_addr, fsid_bytes)) {
             set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (buf_size == 0U || buf_size > 8192U /* MAXLONGPATHLEN */) {
+            set_error(state, kDarwinErrnoEinval);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
         const auto fsid0 = static_cast<std::int32_t>(pthread_record_u32(fsid_bytes, 0));
@@ -6715,7 +6758,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
         if (!found) {
             set_error(state, found.error);
         } else if (buf_size < found.path.size() + 1U) {
-            set_error(state, kDarwinErrnoErange);
+            set_error(state, kDarwinErrnoEnospc);
         } else {
             std::vector<std::byte> out(found.path.size() + 1U, std::byte{0});
             for (std::size_t i = 0U; i < found.path.size(); ++i) {
@@ -6724,6 +6767,77 @@ SyscallDispatchResult dispatch_darwin_syscall(
             if (!address_space.write(buf_addr, out)) set_error(state, kDarwinErrnoEfault);
             else set_success(state, out.size());
         }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysThreadSelfusage:
+    case kDarwinSysThreadSelfcounts: {
+        // XNU #482 thread_selfusage(void) returns the thread's CPU time in Mach ticks, and
+        // #186 thread_selfcounts(kind, buf, size) copies out its struct thsc_* counters.
+        // As in thread_info, a retired instruction costs one tick of the 1 GHz guest counter.
+        const std::uint32_t self = current_thread ? current_thread->thread_self_port : context.thread_self_port();
+        std::uint64_t retired = context.slice_instructions();
+        if (auto* inspector = context.thread_inspector()) {
+            if (const auto info = inspector->inspect_thread(self)) retired = info->instructions;
+        }
+        if (syscall_number == kDarwinSysThreadSelfusage) {
+            set_success(state, retired);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto kind = static_cast<std::uint32_t>(state.x[0]);
+        if (kind < 1U || kind > 6U) {
+            set_error(state, kDarwinErrnoEnotsup);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        // Per-perf-level kinds return one record per level, and the guest has one level
+        // (hw.nperflevels). System time and energy are not measured and stay zero.
+        const std::size_t words = kind <= 2U ? 2U : (kind <= 4U ? 4U : 5U);
+        std::array<std::byte, 40> record{};
+        store_guest_word(record, 0U, retired, 8U); // instructions
+        store_guest_word(record, 8U, retired, 8U); // cycles
+        if (words >= 4U) store_guest_word(record, 16U, retired, 8U); // user_time_mach
+        const auto copied = static_cast<std::size_t>(std::min<std::uint64_t>(words * 8U, state.x[2]));
+        if (copied != 0U && !address_space.write(state.x[1], std::span{record}.first(copied))) {
+            set_error(state, kDarwinErrnoEfault);
+        } else {
+            set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysMemorystatusGetLevel: {
+        // XNU #453: percentage of physical pages that are free, active or inactive.
+        const auto pages = darwin_machine::memory_pages(address_space, &host);
+        const std::uint64_t available = std::min(pages.total, pages.free + pages.active + pages.inactive);
+        std::array<std::byte, 4> level{};
+        store_guest_word(level, 0U, available * 100U / pages.total, 4U);
+        if (!address_space.write(state.x[0], level)) set_error(state, kDarwinErrnoEfault);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysMemorystatusAvailableMemory:
+        // XNU #534: macOS returns 0 for a process without a jetsam memory limit.
+        set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysOsFaultWithPayload:
+        // XNU #529: a simulated EXC_GUARD, limited per process. An unreadable payload
+        // only marks the crash report, so it is not an error here.
+        if (!context.record_user_fault()) set_error(state, kDarwinErrnoEqfull);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysTaskInspectForPid:
+    case kDarwinSysTaskReadForPid: {
+        // XNU #538 task_inspect_for_pid & #539 task_read_for_pid(target_tport, pid, *t).
+        // There are no separate inspect/read flavors, so both name the task's own port.
+        const auto pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
+        std::uint32_t error = 0U;
+        if (pid == 0) error = kDarwinErrnoEperm;
+        else if (static_cast<std::uint32_t>(state.x[0]) != context.task_self_port()) error = kDarwinErrnoEinval;
+        else if (pid != static_cast<std::int32_t>(context.process_id())) error = kDarwinErrnoEsrch;
+        std::array<std::byte, 4> port{};
+        if (error == 0U) store_guest_word(port, 0U, context.task_self_port(), 4U);
+        // XNU deliberately ignores copyout's result in both calls.
+        (void)address_space.write(state.x[2], port);
+        if (error != 0U) set_error(state, error);
+        else set_success(state, 0U);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
     case kDarwinSysOpenbyidNp: {
@@ -7646,7 +7760,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
                                ? current_thread->thread_id : context.thread_id());
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     case 520U:   // SYS_terminate_with_payload(pid, ns, code, payload, payload_size, reason_string, flags)
-    case 521U: { // SYS_abort_with_payload(ns, code, payload, payload_size, reason_string, flags)
+    case kDarwinSysAbortWithPayload: { // #521 abort_with_payload(ns, code, payload, payload_size, reason_string, flags)
         const std::uint64_t ns = (syscall_number == 520U) ? state.x[1] : state.x[0];
         const std::uint64_t code = (syscall_number == 520U) ? state.x[2] : state.x[1];
         const std::uint64_t reason_va = (syscall_number == 520U) ? state.x[5] : state.x[4];

@@ -658,6 +658,16 @@ public:
         umask_ = next & 0777U;
         return old;
     }
+    // Instructions the running slice has retired. The thread table is charged
+    // only when the slice ends, so a thread asking about itself needs both.
+    [[nodiscard]] std::uint64_t slice_instructions() const noexcept { return slice_instructions_; }
+    void set_slice_instructions(std::uint64_t count) noexcept { slice_instructions_ = count; }
+    // XNU OS_REASON_TOTAL_USER_FAULTS_PER_PROC: false once the process has used its allowance.
+    [[nodiscard]] bool record_user_fault() noexcept {
+        if (user_faults_ >= 5U) return false;
+        ++user_faults_;
+        return true;
+    }
     [[nodiscard]] std::int32_t process_priority() const noexcept { return process_priority_; }
     void set_process_priority(std::int32_t prio) noexcept {
         if (prio < -20) prio = -20;
@@ -1051,6 +1061,8 @@ private:
     std::vector<std::string> executable_arguments_{};
     std::vector<std::string> executable_environment_{};
     std::uint32_t umask_{0022U};
+    std::uint64_t slice_instructions_{};
+    std::uint32_t user_faults_{};
     std::int32_t process_priority_{0};
     std::unordered_map<std::uint64_t, std::string> thread_names_;
     std::unordered_map<std::uint64_t, std::uint32_t> purgable_states_{};

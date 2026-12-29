@@ -2303,9 +2303,9 @@ DarwinHostServices::HostSocketTransferResult GuestIoEngine::recv(
         if (sock.sock_type_ == kDarwinSockStream) {
             if (!sock.stream_link_) { result.error = kDarwinErrnoEnotconn; return result; }
             auto& in = sock.incoming_half();
-            if (in.read_closed) return result; // EOF
+            if (in.read_closed) { result.end_of_stream = true; return result; }
             if (in.bytes.empty() && in.control_queue.empty()) {
-                if (in.write_closed) return result; // EOF
+                if (in.write_closed) { result.end_of_stream = true; return result; }
                 result.error = kDarwinErrnoEagain;
                 return result;
             }
@@ -2335,7 +2335,7 @@ DarwinHostServices::HostSocketTransferResult GuestIoEngine::recv(
             return result;
         }
         // AF_UNIX SOCK_DGRAM
-        if (sock.dgram_shut_rd_) return result;
+        if (sock.dgram_shut_rd_) { result.end_of_stream = true; return result; }
         if (sock.dgram_inbox_.empty()) { result.error = kDarwinErrnoEagain; return result; }
         const auto& pkt = sock.dgram_inbox_.front();
         const std::size_t count = std::min(buffer.size(), pkt.data.size());
@@ -2395,6 +2395,7 @@ DarwinHostServices::HostSocketTransferResult GuestIoEngine::recv(
             return result;
         }
         result.bytes = static_cast<std::uint64_t>(rc);
+        result.end_of_stream = rc == 0 && cap > 0 && sock.sock_type_ == kDarwinSockStream;
         if (want_addr && from_len > 0) result.address = native_to_darwin_inet(from);
         return result;
     }

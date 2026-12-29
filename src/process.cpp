@@ -264,6 +264,7 @@ ProcessResult run_process(
 
         remaining -= execution.instructions_executed;
         total_executed += execution.instructions_executed;
+        mach_context.set_slice_instructions(total_executed);
 
         switch (execution.reason) {
         case StopReason::yielded:

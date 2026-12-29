@@ -892,7 +892,7 @@ int test_filesystem_metadata_swap_and_fsgetpath() {
     CHECK(call_bsd(st, vm, host, mach, kDarwinSysFsetattrlist) && !has_carry(st));
     CHECK(host.fds[fd].mode == 0751U && host.fds[fd].flags == 0x8001U);
 
-    // fsgetpath: fsid={1,0}, objid=42 -> "/resolved/by_inode.txt", short buffer -> ERANGE.
+    // fsgetpath: fsid={1,0}, objid=42 -> "/resolved/by_inode.txt", short buffer -> ENOSPC.
     const std::array<std::int32_t, 2> fsid{1, 0};
     write_bytes(vm, 0x500300ULL, fsid.data(), sizeof(fsid));
     st = {};
@@ -900,7 +900,7 @@ int test_filesystem_metadata_swap_and_fsgetpath() {
     st.x[1] = 8U; // too short
     st.x[2] = 0x500300ULL;
     st.x[3] = 42U;
-    CHECK(call_bsd(st, vm, host, mach, kDarwinSysFsgetpath) && has_carry(st) && st.x[0] == kDarwinErrnoErange);
+    CHECK(call_bsd(st, vm, host, mach, kDarwinSysFsgetpath) && has_carry(st) && st.x[0] == kDarwinErrnoEnospc);
 
     st = {};
     st.x[0] = 0x500400ULL;

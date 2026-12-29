@@ -20,7 +20,8 @@ constexpr std::size_t kMaxSocketIoChunk = 64 * 1024;
 constexpr std::size_t kMaxSockaddrSize = 256;
 constexpr std::size_t kMaxControlSize = 1024;
 constexpr std::size_t kMaxOptionSize = 256;
-constexpr std::size_t kMaxIovCount = 64;
+constexpr std::size_t kMaxIovCount = 1024; // UIO_MAXIOV
+constexpr std::uint32_t kMaxRecvmsgXCount = 256; // kern.ipc.somaxrecvmsgx
 
 void set_success(CpuState& state, std::uint64_t value) noexcept {
     state.x[0] = value;
@@ -1089,12 +1090,12 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
         const std::uint64_t msgp = state.x[1];
         const auto cnt = static_cast<std::uint32_t>(state.x[2]);
         const auto flags = static_cast<std::uint32_t>(state.x[3]);
-        if (fd < 0) return reject(kDarwinErrnoEbadf);
         if ((flags & kDarwinMsgSkipcfil) != 0U) return reject(kDarwinErrnoEperm);
-        if (cnt > kMaxIovCount) return reject(kDarwinErrnoEinval);
+        if (fd < 0) return reject(kDarwinErrnoEbadf);
         if (cnt == 0U) {
+            // An unbound Windows socket has no name, which getsockname reports as EINVAL.
             const auto check = host.socket_address(fd, false);
-            if (!check) return reject(check.error);
+            if (!check && check.error != kDarwinErrnoEinval) return reject(check.error);
             set_success(state, 0U);
             return finish();
         }
@@ -1103,7 +1104,7 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
         for (std::uint32_t idx = 0U; idx < cnt; ++idx) {
             std::array<std::byte, 56> hdr{};
             if (!address_space.read(msgp + static_cast<std::uint64_t>(idx) * 56U, hdr)) {
-                return sent_msgs > 0U ? (set_success(state, sent_msgs), finish()) : reject(kDarwinErrnoEfault);
+                return reject(kDarwinErrnoEfault);
             }
             const std::uint64_t name_ptr = read_u64_le(hdr, 0);
             const std::uint32_t name_len = read_u32_le(hdr, 8);
@@ -1171,7 +1172,7 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
                 if (sent.error == kDarwinErrnoEpipe) {
                     post_sigpipe_if_enabled(host, context, current_thread, fd, (flags & kDarwinMsgNosignal) != 0U);
                 }
-                return sent_msgs > 0U ? (set_success(state, sent_msgs), finish()) : reject(sent.error);
+                return reject(sent.error);
             }
             ++sent_msgs;
         }
@@ -1182,11 +1183,12 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
     case kDarwinSysRecvmsgX: {
         const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
         const std::uint64_t msgp = state.x[1];
-        const auto cnt = static_cast<std::uint32_t>(state.x[2]);
+        const auto requested = static_cast<std::uint32_t>(state.x[2]);
+        const std::uint32_t cnt = std::min(requested, kMaxRecvmsgXCount);
         const auto flags = static_cast<std::uint32_t>(state.x[3]);
         if (fd < 0) return reject(kDarwinErrnoEbadf);
-        if (cnt == 0U || cnt > kMaxIovCount) return reject(kDarwinErrnoEinval);
-        if ((flags & ~(kDarwinMsgDontwait | kDarwinMsgNbio | kDarwinMsgPeek | kDarwinMsgWaitall)) != 0U) {
+        if (requested == 0U || requested > kMaxIovCount) return reject(kDarwinErrnoEinval);
+        if ((flags & ~(kDarwinMsgDontwait | kDarwinMsgNbio)) != 0U) {
             return reject(kDarwinErrnoEinval);
         }
         const bool nonblocking = ((flags & (kDarwinMsgDontwait | kDarwinMsgNbio)) != 0U) || fd_is_nonblocking(host, fd);
@@ -1247,9 +1249,7 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
                 return recvd_msgs > 0U ? (set_success(state, recvd_msgs), finish()) : reject(recvd.error);
             }
 
-            if (recvd_msgs > 0U && recvd.bytes == 0U && recvd.received_fds.empty()) {
-                break;
-            }
+            if (recvd.end_of_stream) break;
 
             std::size_t remaining = static_cast<std::size_t>(recvd.bytes);
             std::size_t offset = 0U;
@@ -1298,7 +1298,6 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
             write_u64_le(hdr, 48, recvd.bytes);
             if (!address_space.write(entry_addr, hdr)) return reject(kDarwinErrnoEfault);
             ++recvd_msgs;
-            if (recvd.bytes == 0U && recvd.received_fds.empty()) break;
         }
         set_success(state, recvd_msgs);
         return finish();

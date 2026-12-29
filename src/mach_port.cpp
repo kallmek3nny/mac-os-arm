@@ -1064,7 +1064,7 @@ MachPortSpaceBasicInfo MachContext::port_space_basic_info() const noexcept {
     for (const auto& entry : local_ports_) count_if_valid(entry.first);
     for (const auto& entry : semaphores_) count_if_valid(entry.first);
     return MachPortSpaceBasicInfo{
-        0x3U,
+        0xffU, // MACH_PORT_NGEN(MACH_PORT_DEAD)
         static_cast<std::uint32_t>(kMaxReplyPorts),
         0U,
         inuse,

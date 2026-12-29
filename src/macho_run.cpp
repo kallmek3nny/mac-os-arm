@@ -956,6 +956,8 @@ struct GuestFile {
     bool no_sigpipe{};
     std::uint32_t status_flags{};
     bool directory{};
+    bool symlink{};
+    std::string symlink_target;
     bool virtual_dev_dir{};
     bool virtual_framework_dir{};
     std::shared_ptr<const std::vector<std::byte>> virtual_file_bytes;
@@ -999,6 +1001,7 @@ struct GuestFile {
 
     [[nodiscard]] std::int64_t size() const {
         if (directory) return 0;
+        if (symlink) return static_cast<std::int64_t>(symlink_target.size());
         if (shm_backing) return static_cast<std::int64_t>(shm_backing->size());
         if (virtual_file_bytes) return static_cast<std::int64_t>(virtual_file_bytes->size());
 #if defined(_WIN32)
@@ -1013,7 +1016,7 @@ struct GuestFile {
 
     [[nodiscard]] std::int64_t offset() const {
         if (directory) return static_cast<std::int64_t>(directory_position);
-        if (shm_backing || virtual_file_bytes) return static_cast<std::int64_t>(virtual_file_offset);
+        if (symlink || shm_backing || virtual_file_bytes) return static_cast<std::int64_t>(virtual_file_offset);
 #if defined(_WIN32)
         return ::_lseeki64(native_fd, 0, SEEK_CUR);
 #else
@@ -1033,7 +1036,7 @@ struct GuestFile {
             directory_position = static_cast<std::size_t>(position);
             return true;
         }
-        if (shm_backing || virtual_file_bytes) {
+        if (symlink || shm_backing || virtual_file_bytes) {
             virtual_file_offset = static_cast<std::uint64_t>(position);
             return true;
         }
@@ -1072,6 +1075,7 @@ struct GuestFile {
     macosarm::HostReadResult read(std::span<std::byte> bytes) {
         if (!readable()) return {0, macosarm::kDarwinErrnoEbadf};
         if (directory) return {0, macosarm::kDarwinErrnoEisdir};
+        if (symlink) return {0, macosarm::kDarwinErrnoEinval};
         if (bytes.empty()) return {0, 0};
         if (shm_backing) {
             const std::size_t taken = shm_backing->read_file_slice(static_cast<std::size_t>(virtual_file_offset), bytes);
@@ -1099,6 +1103,7 @@ struct GuestFile {
     macosarm::HostReadResult read_at(std::span<std::byte> bytes, std::int64_t position) {
         if (!readable()) return {0, macosarm::kDarwinErrnoEbadf};
         if (directory) return {0, macosarm::kDarwinErrnoEisdir};
+        if (symlink) return {0, macosarm::kDarwinErrnoEinval};
         const auto saved = offset();
         if (saved < 0 || !seek(position)) return {0, macosarm::kDarwinErrnoEio};
         const auto result = read(bytes);
@@ -1109,6 +1114,7 @@ struct GuestFile {
     macosarm::HostWriteResult write(std::span<const std::byte> bytes, bool honor_append = true) {
         if (!writable()) return {0, macosarm::kDarwinErrnoEbadf};
         if (directory) return {0, macosarm::kDarwinErrnoEisdir};
+        if (symlink) return {0, macosarm::kDarwinErrnoEinval};
         if (shm_backing) {
             if (honor_append && (status_flags & macosarm::kDarwinOpenAppend) != 0) {
                 virtual_file_offset = shm_backing->size();
@@ -1150,6 +1156,7 @@ struct GuestFile {
     macosarm::HostPathOperationResult resize(std::int64_t length) {
         if (length < 0 || !writable()) return {macosarm::kDarwinErrnoEinval};
         if (directory) return {macosarm::kDarwinErrnoEisdir};
+        if (symlink) return {macosarm::kDarwinErrnoEinval};
         if (shm_backing) {
             if (static_cast<std::uint64_t>(length) > 256ULL * 1024ULL * 1024ULL) {
                 return {macosarm::kDarwinErrnoEnomem};
@@ -1173,7 +1180,7 @@ struct GuestFile {
 
     macosarm::HostSyncResult sync(bool data_only) {
         if (directory) return {macosarm::kDarwinErrnoEnotsup};
-        if (shm_backing) return {0U};
+        if (symlink || shm_backing) return {0U};
 #if defined(_WIN32)
         static_cast<void>(data_only);
         const int result = ::_commit(native_fd);
@@ -2400,7 +2407,7 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
             auto file = it->lock();
             if (!file) { it = all_files_.erase(it); continue; }
             ++it;
-            if (file->directory || file->unlinked || file->identity_handle == by_identity ||
+            if (file->directory || file->symlink || file->unlinked || file->identity_handle == by_identity ||
                 !names_path(file->guest_path, path, descendants)) continue;
             const auto current = reinterpret_cast<HANDLE>(::_get_osfhandle(file->native_fd));
             const DWORD access = !file->writable() ? GENERIC_READ : !file->readable() ? GENERIC_WRITE
@@ -2883,6 +2890,7 @@ public:
             if (file->unlinked) return {macosarm::kDarwinErrnoEnoent};
             return set_path_times(file->guest_path, update);
         }
+        if (file->symlink) return {macosarm::kDarwinErrnoEnotsup};
         const auto error = set_native_times_fd(file->native_fd, update);
         if (error == 0U) notify_vnode_file(*file, macosarm::kDarwinNoteAttrib);
         return {error};
@@ -3111,6 +3119,7 @@ public:
             return {0, macosarm::kDarwinErrnoErofs};
         }
         const std::uint32_t allowed = macosarm::kDarwinOpenCloseOnExec | macosarm::kDarwinOpenDirectory |
+            macosarm::kDarwinOpenSymlink |
             macosarm::kDarwinOpenNonblock | macosarm::kDarwinOpenNoFollow |
             macosarm::kDarwinOpenNoFollowAny | macosarm::kDarwinOpenNoctty | (writable_files_
             ? macosarm::kDarwinOpenAccessMode | macosarm::kDarwinOpenCreate | macosarm::kDarwinOpenTruncate |
@@ -3118,6 +3127,46 @@ public:
         if ((flags & ~allowed) != 0 ||
             ((flags & macosarm::kDarwinOpenExclusive) != 0 && (flags & macosarm::kDarwinOpenCreate) == 0)) {
             return {0, macosarm::kDarwinErrnoEnotsup};
+        }
+        // O_SYMLINK: open the symlink node itself when the leaf is a symlink.
+        if ((flags & macosarm::kDarwinOpenSymlink) != 0U && (flags & macosarm::kDarwinOpenCreate) == 0U) {
+            const auto sloc = resolve_path(path, LeafMode::no_follow);
+            if (sloc.error == 0U) {
+                std::error_code ec;
+                const auto st = host_symlink_status(sloc.host, ec);
+                if (!ec && std::filesystem::is_symlink(st)) {
+                    if ((flags & macosarm::kDarwinOpenDirectory) != 0U) return {0, macosarm::kDarwinErrnoEnotdir};
+                    const auto link = read_host_link(sloc.host);
+                    if (link.error != 0) return {0, link.error};
+                    const auto vlink = virtual_link_text(link.target);
+                    if (!vlink) return {0, vlink.error};
+                    const auto times = native_times_path(sloc.host);
+                    if (times.error != 0) return {0, times.error};
+                    auto file = make_guest_file();
+                    file->directory_times = times.times;
+                    file->status_flags = (flags & macosarm::kDarwinOpenAccessMode) | (nb ? macosarm::kDarwinOpenNonblock : 0U);
+                    file->symlink = true;
+                    file->symlink_target = vlink.target;
+                    file->guest_path = sloc.guest;
+                    file->identity = identity_for(sloc.guest);
+                    const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, cloexec, std::move(file)});
+                    if (fd < 0) return {0, kGuestErrnoEmfile};
+                    return {fd, 0};
+                }
+            } else if (sloc.error == macosarm::kDarwinErrnoEnoent) {
+                if (const auto vtarget = virtual_framework_symlink_target(path)) {
+                    if ((flags & macosarm::kDarwinOpenDirectory) != 0U) return {0, macosarm::kDarwinErrnoEnotdir};
+                    auto file = make_guest_file();
+                    file->status_flags = (flags & macosarm::kDarwinOpenAccessMode) | (nb ? macosarm::kDarwinOpenNonblock : 0U);
+                    file->symlink = true;
+                    file->symlink_target = *vtarget;
+                    file->guest_path = expand_virtual_framework_symlinks(path, false);
+                    file->identity = identity_for(file->guest_path);
+                    const std::int32_t fd = allocate_descriptor(GuestDescriptor{-1, cloexec, std::move(file)});
+                    if (fd < 0) return {0, kGuestErrnoEmfile};
+                    return {fd, 0};
+                }
+            }
         }
         // Named FIFO lookup: check if canonical path is a virtual mkfifo node in io_engine_.
         if (const auto fifo_loc = resolve_path(path, LeafMode::rename_file);
@@ -3687,7 +3736,7 @@ public:
         }
         if (file->unlinked || file->guest_path.empty() ||
             file->virtual_dev_dir || file->virtual_framework_dir ||
-            file->virtual_file_bytes || file->shm_backing) {
+            file->virtual_file_bytes || file->shm_backing || file->symlink) {
             return {file->unlinked ? macosarm::kDarwinErrnoEnoent : macosarm::kDarwinErrnoEnotsup};
         }
         const auto source = resolve_path(file->guest_path, LeafMode::follow);
@@ -3790,6 +3839,13 @@ public:
         return bound ? read_link(bound.path) : macosarm::HostReadlinkResult{{}, bound.error};
     }
 
+    macosarm::HostReadlinkResult read_link_fd(std::int32_t fd) override {
+        if (!is_open(fd)) return {{}, macosarm::kDarwinErrnoEbadf};
+        const auto* file = file_of(fd);
+        if (file == nullptr || !file->symlink) return {{}, macosarm::kDarwinErrnoEinval};
+        return {file->symlink_target, 0};
+    }
+
     macosarm::HostDirectoryChangeResult change_directory(std::string_view path) override {
         const auto resolved = resolve_path(path);
         if (resolved.error != 0) return {resolved.error};
@@ -3883,6 +3939,11 @@ public:
         static_cast<void>(identity_for(location.guest));
         notify_fs_event(location.guest, macosarm::kFSEventWireItemCreated);
         return {0U};
+    }
+
+    macosarm::HostPathOperationResult make_fifo_at(std::int32_t dirfd, std::string_view path, std::uint32_t mode) override {
+        const auto bound = bind_directory(dirfd, path);
+        return bound ? make_fifo(bound.path, mode) : macosarm::HostPathOperationResult{bound.error};
     }
 
     macosarm::HostPathOperationResult remove_file(std::string_view path) override {
@@ -4692,6 +4753,12 @@ public:
                 file->directory_times.copy_to(status);
                 return {status, 0};
             }
+            if (file->symlink) {
+                auto status = status_for(false, file->symlink_target.size(), file->identity);
+                status.mode = static_cast<std::uint16_t>(macosarm::kDarwinModeSymlink | 0777U);
+                file->directory_times.copy_to(status);
+                return {status, 0};
+            }
             if (file->shm_backing) {
                 auto status = status_for(false, file->shm_backing->size(), file->identity);
                 status.mode = static_cast<std::uint16_t>(0100000U | 0666U);
@@ -4739,7 +4806,7 @@ public:
 
     std::optional<macosarm::macho::VerifiedDylib>* dylib_snapshot(std::int32_t fd) override {
         auto* file = file_of(fd);
-        if (!file || file->directory || !file->readable() || file->writable()) return nullptr;
+        if (!file || file->directory || file->symlink || !file->readable() || file->writable()) return nullptr;
         return &file->dylib;
     }
 
@@ -4748,6 +4815,7 @@ public:
         if (found == descriptors_.end()) return {{}, macosarm::kDarwinErrnoEbadf};
         auto file = found->second.file;
         if (!file || file->directory) return {{}, macosarm::kDarwinErrnoEnotsup};
+        if (file->symlink) return {{}, macosarm::kDarwinErrnoEinval};
         if (!file->readable()) return {{}, macosarm::kDarwinErrnoEacces};
         if (file->shm_backing) {
             return {file->shm_backing, 0};
