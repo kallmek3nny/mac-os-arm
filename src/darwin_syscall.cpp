@@ -6847,8 +6847,112 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysChroot:
     case kDarwinSysSettimeofday:
     case kDarwinSysAdjtime:
-        // Require root / driver-extension privileges per XNU.
+    case kDarwinSysKasInfo:
+    case kDarwinSysUsrctl:
+    case kDarwinSysSystemOverride:
+    case kDarwinSysRecordSystemEvent:
+        // Require root / driver-extension / entitlement privileges per XNU.
         set_error(state, kDarwinErrnoEperm);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysPtrace: {
+        // XNU #26: int ptrace(int req, pid_t pid, caddr_t addr, int data)
+        const auto req = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const auto pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
+        if (req == kDarwinPtDenyAttach) {
+            context.set_deny_attach(true);
+            set_success(state, 0U);
+        } else if (req == kDarwinPtTraceMe || req == kDarwinPtSigexc) {
+            set_success(state, 0U);
+        } else if (req == kDarwinPtForceQuota) {
+            set_error(state, kDarwinErrnoEperm);
+        } else if (req == kDarwinPtAttach || req == kDarwinPtAttachexc || req == kDarwinPtDetach) {
+            set_error(state, (pid == static_cast<std::int32_t>(context.process_id()) || pid == 1)
+                                 ? kDarwinErrnoEperm : kDarwinErrnoEsrch);
+        } else {
+            set_error(state, kDarwinErrnoEinval);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysSetprivexec: {
+        // XNU #152: int setprivexec(int flag) -> returns previous p_debugger flag
+        const bool prev = context.privexec();
+        context.set_privexec(static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0])) != 0);
+        set_success(state, prev ? 1U : 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysSfiCtl: {
+        // XNU #456: int sfi_ctl(uint32_t operation, uint32_t sfi_class, uint64_t time, uint64_t *out_time)
+        const auto op = static_cast<std::uint32_t>(state.x[0]);
+        const auto sfi_class = static_cast<std::uint32_t>(state.x[1]);
+        const std::uint64_t time = state.x[2];
+        const std::uint64_t out_va = state.x[3];
+        if (op == kDarwinSfiCtlSetWindow) {
+            if (out_va != 0U || sfi_class != 0U) set_error(state, kDarwinErrnoEinval);
+            else set_error(state, kDarwinErrnoEperm);
+        } else if (op == kDarwinSfiCtlGetWindow) {
+            if (time != 0U || sfi_class != 0U) set_error(state, kDarwinErrnoEinval);
+            else {
+                std::array<std::byte, 8> zero{};
+                if (!address_space.write(out_va, zero)) set_error(state, kDarwinErrnoEfault);
+                else set_success(state, 0U);
+            }
+        } else if (op == kDarwinSfiCtlSetClassOfftime) {
+            if (out_va != 0U) set_error(state, kDarwinErrnoEinval);
+            else set_error(state, kDarwinErrnoEperm);
+        } else if (op == kDarwinSfiCtlGetClassOfftime) {
+            if (time != 0U) set_error(state, kDarwinErrnoEinval);
+            else {
+                std::array<std::byte, 8> zero{};
+                if (!address_space.write(out_va, zero)) set_error(state, kDarwinErrnoEfault);
+                else set_success(state, 0U);
+            }
+        } else {
+            set_error(state, kDarwinErrnoEnotsup);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysSfiPidctl: {
+        // XNU #457: int sfi_pidctl(uint32_t operation, pid_t pid, uint32_t sfi_flags, uint32_t *out_sfi_flags)
+        const auto op = static_cast<std::uint32_t>(state.x[0]);
+        const auto pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
+        const auto flags = static_cast<std::uint32_t>(state.x[2]);
+        const std::uint64_t out_va = state.x[3];
+        if (op == kDarwinSfiPidctlSetFlags) {
+            if (out_va != 0U || (flags & 3U) == 0U || flags == 3U) set_error(state, kDarwinErrnoEinval);
+            else set_error(state, kDarwinErrnoEperm);
+        } else if (op == kDarwinSfiPidctlGetFlags) {
+            if (flags != 0U || pid == 0) set_error(state, kDarwinErrnoEinval);
+            else if (pid != static_cast<std::int32_t>(context.process_id())) set_error(state, kDarwinErrnoEsrch);
+            else {
+                std::array<std::byte, 4> out{};
+                store_guest_word(out, 0U, kDarwinSfiProcessSetUnmanaged, 4U);
+                if (!address_space.write(out_va, out)) set_error(state, kDarwinErrnoEfault);
+                else set_success(state, 0U);
+            }
+        } else {
+            set_error(state, kDarwinErrnoEnotsup);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysNetQosGuideline: {
+        // XNU #525: int net_qos_guideline(struct net_qos_param *param, uint32_t param_len)
+        const std::uint64_t param_va = state.x[0];
+        const auto param_len = static_cast<std::uint32_t>(state.x[1]);
+        if (param_va == 0U || param_len != kDarwinNetQosParamSize) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        std::array<std::byte, kDarwinNetQosParamSize> qbuf{};
+        if (!address_space.read(param_va, qbuf)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        set_success(state, 0U); // RETURN_USE_DEFAULT
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysObjcBpAssistCfgNp:
+        // XNU #535 (bsd/kern/stubs.c): returns KERN_FAILURE (5)
+        set_error(state, 5U);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     case kDarwinSysInitgroups: {
         const auto gidsetsize = static_cast<std::uint32_t>(state.x[0]);
@@ -8434,6 +8538,32 @@ SyscallDispatchResult dispatch_darwin_syscall(
         set_success(state, context.task_self_port());
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
+    case kDarwinSysAuditSessionPort: {
+        // XNU #432: int audit_session_port(au_asid_t asid, mach_port_name_t *portnamep)
+        constexpr std::int32_t synthetic_asid = 100000;
+        const auto asid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const std::uint64_t out_va = state.x[1];
+        if (asid == -1 || asid == synthetic_asid) {
+            std::array<std::byte, 4> pbuf{};
+            store_guest_word(pbuf, 0U, context.task_self_port(), 4U);
+            if (!address_space.write(out_va, pbuf)) set_error(state, kDarwinErrnoEfault);
+            else set_success(state, 0U);
+        } else {
+            set_error(state, kDarwinErrnoEsrch);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysAuditSessionJoin: {
+        // XNU #429: au_asid_t audit_session_join(mach_port_name_t port)
+        constexpr std::uint64_t synthetic_asid = 100000U;
+        const auto port = static_cast<std::uint32_t>(state.x[0]);
+        if (port == context.task_self_port() && port != 0U) {
+            set_success(state, synthetic_asid);
+        } else {
+            set_error(state, kDarwinErrnoEinval);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysGetpid:
         // XNU bsd/kern/syscalls.master: BSD #20, int getpid(void).
         // Process identity belongs to the shared context, never to the host.
@@ -8689,11 +8819,22 @@ SyscallDispatchResult dispatch_darwin_syscall(
         set_success(state, current_thread != nullptr
                                ? current_thread->thread_id : context.thread_id());
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-    case 520U:   // SYS_terminate_with_payload(pid, ns, code, payload, payload_size, reason_string, flags)
+    case kDarwinSysTerminateWithPayload: // #520 terminate_with_payload(pid, ns, code, payload, payload_size, reason_string, flags)
     case kDarwinSysAbortWithPayload: { // #521 abort_with_payload(ns, code, payload, payload_size, reason_string, flags)
-        const std::uint64_t ns = (syscall_number == 520U) ? state.x[1] : state.x[0];
-        const std::uint64_t code = (syscall_number == 520U) ? state.x[2] : state.x[1];
-        const std::uint64_t reason_va = (syscall_number == 520U) ? state.x[5] : state.x[4];
+        if (syscall_number == kDarwinSysTerminateWithPayload) {
+            const auto pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            if (pid <= 0) {
+                set_error(state, kDarwinErrnoEinval);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            if (pid != static_cast<std::int32_t>(context.process_id())) {
+                set_error(state, kDarwinErrnoEsrch);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
+        const std::uint64_t ns = (syscall_number == kDarwinSysTerminateWithPayload) ? state.x[1] : state.x[0];
+        const std::uint64_t code = (syscall_number == kDarwinSysTerminateWithPayload) ? state.x[2] : state.x[1];
+        const std::uint64_t reason_va = (syscall_number == kDarwinSysTerminateWithPayload) ? state.x[5] : state.x[4];
         std::string msg = "abort_with_payload: ns=" + std::to_string(ns) + " code=0x";
         constexpr char kHex[] = "0123456789abcdef";
         for (int shift = 60; shift >= 0; shift -= 4) {

@@ -247,6 +247,7 @@ def main():
     modes.add_argument("--accessx-contacts-blas", action="store_true", help="Exercise access_extended (#284), proc_info_extended_id (#545), pid_suspend/resume/hibernate/shutdown_sockets (#433-#436), mach_bridge_remote_time (#531), Mach traps -58/-63/-72/-96, and stock Contacts + CoreSpotlight + BLAS + LAPACK")
     modes.add_argument("--ledger-ntp-gameplay-quartz", action="store_true", help="Exercise ledger (#373), ntp_gettime/ntp_adjtime (#528/#527), necp_match_policy (#460), and stock GameplayKit + QuartzCore")
     modes.add_argument("--mach-migs-cfnet-eventkit-modelio", action="store_true", help="Exercise clock_get_attributes (1001), task_info flavors 1/16/21/28, task_policy_get/set (3420/3421), task_suspend/resume (3407/3408), thread_abort*/special_port (3607-3611), and stock CFNetwork + EventKit + ModelIO")
+    modes.add_argument("--ptrace-sfi-mapkit-scenekit-pdf-xslt", action="store_true", help="Exercise ptrace (#26), setprivexec (#152), audit_session_join/port (#429/#432), sfi_ctl/sfi_pidctl (#456/#457), net_qos_guideline (#525), kas_info/usrctl/system_override/objc_bp_assist_cfg_np, and stock MapKit + SceneKit + PDFKit + libxslt")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -351,7 +352,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.mach_host_task_stats or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo or args.jobcontrol_frameworks or args.mach_notify_vm_iconv or args.sendmsgx_portinfo_pcap or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync or args.iopolicy_cancel_vdsp or args.policy_fsctl_network_tk or args.accessx_contacts_blas or args.ledger_ntp_gameplay_quartz or args.mach_migs_cfnet_eventkit_modelio or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.mach_host_task_stats or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo or args.jobcontrol_frameworks or args.mach_notify_vm_iconv or args.sendmsgx_portinfo_pcap or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync or args.iopolicy_cancel_vdsp or args.policy_fsctl_network_tk or args.accessx_contacts_blas or args.ledger_ntp_gameplay_quartz or args.mach_migs_cfnet_eventkit_modelio or args.ptrace_sfi_mapkit_scenekit_pdf_xslt or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -603,6 +604,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/ModelIO.framework/Versions/A/ModelIO"
         symbol = "_OBJC_CLASS_$_MDLMesh"
         expected_stdout = b"stock mach migs cfnet eventkit modelio ok\n"
+    elif args.ptrace_sfi_mapkit_scenekit_pdf_xslt:
+        install_name = inspect_name = "/System/Library/Frameworks/PDFKit.framework/Versions/A/PDFKit"
+        symbol = "_OBJC_CLASS_$_PDFDocument"
+        expected_stdout = b"stock ptrace sfi mapkit scenekit pdf xslt ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -1803,6 +1808,32 @@ def main():
                 write_stub(root, "/System/Library/Frameworks/ModelIO.framework/Versions/A/ModelIO", [
                     "_OBJC_CLASS_$_MDLMeshBufferDataAllocator", "_OBJC_CLASS_$_MDLMesh"]),
             ]
+        elif args.ptrace_sfi_mapkit_scenekit_pdf_xslt:
+            test_source = Path(__file__).resolve().parent / "guest" / "ptrace_sfi_mapkit_scenekit_pdf_xslt_probe.m"
+            compiler.extend(["-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_memset", "_memcmp", "_strstr", "_strlen", "_getpid", "___error",
+                    "_ptrace", "_setprivexec", "_audit_session_port", "_audit_session_join",
+                    "_net_qos_guideline", "_kas_info", "_usrctl", "_system_override",
+                    "_objc_bp_assist_cfg_np"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", [
+                    "_objc_msgSend", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop",
+                    "_objc_alloc", "_objc_alloc_init", "_objc_opt_new", "_objc_release", "_objc_retain"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSObject", "_OBJC_CLASS_$_NSData", "_OBJC_CLASS_$_NSArray"]),
+                write_stub(root, "/System/Library/Frameworks/MapKit.framework/Versions/A/MapKit", [
+                    "_MKMapPointForCoordinate", "_MKMetersBetweenMapPoints"]),
+                write_stub(root, "/System/Library/Frameworks/SceneKit.framework/Versions/A/SceneKit", [
+                    "_SCNMatrix4MakeRotation", "_OBJC_CLASS_$_SCNBox", "_OBJC_CLASS_$_SCNNode"]),
+                write_stub(root, "/System/Library/Frameworks/PDFKit.framework/Versions/A/PDFKit", [
+                    "_OBJC_CLASS_$_PDFDocument", "_OBJC_CLASS_$_PDFPage"]),
+                write_stub(root, "/usr/lib/libxml2.2.dylib", [
+                    "_xmlReadMemory", "_xmlFreeDoc", "_xmlFree"]),
+                write_stub(root, "/usr/lib/libxslt.1.dylib", [
+                    "_xsltParseStylesheetDoc", "_xsltApplyStylesheet",
+                    "_xsltSaveResultToString", "_xsltFreeStylesheet"]),
+            ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
             compiler.extend(["-fno-objc-exceptions"])
@@ -2637,7 +2668,7 @@ def main():
                         if (src_root / asset).is_file():
                             shutil.copyfile(src_root / asset, root / asset)
             budget = 50000000 if args.graphics else 20000000
-            if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.vfs_creds_kdebug or args.procargs_cpu_fdinfo or args.mach_notify_vm_iconv or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync or args.iopolicy_cancel_vdsp or args.policy_fsctl_network_tk or args.accessx_contacts_blas or args.ledger_ntp_gameplay_quartz or args.mach_migs_cfnet_eventkit_modelio:
+            if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.vfs_creds_kdebug or args.procargs_cpu_fdinfo or args.mach_notify_vm_iconv or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync or args.iopolicy_cancel_vdsp or args.policy_fsctl_network_tk or args.accessx_contacts_blas or args.ledger_ntp_gameplay_quartz or args.mach_migs_cfnet_eventkit_modelio or args.ptrace_sfi_mapkit_scenekit_pdf_xslt:
                 budget = 100000000
             elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or args.audio_security or args.coreaudio or args.http_net or args.system_stack or args.posix_spawn_nstask:
                 budget = 200000000

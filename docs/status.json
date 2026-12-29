@@ -1,8 +1,8 @@
 {
   "verified_date": "2026-12-29",
-  "source_revision": "6acd249110ede4f0d5d39c4a8dba21ed0feb4d47",
+  "source_revision": "8780377ceb9f1c56bb6078d29fa6df9a2420e2c1",
   "platform": "Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3",
-  "core_test_count": 95,
+  "core_test_count": 96,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
   "tests": [
     "macos-system-boot-control",
@@ -87,6 +87,7 @@
     "accessx-procinfo-traps",
     "ledger-ntp-necp",
     "mach-migs-extended",
+    "ptrace-sfi-audit-qos",
     "mach-host-discovery",
     "mach-clock-services",
     "mach-deadline-waits",

@@ -1002,6 +1002,10 @@ public:
         --task_suspend_count_;
         return true;
     }
+    [[nodiscard]] bool deny_attach() const noexcept { return deny_attach_; }
+    void set_deny_attach(bool v) noexcept { deny_attach_ = v; }
+    [[nodiscard]] bool privexec() const noexcept { return privexec_; }
+    void set_privexec(bool v) noexcept { privexec_ = v; }
     void set_io_main_port(std::uint32_t port) noexcept { io_main_port_ = port; }
     [[nodiscard]] std::uint32_t io_main_port() const noexcept { return io_main_port_; }
     void set_csr_active_config(std::uint32_t config) noexcept { csr_active_config_ = config; }
@@ -1205,6 +1209,8 @@ private:
     std::array<std::uint32_t, 2> task_override_qos_{};
     std::array<std::uint32_t, 16> task_suppression_policy_{};
     std::uint32_t task_suspend_count_{0};
+    bool deny_attach_{false};
+    bool privexec_{false};
     std::uint32_t io_main_port_{0};
     std::uint32_t csr_active_config_{0};
     std::shared_ptr<void> iokit_state_{};
