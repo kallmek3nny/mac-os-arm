@@ -115,6 +115,11 @@ ProcessResult run_process(
                 state.x[0] = error;
                 if (error) state.pstate |= kA64PstateCarry;
                 else state.pstate &= ~kA64PstateCarry;
+            } else if (completed->kind == MachWaitKind::eventlink) {
+                const auto kr = *completed->result;
+                const std::uint64_t count = completed->arguments[3] & 0x00ffffffffffffffULL;
+                state.x[0] = count | ((static_cast<std::uint64_t>(kr) & 0xffULL) << 56U);
+                state.pstate &= ~kA64PstateCarry;
             } else if (completed->kind == MachWaitKind::sysv_ipc) {
                 const auto err = *completed->result;
                 if (err != 0U) {

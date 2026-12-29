@@ -362,6 +362,15 @@ bool MachContext::interrupt_wait(MachThreadIdentity thread) noexcept {
                 wait->send = {};
                 break;
             case MachWaitKind::message_receive: wait->continuation.result = kMachRcvInterrupted; break;
+            case MachWaitKind::eventlink: {
+                const auto el_port = static_cast<std::uint32_t>(wait->continuation.arguments[0]);
+                if (const auto it = eventlinks_.find(el_port); it != eventlinks_.end() && it->second.pair) {
+                    it->second.pair->endpoints[it->second.side].wait_counter = std::numeric_limits<std::uint64_t>::max();
+                }
+                wait->continuation.arguments[3] = wait->continuation.arguments[2];
+                wait->continuation.result = kMachKernAborted;
+                break;
+            }
             default: wait->continuation.result = kMachKernAborted; break;
             }
             collect_orphan_semaphores();
@@ -494,6 +503,15 @@ void MachContext::expire_waits(std::uint64_t now) noexcept {
             case MachWaitKind::sysv_ipc:
                 wait->continuation.result = kDarwinErrnoEtimedout;
                 break;
+            case MachWaitKind::eventlink: {
+                const auto el_port = static_cast<std::uint32_t>(wait->continuation.arguments[0]);
+                if (const auto it = eventlinks_.find(el_port); it != eventlinks_.end() && it->second.pair) {
+                    it->second.pair->endpoints[it->second.side].wait_counter = std::numeric_limits<std::uint64_t>::max();
+                }
+                wait->continuation.arguments[3] = wait->continuation.arguments[2];
+                wait->continuation.result = kMachKernOperationTimedOut;
+                break;
+            }
             }
             wait->continuation.wakeup_nanoseconds = now;
         }
@@ -517,6 +535,182 @@ MachTrapDispatchError refresh_wait_deadlines(MachContext& context, DarwinHostSer
         context.poll_io_waits(host, now);
     }
     return MachTrapDispatchError::none;
+}
+
+std::optional<std::pair<std::uint32_t, std::uint32_t>> MachContext::create_eventlink_pair() {
+    if (eventlinks_.size() + 2U > kMaxEventlinkPairs * 2U) return std::nullopt;
+    if (next_eventlink_port_ + 2U > std::numeric_limits<std::uint32_t>::max()) return std::nullopt;
+    const auto p0 = static_cast<std::uint32_t>(next_eventlink_port_++);
+    const auto p1 = static_cast<std::uint32_t>(next_eventlink_port_++);
+    auto pair = std::make_shared<EventlinkPairState>();
+    pair->endpoints[0].port = p0;
+    pair->endpoints[1].port = p1;
+    eventlinks_.emplace(p0, EventlinkPortEntry{pair, 0U, 1U});
+    eventlinks_.emplace(p1, EventlinkPortEntry{pair, 1U, 1U});
+    return std::make_pair(p0, p1);
+}
+
+void MachContext::wake_eventlink_waiters(std::uint32_t endpoint_port, std::uint32_t kr, std::uint64_t out_count, bool all) noexcept {
+    WaitRecord* earliest = nullptr;
+    for (auto& wait : waits_) {
+        if (!wait || wait->continuation.result || wait->continuation.kind != MachWaitKind::eventlink) continue;
+        if (static_cast<std::uint32_t>(wait->continuation.arguments[0]) != endpoint_port) continue;
+        if (all) {
+            wait->continuation.arguments[3] = (kr == kMachKernSuccess) ? out_count : wait->continuation.arguments[2];
+            wait->continuation.result = kr;
+        } else if (!earliest || wait->sequence < earliest->sequence) {
+            earliest = &*wait;
+        }
+    }
+    if (!all && earliest != nullptr) {
+        earliest->continuation.arguments[3] = (kr == kMachKernSuccess)
+            ? (earliest->continuation.arguments[1] + 1ULL) // XNU ipc_eventlink.c:798
+            : earliest->continuation.arguments[2];
+        earliest->continuation.result = kr;
+    }
+}
+
+std::uint32_t MachContext::destroy_eventlink(std::uint32_t port) noexcept {
+    const auto it = eventlinks_.find(port);
+    if (it == eventlinks_.end()) return kMachKernInvalidRight;
+    auto pair = it->second.pair;
+    if (pair && pair->active) {
+        pair->active = false;
+        for (std::size_t i = 0U; i < 2U; ++i) {
+            pair->endpoints[i].associated_thread.reset();
+            pair->endpoints[i].wait_counter = std::numeric_limits<std::uint64_t>::max();
+            wake_eventlink_waiters(pair->endpoints[i].port, kMachKernTerminated, pair->endpoints[i].sync_counter, true);
+        }
+    }
+    // Consume only the port on which destroy was called; remote port remains valid as terminated
+    // so the remote side's mach_eventlink_destroy also returns KERN_SUCCESS (XNU ipc_eventlink.c:302).
+    eventlinks_.erase(it);
+    return kMachKernSuccess;
+}
+
+bool MachContext::release_eventlink(std::uint32_t port) noexcept {
+    const auto it = eventlinks_.find(port);
+    if (it == eventlinks_.end()) return false;
+    if (it->second.refs > 1U) {
+        --it->second.refs;
+        return true;
+    }
+    (void)destroy_eventlink(port);
+    return true;
+}
+
+std::uint32_t MachContext::associate_eventlink(std::uint32_t port, std::uint32_t thread_port, std::uint32_t option) noexcept {
+    const auto it = eventlinks_.find(port);
+    if (it == eventlinks_.end() || !it->second.pair) return kMachKernTerminated;
+    if (option > 1U) return kMachKernInvalidArgument;
+    if ((thread_port == 0U && option == 0U) || (thread_port != 0U && option == 1U)) {
+        return kMachKernInvalidArgument;
+    }
+    auto& pair = *it->second.pair;
+    if (!pair.active) return kMachKernTerminated;
+    auto& ep = pair.endpoints[it->second.side];
+    if (ep.associated_thread.has_value()) return kMachKernNameExists;
+    if (option == 1U) {
+        ep.associated_thread = 0ULL; // THREAD_ASSOCIATE_WILD
+        return kMachKernSuccess;
+    }
+    const auto tid = find_thread_by_port(thread_port);
+    if (!tid) return kMachKernInvalidArgument;
+    ep.associated_thread = tid->thread_id;
+    return kMachKernSuccess;
+}
+
+std::uint32_t MachContext::disassociate_eventlink(std::uint32_t port, std::uint32_t option) noexcept {
+    const auto it = eventlinks_.find(port);
+    if (it == eventlinks_.end() || !it->second.pair) return kMachKernTerminated;
+    if (option != 0U) return kMachKernInvalidArgument;
+    auto& pair = *it->second.pair;
+    if (!pair.active) return kMachKernTerminated;
+    auto& ep = pair.endpoints[it->second.side];
+    if (!ep.associated_thread.has_value()) return kMachKernInvalidArgument;
+    ep.associated_thread.reset();
+    ep.wait_counter = std::numeric_limits<std::uint64_t>::max();
+    wake_eventlink_waiters(ep.port, kMachKernTerminated, ep.sync_counter, true);
+    return kMachKernSuccess;
+}
+
+std::uint32_t MachContext::signal_eventlink(std::uint32_t port) noexcept {
+    const auto it = eventlinks_.find(port);
+    if (it == eventlinks_.end() || !it->second.pair) return kMachKernInvalidName;
+    auto& pair = *it->second.pair;
+    if (!pair.active) return kMachKernTerminated;
+    auto& remote = pair.endpoints[it->second.side ^ 1U];
+    ++remote.sync_counter;
+    if (remote.sync_counter > remote.wait_counter) {
+        remote.wait_counter = std::numeric_limits<std::uint64_t>::max();
+        wake_eventlink_waiters(remote.port, kMachKernSuccess, remote.sync_counter, false);
+    }
+    return kMachKernSuccess;
+}
+
+MachContext::EventlinkWaitResult MachContext::wait_eventlink(
+    std::uint32_t port, bool also_signal, std::uint64_t wait_count,
+    std::uint64_t deadline, std::uint32_t clock_id, std::uint32_t option,
+    MachThreadIdentity caller, bool cooperative, std::uint64_t resume_pc, std::uint64_t now_ns) noexcept {
+
+    if (clock_id != 1U /* KERN_CLOCK_MACH_ABSOLUTE_TIME */) {
+        return {kMachKernInvalidArgument, wait_count, false};
+    }
+    const auto it = eventlinks_.find(port);
+    if (it == eventlinks_.end() || !it->second.pair) {
+        return {kMachKernInvalidName, wait_count, false};
+    }
+    auto& pair = *it->second.pair;
+    if (!pair.active) {
+        return {kMachKernTerminated, wait_count, false};
+    }
+    auto& local = pair.endpoints[it->second.side];
+    auto& remote = pair.endpoints[it->second.side ^ 1U];
+    if (!local.associated_thread.has_value() ||
+        (*local.associated_thread != 0ULL && *local.associated_thread != caller.thread_id)) {
+        return {kMachKernInvalidArgument, wait_count, false};
+    }
+    if (*local.associated_thread == 0ULL && local.wait_counter != std::numeric_limits<std::uint64_t>::max()) {
+        return {kMachKernInvalidArgument, wait_count, false};
+    }
+
+    const auto signal_remote = [&]() noexcept {
+        if (!also_signal) return;
+        ++remote.sync_counter;
+        if (remote.sync_counter > remote.wait_counter) {
+            remote.wait_counter = std::numeric_limits<std::uint64_t>::max();
+            wake_eventlink_waiters(remote.port, kMachKernSuccess, remote.sync_counter, false);
+        }
+    };
+
+    if (wait_count < local.sync_counter) {
+        const std::uint64_t out = local.sync_counter;
+        signal_remote();
+        return {kMachKernSuccess, out, false};
+    }
+    if ((option & 1U /* MELSW_OPTION_NO_WAIT */) != 0U || (deadline != 0U && deadline <= now_ns) || !cooperative) {
+        const std::uint64_t out = local.sync_counter;
+        signal_remote();
+        return {kMachKernOperationTimedOut, out, false};
+    }
+
+    MachWaitContinuation cont{};
+    cont.thread = caller;
+    cont.resume_pc = resume_pc;
+    cont.call_number = also_signal ? 498 : 497;
+    cont.deadline = deadline;
+    cont.kind = MachWaitKind::eventlink;
+    cont.arguments[0] = port;
+    cont.arguments[1] = wait_count;
+    cont.arguments[2] = local.sync_counter;
+    cont.arguments[3] = local.sync_counter;
+    if (const auto reg = register_wait(cont); reg != kMachKernSuccess) {
+        signal_remote();
+        return {reg, local.sync_counter, false};
+    }
+    local.wait_counter = wait_count;
+    signal_remote();
+    return {kMachKernSuccess, 0U, true};
 }
 
 } // namespace macosarm

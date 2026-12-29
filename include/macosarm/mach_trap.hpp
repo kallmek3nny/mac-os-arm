@@ -88,6 +88,7 @@ constexpr std::uint32_t kMachKernFailure = 5;
 constexpr std::uint32_t kMachKernResourceShortage = 6;
 constexpr std::uint32_t kMachKernAlreadyInSet = 11;
 constexpr std::uint32_t kMachKernNotInSet = 12;
+constexpr std::uint32_t kMachKernNameExists = 13;
 constexpr std::uint32_t kMachKernAborted = 14;
 constexpr std::uint32_t kMachKernInvalidName = 15;
 constexpr std::uint32_t kMachKernInvalidRight = 17;
@@ -305,6 +306,7 @@ enum class MachWaitKind {
     workloop_sync,
     posix_sem,
     sysv_ipc,
+    eventlink,
 };
 
 struct GuestExceptionHandler {
@@ -607,6 +609,8 @@ public:
     static constexpr std::size_t kMaxPortSetMemberships = 4096;
     static constexpr std::uint32_t kFirstSemaphorePort = 0x40000000U;
     static constexpr std::size_t kMaxSemaphores = 4096;
+    static constexpr std::uint32_t kFirstEventlinkPort = 0x50000000U;
+    static constexpr std::size_t kMaxEventlinkPairs = 1024;
     static constexpr std::uint64_t kVmAnywhereBase = 0x1000000000ULL;
 
     MachContext();
@@ -819,6 +823,24 @@ public:
     [[nodiscard]] MachSemaphoreWaitResult begin_semaphore_wait(
         std::uint32_t wait_port, std::optional<std::uint32_t> signal_port, bool polling,
         const MachWaitContinuation* continuation = nullptr) noexcept;
+    struct EventlinkWaitResult {
+        std::uint32_t kr{};
+        std::uint64_t count{};
+        bool blocked{};
+    };
+    [[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>> create_eventlink_pair();
+    [[nodiscard]] bool is_eventlink_port(std::uint32_t port) const noexcept {
+        return eventlinks_.find(port) != eventlinks_.end();
+    }
+    [[nodiscard]] std::uint32_t destroy_eventlink(std::uint32_t port) noexcept;
+    [[nodiscard]] bool release_eventlink(std::uint32_t port) noexcept;
+    [[nodiscard]] std::uint32_t associate_eventlink(std::uint32_t port, std::uint32_t thread_port, std::uint32_t option) noexcept;
+    [[nodiscard]] std::uint32_t disassociate_eventlink(std::uint32_t port, std::uint32_t option) noexcept;
+    [[nodiscard]] std::uint32_t signal_eventlink(std::uint32_t port) noexcept;
+    [[nodiscard]] EventlinkWaitResult wait_eventlink(
+        std::uint32_t port, bool also_signal, std::uint64_t wait_count,
+        std::uint64_t deadline, std::uint32_t clock_id, std::uint32_t option,
+        MachThreadIdentity caller, bool cooperative, std::uint64_t resume_pc, std::uint64_t now_ns) noexcept;
     [[nodiscard]] std::uint32_t begin_deadline_wait(const MachWaitContinuation& continuation) noexcept;
     [[nodiscard]] std::uint32_t begin_user_lock_wait(const MachWaitContinuation& continuation) noexcept;
     [[nodiscard]] std::uint32_t wake_user_lock(std::uint64_t address, std::uint32_t operation,
@@ -1154,6 +1176,25 @@ private:
     };
     std::unordered_map<std::uint32_t, Semaphore> semaphores_;
     std::uint64_t next_semaphore_port_{kFirstSemaphorePort};
+    struct EventlinkEndpoint {
+        std::uint32_t port{};
+        std::uint64_t sync_counter{};
+        std::uint64_t wait_counter{std::numeric_limits<std::uint64_t>::max()};
+        // nullopt = unassociated, 0 = ASSOCIATE_ON_WAIT (wild), >0 = specific thread_id
+        std::optional<std::uint64_t> associated_thread{};
+    };
+    struct EventlinkPairState {
+        std::array<EventlinkEndpoint, 2> endpoints{};
+        bool active{true};
+    };
+    struct EventlinkPortEntry {
+        std::shared_ptr<EventlinkPairState> pair;
+        std::size_t side{};
+        std::uint32_t refs{1U};
+    };
+    std::unordered_map<std::uint32_t, EventlinkPortEntry> eventlinks_;
+    std::uint64_t next_eventlink_port_{kFirstEventlinkPort};
+    void wake_eventlink_waiters(std::uint32_t endpoint_port, std::uint32_t kr, std::uint64_t out_count, bool all) noexcept;
     struct WaitRecord {
         MachWaitContinuation continuation;
         std::uint64_t sequence{};

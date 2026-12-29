@@ -367,7 +367,7 @@ MachPortResult MachContext::port_type(std::uint32_t name) const noexcept {
         }
     }
     if (name == task_self_port_ || has_thread_port(name) || (name == host_self_port_ && has_host_self_send_right()) ||
-        has_clock_send_right(name) || semaphore_status(name) == 0 || is_host_service_port(name)) return {0, send};
+        has_clock_send_right(name) || semaphore_status(name) == 0 || is_eventlink_port(name) || is_host_service_port(name)) return {0, send};
     if (is_exception_reply_port(name)) return {0, once};
     if (retired_thread_ports_.find(name) != retired_thread_ports_.end()) return {0, dead};
     return {kMachKernInvalidName};
@@ -387,6 +387,7 @@ MachPortResult MachContext::port_refs(std::uint32_t name, std::uint32_t right) c
     if (name == host_self_port_) return {0, host_self_send_refs_};
     if (const auto id = clock_id(name)) return {0, clock_send_refs_[*id]};
     if (const auto it = host_services_.find(name); it != host_services_.end()) return {0, it->second.send_refs};
+    if (const auto it = eventlinks_.find(name); it != eventlinks_.end()) return {0, it->second.refs};
     return {0, 1}; // Existing task/thread/semaphore capability models.
 }
 
@@ -524,6 +525,7 @@ void MachContext::snapshot_port_names(std::vector<std::byte>& names, std::vector
     }
     for (const auto& entry : local_ports_) add(entry.first);
     for (const auto& entry : semaphores_) add(entry.first);
+    for (const auto& entry : eventlinks_) add(entry.first);
     std::sort(entries.begin(), entries.end());
     names.resize(entries.size() * sizeof(std::uint32_t));
     types.resize(names.size());
@@ -1063,6 +1065,7 @@ MachPortSpaceBasicInfo MachContext::port_space_basic_info() const noexcept {
     }
     for (const auto& entry : local_ports_) count_if_valid(entry.first);
     for (const auto& entry : semaphores_) count_if_valid(entry.first);
+    for (const auto& entry : eventlinks_) count_if_valid(entry.first);
     return MachPortSpaceBasicInfo{
         0xffU, // MACH_PORT_NGEN(MACH_PORT_DEAD)
         static_cast<std::uint32_t>(kMaxReplyPorts),
@@ -1107,6 +1110,19 @@ std::uint32_t MachContext::mod_port_refs(std::uint32_t name, std::uint32_t right
             const auto next = static_cast<std::int64_t>(svc->second.send_refs) + delta;
             if (next < 0) return kMachKernInvalidValue;
             svc->second.send_refs = static_cast<std::uint32_t>(std::max<std::int64_t>(1, std::min<std::int64_t>(next, kMachPortUrefsMax)));
+            return 0;
+        }
+        if (const auto el = eventlinks_.find(name); el != eventlinks_.end()) {
+            if (right != kMachPortRightSend) return kMachKernInvalidRight;
+            if (delta < -static_cast<std::int32_t>(kMachPortUrefsMax) ||
+                delta > static_cast<std::int32_t>(kMachPortUrefsMax)) return kMachKernInvalidValue;
+            const auto next = static_cast<std::int64_t>(el->second.refs) + delta;
+            if (next < 0) return kMachKernInvalidValue;
+            if (next == 0) {
+                (void)release_eventlink(name);
+            } else {
+                el->second.refs = static_cast<std::uint32_t>(std::min<std::int64_t>(next, kMachPortUrefsMax));
+            }
             return 0;
         }
         if (name == task_self_port_ || has_thread_port(name)) {
@@ -1182,7 +1198,8 @@ std::uint32_t MachContext::deallocate_port(std::uint32_t name) noexcept {
     if (retired_thread_ports_.erase(name) > 0U) {
         return 0;
     }
-    const bool released = name == host_self_port_ ? release_host_self_send_right() : release_clock_send_right(name) || release_semaphore(name);
+    const bool released = name == host_self_port_ ? release_host_self_send_right()
+        : (release_clock_send_right(name) || release_semaphore(name) || release_eventlink(name));
     return released ? 0 : kMachKernInvalidName;
 }
 
