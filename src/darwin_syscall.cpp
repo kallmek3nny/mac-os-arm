@@ -6843,16 +6843,190 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysVfsPurge:
     case kDarwinSysProcTraceLog:
     case kDarwinSysLogData:
+    case kDarwinSysAcct:
+    case kDarwinSysReboot:
     case kDarwinSysRevoke:
     case kDarwinSysChroot:
+    case kDarwinSysSwapon:
     case kDarwinSysSettimeofday:
     case kDarwinSysAdjtime:
+    case kDarwinSysUnmount:
+    case kDarwinSysFunmount:
+    case kDarwinSysQuotactl:
+    case kDarwinSysMount:
+    case kDarwinSysAudit:
+    case kDarwinSysSetauid:
+    case kDarwinSysSetauditAddr:
+    case kDarwinSysAuditctl:
+    case kDarwinSysMacMount:
     case kDarwinSysKasInfo:
     case kDarwinSysUsrctl:
     case kDarwinSysSystemOverride:
+    case kDarwinSysStackSnapshotWithConfig:
+    case kDarwinSysMicrostackshot:
+    case kDarwinSysFsSnapshot:
+    case kDarwinSysFmount:
+    case kDarwinSysPivotRoot:
     case kDarwinSysRecordSystemEvent:
         // Require root / driver-extension / entitlement privileges per XNU.
         set_error(state, kDarwinErrnoEperm);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysMacGetFile:
+    case kDarwinSysMacSetFile:
+    case kDarwinSysMacGetLink:
+    case kDarwinSysMacSetLink:
+    case kDarwinSysMacGetProc:
+    case kDarwinSysMacSetProc:
+    case kDarwinSysMacGetFd:
+    case kDarwinSysMacSetFd:
+    case kDarwinSysMacGetPid:
+    case kDarwinSysMacGetMount: {
+        // XNU security/mac_base.c: struct user64_mac { uint64_t m_buflen; uint64_t m_string; }
+        const bool is_proc = (syscall_number == kDarwinSysMacGetProc || syscall_number == kDarwinSysMacSetProc);
+        const bool is_set = (syscall_number == kDarwinSysMacSetFile || syscall_number == kDarwinSysMacSetLink ||
+                             syscall_number == kDarwinSysMacSetProc || syscall_number == kDarwinSysMacSetFd);
+        const std::uint64_t mac_va = is_proc ? state.x[0] : state.x[1];
+        std::array<std::byte, 16> mac_raw{};
+        if (mac_va == 0U || !address_space.read(mac_va, mac_raw)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const std::uint64_t buflen = guest_record_u64(mac_raw, 0U);
+        const std::uint64_t str_va = guest_record_u64(mac_raw, 8U);
+        constexpr std::uint64_t kMacMaxLabelBufLen = 8192U;
+        if (buflen == 0U || buflen > kMacMaxLabelBufLen) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        std::string elem;
+        bool found_nul = false;
+        for (std::uint64_t i = 0U; i < buflen; ++i) {
+            std::byte ch{};
+            if (!address_space.read(str_va + i, std::span<std::byte>(&ch, 1U))) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            if (ch == std::byte{0}) {
+                found_nul = true;
+                break;
+            }
+            elem.push_back(static_cast<char>(ch));
+        }
+        if (!found_nul) {
+            set_error(state, kDarwinErrnoEnametoolong);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (syscall_number == kDarwinSysMacGetPid) {
+            const auto pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            if (pid != static_cast<std::int32_t>(context.process_id())) {
+                set_error(state, kDarwinErrnoEsrch);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        } else if (syscall_number == kDarwinSysMacGetFd || syscall_number == kDarwinSysMacSetFd) {
+            const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            if (fd < 0) {
+                set_error(state, kDarwinErrnoEbadf);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        } else if (!is_proc) {
+            const auto copied = copy_guest_path(address_space, state.x[0]);
+            if (copied.error != 0U) {
+                set_error(state, copied.error);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            if (copied.path.empty()) {
+                set_error(state, kDarwinErrnoEnoent);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
+        if (is_set) {
+            set_error(state, kDarwinErrnoEperm);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (!elem.empty() && elem != "*" && elem[0] != '?') {
+            set_error(state, kDarwinErrnoEnoent);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const std::byte nul{0};
+        if (!address_space.write(str_va, std::span<const std::byte>(&nul, 1U))) {
+            set_error(state, kDarwinErrnoEfault);
+        } else {
+            set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysKdebugTypefilter: {
+        // XNU #177: int kdebug_typefilter(void **addr, size_t *size)
+        const std::uint64_t addr_va = state.x[0];
+        const std::uint64_t size_va = state.x[1];
+        if (addr_va == 0U || size_va == 0U) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        constexpr std::uint64_t kBitmapSize = 8192U; // KDBG_TYPEFILTER_BITMAP_SIZE
+        const auto found = address_space.find_free_range(MachContext::kVmAnywhereBase, GuestAddressSpace::kPageSize);
+        if (!found || !address_space.map(*found, GuestAddressSpace::kPageSize, Protection::read)) {
+            set_error(state, kDarwinErrnoEnomem);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        std::array<std::byte, 8> out_addr{}, out_size{};
+        store_guest_word(out_addr, 0U, *found, 8U);
+        store_guest_word(out_size, 0U, kBitmapSize, 8U);
+        if (!address_space.write(addr_va, out_addr) || !address_space.write(size_va, out_size)) {
+            (void)address_space.unmap(*found, GuestAddressSpace::kPageSize);
+            set_error(state, kDarwinErrnoEfault);
+        } else {
+            set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysMremapEncrypted: {
+        // XNU #489: int mremap_encrypted(caddr_t addr, size_t len, uint32_t cryptid, uint32_t cputype, uint32_t cpusubtype)
+        const std::uint64_t addr = state.x[0];
+        const std::uint64_t len = state.x[1];
+        const auto cryptid = static_cast<std::uint32_t>(state.x[2]);
+        if (len == 0U || addr > std::numeric_limits<std::uint64_t>::max() - len) {
+            set_error(state, kDarwinErrnoEinval);
+        } else if (cryptid == 0U) {
+            set_success(state, 0U);
+        } else if (cryptid == 1U || cryptid == 2U || cryptid == 0x10U) {
+            set_error(state, kDarwinErrnoEnotsup);
+        } else {
+            set_error(state, kDarwinErrnoEinval);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysNetagentTrigger: {
+        // XNU #490: int netagent_trigger(uuid_t agent_uuid, size_t agent_uuidlen)
+        const std::uint64_t uuid_va = state.x[0];
+        const std::uint64_t uuid_len = state.x[1];
+        if (uuid_va == 0U) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (uuid_len != 16U) {
+            set_error(state, kDarwinErrnoErange);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        std::array<std::byte, 16> uuid{};
+        if (!address_space.read(uuid_va, uuid)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        bool all_zero = true;
+        for (const auto b : uuid) {
+            if (b != std::byte{0}) { all_zero = false; break; }
+        }
+        set_error(state, all_zero ? kDarwinErrnoEinval : kDarwinErrnoEnoent);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysNecpSessionOpen:
+        // XNU #522 (bsd/net/necp.c): requires platform binary + PRIV_NET_PRIVILEGED_NECP_POLICIES -> EACCES
+        set_error(state, kDarwinErrnoEacces);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysNecpSessionAction:
+        // XNU #523: no open NECP session descriptors -> EBADF
+        set_error(state, kDarwinErrnoEbadf);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     case kDarwinSysPtrace: {
         // XNU #26: int ptrace(int req, pid_t pid, caddr_t addr, int data)
