@@ -3935,7 +3935,32 @@ MachTrapDispatchResult dispatch_mach_trap(
     case kMachTrapSwtchPri:
     case kMachTrapSwtch:
     case kMachTrapThreadSwitch:
+    case kMachTrapPfzExit:
+    case kMachTrapVmReclaimUpdateAccounting:
         return guest_mach_return(state, trap_number, 0);
+    case kMachTrapVoucherExtractAttrRecipe: {
+        // XNU osfmk/kern/mach_kernelrpc.c:535: (voucher_name, key, recipe_out, recipe_size_inout)
+        const auto vport = static_cast<std::uint32_t>(state.x[0]);
+        const std::uint64_t size_va = state.x[3];
+        std::array<std::byte, 4> sz_bytes{};
+        if (!address_space.read(size_va, sz_bytes)) {
+            return guest_mach_return(state, trap_number, kMachKernInvalidAddress);
+        }
+        const std::uint32_t sz = read_u32_le(sz_bytes, 0U);
+        if (sz > 5120U) {
+            return guest_mach_return(state, trap_number, static_cast<std::uint32_t>(-307)); // MIG_ARRAY_TOO_LARGE
+        }
+        if (!context.is_voucher_port(vport)) {
+            return guest_mach_return(state, trap_number, kMachSendInvalidDest);
+        }
+        write_u32_le(sz_bytes, 0U, 0U);
+        if (!address_space.write(size_va, sz_bytes)) {
+            return guest_mach_return(state, trap_number, kMachKernInvalidAddress);
+        }
+        return guest_mach_return(state, trap_number, kMachKernSuccess);
+    }
+    case kMachTrapDebugControlPortForPid:
+        return guest_mach_return(state, trap_number, kMachKernFailure);
     case kMachTrapHostSelf:
         if (!context.acquire_host_self_send_right()) {
             state.x[0] = 0;

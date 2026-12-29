@@ -5859,7 +5859,8 @@ SyscallDispatchResult dispatch_darwin_syscall(
         set_success(state, 0U);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
-    case kDarwinSysProcInfo: {
+    case kDarwinSysProcInfo:
+    case kDarwinSysProcInfoExtendedId: {
         constexpr std::uint32_t list_pids = 1, pid_info = 2, pid_fd_info = 3,
                                 set_control = 5, pid_rusage = 9, set_dyld_images = 15;
         constexpr std::uint32_t list_fds = 1, task_all_info = 2, bsd_info = 3, task_info = 4,
@@ -5867,12 +5868,20 @@ SyscallDispatchResult dispatch_darwin_syscall(
                                 pid_path_info = 11, short_bsd_info = 13, list_fileports = 14,
                                 unique_identifier = 17, arch_info = 19;
         constexpr std::uint32_t fd_vnode_info = 1, fd_vnode_path_info = 2, fd_pipe_info = 6, fd_kqueue_info = 7;
+        const bool is_ext = (syscall_number == kDarwinSysProcInfoExtendedId);
+        if (is_ext) {
+            const auto flags = static_cast<std::uint32_t>(state.x[3]);
+            if ((flags & 3U) == 3U) { // PIF_COMPARE_IDVERSION | PIF_COMPARE_UNIQUEID
+                set_error(state, kDarwinErrnoEinval);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
         const auto callnum = static_cast<std::uint32_t>(state.x[0]);
         const auto pid = static_cast<std::uint32_t>(state.x[1]);
         const auto flavor = static_cast<std::uint32_t>(state.x[2]);
-        const std::uint64_t arg = state.x[3];
-        const std::uint64_t buffer = state.x[4];
-        const auto bufsize = static_cast<std::int32_t>(state.x[5]);
+        const std::uint64_t arg = is_ext ? state.x[5] : state.x[3];
+        const std::uint64_t buffer = is_ext ? state.x[6] : state.x[4];
+        const auto bufsize = static_cast<std::int32_t>(is_ext ? state.x[7] : state.x[5]);
 
         const auto fill_bsd_info = [&](std::span<std::byte> info) {
             store_guest_word(info, 0, 0x10U, 4); // PROC_FLAG_LP64
@@ -6832,9 +6841,108 @@ SyscallDispatchResult dispatch_darwin_syscall(
     }
     case kDarwinSysProcUuidPolicy:
     case kDarwinSysVfsPurge:
-        // XNU #452 proc_uuid_policy and #455 vfs_purge require root privileges.
+    case kDarwinSysProcTraceLog:
+    case kDarwinSysLogData:
+        // Require root / driver-extension privileges per XNU.
         set_error(state, kDarwinErrnoEperm);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysSetsgroups:
+    case kDarwinSysGetsgroups:
+    case kDarwinSysSetwgroups:
+    case kDarwinSysGetwgroups:
+        // XNU bsd/kern/kern_prot.c unconditionally returns ENOTSUP for sgroups/wgroups.
+        set_error(state, kDarwinErrnoEnotsup);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysMachBridgeRemoteTime:
+        // XNU osfmk/kern/remote_time.c: without bridge send/recv config, echoes local_timestamp.
+        set_success(state, state.x[0]);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysPidSuspend:
+    case kDarwinSysPidResume: {
+        // XNU #433 pid_suspend(pid) & #434 pid_resume(pid)
+        const auto pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        if (pid == 0) set_error(state, kDarwinErrnoEperm);
+        else if (pid != static_cast<std::int32_t>(context.process_id())) set_error(state, kDarwinErrnoEsrch);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysPidHibernate: {
+        // XNU #435 pid_hibernate(pid): -2 triggers sweep (0); other pids ENOTSUP without freezer.
+        const auto pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        if (pid == -2) set_success(state, 0U);
+        else set_error(state, kDarwinErrnoEnotsup);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysPidShutdownSockets: {
+        // XNU #436 pid_shutdown_sockets(pid, level): level must be 1 (DISCONNECT_SVC) or 2 (DISCONNECT_ALL).
+        const auto pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const auto level = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
+        if (level != 1 && level != 2) set_error(state, kDarwinErrnoEinval);
+        else if (pid != static_cast<std::int32_t>(context.process_id())) set_error(state, kDarwinErrnoEsrch);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysAccessExtended: {
+        // XNU #284: int access_extended(entries, size, results, uid)
+        constexpr std::size_t kDescSize = 16U;
+        constexpr std::size_t kMaxTable = 16U * 1024U;
+        constexpr std::size_t kMaxDesc = 100U;
+        const std::uint64_t entries_va = state.x[0];
+        const std::uint64_t size = state.x[1];
+        const std::uint64_t results_va = state.x[2];
+        if (size > kMaxTable) {
+            set_error(state, kDarwinErrnoEnomem);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (size < kDescSize + 2U) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        std::vector<std::byte> buf(static_cast<std::size_t>(size));
+        if (!address_space.read(entries_va, buf)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        buf.back() = std::byte{0};
+        const std::size_t desc_max = (static_cast<std::size_t>(size) - 2U) / kDescSize;
+        std::size_t desc_actual = desc_max;
+        for (std::size_t i = 0U; i < desc_actual; ++i) {
+            const std::uint32_t off = pthread_record_u32(buf, i * kDescSize);
+            const std::size_t j = off / kDescSize;
+            if (j > desc_max || (j != 0U && j <= i) || off >= size || (j == 0U && i == 0U)) {
+                set_error(state, kDarwinErrnoEinval);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            if (j != 0U && j < desc_actual) desc_actual = j;
+        }
+        if (desc_actual > kMaxDesc) {
+            set_error(state, kDarwinErrnoEnomem);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        std::vector<std::byte> out(desc_actual * 4U, std::byte{0});
+        std::string last_path;
+        for (std::size_t i = 0U; i < desc_actual; ++i) {
+            const std::uint32_t off = pthread_record_u32(buf, i * kDescSize);
+            const std::uint32_t ad_flags = pthread_record_u32(buf, i * kDescSize + 4U);
+            if (off != 0U) {
+                const char* pstr = reinterpret_cast<const char*>(buf.data() + off);
+                last_path.assign(pstr);
+            }
+            const std::uint32_t std_mode = ad_flags & 7U;
+            std::uint32_t entry_err = 0U;
+            if (std_mode != 0U || (ad_flags & kDarwinAccessExtendedMask) == 0U) {
+                const auto chk = host.check_access(last_path, std_mode, 0U);
+                entry_err = chk.error;
+            } else {
+                const auto st = host.path_status(last_path);
+                entry_err = st.error;
+            }
+            store_guest_word(out, i * 4U, entry_err, 4U);
+        }
+        if (!address_space.write(results_va, out)) set_error(state, kDarwinErrnoEfault);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
     case kDarwinSysFreadlink: {
         // XNU #551: int freadlink(int fd, user_addr_t buf, user_size_t bufsize)
         const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));

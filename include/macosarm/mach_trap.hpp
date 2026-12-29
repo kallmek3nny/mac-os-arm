@@ -62,6 +62,10 @@ constexpr std::int64_t kMachTrapThreadGetSpecialReplyPort = -50;
 constexpr std::int64_t kMachTrapSwtchPri = -59;
 constexpr std::int64_t kMachTrapSwtch = -60;
 constexpr std::int64_t kMachTrapThreadSwitch = -61;
+constexpr std::int64_t kMachTrapPfzExit = -58;
+constexpr std::int64_t kMachTrapVmReclaimUpdateAccounting = -63;
+constexpr std::int64_t kMachTrapVoucherExtractAttrRecipe = -72;
+constexpr std::int64_t kMachTrapDebugControlPortForPid = -96;
 constexpr std::int64_t kMachTrapHostCreateVoucher = -70;
 constexpr std::int64_t kMachTrapSemaphoreSignal = -33;
 constexpr std::int64_t kMachTrapSemaphoreSignalAll = -34;
@@ -866,6 +870,10 @@ public:
     [[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>> create_eventlink_pair();
     [[nodiscard]] bool is_eventlink_port(std::uint32_t port) const noexcept {
         return eventlinks_.find(port) != eventlinks_.end();
+    }
+    [[nodiscard]] bool is_voucher_port(std::uint32_t port) const noexcept {
+        const auto it = local_ports_.find(port);
+        return it != local_ports_.end() && it->second.kind == PortKind::task_voucher && it->second.refs > 0U;
     }
     [[nodiscard]] std::uint32_t destroy_eventlink(std::uint32_t port) noexcept;
     [[nodiscard]] bool release_eventlink(std::uint32_t port) noexcept;
