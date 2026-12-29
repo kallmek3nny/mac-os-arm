@@ -5425,8 +5425,8 @@ int main() {
                    host.described == std::vector<std::int32_t>{9},
                "fcntl on an unknown descriptor reports EBADF before the command");
 
-        // F_GETOWN (5) needs process-group ownership state that is not modeled.
-        const std::array<std::uint64_t, 2> unmodeled{5U, 0x7fffffffU};
+        // F_SETBACKINGSTORE (70) and out-of-range commands are not modeled.
+        const std::array<std::uint64_t, 2> unmodeled{70U, 0x7fffffffU};
         for (const std::uint64_t command : unmodeled) {
             static_cast<void>(
                 run_fcntl(vm, host, state, macosarm::kDarwinSysFcntl, 2U, command, 1U));

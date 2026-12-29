@@ -896,6 +896,16 @@ constexpr std::int32_t kDarwinFcntlPunchhole = 99;
 constexpr std::int32_t kDarwinFcntlTrimActiveFile = 100;
 constexpr std::int32_t kDarwinFcntlSpeculativeRead = 101;
 constexpr std::int32_t kDarwinFcntlNocacheExt = 112;
+constexpr std::uint32_t kDarwinFcntlGetown = 5;              // F_GETOWN
+constexpr std::uint32_t kDarwinFcntlSetown = 6;              // F_SETOWN
+constexpr std::uint32_t kDarwinFcntlFlushData = 40;          // F_FLUSH_DATA
+constexpr std::uint32_t kDarwinFcntlChkclean = 41;           // F_CHKCLEAN
+constexpr std::uint32_t kDarwinFcntlGlobalNocache = 55;      // F_GLOBAL_NOCACHE
+constexpr std::uint32_t kDarwinFcntlAddsigs = 59;            // F_ADDSIGS
+constexpr std::uint32_t kDarwinFcntlAddfilesigs = 61;        // F_ADDFILESIGS
+constexpr std::uint32_t kDarwinFcntlGetcodedir = 72;         // F_GETCODEDIR
+constexpr std::uint32_t kDarwinFcntlGetprotectionlevel = 77; // F_GETPROTECTIONLEVEL
+constexpr std::uint32_t kDarwinFcntlGetsigsinfo = 105;       // F_GETSIGSINFO
 
 // XNU bsd/sys/poll.h
 constexpr std::int16_t kDarwinPollIn = 0x0001;

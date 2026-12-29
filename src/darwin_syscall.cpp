@@ -3409,8 +3409,9 @@ void deliver_mach_event(MachContext& context, GuestAddressSpace& memory, const M
     CpuState& state,
     GuestAddressSpace& address_space,
     DarwinHostServices& host,
-    std::uint64_t syscall_number,
-    std::uint32_t caller_pid) {
+    MachContext& context,
+    std::uint64_t syscall_number) {
+    const std::uint32_t caller_pid = context.process_id();
 
     constexpr std::uint32_t reportable_status_flags =
         kDarwinOpenAccessMode | kDarwinOpenNonblock | kDarwinOpenAppend |
@@ -3664,6 +3665,32 @@ void deliver_mach_event(MachContext& context, GuestAddressSpace& memory, const M
         set_success(state, 0U);
         return finish();
     }
+    case kDarwinFcntlGetown:
+        set_success(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(context.fd_owner(fd))));
+        return finish();
+    case kDarwinFcntlSetown:
+        context.set_fd_owner(fd, static_cast<std::int32_t>(static_cast<std::uint32_t>(argument)));
+        set_success(state, 0U);
+        return finish();
+    case kDarwinFcntlFlushData: {
+        const HostSyncResult synced = host.synchronize_file(fd, false);
+        if (!synced) set_error(state, synced.error);
+        else set_success(state, 0U);
+        return finish();
+    }
+    case kDarwinFcntlChkclean:
+        set_success(state, 1U); // All pages clean
+        return finish();
+    case kDarwinFcntlGlobalNocache:
+    case kDarwinFcntlAddsigs:
+    case kDarwinFcntlAddfilesigs:
+    case kDarwinFcntlGetprotectionlevel:
+        set_success(state, 0U);
+        return finish();
+    case kDarwinFcntlGetcodedir:
+    case kDarwinFcntlGetsigsinfo:
+        set_error(state, kDarwinErrnoEnotsup);
+        return finish();
     case kDarwinFcntlFullfsync:
     case kDarwinFcntlBarrierfsync: {
         const HostSyncResult synced = host.synchronize_file(fd, command == kDarwinFcntlBarrierfsync);
@@ -5324,7 +5351,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
         // dispatcher validates them and encodes every result itself. No guest
         // pthread can be cancelled yet, so both entry points share one
         // handler.
-        return dispatch_fcntl(state, address_space, host, syscall_number, context.process_id());
+        return dispatch_fcntl(state, address_space, host, context, syscall_number);
     case kDarwinSysPread:
     case kDarwinSysPreadNocancel:
         // XNU syscalls.master #153 pread / #414 pread_nocancel: user_ssize_t
