@@ -716,6 +716,36 @@ public:
         if (prio > 20) prio = 20;
         process_priority_ = prio;
     }
+    struct ThreadCancelState {
+        bool pending{};
+        bool canceled{};
+        bool disabled{};
+    };
+    [[nodiscard]] ThreadCancelState& thread_cancel_state(std::uint64_t tid) { return thread_cancel_[tid]; }
+    [[nodiscard]] std::int32_t get_iopolicy(std::int32_t scope, std::int32_t iotype, std::uint64_t tid) const noexcept {
+        const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(scope)) << 32U) |
+                                  static_cast<std::uint32_t>(iotype);
+        if (scope == 1 /* IOPOL_SCOPE_THREAD */) {
+            if (const auto tit = thread_iopolicies_.find(tid); tit != thread_iopolicies_.end()) {
+                if (const auto pit = tit->second.find(iotype); pit != tit->second.end()) return pit->second;
+            }
+            return iotype == 0 ? 1 /* IOPOL_IMPORTANT */ : 0;
+        }
+        if (const auto pit = process_iopolicies_.find(key); pit != process_iopolicies_.end()) {
+            return pit->second;
+        }
+        if (iotype == 0) return scope == 2 /* DARWIN_BG */ ? 4 /* IOPOL_UTILITY */ : 1 /* IOPOL_IMPORTANT */;
+        return 0;
+    }
+    void set_iopolicy(std::int32_t scope, std::int32_t iotype, std::int32_t policy, std::uint64_t tid) {
+        if (scope == 1 /* IOPOL_SCOPE_THREAD */) {
+            thread_iopolicies_[tid][iotype] = policy;
+        } else {
+            const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(scope)) << 32U) |
+                                      static_cast<std::uint32_t>(iotype);
+            process_iopolicies_[key] = policy;
+        }
+    }
     void set_thread_name(std::uint64_t thread_id, std::string name) {
         if (name.size() > 63U) name.resize(63U);
         thread_names_[thread_id] = std::move(name);
@@ -1129,6 +1159,9 @@ private:
     std::uint32_t user_faults_{};
     std::int32_t process_priority_{0};
     std::unordered_map<std::uint64_t, std::string> thread_names_;
+    std::unordered_map<std::uint64_t, ThreadCancelState> thread_cancel_;
+    std::unordered_map<std::uint64_t, std::int32_t> process_iopolicies_;
+    std::unordered_map<std::uint64_t, std::unordered_map<std::int32_t, std::int32_t>> thread_iopolicies_;
     std::unordered_map<std::uint64_t, std::uint32_t> purgable_states_{};
     std::uint32_t task_self_port_{kDefaultTaskSelfPort};
     std::uint32_t thread_self_port_{kDefaultThreadSelfPort};

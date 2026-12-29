@@ -6354,7 +6354,8 @@ SyscallDispatchResult dispatch_darwin_syscall(
         }
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
-    case kDarwinSysUmask: {
+    case kDarwinSysUmask:
+    case kDarwinSysUmaskExtended: {
         const auto next = static_cast<std::uint32_t>(state.x[0]);
         set_success(state, context.set_umask(next));
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
@@ -6466,22 +6467,204 @@ SyscallDispatchResult dispatch_darwin_syscall(
     }
     case kDarwinSysMkfifo:
     case kDarwinSysMkfifoExtended:
-    case kDarwinSysMkfifoat: {
-        // XNU #132 mkfifo(path, mode), #291 mkfifo_extended(path, uid, gid, mode, xsecurity),
-        // and #553 mkfifoat(dirfd, path, mode).
-        const bool is_at = (syscall_number == kDarwinSysMkfifoat);
+    case kDarwinSysMkfifoat:
+    case kDarwinSysMknod:
+    case kDarwinSysMknodat: {
+        // XNU #132 mkfifo, #291 mkfifo_extended, #553 mkfifoat, #14 mknod, #554 mknodat.
+        const bool is_at = (syscall_number == kDarwinSysMkfifoat || syscall_number == kDarwinSysMknodat);
+        const bool is_mknod = (syscall_number == kDarwinSysMknod || syscall_number == kDarwinSysMknodat);
+        const auto raw_mode = static_cast<std::uint32_t>(
+            is_at ? state.x[2] : (syscall_number == kDarwinSysMkfifoExtended ? state.x[3] : state.x[1]));
+        if (is_mknod && (raw_mode & kDarwinModeTypeMask) != kDarwinModeFifo) {
+            // XNU vfs_syscalls.c:5580 requires root for non-FIFO mknod/mknodat.
+            set_error(state, kDarwinErrnoEperm);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
         const auto copied = copy_guest_path(address_space, state.x[is_at ? 1U : 0U]);
         if (copied.error != 0U) {
             set_error(state, copied.error);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
-        const auto mode = static_cast<std::uint32_t>(
-            is_at ? state.x[2] : (syscall_number == kDarwinSysMkfifo ? state.x[1] : state.x[3])) & 07777U & ~context.umask();
+        const auto mode = (raw_mode & 07777U) & ~context.umask();
         const auto res = is_at
             ? host.make_fifo_at(static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0])), copied.path, mode)
             : host.make_fifo(copied.path, mode);
         if (!res) set_error(state, res.error);
         else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysOpenDprotectedNp:
+    case kDarwinSysOpenatDprotectedNp:
+    case kDarwinSysOpenExtended: {
+        // XNU #216 open_dprotected_np(path, flags, class, dpflags, mode),
+        // #218 openat_dprotected_np(fd, path, flags, class, dpflags, mode, authfd),
+        // #277 open_extended(path, flags, uid, gid, mode, xsecurity).
+        const bool is_at = (syscall_number == kDarwinSysOpenatDprotectedNp);
+        const bool is_dp = (syscall_number == kDarwinSysOpenDprotectedNp || is_at);
+        const auto flags = static_cast<std::uint32_t>(state.x[is_at ? 2U : 1U]);
+        if (is_dp) {
+            const auto dpflags = static_cast<std::uint32_t>(state.x[is_at ? 4U : 3U]);
+            if ((dpflags & kDarwinOpenDpAuthenticate) != 0U && (!is_at || (flags & kDarwinOpenCreate) != 0U)) {
+                set_error(state, kDarwinErrnoEinval);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
+        const auto copied = copy_guest_path(address_space, state.x[is_at ? 1U : 0U]);
+        if (copied.error != 0U) {
+            set_error(state, copied.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto mode = static_cast<std::uint32_t>(state.x[is_at ? 5U : 4U]);
+        const auto opened = is_at
+            ? host.open_file_at(static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0])), copied.path, flags, mode)
+            : host.open_file(copied.path, flags, mode);
+        if (!opened) set_error(state, opened.error);
+        else if (opened.descriptor < 0) return {SyscallDispatchError::host_contract_violation, SyscallAction::resume, syscall_number, 0};
+        else set_success(state, static_cast<std::uint64_t>(opened.descriptor));
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysMkdirExtended: {
+        // XNU #292: int mkdir_extended(path, uid, gid, mode, xsecurity)
+        const auto copied = copy_guest_path(address_space, state.x[0]);
+        if (copied.error != 0U) {
+            set_error(state, copied.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto mode = static_cast<std::uint32_t>(state.x[3]) & 0777U;
+        const auto res = host.make_directory(copied.path, mode);
+        if (!res) set_error(state, res.error);
+        else set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysIopolicysys: {
+        // XNU #322: int iopolicysys(int cmd, struct _iopol_param_t *arg)
+        const auto cmd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const std::uint64_t arg_va = state.x[1];
+        std::array<std::byte, 12> raw{};
+        if (!address_space.read(arg_va, raw)) {
+            set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto scope = static_cast<std::int32_t>(pthread_record_u32(raw, 0U));
+        const auto iotype = static_cast<std::int32_t>(pthread_record_u32(raw, 4U));
+        auto policy = static_cast<std::int32_t>(pthread_record_u32(raw, 8U));
+        const std::uint64_t tid = current_thread != nullptr ? current_thread->thread_id : context.thread_id();
+        if (cmd != kDarwinIopolCmdGet && cmd != kDarwinIopolCmdSet) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (iotype == kDarwinIopolTypeDisk) {
+            if (scope != kDarwinIopolScopeProcess && scope != kDarwinIopolScopeThread && scope != kDarwinIopolScopeDarwinBg) {
+                set_error(state, kDarwinErrnoEinval);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            if (cmd == kDarwinIopolCmdSet) {
+                if (policy == kDarwinIopolDefault) {
+                    policy = (scope == kDarwinIopolScopeDarwinBg) ? kDarwinIopolUtility : kDarwinIopolImportant;
+                } else if (policy == kDarwinIopolUtility || policy == kDarwinIopolThrottle) {
+                    // Valid for all scopes.
+                } else if (policy == kDarwinIopolImportant || policy == kDarwinIopolStandard || policy == kDarwinIopolPassive) {
+                    if (scope == kDarwinIopolScopeDarwinBg) {
+                        set_error(state, kDarwinErrnoEinval);
+                        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                    }
+                } else {
+                    set_error(state, kDarwinErrnoEinval);
+                    return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+                }
+                context.set_iopolicy(scope, iotype, policy, tid);
+                set_success(state, 0U);
+            } else {
+                store_guest_word(raw, 8U, static_cast<std::uint32_t>(context.get_iopolicy(scope, iotype, tid)), 4U);
+                if (!address_space.write(arg_va, raw)) set_error(state, kDarwinErrnoEfault);
+                else set_success(state, 0U);
+            }
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const bool vfs_type =
+            (iotype >= 1 && iotype <= 10) || iotype == 11 || iotype == 12 || iotype == 13 || iotype == 14;
+        if (!vfs_type || (scope != kDarwinIopolScopeProcess && scope != kDarwinIopolScopeThread)) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (cmd == kDarwinIopolCmdSet) {
+            const std::int32_t max_val = (iotype == 3 /* MATERIALIZE_DATALESS_FILES */) ? 2 : 1;
+            if (policy < 0 || policy > max_val) {
+                set_error(state, kDarwinErrnoEinval);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            context.set_iopolicy(scope, iotype, policy, tid);
+            set_success(state, 0U);
+        } else {
+            store_guest_word(raw, 8U, static_cast<std::uint32_t>(context.get_iopolicy(scope, iotype, tid)), 4U);
+            if (!address_space.write(arg_va, raw)) set_error(state, kDarwinErrnoEfault);
+            else set_success(state, 0U);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysPthreadMarkcancel: {
+        // XNU #332: int __pthread_markcancel(int thread_port)
+        const auto tport = static_cast<std::uint32_t>(state.x[0]);
+        const auto target = context.find_thread_by_port(tport);
+        if (!target) {
+            set_error(state, kDarwinErrnoEsrch);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        auto& cs = context.thread_cancel_state(target->thread_id);
+        if (!cs.pending && !cs.canceled) {
+            cs.pending = true;
+            if (!cs.disabled) {
+                (void)context.interrupt_wait(*target);
+            }
+        }
+        set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysPthreadCanceled: {
+        // XNU #333: int __pthread_canceled(int action)
+        // action=1: enable cancel, action=2: disable cancel, action=0/default: test+consume pending cancel (0 or EINVAL).
+        const auto action = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const std::uint64_t tid = current_thread != nullptr ? current_thread->thread_id : context.thread_id();
+        auto& cs = context.thread_cancel_state(tid);
+        if (action == 1) {
+            cs.disabled = false;
+            set_success(state, 0U);
+        } else if (action == 2) {
+            cs.disabled = true;
+            set_success(state, 0U);
+        } else if (cs.pending && !cs.disabled && !cs.canceled) {
+            cs.pending = false;
+            cs.canceled = true;
+            set_success(state, 0U);
+        } else {
+            set_error(state, kDarwinErrnoEinval);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysProcRlimitControl: {
+        // XNU #446: int proc_rlimit_control(pid_t pid, int flavor, void *arg)
+        const auto pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const auto flavor = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
+        const auto arg_u32 = static_cast<std::uint32_t>(state.x[2]);
+        if (pid != -1 && pid != static_cast<std::int32_t>(context.process_id())) {
+            set_error(state, kDarwinErrnoEsrch);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (flavor == kDarwinRlimitWakeupsMonitor) {
+            set_success(state, 0U);
+        } else if (flavor == kDarwinRlimitCpuUsageMonitor) {
+            if ((arg_u32 & 0x1000U /* CPUMON_MAKE_FATAL */) == 0U) set_error(state, kDarwinErrnoEinval);
+            else set_success(state, 0U);
+        } else if (flavor == kDarwinRlimitThreadCpulimits) {
+            const std::uint32_t percent = arg_u32 & 0xffU;
+            if (pid != -1 || percent == 0U || percent >= 100U) set_error(state, kDarwinErrnoEinval);
+            else set_success(state, 0U);
+        } else if (flavor == kDarwinRlimitFootprintInterval) {
+            if ((arg_u32 & 1U /* FOOTPRINT_INTERVAL_RESET */) == 0U) set_error(state, kDarwinErrnoEinval);
+            else set_success(state, 0U);
+        } else {
+            set_error(state, kDarwinErrnoEinval);
+        }
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
     case kDarwinSysFreadlink: {

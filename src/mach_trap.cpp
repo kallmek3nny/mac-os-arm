@@ -3588,6 +3588,8 @@ bool MachContext::retire_worker_thread_identity(MachThreadIdentity identity) noe
     (void)discard_wait(identity);
     signals_.threads.erase(identity.thread_id);
     thread_names_.erase(identity.thread_id);
+    thread_cancel_.erase(identity.thread_id);
+    thread_iopolicies_.erase(identity.thread_id);
     thread_suspend_counts_.erase(identity.thread_self_port);
     retired_thread_ports_[identity.thread_self_port] = true;
     for (auto& [name, port] : local_ports_) {

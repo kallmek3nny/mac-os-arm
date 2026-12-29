@@ -242,6 +242,7 @@ def main():
     modes.add_argument("--modern-bsd-applearchive", action="store_true", help="Exercise O_SYMLINK+freadlink, mkfifoat, fsgetpath_ext, thread_selfusage/selfcounts, memorystatus, os_fault_with_payload, task_inspect/read_for_pid, and stock libAppleArchive")
     modes.add_argument("--aio-chdir-tidy-ffi", action="store_true", help="Exercise POSIX AIO (aio_read/write/fsync/error/return/suspend/cancel, lio_listio, EVFILT_AIO, SIGEV_SIGNAL), per-thread CWD (pthread_chdir_np/pthread_fchdir_np), and stock libtidy + libffi")
     modes.add_argument("--eventlink-persona-colorsync", action="store_true", help="Exercise Mach eventlinks (MIGs 716200-716203 + syscalls #496-#498), BSD personas (#494), coalitions (#458/#459/#532/#556/#557), and stock libbsm + libutil + libpcre2 + ColorSync")
+    modes.add_argument("--iopolicy-cancel-vdsp", action="store_true", help="Exercise iopolicysys (#322), open_dprotected_np (#216/#218), mknod/mknodat (#14/#554), proc_rlimit_control (#446), pthread_cancel (#332/#333), and stock libedit + libsasl2 + libresolv + Accelerate libvDSP")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -346,7 +347,7 @@ def main():
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
         args.signals or args.fault_recovery or args.mach_exc or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or
-        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.mach_host_task_stats or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo or args.jobcontrol_frameworks or args.mach_notify_vm_iconv or args.sendmsgx_portinfo_pcap or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
+        args.io_sockets or args.fs_b7 or args.pty or args.audio_security or args.coreaudio or args.audioqueue or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.mach_vm or args.fifo_sendfile_itimer or args.mach_thread or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.mach_host_task_stats or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo or args.jobcontrol_frameworks or args.mach_notify_vm_iconv or args.sendmsgx_portinfo_pcap or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync or args.iopolicy_cancel_vdsp or args.ml_frameworks or args.avfoundation_media or args.http_net or args.system_stack or args.tls_https or args.dns or args.objc or args.foundation or args.graphics
     )
     kernel_probe = not (args.libsystem or requires_dyld)
     if args.dylinker and kernel_probe:
@@ -578,6 +579,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/ColorSync.framework/Versions/A/ColorSync"
         symbol = "_ColorSyncProfileCreateWithName"
         expected_stdout = b"stock eventlink persona colorsync ok\n"
+    elif args.iopolicy_cancel_vdsp:
+        install_name = inspect_name = "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libvDSP.dylib"
+        symbol = "_vDSP_dotpr"
+        expected_stdout = b"stock iopolicy cancel vdsp ok\n"
     elif args.ml_frameworks:
         install_name = inspect_name = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML"
         symbol = "_OBJC_CLASS_$_MLMultiArray"
@@ -1659,6 +1664,25 @@ def main():
                     "_ColorSyncProfileCreateWithName", "_ColorSyncProfileCopyDescriptionString",
                     "_ColorSyncTransformCreate", "_ColorSyncTransformConvert"]),
             ]
+        elif args.iopolicy_cancel_vdsp:
+            test_source = Path(__file__).resolve().parent / "guest" / "iopolicy_cancel_vdsp_probe.c"
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", [
+                    "_puts", "_strcmp", "_memcmp", "_memset", "_strlen", "___error",
+                    "_mkdir", "_open", "_close", "_write", "_read", "_fstatat",
+                    "_open_dprotected_np", "_openat_dprotected_np", "_mknod", "_mknodat",
+                    "_getiopolicy_np", "_setiopolicy_np", "_proc_rlimit_control",
+                    "_pthread_create", "_pthread_join", "_pthread_cancel",
+                    "_pthread_setcancelstate", "_pthread_testcancel", "_sched_yield"]),
+                write_stub(root, "/usr/lib/libedit.3.dylib", [
+                    "_history_init", "_history", "_history_end"]),
+                write_stub(root, "/usr/lib/libsasl2.2.dylib", [
+                    "_sasl_encode64", "_sasl_decode64"]),
+                write_stub(root, "/usr/lib/libresolv.9.dylib", [
+                    "_res_9_dn_comp", "_res_9_dn_expand"]),
+                write_stub(root, "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libvDSP.dylib", [
+                    "_vDSP_dotpr", "_vDSP_create_fftsetup", "_vDSP_fft_zrip", "_vDSP_destroy_fftsetup"]),
+            ]
         elif args.ml_frameworks:
             test_source = Path(__file__).resolve().parent / "guest" / "ml_frameworks_probe.m"
             compiler.extend(["-fno-objc-exceptions"])
@@ -2493,7 +2517,7 @@ def main():
                         if (src_root / asset).is_file():
                             shutil.copyfile(src_root / asset, root / asset)
             budget = 50000000 if args.graphics else 20000000
-            if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.vfs_creds_kdebug or args.procargs_cpu_fdinfo or args.mach_notify_vm_iconv or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync:
+            if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.vfs_creds_kdebug or args.procargs_cpu_fdinfo or args.mach_notify_vm_iconv or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync or args.iopolicy_cancel_vdsp:
                 budget = 100000000
             elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or args.audio_security or args.coreaudio or args.http_net or args.system_stack or args.posix_spawn_nstask:
                 budget = 200000000
@@ -2514,7 +2538,7 @@ def main():
             elif args.view:
                 budget = 160000000
             runner.extend(["--native-dyld", "--sysroot", str(root), "--budget", str(budget)])
-            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo or args.jobcontrol_frameworks or args.mach_notify_vm_iconv or args.sendmsgx_portinfo_pcap or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi:
+            if args.sqlite or args.fs_b7 or args.tls_https or args.dns or args.audio_security or args.audioqueue or args.ml_frameworks or args.avfoundation_media or args.fsevents_diskarb or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.fileport_misc or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.posix_spawn_nstask or args.vfs_creds_kdebug or args.coreimage_crypto_audio or args.procargs_cpu_fdinfo or args.jobcontrol_frameworks or args.mach_notify_vm_iconv or args.sendmsgx_portinfo_pcap or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.iopolicy_cancel_vdsp:
                 runner.append("--writable-files")
             if args.tls_https or args.dns or args.coremidi or args.notify_sysconfig or args.fsevents_diskarb or args.powerd_distnoted or args.cfprefs_userinfo or args.opendirectory_logd or args.xpc_nsxpc or args.multiprocess_ipc or args.fs_xattr_clone_lock or args.kqueue_dispatch_ipc or args.fifo_sendfile_itimer or args.posix_sem_proc_info or args.sysv_ipc or args.socket_peercred_timeo or args.arm64e_proc_ioctl or args.posix_spawn_nstask or args.coreimage_crypto_audio or args.jobcontrol_frameworks or args.sendmsgx_portinfo_pcap or args.ml_frameworks or args.avfoundation_media:
                 runner.append("--host-bootstrap")
