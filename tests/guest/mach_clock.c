@@ -93,7 +93,9 @@ int main(void) {
     prepare(host, 206, 36); message.request.ndr[4] = 0;
     if (mach_message(&message, 3, 36, sizeof(message), reply_port, 0, 0) || !error_reply(206, -304)) return 112;
     prepare(calendar, 1001, 24);
-    if (mach_message(&message, 3, 24, sizeof(message), reply_port, 0, 0) || !error_reply(1001, -303)) return 113;
+    if (mach_message(&message, 3, 24, sizeof(message), reply_port, 0, 0) || !error_reply(1001, -304)) return 113;
+    prepare(calendar, 1002, 24);
+    if (mach_message(&message, 3, 24, sizeof(message), reply_port, 0, 0) || !error_reply(1002, -303)) return 113;
     prepare(system, 1000, 28);
     if (mach_message(&message, 3, 28, sizeof(message), reply_port, 0, 0) || !error_reply(1000, -304)) return 114;
     prepare(system, 1000, 24);

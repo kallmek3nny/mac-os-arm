@@ -132,7 +132,8 @@ int main() {
     resolve[28] = std::byte{0};
     expect(call(resolve) && rpc_error(206, static_cast<std::uint32_t>(-304)) &&
                call(request(system, 1000, 28)) && rpc_error(1000, static_cast<std::uint32_t>(-304)) &&
-               call(request(calendar, 1001)) && rpc_error(1001, static_cast<std::uint32_t>(-303)),
+               call(request(calendar, 1001)) && rpc_error(1001, static_cast<std::uint32_t>(-304)) &&
+               call(request(calendar, 1002)) && rpc_error(1002, static_cast<std::uint32_t>(-303)),
            "malformed service requests and unsupported clock routines have precise MIG errors");
     expect(call(request(context.host_self_port(), 206, 36, 0)) && context.release_clock_send_right(system) &&
                context.has_clock_send_right(system) && context.release_clock_send_right(system) && !context.has_clock_send_right(system) &&

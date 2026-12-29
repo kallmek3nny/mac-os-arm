@@ -91,6 +91,7 @@ constexpr std::uint32_t kMachKernNoSpace = 3;
 constexpr std::uint32_t kMachKernInvalidArgument = 4;
 constexpr std::uint32_t kMachKernFailure = 5;
 constexpr std::uint32_t kMachKernResourceShortage = 6;
+constexpr std::uint32_t kMachKernNoAccess = 8;
 constexpr std::uint32_t kMachKernAlreadyInSet = 11;
 constexpr std::uint32_t kMachKernNotInSet = 12;
 constexpr std::uint32_t kMachKernNameExists = 13;
@@ -986,6 +987,21 @@ public:
         task_special_ports_[which] = port;
         return true;
     }
+    [[nodiscard]] std::uint32_t task_category_role() const noexcept { return task_category_role_; }
+    void set_task_category_role(std::uint32_t role) noexcept { task_category_role_ = role; }
+    [[nodiscard]] std::array<std::uint32_t, 2> task_base_qos() const noexcept { return task_base_qos_; }
+    void set_task_base_qos(std::array<std::uint32_t, 2> qos) noexcept { task_base_qos_ = qos; }
+    [[nodiscard]] std::array<std::uint32_t, 2> task_override_qos() const noexcept { return task_override_qos_; }
+    void set_task_override_qos(std::array<std::uint32_t, 2> qos) noexcept { task_override_qos_ = qos; }
+    [[nodiscard]] const std::array<std::uint32_t, 16>& task_suppression_policy() const noexcept { return task_suppression_policy_; }
+    void set_task_suppression_policy(const std::array<std::uint32_t, 16>& pol) noexcept { task_suppression_policy_ = pol; }
+    [[nodiscard]] std::uint32_t task_suspend_count() const noexcept { return task_suspend_count_; }
+    void increment_task_suspend_count() noexcept { ++task_suspend_count_; }
+    [[nodiscard]] bool decrement_task_suspend_count() noexcept {
+        if (task_suspend_count_ == 0U) return false;
+        --task_suspend_count_;
+        return true;
+    }
     void set_io_main_port(std::uint32_t port) noexcept { io_main_port_ = port; }
     [[nodiscard]] std::uint32_t io_main_port() const noexcept { return io_main_port_; }
     void set_csr_active_config(std::uint32_t config) noexcept { csr_active_config_ = config; }
@@ -1184,6 +1200,11 @@ private:
     std::uint32_t host_self_send_refs_{0};
     std::uint32_t bootstrap_port_{0};
     std::unordered_map<std::uint32_t, std::uint32_t> task_special_ports_;
+    std::uint32_t task_category_role_{0};
+    std::array<std::uint32_t, 2> task_base_qos_{};
+    std::array<std::uint32_t, 2> task_override_qos_{};
+    std::array<std::uint32_t, 16> task_suppression_policy_{};
+    std::uint32_t task_suspend_count_{0};
     std::uint32_t io_main_port_{0};
     std::uint32_t csr_active_config_{0};
     std::shared_ptr<void> iokit_state_{};

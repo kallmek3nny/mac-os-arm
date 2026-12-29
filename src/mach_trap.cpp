@@ -560,17 +560,24 @@ constexpr std::uint32_t kHostStatisticsMessageId = 216U;    // 0x00d8 -> reply 0
 constexpr std::uint32_t kHostStatistics64MessageId = 219U;  // 0x00db -> reply 0x013f
 constexpr std::uint32_t kHostGetBootInfoMessageId = 400U;   // 0x0190 -> reply 0x01f4
 constexpr std::uint32_t kClockGetTimeMessageId = 1000U;
+constexpr std::uint32_t kClockGetAttributesMessageId = 1001U;
 constexpr std::uint32_t kTaskThreadsMessageId = 3402U; // 0x0d4a -> reply 0x0dae (complex OOL ports)
 constexpr std::uint32_t kTaskInfoMessageId = 3405U;
+constexpr std::uint32_t kTaskAbsoluteTimeInfoFlavor = 1U;
 constexpr std::uint32_t kTaskEventsInfoFlavor = 2U;
 constexpr std::uint32_t kTaskThreadTimesInfoFlavor = 3U;
 constexpr std::uint32_t kTaskBasicInfo64Flavor = 5U;
 constexpr std::uint32_t kTaskSecurityTokenFlavor = 13U;
 constexpr std::uint32_t kTaskAuditTokenFlavor = 15U;
+constexpr std::uint32_t kTaskAffinityTagInfoFlavor = 16U;
 constexpr std::uint32_t kTaskDyldInfoFlavor = 17U;
 constexpr std::uint32_t kTaskExtmodInfoFlavor = 19U;
 constexpr std::uint32_t kMachTaskBasicInfoFlavor = 20U;
+constexpr std::uint32_t kTaskPowerInfoFlavor = 21U;
 constexpr std::uint32_t kTaskVmInfoFlavor = 22U;
+constexpr std::uint32_t kTaskFlagsInfoFlavor = 28U;
+constexpr std::uint32_t kTaskSuspendMessageId = 3407U;
+constexpr std::uint32_t kTaskResumeMessageId = 3408U;
 constexpr std::uint32_t kTaskGetSpecialPortMessageId = 3409U;
 constexpr std::uint32_t kTaskSetSpecialPortMessageId = 3410U; // 0x0d52 -> reply 0x0db6 (complex port)
 constexpr std::uint32_t kTaskSetExceptionPortsMessageId = 3413U;
@@ -583,11 +590,17 @@ constexpr std::uint32_t kEventlinkDestroyMessageId = 716201U;
 constexpr std::uint32_t kEventlinkAssociateMessageId = 716202U;
 constexpr std::uint32_t kEventlinkDisassociateMessageId = 716203U;
 constexpr std::uint32_t kTaskPolicySetMessageId = 3420U;
+constexpr std::uint32_t kTaskPolicyGetMessageId = 3421U;
 constexpr std::uint32_t kTaskRegisterHardenedExceptionHandlerMessageId = 3465U;
 constexpr std::uint32_t kThreadGetStateMessageId = 3603U;      // 0x0e13 -> reply 0x0e77
 constexpr std::uint32_t kThreadSetStateMessageId = 3604U;      // 0x0e14 -> reply 0x0e78
 constexpr std::uint32_t kThreadSuspendMessageId = 3605U;       // 0x0e15 -> reply 0x0e79
 constexpr std::uint32_t kThreadResumeMessageId = 3606U;        // 0x0e16 -> reply 0x0e7a
+constexpr std::uint32_t kThreadAbortMessageId = 3607U;         // 0x0e17 -> reply 0x0e7b
+constexpr std::uint32_t kThreadAbortSafelyMessageId = 3608U;   // 0x0e18 -> reply 0x0e7c
+constexpr std::uint32_t kThreadDepressAbortMessageId = 3609U;  // 0x0e19 -> reply 0x0e7d
+constexpr std::uint32_t kThreadGetSpecialPortMessageId = 3610U;// 0x0e1a -> reply 0x0e7e (complex port)
+constexpr std::uint32_t kThreadSetSpecialPortMessageId = 3611U;// 0x0e1b -> reply 0x0e7f
 constexpr std::uint32_t kThreadInfoMessageId = 3612U;          // 0x0e1c -> reply 0x0e80
 constexpr std::uint32_t kThreadSetExceptionPortsMessageId = 3613U;
 constexpr std::uint32_t kThreadGetExceptionPortsMessageId = 3614U;
@@ -996,6 +1009,35 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
         if (const auto error = validate_service_header(bytes, context); error != 0) return {error};
         const auto reply_port = read_u32_le(bytes, 12U), id = read_u32_le(bytes, 20U);
         std::uint32_t result = 0, seconds = 0, nanoseconds = 0;
+        if (id == kClockGetAttributesMessageId) {
+            std::uint32_t attr_val = 0U;
+            if (request.size() != 40U ||
+                !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                result = kMigBadArguments;
+            } else {
+                const auto flavor = read_u32_le(bytes, 32U);
+                const auto count = read_u32_le(bytes, 36U);
+                if (count != 1U) {
+                    result = kMachKernFailure;
+                } else if (flavor == 1U /* CLOCK_GET_TIME_RES */) {
+                    attr_val = static_cast<std::uint32_t>(kGuestCounterFrequency / 100U); // 10 ms per XNU clock_oldops.c
+                } else if (flavor == 3U || flavor == 4U || flavor == 5U /* CLOCK_ALARM_CUR/MIN/MAXRES */) {
+                    attr_val = (clock == 0U) ? static_cast<std::uint32_t>(kGuestCounterFrequency / 100U) : 0U;
+                } else {
+                    result = kMachKernInvalidValue;
+                }
+            }
+            std::vector<std::byte> reply(result == 0 ? 44U : 36U, std::byte{0});
+            write_service_reply_header(reply, reply_port, id);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32_le(reply, 32, result);
+            if (result == 0) {
+                write_u32_le(reply, 36, 1U);
+                write_u32_le(reply, 40, attr_val);
+            }
+            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+            return {};
+        }
         if (id != kClockGetTimeMessageId) result = kMigBadId;
         else if (request.size() != kMachMsgHeaderSize) result = kMigBadArguments;
         else if (host == nullptr) result = kMachKernFailure;
@@ -2138,7 +2180,27 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 if (flavor == kTaskAuditTokenFlavor) values = audit;
                 else if (flavor == kTaskSecurityTokenFlavor) values = std::span{audit}.subspan<1, 2>();
                 else if (flavor == kTaskDyldInfoFlavor) values = dyld_info;
-                else if (flavor == kTaskEventsInfoFlavor) {
+                else if (flavor == kTaskAbsoluteTimeInfoFlavor) {
+                    const std::uint64_t user_ticks = std::max<std::uint64_t>(context.slice_instructions(), 100ULL);
+                    dynamic_values.assign(8U, 0U); // TASK_ABSOLUTETIME_INFO_COUNT = 8
+                    dynamic_values[0] = static_cast<std::uint32_t>(user_ticks);
+                    dynamic_values[1] = static_cast<std::uint32_t>(user_ticks >> 32U);
+                    dynamic_values[4] = static_cast<std::uint32_t>(user_ticks);
+                    dynamic_values[5] = static_cast<std::uint32_t>(user_ticks >> 32U);
+                    values = dynamic_values;
+                } else if (flavor == kTaskAffinityTagInfoFlavor) {
+                    dynamic_values.assign(4U, 0U); // TASK_AFFINITY_TAG_INFO_COUNT = 4
+                    values = dynamic_values;
+                } else if (flavor == kTaskPowerInfoFlavor) {
+                    const std::uint64_t user_ticks = std::max<std::uint64_t>(context.slice_instructions(), 100ULL);
+                    dynamic_values.assign(12U, 0U); // TASK_POWER_INFO_COUNT = 12
+                    dynamic_values[0] = static_cast<std::uint32_t>(user_ticks);
+                    dynamic_values[1] = static_cast<std::uint32_t>(user_ticks >> 32U);
+                    values = dynamic_values;
+                } else if (flavor == kTaskFlagsInfoFlavor) {
+                    dynamic_values = {3U}; // TF_LP64 (1) | TF_64B_DATA (2)
+                    values = dynamic_values;
+                } else if (flavor == kTaskEventsInfoFlavor) {
                     dynamic_values.assign(8U, 0U); // TASK_EVENTS_INFO_COUNT = 8
                     dynamic_values[0] = static_cast<std::uint32_t>(address_space.mappings().size());
                     values = dynamic_values;
@@ -2154,6 +2216,7 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                     }
                     dynamic_values.assign(10U, 0U); // TASK_BASIC_INFO_64_COUNT = 10 (40 bytes)
                     // suspend_count(0), virtual_size(1..2), resident_size(3..4), user_time(5..6), sys_time(7..8), policy(9)
+                    dynamic_values[0] = context.task_suspend_count();
                     dynamic_values[1] = static_cast<std::uint32_t>(total_vm);
                     dynamic_values[2] = static_cast<std::uint32_t>(total_vm >> 32U);
                     dynamic_values[3] = static_cast<std::uint32_t>(rss_vm);
@@ -2530,16 +2593,92 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 else if (context.semaphore_status(port) != 0) return {kMachSendInvalidRight};
                 else destroy = port;
             }
+        } else if (id == kTaskSuspendMessageId) {
+            if (complex || bytes.size() != kMachMsgHeaderSize) result = kMigBadArguments;
+            else {
+                context.increment_task_suspend_count();
+                result = kMachKernSuccess;
+            }
+        } else if (id == kTaskResumeMessageId) {
+            if (complex || bytes.size() != kMachMsgHeaderSize) result = kMigBadArguments;
+            else result = context.decrement_task_suspend_count() ? kMachKernSuccess : kMachKernFailure;
         } else if (id == kTaskPolicySetMessageId) {
             if (complex || bytes.size() < 40 ||
                 !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
                 result = kMigBadArguments;
             } else {
+                const auto flavor = read_u32_le(bytes, 32);
                 const auto count = read_u32_le(bytes, 36);
                 if (count > 16U || bytes.size() != 40U + static_cast<std::size_t>(count) * 4U) {
                     result = kMigBadArguments;
+                } else if (flavor == 1U /* TASK_CATEGORY_POLICY */) {
+                    if (count < 1U) result = kMachKernInvalidArgument;
+                    else {
+                        context.set_task_category_role(read_u32_le(bytes, 40U));
+                        result = kMachKernSuccess;
+                    }
+                } else if (flavor == 8U /* TASK_BASE_QOS_POLICY */ || flavor == 9U /* TASK_OVERRIDE_QOS_POLICY */) {
+                    if (count < 2U) result = kMachKernInvalidArgument;
+                    else {
+                        const std::array<std::uint32_t, 2> qos{read_u32_le(bytes, 40U), read_u32_le(bytes, 44U)};
+                        if (flavor == 8U) context.set_task_base_qos(qos);
+                        else context.set_task_override_qos(qos);
+                        result = kMachKernSuccess;
+                    }
+                } else if (flavor == 3U /* TASK_SUPPRESSION_POLICY */) {
+                    if (count < 16U) result = kMachKernInvalidArgument;
+                    else {
+                        std::array<std::uint32_t, 16> pol{};
+                        for (std::size_t i = 0U; i < 16U; ++i) pol[i] = read_u32_le(bytes, 40U + i * 4U);
+                        context.set_task_suppression_policy(pol);
+                        result = kMachKernSuccess;
+                    }
                 } else {
                     result = kMachKernSuccess;
+                }
+            }
+        } else if (id == kTaskPolicyGetMessageId) {
+            if (complex || bytes.size() != 44U ||
+                !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                result = kMigBadArguments;
+            } else {
+                const auto flavor = read_u32_le(bytes, 32U);
+                const auto req_count = read_u32_le(bytes, 36U);
+                const bool get_default = read_u32_le(bytes, 40U) != 0U;
+                std::vector<std::uint32_t> vals;
+                if (flavor == 1U /* TASK_CATEGORY_POLICY */) {
+                    if (req_count < 1U) result = kMachKernInvalidArgument;
+                    else vals = {get_default ? 0U : context.task_category_role()};
+                } else if (flavor == 8U /* TASK_BASE_QOS_POLICY */ || flavor == 9U /* TASK_OVERRIDE_QOS_POLICY */) {
+                    if (req_count < 2U) result = kMachKernInvalidArgument;
+                    else if (get_default) vals = {0U, 0U};
+                    else {
+                        const auto qos = (flavor == 8U) ? context.task_base_qos() : context.task_override_qos();
+                        vals = {qos[0], qos[1]};
+                    }
+                } else if (flavor == 3U /* TASK_SUPPRESSION_POLICY */) {
+                    if (req_count < 16U) result = kMachKernInvalidArgument;
+                    else if (get_default) vals.assign(16U, 0U);
+                    else {
+                        const auto& pol = context.task_suppression_policy();
+                        vals.assign(pol.begin(), pol.end());
+                    }
+                } else if (flavor == 4U /* TASK_POLICY_STATE */) {
+                    result = (req_count < 16U) ? kMachKernInvalidArgument : kMachKernProtectionFailure;
+                } else {
+                    result = kMachKernInvalidArgument;
+                }
+                if (result == kMachKernSuccess) {
+                    const std::uint32_t out_count = std::min<std::uint32_t>(req_count, static_cast<std::uint32_t>(vals.size()));
+                    std::vector<std::byte> reply(44U + static_cast<std::size_t>(out_count) * 4U, std::byte{0});
+                    write_service_reply_header(reply, reply_port, id);
+                    std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                    write_u32_le(reply, 32, kMachKernSuccess);
+                    write_u32_le(reply, 36, out_count);
+                    for (std::size_t i = 0U; i < out_count; ++i) write_u32_le(reply, 40U + i * 4U, vals[i]);
+                    write_u32_le(reply, 40U + static_cast<std::size_t>(out_count) * 4U, get_default ? 1U : 0U);
+                    if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+                    return {};
                 }
             }
         } else if (id == kTaskSetExceptionPortsMessageId) {
@@ -2965,7 +3104,8 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
              message_id == kTaskSetExceptionPortsMessageId ||
              message_id == kTaskSwapExceptionPortsMessageId ||
              message_id == kTaskRegisterHardenedExceptionHandlerMessageId)) ||
-            (is_thread_target && (message_id == kThreadSetExceptionPortsMessageId ||
+            (is_thread_target && (message_id == kThreadSetSpecialPortMessageId ||
+             message_id == kThreadSetExceptionPortsMessageId ||
              message_id == kThreadSwapExceptionPortsMessageId ||
              message_id == kThreadAdoptExceptionHandlerMessageId)) ||
             (is_eventlink_target && message_id == kEventlinkAssociateMessageId);
@@ -3017,6 +3157,42 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                     ret = kMigBadArguments;
                 } else {
                     ret = context.resume_thread(destination_port);
+                }
+            } else if (message_id == kThreadAbortMessageId ||
+                       message_id == kThreadAbortSafelyMessageId ||
+                       message_id == kThreadDepressAbortMessageId) {
+                if (complex || bytes.size() != 24U) {
+                    ret = kMigBadArguments;
+                } else {
+                    ret = kMachKernSuccess;
+                }
+            } else if (message_id == kThreadGetSpecialPortMessageId) {
+                if (complex || bytes.size() != 36U ||
+                    !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                    ret = kMigBadArguments;
+                } else {
+                    const std::uint32_t which = read_u32_le(bytes, 32U);
+                    if (which < 1U || which > 3U /* THREAD_KERNEL/INSPECT/READ_PORT */) {
+                        ret = kMachKernInvalidArgument;
+                    } else {
+                        std::vector<std::byte> reply(40U, std::byte{0});
+                        write_service_reply_header(reply, reply_port, message_id, true);
+                        write_u32_le(reply, 24, 1U);
+                        write_u32_le(reply, 28, destination_port);
+                        reply[38] = std::byte{kMachMsgTypeMoveSend};
+                        if (!context.enqueue_message(reply_port, std::move(reply))) {
+                            return guest_mach_return(state, trap_number, kMachSendNoBuffer);
+                        }
+                        replied = true;
+                    }
+                }
+            } else if (message_id == kThreadSetSpecialPortMessageId) {
+                if (!complex || bytes.size() != 52U || read_u32_le(bytes, 24) != 1U ||
+                    !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 40)) {
+                    ret = kMigBadArguments;
+                } else {
+                    const std::uint32_t which = read_u32_le(bytes, 48U);
+                    ret = (which == 1U /* THREAD_KERNEL_PORT */) ? kMachKernNoAccess : kMachKernInvalidArgument;
                 }
             } else if (message_id == kThreadInfoMessageId) {
                 if (complex || bytes.size() != 40U ||
