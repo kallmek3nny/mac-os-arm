@@ -360,7 +360,43 @@ struct GuestPsynchState {
     std::unordered_map<std::uint64_t, GuestPsynchWaitQueue> queues;
 };
 
-enum class GuestIoWaitMode { fd_read, fd_write, poll_set, kqueue };
+struct GuestAioEntry {
+    std::uint64_t user_aiocbp{};
+    std::int32_t fd{-1};
+    std::uint32_t error_val{};
+    std::int64_t return_val{};
+};
+
+struct GuestAioState {
+    static constexpr std::size_t kMaxRequestsPerProcess = 16U;
+    std::vector<GuestAioEntry> done;
+
+    [[nodiscard]] bool has_any_work() const noexcept { return !done.empty(); }
+    [[nodiscard]] bool is_queued(std::uint64_t aiocbp) const noexcept {
+        for (const auto& entry : done) {
+            if (entry.user_aiocbp == aiocbp) return true;
+        }
+        return false;
+    }
+    [[nodiscard]] const GuestAioEntry* find_done(std::uint64_t aiocbp) const noexcept {
+        for (const auto& entry : done) {
+            if (entry.user_aiocbp == aiocbp) return &entry;
+        }
+        return nullptr;
+    }
+    [[nodiscard]] bool erase_done(std::uint64_t aiocbp, GuestAioEntry* out = nullptr) noexcept {
+        for (auto it = done.begin(); it != done.end(); ++it) {
+            if (it->user_aiocbp == aiocbp) {
+                if (out != nullptr) *out = *it;
+                done.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+enum class GuestIoWaitMode { fd_read, fd_write, poll_set, kqueue, aio_suspend };
 
 struct GuestIoWaitSpec {
     bool active{};
@@ -370,6 +406,7 @@ struct GuestIoWaitSpec {
     bool has_host_socket{};
     bool has_pselect_mask{};
     std::uint32_t saved_sigmask{};
+    std::vector<std::uint64_t> aio_pointers{};
 };
 
 struct GuestSignalAction {
@@ -744,6 +781,9 @@ public:
         return sysv_shm_attachments_;
     }
     [[nodiscard]] GuestPsynchState& psynch() noexcept { return psynch_; }
+    [[nodiscard]] GuestAioState& aio() noexcept { return aio_; }
+    [[nodiscard]] const GuestAioState& aio() const noexcept { return aio_; }
+    void wake_aio_suspend_waiters(std::uint64_t aiocbp) noexcept;
     [[nodiscard]] std::uint32_t begin_psynch_wait(const MachWaitContinuation& continuation) noexcept;
     [[nodiscard]] bool wake_psynch_waiter(MachThreadIdentity thread, std::uint32_t retval) noexcept;
     [[nodiscard]] std::uint32_t abort_psynch_wait(const MachWaitContinuation& continuation,
@@ -1052,6 +1092,7 @@ private:
     GuestWorkqueue workqueue_{};
     GuestSignalState signals_{};
     GuestPsynchState psynch_{};
+    GuestAioState aio_{};
     std::uint32_t process_id_{};
     std::uint32_t parent_process_id_{1U};
     std::uint32_t pgid_{};

@@ -47,7 +47,7 @@ _Static_assert(sizeof(struct report) == 32, "binary probe report");
 static int walk_catalog(unsigned* discovered) {
     int previous[12], next[12], roundtrip[12];
     unsigned previous_count = 0, values = 0, seen = 0, iterations = 0;
-    for (; iterations < 64; ++iterations) {
+    for (; iterations < 256; ++iterations) {
         u64 size = sizeof(next);
         const long result = metadata(2, previous, previous_count, next, &size);
         if (result == -2) { if (size != sizeof(next)) return 140; break; }
@@ -84,7 +84,7 @@ static int walk_catalog(unsigned* discovered) {
         previous_count = count;
         for (unsigned i = 0; i < count; ++i) previous[i] = next[i];
     }
-    if (iterations == 64 || seen != 15 || values < 12) return 157;
+    if (iterations == 256 || seen != 15 || values < 12) return 157;
     *discovered = values;
     return 0;
 }

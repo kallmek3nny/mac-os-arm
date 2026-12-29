@@ -28,6 +28,11 @@ struct SignalDeliveryResult {
     bool cooperative,
     std::uint64_t syscall_number);
 
+void post_process_signal(
+    MachContext& context,
+    std::uint32_t signum,
+    std::uint32_t si_code = 0U) noexcept;
+
 [[nodiscard]] SignalDeliveryResult deliver_pending_signal(
     CpuState& state,
     GuestAddressSpace& address_space,

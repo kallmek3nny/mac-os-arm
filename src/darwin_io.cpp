@@ -2876,11 +2876,17 @@ DarwinHostServices::HostKeventResult GuestIoEngine::poll_kqueue(
         };
         const bool supported_filter =
             change.filter == kDarwinEvfiltRead || change.filter == kDarwinEvfiltWrite ||
+            change.filter == kDarwinEvfiltAio ||
             change.filter == kDarwinEvfiltTimer || change.filter == kDarwinEvfiltUser ||
             change.filter == kDarwinEvfiltSignal || change.filter == kDarwinEvfiltVnode ||
             change.filter == kDarwinEvfiltProc || change.filter == kDarwinEvfiltSock;
         if (!supported_filter) {
             emit_receipt_or_error(change, kDarwinErrnoEinval);
+            continue;
+        }
+        if (change.filter == kDarwinEvfiltAio && (change.flags & kDarwinEvFlag0) == 0U) {
+            // XNU kern_aio.c filt_aioattach: userspace may not attach EVFILT_AIO directly.
+            emit_receipt_or_error(change, kDarwinErrnoEperm);
             continue;
         }
 
@@ -2941,7 +2947,10 @@ DarwinHostServices::HostKeventResult GuestIoEngine::poll_kqueue(
                 kq.filters_.push_back(nf);
                 it = kq.filters_.end() - 1;
             }
-            it->flags = change.flags;
+            it->flags = static_cast<std::uint16_t>(change.flags & ~kDarwinEvFlag0);
+            if (change.filter == kDarwinEvfiltAio) {
+                it->flags |= kDarwinEvClear | kDarwinEvOneshot;
+            }
             it->fflags = change.fflags;
             it->data = change.data;
             it->udata = change.udata;
@@ -3060,6 +3069,10 @@ DarwinHostServices::HostKeventResult GuestIoEngine::poll_kqueue(
                     if (!peek_only) f.user_fflags |= (newly_ready & kDarwinEvfiltSockLevelMask);
                 }
             }
+        } else if (f.filter == kDarwinEvfiltAio) {
+            ready = true;
+            out.fflags = f.fflags;
+            out.data = 0;
         } else if (f.filter == kDarwinEvfiltUser) {
             if (f.user_triggered) {
                 ready = true;

@@ -235,6 +235,21 @@ bool MachContext::wake_signal_waiters(std::uint32_t signum,
     return false;
 }
 
+void post_process_signal(
+    MachContext& context,
+    std::uint32_t signum,
+    std::uint32_t si_code) noexcept {
+    if (signum == 0U || signum >= kDarwinNsig) return;
+    auto& signals = context.signals();
+    bool consumed = false;
+    (void)context.wake_signal_waiters(signum, std::nullopt, consumed);
+    if (!consumed && !signal_is_ignored(signals, signum)) {
+        signals.pending_process |= signal_bit(signum);
+        signals.pending_info[signum] = {si_code, context.process_id(), kDarwinSyntheticUserId};
+        (void)context.wake_signal_waiters(signum, std::nullopt, consumed);
+    }
+}
+
 SyscallDispatchResult dispatch_darwin_signal(
     CpuState& state,
     GuestAddressSpace& address_space,
@@ -401,14 +416,7 @@ SyscallDispatchResult dispatch_darwin_signal(
             return finish();
         }
         if (signum != 0) {
-            const auto sig = static_cast<std::uint32_t>(signum);
-            bool consumed = false;
-            (void)context.wake_signal_waiters(sig, std::nullopt, consumed);
-            if (!consumed && !signal_is_ignored(signals, sig)) {
-                signals.pending_process |= signal_bit(sig);
-                signals.pending_info[sig] = {kDarwinSiUser, context.process_id(), kDarwinSyntheticUserId};
-                (void)context.wake_signal_waiters(sig, std::nullopt, consumed);
-            }
+            post_process_signal(context, static_cast<std::uint32_t>(signum), kDarwinSiUser);
         }
         set_success(state, 0U);
         return finish();

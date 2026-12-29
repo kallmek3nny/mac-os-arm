@@ -1366,6 +1366,26 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     bool writable_files_{};
     std::string current_directory_{"/"};
     bool current_directory_unlinked_{};
+    struct ThreadDirectoryState {
+        std::string path;
+        bool unlinked{};
+    };
+    std::unordered_map<std::uint64_t, ThreadDirectoryState> thread_directories_;
+    std::uint64_t active_thread_id_{};
+
+    [[nodiscard]] const std::string& effective_directory() const noexcept {
+        if (const auto it = thread_directories_.find(active_thread_id_); it != thread_directories_.end()) {
+            return it->second.path;
+        }
+        return current_directory_;
+    }
+
+    [[nodiscard]] bool effective_directory_unlinked() const noexcept {
+        if (const auto it = thread_directories_.find(active_thread_id_); it != thread_directories_.end()) {
+            return it->second.unlinked;
+        }
+        return current_directory_unlinked_;
+    }
     // Directory/symlink identities and the current name index for regular
     // files. Regular-file identities additionally follow native objects, so
     // separate hard-link names agree in stat, fstat and directory records.
@@ -2247,13 +2267,13 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
         if (path.find('\0') != std::string_view::npos || path.find_first_of("\\:") != std::string_view::npos) {
             return {{}, {}, macosarm::kDarwinErrnoEinval};
         }
-        if (path.front() != '/' && current_directory_unlinked_) return {{}, {}, macosarm::kDarwinErrnoEnoent};
+        if (path.front() != '/' && effective_directory_unlinked()) return {{}, {}, macosarm::kDarwinErrnoEnoent};
         std::error_code error;
         const auto root = host_canonical_path(*file_root_, error);
         if (error) return {{}, {}, guest_file_error(error)};
         auto resolved = root;
         if (path.front() != '/') {
-            const auto cwd = from_guest_text(current_directory_.substr(1), error);
+            const auto cwd = from_guest_text(effective_directory().substr(1), error);
             if (error) return {{}, {}, guest_file_error(error)};
             resolved = host_canonical_path(root / cwd, error);
             if (error) return {{}, {}, guest_file_error(error)};
@@ -2370,6 +2390,10 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
             file_meta_store_->remove_xattrs(path, include_descendants);
         }
         if (belongs(current_directory_)) current_directory_unlinked_ = true;
+        for (auto& [tid, td] : thread_directories_) {
+            static_cast<void>(tid);
+            if (belongs(td.path)) td.unlinked = true;
+        }
     }
 
     void move_path_name(const std::string& from, const std::string& to, bool directory) {
@@ -2398,6 +2422,12 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
         }
         if (!current_directory_unlinked_ && names_path(current_directory_, from, directory)) {
             current_directory_ = to + current_directory_.substr(from.size());
+        }
+        for (auto& [tid, td] : thread_directories_) {
+            static_cast<void>(tid);
+            if (!td.unlinked && names_path(td.path, from, directory)) {
+                td.path = to + td.path.substr(from.size());
+            }
         }
     }
 
@@ -3846,6 +3876,14 @@ public:
         return {file->symlink_target, 0};
     }
 
+    void set_active_thread_id(std::uint64_t thread_id) noexcept override {
+        active_thread_id_ = thread_id;
+    }
+
+    void clear_thread_directory(std::uint64_t thread_id) noexcept override {
+        thread_directories_.erase(thread_id);
+    }
+
     macosarm::HostDirectoryChangeResult change_directory(std::string_view path) override {
         const auto resolved = resolve_path(path);
         if (resolved.error != 0) return {resolved.error};
@@ -3869,6 +3907,35 @@ public:
         if (file == nullptr || !file->directory) return {macosarm::kDarwinErrnoEnotdir};
         if (file->unlinked) return {macosarm::kDarwinErrnoEnoent};
         return change_directory(file->guest_path);
+    }
+
+    macosarm::HostDirectoryChangeResult change_thread_directory(std::string_view path) override {
+        const auto resolved = resolve_path(path);
+        if (resolved.error != 0) return {resolved.error};
+        std::error_code error;
+        if (!std::filesystem::is_directory(resolved.host, error)) {
+            return {error ? guest_file_error(error) : macosarm::kDarwinErrnoEnotdir};
+        }
+#if !defined(_WIN32)
+        if (::access(resolved.host.c_str(), X_OK) != 0) {
+            return {guest_file_error(std::error_code(errno, std::generic_category()))};
+        }
+#endif
+        thread_directories_[active_thread_id_] = {resolved.guest, false};
+        return {0};
+    }
+
+    macosarm::HostDirectoryChangeResult change_thread_directory_fd(std::int32_t fd) override {
+        if (fd == -1) {
+            // XNU vfs_syscalls.c fchdir: __pthread_fchdir(-1) reverts to process CWD,
+            // returning EBADF when the thread had no per-thread CWD set.
+            return {thread_directories_.erase(active_thread_id_) != 0U ? 0U : macosarm::kDarwinErrnoEbadf};
+        }
+        if (!is_open(fd)) return {macosarm::kDarwinErrnoEbadf};
+        const auto* file = file_of(fd);
+        if (file == nullptr || !file->directory) return {macosarm::kDarwinErrnoEnotdir};
+        if (file->unlinked) return {macosarm::kDarwinErrnoEnoent};
+        return change_thread_directory(file->guest_path);
     }
 
     macosarm::HostPathOperationResult make_directory(std::string_view path, std::uint32_t mode) override {
@@ -5817,7 +5884,8 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     std::string raw_path = request.path;
     if (raw_path.empty()) return {0, macosarm::kDarwinErrnoEnoent};
     if (raw_path.front() != '/') {
-        raw_path = current_directory_ + (current_directory_ == "/" ? "" : "/") + raw_path;
+        const auto& cwd = effective_directory();
+        raw_path = cwd + (cwd == "/" ? "" : "/") + raw_path;
     }
     const auto normalized = guest_image_path(raw_path);
     if (!normalized) return {0, macosarm::kDarwinErrnoEnoent};
@@ -5837,7 +5905,7 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     ConsoleHost child_host(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
         io_engine_->allow_external_network(), io_engine_, shm_registry_, file_meta_store_, sysv_ipc_registry_);
-    child_host.current_directory_ = current_directory_;
+    child_host.current_directory_ = effective_directory();
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
     child_host.virtual_files_ = virtual_files_;
@@ -6034,7 +6102,7 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
     ConsoleHost child_host(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
         io_engine_->allow_external_network(), io_engine_, shm_registry_, file_meta_store_, sysv_ipc_registry_);
-    child_host.current_directory_ = current_directory_;
+    child_host.current_directory_ = effective_directory();
     child_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     child_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
     child_host.virtual_files_ = virtual_files_;
@@ -6094,7 +6162,8 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     std::string raw_path = request.path;
     if (raw_path.empty()) return {macosarm::kDarwinErrnoEnoent, false, 0, 0};
     if (raw_path.front() != '/') {
-        raw_path = current_directory_ + (current_directory_ == "/" ? "" : "/") + raw_path;
+        const auto& cwd = effective_directory();
+        raw_path = cwd + (cwd == "/" ? "" : "/") + raw_path;
     }
     const auto normalized = guest_image_path(raw_path);
     if (!normalized) return {macosarm::kDarwinErrnoEnoent, false, 0, 0};
@@ -6114,7 +6183,7 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     ConsoleHost exec_host(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
         io_engine_->allow_external_network(), io_engine_, shm_registry_, file_meta_store_, sysv_ipc_registry_);
-    exec_host.current_directory_ = current_directory_;
+    exec_host.current_directory_ = effective_directory();
     exec_host.virtual_framework_dirs_ = virtual_framework_dirs_;
     exec_host.virtual_framework_symlinks_ = virtual_framework_symlinks_;
     exec_host.virtual_files_ = virtual_files_;

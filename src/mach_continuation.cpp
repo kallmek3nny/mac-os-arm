@@ -256,6 +256,29 @@ void MachContext::poll_io_waits(DarwinHostServices* host, std::uint64_t now_nano
             }
             break;
         }
+        case GuestIoWaitMode::aio_suspend: {
+            for (const std::uint64_t ptr : spec.aio_pointers) {
+                if (aio_.find_done(ptr) != nullptr) {
+                    wait->continuation.result = 0U;
+                    break;
+                }
+            }
+            break;
+        }
+        }
+    }
+}
+
+void MachContext::wake_aio_suspend_waiters(std::uint64_t aiocbp) noexcept {
+    if (aiocbp == 0U) return;
+    for (auto& wait : waits_) {
+        if (!wait || wait->continuation.result || wait->continuation.kind != MachWaitKind::io_wait ||
+            !wait->continuation.io_wait.active || wait->continuation.io_wait.mode != GuestIoWaitMode::aio_suspend) {
+            continue;
+        }
+        const auto& ptrs = wait->continuation.io_wait.aio_pointers;
+        if (std::find(ptrs.begin(), ptrs.end(), aiocbp) != ptrs.end()) {
+            wait->continuation.result = 0U;
         }
     }
 }

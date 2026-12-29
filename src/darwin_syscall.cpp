@@ -623,12 +623,18 @@ constexpr auto directory_mask = kDarwinAttrDirLinkcount | kDarwinAttrDirEntrycou
     CpuState& state, const GuestAddressSpace& address_space,
     DarwinHostServices& host, std::uint64_t syscall_number) {
     HostDirectoryChangeResult changed;
-    if (syscall_number == kDarwinSysChdir) {
+    if (syscall_number == kDarwinSysChdir || syscall_number == kDarwinSysPthreadChdir) {
         const auto copied = copy_guest_path(address_space, state.x[0]);
-        changed = copied.error != 0 ? HostDirectoryChangeResult{copied.error} : host.change_directory(copied.path);
+        changed = copied.error != 0 ? HostDirectoryChangeResult{copied.error}
+            : (syscall_number == kDarwinSysPthreadChdir
+                ? host.change_thread_directory(copied.path)
+                : host.change_directory(copied.path));
     } else {
         const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
-        changed = fd < 0 ? HostDirectoryChangeResult{kDarwinErrnoEbadf} : host.change_directory_fd(fd);
+        const bool per_thread = (syscall_number == kDarwinSysPthreadFchdir);
+        changed = (fd < 0 && !(per_thread && fd == -1))
+            ? HostDirectoryChangeResult{kDarwinErrnoEbadf}
+            : (per_thread ? host.change_thread_directory_fd(fd) : host.change_directory_fd(fd));
     }
     if (!changed) set_error(state, changed.error);
     else set_success(state, 0);
@@ -4548,6 +4554,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
 
     const std::uint64_t syscall_number = static_cast<std::uint32_t>(state.x[16]);
     if (cooperative && current_thread == nullptr) return {SyscallDispatchError::host_contract_violation, SyscallAction::resume, syscall_number, 0};
+    host.set_active_thread_id(current_thread != nullptr ? current_thread->thread_id : context.thread_id());
     switch (syscall_number) {
     case kDarwinSysUlockWait:
     case kDarwinSysUlockWait2:
@@ -4602,6 +4609,8 @@ SyscallDispatchResult dispatch_darwin_syscall(
         return dispatch_attributes(state, address_space, host, syscall_number);
     case kDarwinSysChdir:
     case kDarwinSysFchdir:
+    case kDarwinSysPthreadChdir:
+    case kDarwinSysPthreadFchdir:
         return dispatch_chdir(state, address_space, host, syscall_number);
     case kDarwinSysMkdir:
     case kDarwinSysRmdir:
@@ -7675,6 +7684,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
                 return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
             }
         }
+        host.clear_thread_directory(current_thread != nullptr ? current_thread->thread_id : context.thread_id());
         return {SyscallDispatchError::none, SyscallAction::exit_thread, syscall_number, 0};
     case kDarwinSysPipe:
     case kDarwinSysPoll:
@@ -7715,6 +7725,15 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysSetsockopt:
     case kDarwinSysGetsockopt:
     case kDarwinSysSendfile:
+    case kDarwinSysAioFsync:
+    case kDarwinSysAioReturn:
+    case kDarwinSysAioSuspend:
+    case kDarwinSysAioSuspendNocancel:
+    case kDarwinSysAioCancel:
+    case kDarwinSysAioError:
+    case kDarwinSysAioRead:
+    case kDarwinSysAioWrite:
+    case kDarwinSysLioListio:
         return dispatch_darwin_io_or_socket(state, address_space, host, context, current_thread, cooperative, syscall_number);
     case kDarwinSysKill:
     case kDarwinSysSigaction:

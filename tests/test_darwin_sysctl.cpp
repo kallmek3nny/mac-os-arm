@@ -190,7 +190,7 @@ int main() {
     host.error = 0;
     std::vector<std::int32_t> previous;
     unsigned enumerated = 0;
-    for (; enumerated < 64; ++enumerated) {
+    for (; enumerated < 256; ++enumerated) {
         std::vector<std::int32_t> query{0, 2}; query.insert(query.end(), previous.begin(), previous.end());
         expect(store_mib(query) && store_word(length, 48) && invoke(kDarwinSysSysctl, mib_address, query.size()), "NEXT query dispatches");
         if (error(kDarwinErrnoEnoent)) break;
@@ -200,7 +200,7 @@ int main() {
         expect(std::lexicographical_compare(previous.begin(), previous.end(), next.begin(), next.end()), "NEXT progresses monotonically");
         previous = std::move(next);
     }
-    expect(enumerated >= 20 && enumerated < 64, "NEXT reaches a finite end of the exposed tree");
+    expect(enumerated >= 20 && enumerated < 256, "NEXT reaches a finite end of the exposed tree");
     expect(numeric({0, 2, 6}, 48) && ok() && word(length) == 8 && word(output, 4) == 6 && word(output + 4, 4) == 1 &&
                numeric({0, 2, 6, 1008}, 48) && ok() && word(length) == 12 && word(output + 8, 4) == 1 &&
                numeric({0, 2, std::numeric_limits<std::int32_t>::max()}, 48) && error(kDarwinErrnoEnoent),

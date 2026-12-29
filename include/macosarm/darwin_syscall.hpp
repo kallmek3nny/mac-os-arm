@@ -30,6 +30,17 @@ constexpr std::uint64_t kDarwinSysSymlink = 57;
 constexpr std::size_t kDarwinSymlinkReadLimit = 64 * 1024;
 constexpr std::uint64_t kDarwinSysChdir = 12;
 constexpr std::uint64_t kDarwinSysFchdir = 13;
+constexpr std::uint64_t kDarwinSysPthreadChdir = 348;
+constexpr std::uint64_t kDarwinSysPthreadFchdir = 349;
+constexpr std::uint64_t kDarwinSysAioFsync = 313;
+constexpr std::uint64_t kDarwinSysAioReturn = 314;
+constexpr std::uint64_t kDarwinSysAioSuspend = 315;
+constexpr std::uint64_t kDarwinSysAioCancel = 316;
+constexpr std::uint64_t kDarwinSysAioError = 317;
+constexpr std::uint64_t kDarwinSysAioRead = 318;
+constexpr std::uint64_t kDarwinSysAioWrite = 319;
+constexpr std::uint64_t kDarwinSysLioListio = 320;
+constexpr std::uint64_t kDarwinSysAioSuspendNocancel = 421;
 constexpr std::uint64_t kDarwinSysMkdir = 136;
 constexpr std::uint64_t kDarwinSysRmdir = 137;
 constexpr std::uint64_t kDarwinSysStat64 = 338;
@@ -752,6 +763,7 @@ constexpr std::int16_t kDarwinPollWrband = 0x0100;
 // XNU bsd/sys/event.h
 constexpr std::int16_t kDarwinEvfiltRead = -1;
 constexpr std::int16_t kDarwinEvfiltWrite = -2;
+constexpr std::int16_t kDarwinEvfiltAio = -3;
 constexpr std::int16_t kDarwinEvfiltVnode = -4;
 constexpr std::int16_t kDarwinEvfiltProc = -5;
 constexpr std::int16_t kDarwinEvfiltSignal = -6;
@@ -790,8 +802,28 @@ constexpr std::uint16_t kDarwinEvOneshot = 0x0010;
 constexpr std::uint16_t kDarwinEvClear = 0x0020;
 constexpr std::uint16_t kDarwinEvReceipt = 0x0040;
 constexpr std::uint16_t kDarwinEvDispatch = 0x0080;
+constexpr std::uint16_t kDarwinEvFlag0 = 0x1000;
 constexpr std::uint16_t kDarwinEvError = 0x4000;
 constexpr std::uint16_t kDarwinEvEof = 0x8000;
+constexpr std::uint16_t kDarwinEvSysflags = 0xf000;
+
+// XNU bsd/sys/aio.h & bsd/sys/signal.h (sigevent)
+constexpr std::uint32_t kDarwinAioAlldone = 1;
+constexpr std::uint32_t kDarwinAioCanceled = 2;
+constexpr std::uint32_t kDarwinAioNotcanceled = 4;
+constexpr std::int32_t kDarwinLioNop = 0;
+constexpr std::int32_t kDarwinLioRead = 1;
+constexpr std::int32_t kDarwinLioWrite = 2;
+constexpr std::int32_t kDarwinLioNowait = 1;
+constexpr std::int32_t kDarwinLioWait = 2;
+constexpr std::int32_t kDarwinAioListioMax = 16;
+constexpr std::int32_t kDarwinAioProcessMax = 16; // CONFIG_AIO_PROCESS_MAX (MacOSX medium)
+constexpr std::int32_t kDarwinAioMax = 90;        // CONFIG_AIO_MAX (MacOSX medium)
+constexpr std::int32_t kDarwinAioThreads = 4;     // CONFIG_AIO_THREAD_COUNT (MacOSX medium)
+constexpr std::int32_t kDarwinSigevNone = 0;
+constexpr std::int32_t kDarwinSigevSignal = 1;
+constexpr std::int32_t kDarwinSigevThread = 3;
+constexpr std::int32_t kDarwinSigevKevent = 4;
 constexpr std::uint32_t kDarwinNoteTrigger = 0x01000000U;
 constexpr std::uint32_t kDarwinNoteFfAnd = 0x40000000U;
 constexpr std::uint32_t kDarwinNoteFfOr = 0x80000000U;
@@ -963,6 +995,7 @@ constexpr std::uint32_t kDarwinErrnoEnotconn = 57;
 constexpr std::uint32_t kDarwinErrnoEshutdown = 58;
 constexpr std::uint32_t kDarwinErrnoEconnrefused = 61;
 constexpr std::uint32_t kDarwinErrnoEnoattr = 93;
+constexpr std::uint32_t kDarwinErrnoEcanceled = 89;
 constexpr std::uint32_t kDarwinErrnoEopnotsupp = 102;
 constexpr std::uint32_t kDarwinErrnoEnametoolong = 63;
 constexpr std::uint32_t kDarwinErrnoEtimedout = 60;
@@ -1643,12 +1676,30 @@ public:
         return {result.status, {}, {result.status.device, 0}, result.error};
     }
 
+    virtual void set_active_thread_id(std::uint64_t thread_id) noexcept {
+        static_cast<void>(thread_id);
+    }
+
+    virtual void clear_thread_directory(std::uint64_t thread_id) noexcept {
+        static_cast<void>(thread_id);
+    }
+
     [[nodiscard]] virtual HostDirectoryChangeResult change_directory(std::string_view path) {
         static_cast<void>(path);
         return {kDarwinErrnoEnosys};
     }
 
     [[nodiscard]] virtual HostDirectoryChangeResult change_directory_fd(std::int32_t fd) {
+        static_cast<void>(fd);
+        return {kDarwinErrnoEbadf};
+    }
+
+    [[nodiscard]] virtual HostDirectoryChangeResult change_thread_directory(std::string_view path) {
+        static_cast<void>(path);
+        return {kDarwinErrnoEnosys};
+    }
+
+    [[nodiscard]] virtual HostDirectoryChangeResult change_thread_directory_fd(std::int32_t fd) {
         static_cast<void>(fd);
         return {kDarwinErrnoEbadf};
     }

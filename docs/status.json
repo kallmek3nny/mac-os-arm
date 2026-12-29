@@ -1,8 +1,8 @@
 {
   "verified_date": "2026-12-29",
-  "source_revision": "f812c7488eae2d1d2d0ed3c3ce17d785189f9a68",
+  "source_revision": "53a8a211641ad6bf28f02100f8d30b693241797c",
   "platform": "Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3",
-  "core_test_count": 88,
+  "core_test_count": 89,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
   "tests": [
     "macos-system-boot-control",
@@ -80,6 +80,7 @@
     "mach-notify-vm-fcntl",
     "sendmsgx-portinfo",
     "modern-bsd-syscalls",
+    "posix-aio-pthread-chdir",
     "mach-host-discovery",
     "mach-clock-services",
     "mach-deadline-waits",

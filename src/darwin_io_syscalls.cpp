@@ -1,4 +1,5 @@
 #include "darwin_io_syscalls.hpp"
+#include "darwin_signal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -225,6 +226,217 @@ void encode_kevent(std::span<std::byte> bytes, const DarwinHostServices::DarwinK
     const auto sec_ns = sec_u > max_u64 / 1000000000ULL ? max_u64 : sec_u * 1000000000ULL;
     duration_ns = add_saturated(sec_ns, static_cast<std::uint64_t>(nsec));
     return true;
+}
+
+// XNU bsd/sys/signal.h user64_sigevent (32 bytes) & bsd/sys/aio.h user64_aiocb (80 bytes).
+struct GuestSigevent {
+    std::int32_t notify{};
+    std::int32_t signo{};
+    std::uint64_t value{};
+};
+
+struct GuestAiocb {
+    std::int32_t fd{-1};
+    std::int64_t offset{};
+    std::uint64_t buf{};
+    std::uint64_t nbytes{};
+    std::int32_t reqprio{};
+    GuestSigevent sigev{};
+    std::int32_t lio_opcode{};
+};
+
+enum class AioOp { read, write, fsync, dsync, nop };
+
+[[nodiscard]] bool read_guest_sigevent(const GuestAddressSpace& vm, std::uint64_t addr, GuestSigevent& out) {
+    std::array<std::byte, 32> raw{};
+    if (!vm.read(addr, raw)) return false;
+    out.notify = static_cast<std::int32_t>(read_u32_le(raw, 0U));
+    out.signo = static_cast<std::int32_t>(read_u32_le(raw, 4U));
+    out.value = read_u64_le(raw, 8U);
+    return true;
+}
+
+[[nodiscard]] bool read_guest_aiocb(const GuestAddressSpace& vm, std::uint64_t addr, GuestAiocb& out) {
+    std::array<std::byte, 80> raw{};
+    if (!vm.read(addr, raw)) return false;
+    out.fd = static_cast<std::int32_t>(read_u32_le(raw, 0U));
+    out.offset = static_cast<std::int64_t>(read_u64_le(raw, 8U));
+    out.buf = read_u64_le(raw, 16U);
+    out.nbytes = read_u64_le(raw, 24U);
+    out.reqprio = static_cast<std::int32_t>(read_u32_le(raw, 32U));
+    out.sigev.notify = static_cast<std::int32_t>(read_u32_le(raw, 40U));
+    out.sigev.signo = static_cast<std::int32_t>(read_u32_le(raw, 44U));
+    out.sigev.value = read_u64_le(raw, 48U);
+    out.lio_opcode = static_cast<std::int32_t>(read_u32_le(raw, 72U));
+    return true;
+}
+
+[[nodiscard]] std::uint32_t validate_aio_sigevent(const GuestSigevent& sev) noexcept {
+    switch (sev.notify) {
+    case kDarwinSigevNone:
+        return 0U;
+    case kDarwinSigevSignal:
+        if (sev.signo <= 0 || static_cast<std::uint32_t>(sev.signo) >= kDarwinNsig ||
+            static_cast<std::uint32_t>(sev.signo) == kDarwinSigkill ||
+            static_cast<std::uint32_t>(sev.signo) == kDarwinSigstop) {
+            return kDarwinErrnoEinval;
+        }
+        return 0U;
+    case kDarwinSigevKevent:
+        return sev.signo > 0 ? 0U : kDarwinErrnoEinval;
+    case kDarwinSigevThread:
+    default:
+        return kDarwinErrnoEinval;
+    }
+}
+
+[[nodiscard]] std::uint32_t validate_aio_entry(DarwinHostServices& host, const GuestAiocb& cb, AioOp op) {
+    if (op == AioOp::nop) return 0U;
+    if (op == AioOp::read || op == AioOp::write) {
+        if (cb.nbytes > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
+            cb.buf == 0U || cb.offset < 0) {
+            return kDarwinErrnoEinval;
+        }
+    }
+    if (const auto err = validate_aio_sigevent(cb.sigev); err != 0U) return err;
+    if (cb.fd < 0) return kDarwinErrnoEbadf;
+    const bool for_write = (op != AioOp::read);
+    const auto desc = host.random_access_status(cb.fd, for_write);
+    if (!desc) {
+        // Directories are vnodes in XNU (aio_validate allows them; read fails later with EISDIR).
+        if (!for_write && desc.error == kDarwinErrnoEisdir) return 0U;
+        return desc.error;
+    }
+    return 0U;
+}
+
+void execute_aio_op(
+    GuestAddressSpace& vm,
+    DarwinHostServices& host,
+    const GuestAiocb& cb,
+    AioOp op,
+    std::uint32_t& error_out,
+    std::int64_t& return_out) {
+
+    error_out = 0U;
+    return_out = 0;
+    if (op == AioOp::nop) {
+        // XNU kern_aio.c workq_aio_process_entry: LIO_NOP completes with EINVAL, returnval=0.
+        error_out = kDarwinErrnoEinval;
+        return;
+    }
+    if (op == AioOp::fsync || op == AioOp::dsync) {
+        const auto synced = host.synchronize_file(cb.fd, op == AioOp::dsync);
+        if (!synced) {
+            error_out = synced.error;
+            return_out = -1;
+        }
+        return;
+    }
+
+    constexpr std::int64_t kMaxOff = std::numeric_limits<std::int64_t>::max();
+    if (op == AioOp::read) {
+        std::uint64_t remaining = std::min<std::uint64_t>(cb.nbytes, static_cast<std::uint64_t>(kMaxOff - cb.offset));
+        std::uint64_t total = 0U;
+        std::array<std::byte, kMaxSocketIoChunk> chunk{};
+        while (remaining != 0U) {
+            const std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, chunk.size()));
+            if (!vm.probe_write(cb.buf + total, want)) {
+                error_out = kDarwinErrnoEfault;
+                break;
+            }
+            const auto rr = host.read_at(cb.fd, std::span{chunk}.first(want), cb.offset + static_cast<std::int64_t>(total));
+            if (!rr) {
+                if (total == 0U || (rr.error != kDarwinErrnoEintr && rr.error != kDarwinErrnoEagain)) {
+                    error_out = rr.error;
+                }
+                break;
+            }
+            const auto got = static_cast<std::size_t>(std::min<std::uint64_t>(rr.bytes_read, want));
+            if (got == 0U) break;
+            if (!vm.write(cb.buf + total, std::span<const std::byte>{chunk.data(), got})) {
+                error_out = kDarwinErrnoEfault;
+                break;
+            }
+            total += got;
+            remaining -= got;
+            if (got < want) break;
+        }
+        return_out = static_cast<std::int64_t>(total);
+        return;
+    }
+
+    // AioOp::write
+    const auto dflags = host.descriptor_flags(cb.fd);
+    const bool append = dflags && (dflags.status_flags & kDarwinOpenAppend) != 0U;
+    if (!append && cb.offset == kMaxOff) {
+        error_out = kDarwinErrnoEfbig;
+        return;
+    }
+    std::uint64_t remaining = append
+        ? cb.nbytes
+        : std::min<std::uint64_t>(cb.nbytes, static_cast<std::uint64_t>(kMaxOff - cb.offset));
+    std::uint64_t total = 0U;
+    std::array<std::byte, kMaxSocketIoChunk> chunk{};
+    while (remaining != 0U) {
+        const std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, chunk.size()));
+        if (!vm.read(cb.buf + total, std::span{chunk}.first(want))) {
+            error_out = kDarwinErrnoEfault;
+            break;
+        }
+        const auto wr = append
+            ? host.write(cb.fd, std::span<const std::byte>{chunk.data(), want})
+            : host.write_at(cb.fd, std::span<const std::byte>{chunk.data(), want}, cb.offset + static_cast<std::int64_t>(total));
+        if (!wr) {
+            if (total == 0U || (wr.error != kDarwinErrnoEintr && wr.error != kDarwinErrnoEagain)) {
+                error_out = wr.error;
+            }
+            break;
+        }
+        const auto wrote = static_cast<std::size_t>(std::min<std::uint64_t>(wr.bytes_written, want));
+        total += wrote;
+        remaining -= wrote;
+        if (wrote < want) break;
+    }
+    return_out = static_cast<std::int64_t>(total);
+}
+
+[[nodiscard]] bool register_aio_kevent(
+    DarwinHostServices& host,
+    std::int32_t kq_fd,
+    std::uint64_t aiocbp,
+    std::uint64_t udata,
+    std::uint32_t error_val,
+    std::int64_t return_val) {
+    DarwinHostServices::DarwinKevent kev{};
+    kev.ident = aiocbp;
+    kev.filter = kDarwinEvfiltAio;
+    kev.flags = kDarwinEvAdd | kDarwinEvEnable | kDarwinEvClear | kDarwinEvOneshot | kDarwinEvFlag0;
+    kev.fflags = 1U;
+    kev.data = 0;
+    kev.udata = udata;
+    kev.ext = {error_val, static_cast<std::uint64_t>(return_val)};
+    const auto reg = host.poll_kqueue(kq_fd, std::span<const DarwinHostServices::DarwinKevent>{&kev, 1U}, {}, 0ULL, 0U);
+    return static_cast<bool>(reg);
+}
+
+[[nodiscard]] bool fd_is_vnode_for_aio_cancel(DarwinHostServices& host, std::int32_t fd) {
+    if (fd < 0) return false;
+    const auto st = host.file_status(fd);
+    if (st) {
+        const auto type = static_cast<std::uint16_t>(st.status.mode & kDarwinModeTypeMask);
+        return type == kDarwinModeRegular || type == kDarwinModeDirectory ||
+               type == kDarwinModeSymlink || type == kDarwinModeCharDevice ||
+               type == kDarwinModeBlockDevice;
+    }
+    if (st.error == kDarwinErrnoEnosys) {
+        const auto rd = host.random_access_status(fd, false);
+        if (rd || rd.error == kDarwinErrnoEisdir) return true;
+        if (rd.error == kDarwinErrnoEspipe) return false;
+        const auto wr = host.random_access_status(fd, true);
+        return static_cast<bool>(wr) || wr.error == kDarwinErrnoEisdir;
+    }
+    return false;
 }
 
 } // namespace
@@ -497,7 +709,10 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
             if (!address_space.read(changelist_addr, raw)) return reject(kDarwinErrnoEfault);
             changes.reserve(static_cast<std::size_t>(nchanges));
             for (std::size_t i = 0; i < static_cast<std::size_t>(nchanges); ++i) {
-                changes.push_back(decode_kevent(std::span{raw}.subspan(i * entry_size, entry_size), is64));
+                auto ch = decode_kevent(std::span{raw}.subspan(i * entry_size, entry_size), is64);
+                // XNU kern_event.c: strip EV_SYSFLAGS (including EV_FLAG0/EV_KERNEL) from userspace changes.
+                ch.flags = static_cast<std::uint16_t>(ch.flags & ~kDarwinEvSysflags);
+                changes.push_back(ch);
             }
         }
 
@@ -533,6 +748,12 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
                 encode_kevent(std::span{raw}.subspan(i * entry_size, entry_size), events[i], is64);
             }
             if (!address_space.write(eventlist_addr, raw)) return reject(kDarwinErrnoEfault);
+            // XNU kern_aio.c filt_aioprocess: delivering EVFILT_AIO reaps the completed entry.
+            for (std::size_t i = 0; i < polled.event_count; ++i) {
+                if (events[i].filter == kDarwinEvfiltAio && (events[i].flags & kDarwinEvError) == 0U) {
+                    (void)context.aio().erase_done(events[i].ident);
+                }
+            }
         }
         set_success(state, polled.event_count);
         return finish();
@@ -1498,6 +1719,209 @@ SyscallDispatchResult dispatch_darwin_io_or_socket(
         write_u64_le(len_bytes, 0U, total_sent);
         if (!address_space.write(len_ptr, len_bytes)) return reject(kDarwinErrnoEfault);
         if (send_err != 0U) return reject(send_err);
+        set_success(state, 0U);
+        return finish();
+    }
+
+    case kDarwinSysAioRead:
+    case kDarwinSysAioWrite:
+    case kDarwinSysAioFsync: {
+        // XNU #318 aio_read(aiocbp), #319 aio_write(aiocbp), #313 aio_fsync(op, aiocbp).
+        AioOp op = (syscall_number == kDarwinSysAioRead) ? AioOp::read : AioOp::write;
+        std::uint64_t aiocbp = state.x[0];
+        if (syscall_number == kDarwinSysAioFsync) {
+            const auto fsync_op = static_cast<std::uint32_t>(state.x[0]);
+            aiocbp = state.x[1];
+            if (fsync_op == kDarwinOpenFsync || fsync_op == 0U) {
+                op = AioOp::fsync;
+            } else if (fsync_op == kDarwinOpenDsync) {
+                op = AioOp::dsync;
+            } else {
+                return reject(kDarwinErrnoEinval);
+            }
+        }
+        GuestAiocb cb{};
+        if (!read_guest_aiocb(address_space, aiocbp, cb) || validate_aio_entry(host, cb, op) != 0U) {
+            return reject(kDarwinErrnoEagain);
+        }
+        auto& aio = context.aio();
+        if (aio.done.size() >= GuestAioState::kMaxRequestsPerProcess || aio.is_queued(aiocbp)) {
+            return reject(kDarwinErrnoEagain);
+        }
+        if (cb.sigev.notify == kDarwinSigevKevent) {
+            // Validate kqueue descriptor before performing I/O (XNU aio_register_kevent).
+            const auto probe = host.poll_kqueue(cb.sigev.signo, {}, {}, 0ULL, 0U);
+            if (!probe) return reject(kDarwinErrnoEagain);
+        }
+        std::uint32_t err_val = 0U;
+        std::int64_t ret_val = 0;
+        execute_aio_op(address_space, host, cb, op, err_val, ret_val);
+        aio.done.push_back({aiocbp, cb.fd, err_val, ret_val});
+        if (cb.sigev.notify == kDarwinSigevKevent) {
+            if (!register_aio_kevent(host, cb.sigev.signo, aiocbp, cb.sigev.value, err_val, ret_val)) {
+                (void)aio.erase_done(aiocbp);
+                return reject(kDarwinErrnoEagain);
+            }
+        } else if (cb.sigev.notify == kDarwinSigevSignal) {
+            post_process_signal(context, static_cast<std::uint32_t>(cb.sigev.signo), 0U);
+        }
+        context.wake_aio_suspend_waiters(aiocbp);
+        set_success(state, 0U);
+        return finish();
+    }
+
+    case kDarwinSysAioError: {
+        // XNU #317: int aio_error(user_addr_t aiocbp) -> returns entry errorval (0 on success) or EINVAL.
+        const auto* entry = context.aio().find_done(state.x[0]);
+        if (entry == nullptr) return reject(kDarwinErrnoEinval);
+        set_success(state, entry->error_val);
+        return finish();
+    }
+
+    case kDarwinSysAioReturn: {
+        // XNU #314: ssize_t aio_return(user_addr_t aiocbp) -> reaps entry and returns returnval, or EINVAL.
+        GuestAioEntry entry{};
+        if (!context.aio().erase_done(state.x[0], &entry)) return reject(kDarwinErrnoEinval);
+        set_success(state, static_cast<std::uint64_t>(entry.return_val));
+        return finish();
+    }
+
+    case kDarwinSysAioCancel: {
+        // XNU #316: int aio_cancel(int fd, user_addr_t aiocbp)
+        const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const std::uint64_t aiocbp = state.x[1];
+        if (fd != 0 && !fd_is_vnode_for_aio_cancel(host, fd)) {
+            return reject(kDarwinErrnoEbadf);
+        }
+        const auto& aio = context.aio();
+        if (!aio.has_any_work()) {
+            set_success(state, kDarwinAioAlldone);
+            return finish();
+        }
+        if (aiocbp != 0U) {
+            GuestAiocb cb{};
+            if (!read_guest_aiocb(address_space, aiocbp, cb)) return reject(kDarwinErrnoEagain);
+            if (cb.fd != fd) return reject(kDarwinErrnoEbadf);
+        }
+        for (const auto& entry : aio.done) {
+            if (entry.fd == fd && (aiocbp == 0U || entry.user_aiocbp == aiocbp)) {
+                set_success(state, kDarwinAioAlldone);
+                return finish();
+            }
+        }
+        return reject(kDarwinErrnoEbadf);
+    }
+
+    case kDarwinSysAioSuspend:
+    case kDarwinSysAioSuspendNocancel: {
+        // XNU #315/#421: int aio_suspend(aiocblist, nent, timeoutp)
+        const std::uint64_t list_addr = state.x[0];
+        const auto nent = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
+        const std::uint64_t timeout_addr = state.x[2];
+        const auto& aio = context.aio();
+        if (!aio.has_any_work()) {
+            return reject(from_io_resume ? kDarwinErrnoEagain : kDarwinErrnoEinval);
+        }
+        if (nent < 1 || nent > kDarwinAioProcessMax) {
+            return reject(kDarwinErrnoEinval);
+        }
+        bool has_timeout = (timeout_addr != 0U);
+        std::uint64_t duration_ns = 0U;
+        if (has_timeout) {
+            std::uint32_t terr = 0U;
+            if (!read_timeout_timespec(address_space, timeout_addr, duration_ns, terr)) {
+                // XNU kern_aio.c:1188 maps copyin fault on timeoutp to EAGAIN, invalid values to EINVAL.
+                return reject(terr == kDarwinErrnoEfault ? kDarwinErrnoEagain : terr);
+            }
+        }
+        std::vector<std::byte> raw(static_cast<std::size_t>(nent) * 8U);
+        if (!address_space.read(list_addr, raw)) return reject(kDarwinErrnoEagain);
+        std::vector<std::uint64_t> ptrs;
+        ptrs.reserve(static_cast<std::size_t>(nent));
+        for (std::int32_t i = 0; i < nent; ++i) {
+            const std::uint64_t p = read_u64_le(raw, static_cast<std::size_t>(i) * 8U);
+            if (p == 0U) continue;
+            if (aio.find_done(p) != nullptr) {
+                set_success(state, 0U);
+                return finish();
+            }
+            ptrs.push_back(p);
+        }
+        if ((has_timeout && duration_ns == 0U) || from_io_resume || !cooperative) {
+            return reject(kDarwinErrnoEagain);
+        }
+        const std::uint64_t deadline = has_timeout ? add_saturated(current_time_ns(host), duration_ns) : 0U;
+        GuestIoWaitSpec spec{};
+        spec.mode = GuestIoWaitMode::aio_suspend;
+        spec.aio_pointers = std::move(ptrs);
+        return park_io(state, context, current_thread, syscall_number, std::move(spec), deadline);
+    }
+
+    case kDarwinSysLioListio: {
+        // XNU #320: int lio_listio(int mode, user_addr_t aiocblist, int nent, user_addr_t sigp)
+        const auto mode = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const std::uint64_t list_addr = state.x[1];
+        const auto nent = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[2]));
+        const std::uint64_t sigp = state.x[3];
+        if (mode != kDarwinLioNowait && mode != kDarwinLioWait) return reject(kDarwinErrnoEinval);
+        if (nent < 1 || nent > kDarwinAioListioMax) return reject(kDarwinErrnoEinval);
+        GuestSigevent list_sig{};
+        if (sigp != 0U) {
+            if (!read_guest_sigevent(address_space, sigp, list_sig)) return reject(kDarwinErrnoEagain);
+            if (const auto serr = validate_aio_sigevent(list_sig); serr != 0U) return reject(serr);
+        }
+        std::vector<std::byte> raw(static_cast<std::size_t>(nent) * 8U);
+        if (!address_space.read(list_addr, raw)) return reject(kDarwinErrnoEagain);
+
+        struct ParsedLioItem {
+            std::uint64_t aiocbp{};
+            GuestAiocb cb{};
+            AioOp op{AioOp::nop};
+        };
+        std::vector<ParsedLioItem> items;
+        items.reserve(static_cast<std::size_t>(nent));
+        for (std::int32_t i = 0; i < nent; ++i) {
+            const std::uint64_t p = read_u64_le(raw, static_cast<std::size_t>(i) * 8U);
+            if (p == 0U) continue;
+            ParsedLioItem item{};
+            item.aiocbp = p;
+            if (!read_guest_aiocb(address_space, p, item.cb)) return reject(kDarwinErrnoEagain);
+            if (item.cb.lio_opcode == kDarwinLioRead) item.op = AioOp::read;
+            else if (item.cb.lio_opcode == kDarwinLioWrite) item.op = AioOp::write;
+            else if (item.cb.lio_opcode == kDarwinLioNop) item.op = AioOp::nop;
+            else return reject(kDarwinErrnoEagain);
+            if (validate_aio_entry(host, item.cb, item.op) != 0U) return reject(kDarwinErrnoEagain);
+            if (mode == kDarwinLioNowait && item.cb.sigev.notify != kDarwinSigevKevent) {
+                item.cb.sigev = list_sig;
+            }
+            items.push_back(item);
+        }
+        if (items.empty()) {
+            set_success(state, 0U);
+            return finish();
+        }
+        auto& aio = context.aio();
+        std::uint32_t result = 0U;
+        std::size_t submitted = 0U;
+        for (const auto& item : items) {
+            if (aio.done.size() >= GuestAioState::kMaxRequestsPerProcess || aio.is_queued(item.aiocbp)) {
+                result = kDarwinErrnoEagain;
+                continue;
+            }
+            std::uint32_t err_val = 0U;
+            std::int64_t ret_val = 0;
+            execute_aio_op(address_space, host, item.cb, item.op, err_val, ret_val);
+            aio.done.push_back({item.aiocbp, item.cb.fd, err_val, ret_val});
+            ++submitted;
+            if (mode == kDarwinLioNowait && item.cb.sigev.notify == kDarwinSigevKevent) {
+                (void)register_aio_kevent(host, item.cb.sigev.signo, item.aiocbp, item.cb.sigev.value, err_val, ret_val);
+            }
+            context.wake_aio_suspend_waiters(item.aiocbp);
+        }
+        if (mode == kDarwinLioNowait && submitted > 0U && list_sig.notify == kDarwinSigevSignal) {
+            post_process_signal(context, static_cast<std::uint32_t>(list_sig.signo), 0U);
+        }
+        if (result != 0U) return reject(result);
         set_success(state, 0U);
         return finish();
     }
