@@ -6667,6 +6667,174 @@ SyscallDispatchResult dispatch_darwin_syscall(
         }
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
+    case kDarwinSysMemorystatusControl: {
+        // XNU #440: int memorystatus_control(command, pid, flags, buffer, buffersize)
+        const auto cmd = static_cast<std::uint32_t>(state.x[0]);
+        const auto pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
+        const auto flags = static_cast<std::uint32_t>(state.x[2]);
+        const bool unpriv_cmd =
+            (cmd == kDarwinMemstatCmdSetFreezable || cmd == kDarwinMemstatCmdGetFreezable || cmd == kDarwinMemstatCmdGetFrozen);
+        if (!unpriv_cmd) {
+            set_error(state, kDarwinErrnoEperm);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (pid == 0) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (cmd == kDarwinMemstatCmdSetFreezable && flags != 0U) {
+            // Re-enabling freezable requires root or com.apple.private.memorystatus entitlement.
+            set_error(state, kDarwinErrnoEperm);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (pid != static_cast<std::int32_t>(context.process_id())) {
+            set_error(state, cmd == kDarwinMemstatCmdGetFrozen ? kDarwinErrnoEperm : kDarwinErrnoEsrch);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (cmd == kDarwinMemstatCmdSetFreezable) {
+            context.set_process_freezable(false);
+            set_success(state, 0U);
+        } else if (cmd == kDarwinMemstatCmdGetFreezable) {
+            set_success(state, context.process_freezable() ? 1U : 0U);
+        } else {
+            set_success(state, 0U); // not frozen
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysProcessPolicy: {
+        // XNU #323: int process_policy(scope, action, policy, subtype, attrp, target_pid, target_threadid)
+        const auto scope = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+        const auto action = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));
+        const auto policy = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[2]));
+        const auto subtype = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[3]));
+        const std::uint64_t attrp = state.x[4];
+        const auto target_pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[5]));
+        const std::uint64_t target_tid = state.x[6];
+        if (scope != kDarwinProcPolicyScopeProcess && scope != kDarwinProcPolicyScopeThread) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (target_pid != 0 && target_pid != static_cast<std::int32_t>(context.process_id())) {
+            set_error(state, kDarwinErrnoEsrch);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (policy == kDarwinProcPolicyBackground || policy == kDarwinProcPolicyHardwareAccess) {
+            set_error(state, kDarwinErrnoEnotsup);
+        } else if (policy == kDarwinProcPolicyResourceStarvation) {
+            if ((subtype != 0 && subtype != 1) || action != kDarwinProcPolicyActionRestore) {
+                set_error(state, kDarwinErrnoEinval);
+            } else {
+                set_success(state, 0U);
+            }
+        } else if (policy == kDarwinProcPolicyResourceUsage) {
+            if (subtype == kDarwinProcPolicyRusageCpu) {
+                if (action == kDarwinProcPolicyActionGet) {
+                    if (!address_space.write(attrp, context.process_cpu_usage_policy())) set_error(state, kDarwinErrnoEfault);
+                    else set_success(state, 0U);
+                } else if (action == kDarwinProcPolicyActionApply || action == kDarwinProcPolicyActionSet) {
+                    std::array<std::byte, 24> attr{};
+                    if (!address_space.read(attrp, attr)) set_error(state, kDarwinErrnoEfault);
+                    else {
+                        context.process_cpu_usage_policy() = attr;
+                        set_success(state, 0U);
+                    }
+                } else if (action == kDarwinProcPolicyActionRestore) {
+                    context.process_cpu_usage_policy().fill(std::byte{0});
+                    set_success(state, 0U);
+                } else if (action == kDarwinProcPolicyActionEnable) {
+                    set_success(state, 0U);
+                } else {
+                    set_error(state, kDarwinErrnoEinval);
+                }
+            } else if (subtype >= 0 && subtype <= 6) {
+                set_error(state, kDarwinErrnoEnotsup);
+            } else {
+                set_error(state, kDarwinErrnoEinval);
+            }
+        } else if (policy == kDarwinProcPolicyNoSmt || policy == kDarwinProcPolicyTecs) {
+            const std::uint64_t self_tid = current_thread != nullptr ? current_thread->thread_id : context.thread_id();
+            if (action != kDarwinProcPolicyActionApply ||
+                (scope == kDarwinProcPolicyScopeThread && target_tid != self_tid)) {
+                set_error(state, kDarwinErrnoEinval);
+            } else {
+                set_success(state, 0U);
+            }
+        } else {
+            set_error(state, kDarwinErrnoEinval);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysFsctl:
+    case kDarwinSysFfsctl: {
+        // XNU #242 fsctl(path, cmd, data, options) & #245 ffsctl(fd, cmd, data, options)
+        const bool is_fd = (syscall_number == kDarwinSysFfsctl);
+        const auto cmd = static_cast<std::uint32_t>(state.x[1]);
+        const std::uint64_t data_va = state.x[2];
+        const auto options = static_cast<std::uint32_t>(state.x[3]);
+        if (!is_fd && cmd == kDarwinFsiocFdOnlyOpenOnce) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const std::uint32_t parm_len = (cmd >> 16U) & 0x1fffU;
+        if (parm_len > 4096U) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        HostStatResult st{};
+        if (is_fd) {
+            const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
+            st = fd < 0 ? HostStatResult{{}, kDarwinErrnoEbadf} : host.file_status(fd);
+        } else {
+            const auto copied = copy_guest_path(address_space, state.x[0]);
+            if (copied.error != 0U) {
+                set_error(state, copied.error);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            st = (options & kDarwinFsoptNofollow) != 0U
+                ? host.link_status(copied.path)
+                : host.path_status(copied.path);
+        }
+        if (!st) {
+            set_error(state, st.error);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        const auto ftype = static_cast<std::uint16_t>(st.status.mode & kDarwinModeTypeMask);
+        if (ftype == kDarwinModeCharDevice || ftype == kDarwinModeBlockDevice) {
+            set_error(state, kDarwinErrnoEnotty);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (cmd == kDarwinFsiocSyncVolume) {
+            std::array<std::byte, 4> flags_in{};
+            if (!address_space.read(data_va, flags_in)) set_error(state, kDarwinErrnoEfault);
+            else set_success(state, 0U);
+        } else if (is_fd && cmd == kDarwinFsiocFdOnlyOpenOnce) {
+            std::array<std::byte, 4> out{};
+            store_guest_word(out, 0U, 1U, 4U);
+            if (!address_space.write(data_va, out)) set_error(state, kDarwinErrnoEfault);
+            else set_success(state, 0U);
+        } else {
+            set_error(state, kDarwinErrnoEnotsup);
+        }
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysVmPressureMonitor: {
+        // XNU #296: int vm_pressure_monitor(wait_for_pressure, nsecs_monitored, uint32_t *pages_reclaimed)
+        const std::uint64_t reclaimed_va = state.x[2];
+        if (reclaimed_va != 0U) {
+            std::array<std::byte, 4> zero{};
+            if (!address_space.write(reclaimed_va, zero)) {
+                set_error(state, kDarwinErrnoEfault);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
+        set_success(state, 0U);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    }
+    case kDarwinSysProcUuidPolicy:
+    case kDarwinSysVfsPurge:
+        // XNU #452 proc_uuid_policy and #455 vfs_purge require root privileges.
+        set_error(state, kDarwinErrnoEperm);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     case kDarwinSysFreadlink: {
         // XNU #551: int freadlink(int fd, user_addr_t buf, user_size_t bufsize)
         const auto fd = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));

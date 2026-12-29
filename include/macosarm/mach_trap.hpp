@@ -721,6 +721,10 @@ public:
         bool canceled{};
         bool disabled{};
     };
+    [[nodiscard]] bool process_freezable() const noexcept { return process_freezable_; }
+    void set_process_freezable(bool value) noexcept { process_freezable_ = value; }
+    [[nodiscard]] std::array<std::byte, 24>& process_cpu_usage_policy() noexcept { return cpu_usage_policy_; }
+    [[nodiscard]] const std::array<std::byte, 24>& process_cpu_usage_policy() const noexcept { return cpu_usage_policy_; }
     [[nodiscard]] ThreadCancelState& thread_cancel_state(std::uint64_t tid) { return thread_cancel_[tid]; }
     [[nodiscard]] std::int32_t get_iopolicy(std::int32_t scope, std::int32_t iotype, std::uint64_t tid) const noexcept {
         const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(scope)) << 32U) |
@@ -1157,6 +1161,8 @@ private:
     std::uint32_t umask_{0022U};
     std::uint64_t slice_instructions_{};
     std::uint32_t user_faults_{};
+    bool process_freezable_{true};
+    std::array<std::byte, 24> cpu_usage_policy_{};
     std::int32_t process_priority_{0};
     std::unordered_map<std::uint64_t, std::string> thread_names_;
     std::unordered_map<std::uint64_t, ThreadCancelState> thread_cancel_;
