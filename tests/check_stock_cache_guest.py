@@ -87,7 +87,7 @@ def check_utilities(runner, cache, sysroot):
     required = [
         (["/usr/bin/true"], b"", None, 20000000),
         (["/usr/bin/id", "-u"], b"501\n", None, 20000000),
-        (["/usr/bin/id", "-G"], b"20\n", None, 20000000),
+        (["/usr/bin/id", "-G"], b"20 80\n", None, 20000000),
         (["/usr/bin/uname", "-m"], b"arm64\n", None, 20000000),
         (["/usr/bin/uname", "-a"],
          b"Darwin macosarm 26.0.0 Darwin Kernel Version 26.0.0: macosarm/ARM64 arm64\n", None, 20000000),
