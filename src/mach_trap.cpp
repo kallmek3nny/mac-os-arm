@@ -3875,7 +3875,7 @@ MachTrapDispatchResult dispatch_mach_trap(
             if (error != MachTrapDispatchError::none) return {error, trap_number, 0};
         }
         return dispatch_mach_port(state, address_space, context, trap_number);
-    case -40: { // _kernelrpc_mach_port_get_attributes_trap(target, name, flavor, info_out, count_inout)
+    case kMachTrapPortGetAttributes: { // _kernelrpc_mach_port_get_attributes_trap(target, name, flavor, info_out, count_inout)
         if (!valid_task_target(state, context)) return guest_mach_return(state, trap_number, kMachSendInvalidDest);
         const auto name = static_cast<std::uint32_t>(state.x[1]);
         const auto flavor = static_cast<std::uint32_t>(state.x[2]);
@@ -4060,8 +4060,8 @@ MachTrapDispatchResult dispatch_mach_trap(
         }
         return {MachTrapDispatchError::none, trap_number, 0};
     }
-    case -44: // task_name_for_pid(target_tport, pid, &tn)
-    case -45: { // task_for_pid(target_tport, pid, &t)
+    case kMachTrapTaskNameForPid: // task_name_for_pid(target_tport, pid, &tn)
+    case kMachTrapTaskForPid: { // task_for_pid(target_tport, pid, &t)
         const auto pid = static_cast<std::int32_t>(state.x[1]);
         const auto out_va = state.x[2];
         if (pid == static_cast<std::int32_t>(context.process_id())) {
@@ -4073,7 +4073,7 @@ MachTrapDispatchResult dispatch_mach_trap(
         }
         return {MachTrapDispatchError::none, trap_number, 0};
     }
-    case -46: { // pid_for_task(t, &pid)
+    case kMachTrapPidForTask: { // pid_for_task(t, &pid)
         const auto tport = static_cast<std::uint32_t>(state.x[0]);
         const auto out_va = state.x[1];
         if (tport == context.task_self_port()) {
@@ -4135,6 +4135,37 @@ MachTrapDispatchResult dispatch_mach_trap(
         }
         return guest_mach_return(state, trap_number, kMachKernSuccess);
     }
+    case kMachTrapTaskDyldProcessInfoNotifyGet: {
+        // XNU osfmk/kern/mach_kernelrpc.c:617:
+        // task_dyld_process_info_notify_get_trap(names_addr, names_count_addr)
+        const std::uint64_t names_addr = state.x[0];
+        const std::uint64_t count_addr = state.x[1];
+        if (names_addr == 0U || count_addr == 0U) {
+            return guest_mach_return(state, trap_number, kMachKernInvalidArgument);
+        }
+        std::array<std::byte, 4> cnt_bytes{};
+        if (!address_space.read(count_addr, cnt_bytes)) {
+            return guest_mach_return(state, trap_number, kMachKernInvalidAddress);
+        }
+        if (read_u32_le(cnt_bytes, 0) == 0U) {
+            return guest_mach_return(state, trap_number, kMachKernNoSpace);
+        }
+        write_u32_le(cnt_bytes, 0, 0U);
+        if (!address_space.write(count_addr, cnt_bytes)) {
+            return guest_mach_return(state, trap_number, kMachKernInvalidAddress);
+        }
+        return guest_mach_return(state, trap_number, kMachKernSuccess);
+    }
+    case kMachTrapMacxSwapon:
+    case kMachTrapMacxSwapoff:
+    case kMachTrapMacxTriggers:
+    case kMachTrapMacxBackingStoreSuspend:
+    case kMachTrapMacxBackingStoreRecovery:
+        // XNU bsd/vm/dp_backing_file.c: return ENOTSUP (45) on modern macOS.
+        return guest_mach_return(state, trap_number, 45U);
+    case kMachTrapExclavesCtl:
+        // XNU osfmk/kern/exclaves.c: KERN_NOT_SUPPORTED when exclaves unavailable.
+        return guest_mach_return(state, trap_number, kMachKernNotSupported);
     case kMachTrapDebugControlPortForPid:
         return guest_mach_return(state, trap_number, kMachKernFailure);
     case kMachTrapHostSelf:

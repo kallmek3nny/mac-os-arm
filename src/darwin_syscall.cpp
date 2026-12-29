@@ -4615,6 +4615,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysMkdir:
     case kDarwinSysRmdir:
     case kDarwinSysUnlink:
+    case kDarwinSysDelete:
     case kDarwinSysMkdirat:
     case kDarwinSysUnlinkat:
         return dispatch_path_mutation(state, address_space, host, syscall_number);
@@ -6851,9 +6852,12 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysSettimeofday:
     case kDarwinSysAdjtime:
     case kDarwinSysUnmount:
+    case kDarwinSysGetfh:
     case kDarwinSysFunmount:
     case kDarwinSysQuotactl:
     case kDarwinSysMount:
+    case kDarwinSysFhopen:
+    case kDarwinSysIdentitysvc:
     case kDarwinSysAudit:
     case kDarwinSysSetauid:
     case kDarwinSysSetauditAddr:
@@ -6861,15 +6865,42 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysMacMount:
     case kDarwinSysKasInfo:
     case kDarwinSysUsrctl:
+    case kDarwinSysSocketDelegate:
+    case kDarwinSysTelemetry:
     case kDarwinSysSystemOverride:
     case kDarwinSysStackSnapshotWithConfig:
     case kDarwinSysMicrostackshot:
+    case kDarwinSysGrabPgoData:
+    case kDarwinSysNexusOpen:
+    case kDarwinSysChannelOpen:
     case kDarwinSysFsSnapshot:
     case kDarwinSysFmount:
     case kDarwinSysPivotRoot:
+    case kDarwinSysTrackerAction:
+    case kDarwinSysDebugSyscallReject:
+    case kDarwinSysDebugSyscallRejectConfig:
+    case kDarwinSysGraftdmg:
     case kDarwinSysRecordSystemEvent:
+    case kDarwinSysUngraftdmg:
         // Require root / driver-extension / entitlement privileges per XNU.
         set_error(state, kDarwinErrnoEperm);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysUndelete:
+    case kDarwinSysPeeloff:
+        set_error(state, kDarwinErrnoEnotsup);
+        return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+    case kDarwinSysNexusRegister:
+    case kDarwinSysNexusDeregister:
+    case kDarwinSysNexusCreate:
+    case kDarwinSysNexusDestroy:
+    case kDarwinSysNexusGetOpt:
+    case kDarwinSysNexusSetOpt:
+    case kDarwinSysChannelGetInfo:
+    case kDarwinSysChannelSync:
+    case kDarwinSysChannelGetOpt:
+    case kDarwinSysChannelSetOpt:
+        // Skywalk nexus/channel descriptor operations with no open Skywalk FD -> EBADF.
+        set_error(state, kDarwinErrnoEbadf);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     case kDarwinSysMacGetFile:
     case kDarwinSysMacSetFile:
