@@ -1,8 +1,8 @@
 {
   "verified_date": "2026-12-29",
-  "source_revision": "adb8627ff4e61036fd6d22a6d59e2f713556be9b",
+  "source_revision": "f9064331e9298ffa5c722422716eef5d2022a0e1",
   "platform": "Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3",
-  "core_test_count": 106,
+  "core_test_count": 107,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
   "tests": [
     "macos-system-boot-control",
@@ -98,6 +98,7 @@
     "socket-options-extended",
     "kqueue-filters-and-unix-opts",
     "proc-fdsocket-and-thread-sched",
+    "commpage-capabilities",
     "mach-host-discovery",
     "mach-clock-services",
     "mach-deadline-waits",

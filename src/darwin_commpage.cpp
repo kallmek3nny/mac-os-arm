@@ -11,11 +11,51 @@ namespace macosarm {
 class DarwinCommpageBacking final : public MemoryBacking {
 public:
     DarwinCommpageBacking() {
+        const auto put_u16 = [&](std::size_t off, std::uint16_t v) {
+            bytes_[off + 0U] = static_cast<std::byte>(v & 0xffU);
+            bytes_[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xffU);
+        };
+        const auto put_u32 = [&](std::size_t off, std::uint32_t v) {
+            for (std::size_t i = 0U; i < 4U; ++i) bytes_[off + i] = static_cast<std::byte>((v >> (8U * i)) & 0xffU);
+        };
+        const auto put_u64 = [&](std::size_t off, std::uint64_t v) {
+            for (std::size_t i = 0U; i < 8U; ++i) bytes_[off + i] = static_cast<std::byte>((v >> (8U * i)) & 0xffU);
+        };
+        // XNU osfmk/arm/cpu_capabilities.h: honest ARM64 capabilities matching
+        // our Dynarmic + custom-emulated ISA (AdvSIMD/NEON, FP16, VFP, FMA,
+        // Crypto, LSE, CRC32, FCMA, DotProd, LRCPC, JSCVT, PAuth).
+        constexpr std::uint32_t kCaps32 =
+            0x00000008U | // kHasFeatFP16
+            0x00000040U | // kCache128
+            0x00000100U | // kHasAdvSIMD
+            0x00000200U | // kHasAdvSIMD_HPFPCvt
+            0x00000400U | // kHasVfp
+            0x00001000U | // kHasEvent
+            0x00002000U | // kHasFMA
+            (darwin_machine::cpu_count == 1 ? 0x00008000U : 0U) | // kUP
+            (static_cast<std::uint32_t>(darwin_machine::cpu_count) << 16U) | // kNumCPUs
+            0x01000000U | // kHasARMv8Crypto
+            0x02000000U | // kHasFeatLSE
+            0x04000000U;  // kHasARMv8Crc32
+        constexpr std::uint64_t kCaps64 =
+            static_cast<std::uint64_t>(kCaps32) |
+            0x0000000200000000ULL | // kHasFeatFCMA
+            0x0000040000000000ULL | // kHasFeatDotProd
+            0x0001000000000000ULL | // kHasFeatLRCPC
+            0x0004000000000000ULL | // kHasFeatJSCVT
+            0x0008000000000000ULL;  // kHasFeatPAuth
+        put_u64(0x010U, kCaps64);                    // _COMM_PAGE_CPU_CAPABILITIES64
+        put_u16(0x01eU, 3U);                         // _COMM_PAGE_VERSION
+        put_u32(0x020U, kCaps32);                    // _COMM_PAGE_CPU_CAPABILITIES
+        bytes_[0x024] = std::byte{kDarwinCommpagePageShift}; // _COMM_PAGE_USER_PAGE_SHIFT_32
         bytes_[0x025] = bytes_[0x037] = std::byte{kDarwinCommpagePageShift};
+        put_u16(0x026U, 128U);                       // _COMM_PAGE_CACHE_LINESIZE
         bytes_[0x022] = bytes_[0x034] = bytes_[0x035] = bytes_[0x036] = std::byte{darwin_machine::cpu_count};
-        bytes_[0x02f] = std::byte{1}; // One CPU cluster.
-        bytes_[0x090] = std::byte{1}; // USER_TIMEBASE_SPEC: ISB + CNTVCT_EL0
-        bytes_[0x0c8] = std::byte{1}; // APPROX_TIME_SUPPORTED
+        bytes_[0x02f] = std::byte{1};                // One CPU cluster.
+        put_u64(0x038U, 8ULL * 1024ULL * 1024ULL * 1024ULL); // _COMM_PAGE_MEMORY_SIZE
+        put_u32(0x080U, 0x1b588bb3U);                // _COMM_PAGE_CPUFAMILY (Apple M1/Firestorm)
+        bytes_[0x090] = std::byte{1};                // USER_TIMEBASE_SPEC: ISB + CNTVCT_EL0
+        bytes_[0x0c8] = std::byte{1};                // APPROX_TIME_SUPPORTED
     }
 
     CpuCounterSource* bind(CpuCounterSource* source) noexcept { return std::exchange(source_, source); }
