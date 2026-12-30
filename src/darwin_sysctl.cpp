@@ -11,7 +11,7 @@
 namespace macosarm {
 namespace {
 
-enum class Action { branch, name, next, name2oid, format, description, integer, quad, string, physical_memory, boottime };
+enum class Action { branch, name, next, name2oid, format, description, integer, quad, string, physical_memory, boottime, clockrate, loadavg, swapusage };
 constexpr std::uint32_t readable = 0x80000000U, writable = 0x40000000U, anybody = 0x10000000U, masked = 0x04000000U;
 
 struct Node {
@@ -30,12 +30,14 @@ struct Node {
     [[nodiscard]] std::uint32_t kind() const {
         const auto type = action == Action::integer ? 2U : action == Action::string ? 3U :
                           action == Action::quad || action == Action::physical_memory ? 4U :
-                          action == Action::boottime ? 5U :
+                          (action == Action::boottime || action == Action::clockrate ||
+                           action == Action::loadavg || action == Action::swapusage) ? 5U :
                           action == Action::name2oid ? 0U : 1U;
         return readable | type | (hidden ? masked : 0U) | (action == Action::name2oid ? writable | anybody : 0U);
     }
     [[nodiscard]] std::string_view format() const {
-        if (action == Action::boottime) return "S";
+        if (action == Action::boottime || action == Action::clockrate ||
+            action == Action::loadavg || action == Action::swapusage) return "S";
         const auto type = kind() & 15U;
         return type == 2 || action == Action::name2oid ? "I" : type == 3 ? "A" : type == 4 ? "Q" : "N";
     }
@@ -51,23 +53,57 @@ constexpr Node nodes[] = {
     {{0, 3}, 2, "sysctl.name2oid", Action::name2oid, 0, "", "Convert a dotted name to an OID"},
     {{0, 4}, 2, "sysctl.oidfmt", Action::format, 0, "", "Read an OID's kind and format"},
     {{0, 5}, 2, "sysctl.oiddescr", Action::description, 0, "", "Read an OID's description"},
+    {{0, 1000}, 2, "sysctl.proc_translated", Action::integer, 0, "", "Native ARM64 execution (not Rosetta 2)"},
     {{1}, 1, "kern", Action::branch, 0, "", "Modeled Darwin kernel interface"},
     {{1, 1}, 2, "kern.ostype", Action::string, 0, "Darwin", "Guest operating-system interface"},
     // The macOS 27 guest sees a Darwin 26 kernel and a virtual node name.
     {{1, 2}, 2, "kern.osrelease", Action::string, 0, "26.0.0", "Guest kernel release"},
+    {{1, 3}, 2, "kern.osrevision", Action::integer, 199506, "", "Guest BSD kernel revision"},
     {{1, 4}, 2, "kern.version", Action::string, 0, "Darwin Kernel Version 26.0.0: macosarm/ARM64", "Guest kernel version"},
+    {{1, 5}, 2, "kern.maxvnodes", Action::integer, 263168, "", "Maximum cached vnodes"},
+    {{1, 6}, 2, "kern.maxproc", Action::integer, 4096, "", "Maximum simultaneous processes"},
+    {{1, 7}, 2, "kern.maxfiles", Action::integer, 122880, "", "Maximum open files system-wide"},
     {{1, 8}, 2, "kern.argmax", Action::integer, 1048576, "", "Maximum bytes of arguments to exec"},
     {{1, 10}, 2, "kern.hostname", Action::string, 0, "macosarm", "Guest host name"},
+    {{1, 12}, 2, "kern.clockrate", Action::clockrate, 0, "", "Kernel clock rates"},
+    {{1, 17}, 2, "kern.posix1version", Action::integer, 200112, "", "POSIX.1 version"},
     {{1, 18}, 2, "kern.ngroups", Action::integer, 16, "", "Maximum supplementary group IDs"},
+    {{1, 19}, 2, "kern.job_control", Action::integer, 1, "", "POSIX job control supported"},
+    {{1, 20}, 2, "kern.saved_ids", Action::integer, 1, "", "POSIX saved set-IDs supported"},
     {{1, 21}, 2, "kern.boottime", Action::boottime, 0, "", "System boot time"},
     {{1, 29}, 2, "kern.maxfilesperproc", Action::integer, std::numeric_limits<std::int32_t>::max(), "", "Guest descriptor-table integer ceiling"},
     {{1, 46}, 2, "kern.aiomax", Action::integer, kDarwinAioMax, "", "System-wide POSIX AIO request ceiling"},
     {{1, 47}, 2, "kern.aioprocmax", Action::integer, kDarwinAioProcessMax, "", "Per-process POSIX AIO request ceiling"},
     {{1, 48}, 2, "kern.aiothreads", Action::integer, kDarwinAioThreads, "", "POSIX AIO worker thread ceiling"},
+    {{1, 59}, 2, "kern.usrstack64", Action::quad, 0x0000000700800000LL, "", "Guest 64-bit main stack top"},
     {{1, 65}, 2, "kern.osversion", Action::string, 0, "26A428", "Guest OS build version"},
     {{1, 1000}, 2, "kern.osproductversion", Action::string, 0, "27.0", "Guest macOS product version"},
     {{1, 1001}, 2, "kern.hv_vmm_present", Action::integer, 0, "", "Guest hypervisor presence flag"},
     {{1, 1002}, 2, "kern.bootargs", Action::string, 0, "", "Kernel boot arguments"},
+    {{1, 1003}, 2, "kern.ipc", Action::branch, 0, "", "Kernel IPC limits"},
+    {{1, 1003, 1}, 3, "kern.ipc.maxsockbuf", Action::integer, 8388608, "", "Maximum socket buffer size"},
+    {{1, 1003, 2}, 3, "kern.ipc.somaxconn", Action::integer, 128, "", "Maximum listen backlog"},
+    {{1, 1003, 3}, 3, "kern.ipc.nmbclusters", Action::integer, 65536, "", "Maximum mbuf clusters"},
+    {{1, 1004}, 2, "kern.maxprocperuid", Action::integer, 2666, "", "Maximum processes per UID"},
+    {{1, 1005}, 2, "kern.bootsessionuuid", Action::string, 0, "00000000-0000-4000-8000-000000000027", "Synthetic boot session UUID"},
+    {{1, 1006}, 2, "kern.uuid", Action::string, 0, "11111111-2222-4333-8444-555555555527", "Synthetic kernel UUID"},
+    {{1, 1007}, 2, "kern.osbuildconfig", Action::string, 0, "release", "Guest kernel build configuration"},
+    {{1, 1008}, 2, "kern.secure_kernel", Action::integer, 1, "", "Secure kernel flag"},
+    {{1, 1009}, 2, "kern.development", Action::integer, 0, "", "Development kernel flag"},
+    {{1, 1010}, 2, "kern.willshutdown", Action::integer, 0, "", "Pending shutdown flag"},
+    {{1, 1011}, 2, "kern.safeboot", Action::integer, 0, "", "Safe boot flag"},
+    {{1, 1012}, 2, "kern.singleuser", Action::integer, 0, "", "Single-user boot flag"},
+    {{1, 1013}, 2, "kern.wq_max_threads", Action::integer, 512, "", "Workqueue thread ceiling"},
+    {{1, 1014}, 2, "kern.wq_max_constrained_threads", Action::integer, 64, "", "Constrained workqueue thread ceiling"},
+    {{1, 1015}, 2, "kern.num_tasks", Action::integer, 1, "", "Active guest tasks"},
+    {{1, 1016}, 2, "kern.num_threads", Action::integer, 1, "", "Active guest threads"},
+    {{2}, 1, "vm", Action::branch, 0, "", "Virtual memory subsystem"},
+    {{2, 2}, 2, "vm.loadavg", Action::loadavg, 0, "", "System load average"},
+    {{2, 5}, 2, "vm.swapusage", Action::swapusage, 0, "", "Swap space usage"},
+    {{2, 1000}, 2, "vm.pagesize", Action::integer, GuestAddressSpace::kPageSize, "", "Virtual memory page size"},
+    {{2, 1001}, 2, "vm.compressor_mode", Action::integer, 4, "", "VM compressor mode"},
+    {{2, 1002}, 2, "vm.memory_pressure", Action::integer, 0, "", "Memory pressure state"},
+    {{2, 1003}, 2, "vm.page_free_count", Action::integer, 65536, "", "Free VM pages"},
     {{6}, 1, "hw", Action::branch, 0, "", "Guest machine and backing capacity"},
     {{6, 1}, 2, "hw.machine", Action::string, 0, "arm64", "Guest machine architecture", true},
     {{6, 2}, 2, "hw.model", Action::string, 0, "macosarm", "Virtual machine model", true},
@@ -105,6 +141,22 @@ constexpr Node nodes[] = {
     {{6, 1008, 7, 9}, 4, "hw.optional.arm.FEAT_JSCVT", Action::integer, 1, "", "Guest ARMv8.3 JS conversion"},
     {{6, 1008, 7, 10}, 4, "hw.optional.arm.FEAT_FCMA", Action::integer, 1, "", "Guest ARMv8.3 complex numbers"},
     {{6, 1008, 7, 11}, 4, "hw.optional.arm.FEAT_LRCPC", Action::integer, 1, "", "Guest ARMv8.3 release-consistent load"},
+    {{6, 1008, 7, 12}, 4, "hw.optional.arm.FEAT_RDM", Action::integer, 1, "", "Guest ARMv8.1 rounding doubling multiply"},
+    {{6, 1008, 7, 13}, 4, "hw.optional.arm.FEAT_FHM", Action::integer, 1, "", "Guest ARMv8.2 FP16 FMLAL"},
+    {{6, 1008, 7, 14}, 4, "hw.optional.arm.FEAT_SHA3", Action::integer, 1, "", "Guest ARMv8.2 SHA3 crypto"},
+    {{6, 1008, 7, 15}, 4, "hw.optional.arm.FEAT_SHA512", Action::integer, 1, "", "Guest ARMv8.2 SHA512 crypto"},
+    {{6, 1008, 7, 16}, 4, "hw.optional.arm.FEAT_FlagM", Action::integer, 1, "", "Guest ARMv8.4 flag manipulation"},
+    {{6, 1008, 7, 17}, 4, "hw.optional.arm.FEAT_FlagM2", Action::integer, 1, "", "Guest ARMv8.5 flag manipulation v2"},
+    {{6, 1008, 7, 18}, 4, "hw.optional.arm.FEAT_FRINTTS", Action::integer, 1, "", "Guest ARMv8.5 FRINT32/64"},
+    {{6, 1008, 7, 19}, 4, "hw.optional.arm.FEAT_SB", Action::integer, 1, "", "Guest ARMv8.5 speculation barrier"},
+    {{6, 1008, 7, 20}, 4, "hw.optional.arm.FEAT_DPB", Action::integer, 1, "", "Guest ARMv8.2 DC CVAP"},
+    {{6, 1008, 7, 21}, 4, "hw.optional.arm.FEAT_DPB2", Action::integer, 1, "", "Guest ARMv8.5 DC CVADP"},
+    {{6, 1008, 7, 22}, 4, "hw.optional.arm.FEAT_LRCPC2", Action::integer, 1, "", "Guest ARMv8.4 LDAPR unscaled"},
+    {{6, 1008, 7, 23}, 4, "hw.optional.arm.FEAT_LSE2", Action::integer, 1, "", "Guest ARMv8.4 unaligned atomics"},
+    {{6, 1008, 7, 24}, 4, "hw.optional.arm.FEAT_PAuth", Action::integer, 1, "", "Guest ARMv8.3 pointer authentication"},
+    {{6, 1008, 7, 25}, 4, "hw.optional.arm.FEAT_BTI", Action::integer, 0, "", "Branch target identification"},
+    {{6, 1008, 7, 26}, 4, "hw.optional.arm.FEAT_BF16", Action::integer, 0, "", "BFloat16 extension"},
+    {{6, 1008, 7, 27}, 4, "hw.optional.arm.FEAT_I8MM", Action::integer, 0, "", "Int8 matrix multiplication"},
     {{6, 1009}, 2, "hw.tbfrequency", Action::quad, kGuestCounterFrequency, "", "Guest timebase ticks per second"},
     {{6, 1010}, 2, "hw.cpufamily", Action::integer, 0x1b588bb3, "", "Guest Apple Silicon CPU family"},
     {{6, 1011}, 2, "hw.cpusubfamily", Action::integer, 2, "", "Guest Apple Silicon CPU subfamily"},
@@ -113,11 +165,32 @@ constexpr Node nodes[] = {
     {{6, 1014}, 2, "hw.l1dcachesize", Action::quad, 65536, "", "Guest L1 data cache size"},
     {{6, 1015}, 2, "hw.l2cachesize", Action::quad, 4194304, "", "Guest L2 cache size"},
     {{6, 1016}, 2, "hw.nperflevels", Action::integer, 1, "", "Number of performance levels"},
+    {{6, 1017}, 2, "hw.perflevel0", Action::branch, 0, "", "Performance level 0 topology"},
+    {{6, 1017, 1}, 3, "hw.perflevel0.name", Action::string, 0, "Performance", "Perf level 0 name"},
+    {{6, 1017, 2}, 3, "hw.perflevel0.physicalcpu", Action::integer, darwin_machine::cpu_count, "", "Perf level 0 physical CPUs"},
+    {{6, 1017, 3}, 3, "hw.perflevel0.physicalcpu_max", Action::integer, darwin_machine::cpu_count, "", "Perf level 0 max physical CPUs"},
+    {{6, 1017, 4}, 3, "hw.perflevel0.logicalcpu", Action::integer, darwin_machine::cpu_count, "", "Perf level 0 logical CPUs"},
+    {{6, 1017, 5}, 3, "hw.perflevel0.logicalcpu_max", Action::integer, darwin_machine::cpu_count, "", "Perf level 0 max logical CPUs"},
+    {{6, 1017, 6}, 3, "hw.perflevel0.cpusperl2", Action::integer, darwin_machine::cpu_count, "", "Perf level 0 CPUs per L2"},
+    {{6, 1017, 7}, 3, "hw.perflevel0.l1icachesize", Action::integer, 131072, "", "Perf level 0 L1I cache size"},
+    {{6, 1017, 8}, 3, "hw.perflevel0.l1dcachesize", Action::integer, 65536, "", "Perf level 0 L1D cache size"},
+    {{6, 1017, 9}, 3, "hw.perflevel0.l2cachesize", Action::integer, 4194304, "", "Perf level 0 L2 cache size"},
+    {{6, 1018}, 2, "hw.packages", Action::integer, 1, "", "Physical CPU packages"},
+    {{6, 1019}, 2, "hw.pagesize32", Action::integer, GuestAddressSpace::kPageSize, "", "32-bit guest page size"},
+    {{6, 1020}, 2, "hw.memsize_usable", Action::physical_memory, 0, "", "Usable physical memory bytes"},
+    {{6, 1021}, 2, "hw.targettype", Action::string, 0, "J414sAP", "Hardware target type"},
+    {{6, 1022}, 2, "hw.product", Action::string, 0, "Mac14,9", "Hardware product identifier"},
     {{7}, 1, "machdep", Action::branch, 0, "", "Machine-dependent guest attributes"},
     {{7, 1}, 2, "machdep.cpu", Action::branch, 0, "", "Guest CPU attributes"},
     {{7, 1, 1}, 3, "machdep.cpu.brand_string", Action::string, 0, "Apple M1 (macosarm)", "Guest CPU brand string"},
     {{7, 1, 2}, 3, "machdep.cpu.core_count", Action::integer, darwin_machine::cpu_count, "", "Guest CPU core count"},
     {{7, 1, 3}, 3, "machdep.cpu.thread_count", Action::integer, darwin_machine::cpu_count, "", "Guest CPU thread count"},
+    {{8}, 1, "user", Action::branch, 0, "", "POSIX user-level limits"},
+    {{8, 1}, 2, "user.cs_path", Action::string, 0, "/usr/bin:/bin:/usr/sbin:/sbin", "Standard POSIX PATH"},
+    {{8, 2}, 2, "user.bc_base_max", Action::integer, 99, "", "Maximum ibase/obase in bc"},
+    {{8, 8}, 2, "user.line_max", Action::integer, 2048, "", "Maximum utility input line length"},
+    {{8, 9}, 2, "user.re_dup_max", Action::integer, 255, "", "Maximum BRE interval repetitions"},
+    {{8, 10}, 2, "user.posix2_version", Action::integer, 200112, "", "POSIX.2 utilities version"},
 };
 
 consteval bool valid_registry() {
@@ -631,6 +704,35 @@ SyscallDispatchResult dispatch_darwin_sysctl(
             const auto sb = word_bytes(static_cast<std::uint64_t>(kBootSeconds));
             std::copy_n(sb.begin(), 8U, tv.begin());
             error = output.write(tv);
+            break;
+        }
+        case Action::clockrate: {
+            // XNU struct clockinfo (20 bytes): hz, tick, tickadj, stathz, profhz
+            std::array<std::byte, 20> ci{};
+            const std::array<std::uint32_t, 5> vals{100U, 10000U, 0U, 100U, 100U};
+            for (std::size_t i = 0U; i < vals.size(); ++i) {
+                const auto wb = word_bytes(vals[i]);
+                std::copy_n(wb.begin(), 4U, ci.begin() + static_cast<std::ptrdiff_t>(i * 4U));
+            }
+            error = output.write(ci);
+            break;
+        }
+        case Action::loadavg: {
+            // XNU LP64 struct loadavg (24 bytes): fixpt_t ldavg[3], pad(4), long fscale(2048)
+            std::array<std::byte, 24> la{};
+            const auto fscale = word_bytes(2048ULL);
+            std::copy_n(fscale.begin(), 8U, la.begin() + 16);
+            error = output.write(la);
+            break;
+        }
+        case Action::swapusage: {
+            // XNU struct xsw_usage (32 bytes): total(8), avail(8), used(8), pagesize(4), encrypted(4)
+            std::array<std::byte, 32> sw{};
+            const auto ps = word_bytes(GuestAddressSpace::kPageSize);
+            const auto enc = word_bytes(1ULL);
+            std::copy_n(ps.begin(), 4U, sw.begin() + 24);
+            std::copy_n(enc.begin(), 4U, sw.begin() + 28);
+            error = output.write(sw);
             break;
         }
         case Action::name: error = write_oid_name(output, tail); break;
