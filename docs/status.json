@@ -1,8 +1,8 @@
 {
   "verified_date": "2026-12-30",
-  "source_revision": "43b100661b8ca924bca7b88d63baeb10f48a80f7",
-  "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
-  "core_test_count": 108,
+  "source_revision": "030f6b9992b5da379f99ad62bb18b1c96e5fa387",
+  "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 JIT baseline (GCC 15.2), Release; guest Clang/LLD 21.1.8",
+  "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
   "tests": [
     "macos-system-boot-control",
@@ -110,6 +110,7 @@
     "cooperative-clock-waits",
     "continuous-time-services",
     "mach-port-rights",
+    "mach-registered-ports",
     "process-runner",
     "macho-session-bootstrap",
     "dynarmic-clock-counter",
@@ -583,6 +584,7 @@
           "id": "B6",
           "label": "Handle modeled Mach VM, port and guest IPC operations",
           "status": "verified",
+          "note": "Adds XNU task port registration/lookup, named receive/dead-name allocation generation rules, port construction validation, and stable mach_port_kobject / kobject_description type mapping. The Windows core suite verifies delayed copyout, queue-full rollback and registered send rights surviving caller deallocation.",
           "tests": [
             "mach-trap-dispatch",
             "mach-msg-transport",
@@ -599,6 +601,7 @@
             "cooperative-clock-waits",
             "dynarmic-scheduled-clock-threads",
             "mach-port-rights",
+            "mach-registered-ports",
             "macho-run-compiled-mach-ports",
             "dynarmic-compiled-mach-port-threads"
           ],
