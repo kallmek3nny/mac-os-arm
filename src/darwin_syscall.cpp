@@ -4418,6 +4418,49 @@ void deliver_mach_event(MachContext& context, GuestAddressSpace& memory, const M
     case kDarwinIoctlFiosetown:
         set_error(state, kDarwinErrnoEnosys);
         return finish();
+    case kDarwinIoctlFionwrite:
+    case kDarwinIoctlFionspace: {
+        const std::uint32_t val = (command == kDarwinIoctlFionspace) ? 65536U : 0U;
+        std::array<std::byte, 4> record{};
+        for (std::size_t i = 0; i < 4U; ++i) record[i] = static_cast<std::byte>((val >> (8U * i)) & 0xffU);
+        return copy_out(record);
+    }
+    case kDarwinIoctlTiocexcl:
+    case kDarwinIoctlTiocnxcl: {
+        if (!terminal) {
+            set_error(state, terminal.error);
+            return finish();
+        }
+        set_success(state, 0U);
+        return finish();
+    }
+    case kDarwinIoctlTiocmget: {
+        if (!terminal) {
+            set_error(state, terminal.error);
+            return finish();
+        }
+        constexpr std::uint32_t kModemReady = 0x066U; // TIOCM_DTR | TIOCM_RTS | TIOCM_CTS | TIOCM_CD
+        std::array<std::byte, 4> record{};
+        for (std::size_t i = 0; i < 4U; ++i) record[i] = static_cast<std::byte>((kModemReady >> (8U * i)) & 0xffU);
+        return copy_out(record);
+    }
+    case kDarwinIoctlSiocgifindex: {
+        std::array<std::byte, 32> req{};
+        std::copy(argument.begin(), argument.begin() + 32, req.begin());
+        std::string ifname;
+        for (std::size_t i = 0; i < 16U && req[i] != std::byte{0}; ++i) {
+            ifname.push_back(static_cast<char>(req[i]));
+        }
+        std::uint32_t ifidx = 0U;
+        if (ifname == "lo0") ifidx = 1U;
+        else if (ifname == "en0") ifidx = 2U;
+        else {
+            set_error(state, kDarwinErrnoEnxio);
+            return finish();
+        }
+        store_guest_word(req, 16U, ifidx, 4U);
+        return copy_out(req);
+    }
     case kDarwinIoctlTiocgeta: {
         std::array<std::byte, kDarwinTermiosSize> record{};
         const auto pty_err = host.descriptor_pty_ioctl(

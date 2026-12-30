@@ -552,12 +552,17 @@ private:
 
 constexpr std::size_t kHostInfoRequestSize = 40U;
 constexpr std::uint32_t kHostInfoMessageId = 200U;
+constexpr std::uint32_t kHostKernelVersionMessageId = 201U;
 constexpr std::uint32_t kHostPageSizeMessageId = 202U;
 constexpr std::uint32_t kHostProcessorInfoMessageId = 204U; // 0x00cc -> reply 0x0130 (complex OOL)
 constexpr std::uint32_t kHostGetIoMainMessageId = 205U;
 constexpr std::uint32_t kHostGetClockServiceMessageId = 206U;
 constexpr std::uint32_t kHostStatisticsMessageId = 216U;    // 0x00d8 -> reply 0x013c
+constexpr std::uint32_t kHostRequestNotificationMessageId = 217U;
 constexpr std::uint32_t kHostStatistics64MessageId = 219U;  // 0x00db -> reply 0x013f
+constexpr std::uint32_t kHostGetAtmDiagnosticFlagMessageId = 226U;
+constexpr std::uint32_t kHostGetMultiuserConfigFlagsMessageId = 229U;
+constexpr std::uint32_t kHostCheckMultiuserModeMessageId = 230U;
 constexpr std::uint32_t kHostGetBootInfoMessageId = 400U;   // 0x0190 -> reply 0x01f4
 constexpr std::uint32_t kClockGetTimeMessageId = 1000U;
 constexpr std::uint32_t kClockGetAttributesMessageId = 1001U;
@@ -668,8 +673,14 @@ constexpr std::uint32_t kPortSpaceBasicInfoMessageId = 3235U;
 constexpr std::uint32_t kPortGuardWithFlagsMessageId = 3237U;
 constexpr std::uint32_t kPortSwapGuardMessageId = 3238U;
 constexpr std::uint32_t kPortIsConnectionForServiceMessageId = 3240U; // 0xca8
+constexpr std::uint32_t kPortGetServicePortInfoMessageId = 3241U;
+constexpr std::uint32_t kPortAssertAttributesMessageId = 3242U;
 constexpr std::uint32_t kHostBasicInfoFlavor = 1U;
+constexpr std::uint32_t kHostSchedInfoFlavor = 3U;
 constexpr std::uint32_t kHostPriorityInfoFlavor = 5U;
+constexpr std::uint32_t kHostSemaphoreTrapsFlavor = 7U;
+constexpr std::uint32_t kHostMachMsgTrapFlavor = 8U;
+constexpr std::uint32_t kHostCanHasDebuggerFlavor = 11U;
 constexpr std::uint32_t kHostPreferredUserArchFlavor = 12U;
 constexpr std::uint32_t kHostBasicInfoOldCount = 5U;
 constexpr std::uint32_t kHostBasicInfoCount = 12U;
@@ -733,7 +744,8 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
 
     try {
         const std::span<const std::byte> bytes{request};
-        if (const auto error = validate_service_header(bytes, context); error != 0) return {error};
+        const bool complex = (read_u32_le(bytes, 0U) & kMachMsgBitsComplex) != 0U;
+        if (const auto error = validate_service_header(bytes, context, complex); error != 0) return {error};
         const auto reply_port = read_u32_le(bytes, 12U);
 
         const auto id = read_u32_le(bytes, 20U);
@@ -741,7 +753,7 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
         std::array<std::uint32_t, kHostBasicInfoCount> values{};
         bool page_size_reply = false;
         if (id == kHostInfoMessageId) {
-            if (request.size() != kHostInfoRequestSize ||
+            if (complex || request.size() != kHostInfoRequestSize ||
                 !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), request.begin() + 24)) {
                 result = kMigBadArguments;
             } else {
@@ -779,6 +791,25 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                     else {
                         count = kHostPriorityInfoCount;
                         std::copy(kHostPriorityInfoValues.begin(), kHostPriorityInfoValues.end(), values.begin());
+                    }
+                    break;
+                case kHostSchedInfoFlavor:
+                    if (capacity < 2U) result = kMachKernFailure;
+                    else {
+                        count = 2U;
+                        values[0] = 10U; // min_timeout (ms)
+                        values[1] = 10U; // min_quantum (ms)
+                    }
+                    break;
+                case kHostSemaphoreTrapsFlavor:
+                case kHostMachMsgTrapFlavor:
+                    count = 0U;
+                    break;
+                case kHostCanHasDebuggerFlavor:
+                    if (capacity < 1U) result = kMachKernFailure;
+                    else {
+                        count = 1U;
+                        values[0] = 0U;
                     }
                     break;
                 case kHostPreferredUserArchFlavor:
@@ -960,6 +991,51 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                     }
                     return {};
                 }
+            }
+        } else if (id == kHostKernelVersionMessageId) {
+            if (complex || request.size() != kMachMsgHeaderSize) {
+                result = kMigBadArguments;
+            } else {
+                constexpr std::string_view kVer = "Darwin Kernel Version 27.0.0: ARM64_T6020";
+                const std::uint32_t str_len = static_cast<std::uint32_t>(kVer.size() + 1U);
+                const std::uint32_t aligned_len = (str_len + 3U) & ~3U;
+                std::vector<std::byte> reply(44U + aligned_len, std::byte{0});
+                write_service_reply_header(reply, reply_port, id);
+                std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                write_u32_le(reply, 32U, kMachKernSuccess);
+                write_u32_le(reply, 36U, 0U);      // kernel_versionOffset
+                write_u32_le(reply, 40U, str_len); // kernel_versionCnt
+                for (std::size_t i = 0; i < kVer.size(); ++i) {
+                    reply[44U + i] = static_cast<std::byte>(static_cast<unsigned char>(kVer[i]));
+                }
+                if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+                return {};
+            }
+        } else if (id == kHostRequestNotificationMessageId) {
+            if (!complex || request.size() != 52U || read_u32_le(bytes, 24U) != 1U ||
+                !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 40)) {
+                result = kMigBadArguments;
+            } else {
+                std::vector<std::byte> reply(36U, std::byte{0});
+                write_service_reply_header(reply, reply_port, id);
+                std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                write_u32_le(reply, 32U, kMachKernSuccess);
+                if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+                return {};
+            }
+        } else if (id == kHostGetAtmDiagnosticFlagMessageId ||
+                   id == kHostGetMultiuserConfigFlagsMessageId ||
+                   id == kHostCheckMultiuserModeMessageId) {
+            if (complex || request.size() != kMachMsgHeaderSize) {
+                result = kMigBadArguments;
+            } else {
+                std::vector<std::byte> reply(40U, std::byte{0});
+                write_service_reply_header(reply, reply_port, id);
+                std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                write_u32_le(reply, 32U, kMachKernSuccess);
+                write_u32_le(reply, 36U, 0U);
+                if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+                return {};
             }
         } else if (id == kHostGetBootInfoMessageId) {
             if (request.size() != kMachMsgHeaderSize) {
@@ -2268,6 +2344,34 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
             if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
             return {};
         }
+        if (id == kPortGetServicePortInfoMessageId) {
+            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+            std::vector<std::byte> reply(36U, std::byte{0});
+            write_service_reply_header(reply, reply_port, id);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32_le(reply, 32U, kMachKernNotSupported);
+            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+            return {};
+        }
+        if (id == kPortAssertAttributesMessageId) {
+            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
+            std::uint32_t ret = kMigBadArguments;
+            if (!complex && bytes.size() >= 44U &&
+                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                const auto name = read_u32_le(bytes, 32U);
+                const auto cnt = read_u32_le(bytes, 40U);
+                if (cnt <= kPortInfoMaxCount && bytes.size() == 44U + static_cast<std::size_t>(cnt) * 4U) {
+                    const auto t = context.port_type(name);
+                    ret = t ? kMachKernSuccess : t.result;
+                }
+            }
+            std::vector<std::byte> reply(36U, std::byte{0});
+            write_service_reply_header(reply, reply_port, id);
+            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+            write_u32_le(reply, 32U, ret);
+            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+            return {};
+        }
         if (id == kPortAllocateMessageId) {
             std::vector<std::byte> reply(40, std::byte{0});
             std::uint32_t result = kMigBadArguments;
@@ -3271,6 +3375,8 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
              message_id == kThreadSetExceptionPortsMessageId ||
              message_id == kThreadSwapExceptionPortsMessageId ||
              message_id == kThreadAdoptExceptionHandlerMessageId)) ||
+            (destination_port == context.host_self_port() &&
+             message_id == kHostRequestNotificationMessageId) ||
             (is_eventlink_target && message_id == kEventlinkAssociateMessageId);
         const bool local_service = destination_port == context.task_self_port() ||
             destination_port == context.host_self_port() || MachContext::clock_id(destination_port).has_value() ||

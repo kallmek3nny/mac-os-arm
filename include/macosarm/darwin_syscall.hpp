@@ -451,6 +451,12 @@ constexpr std::uint64_t kDarwinIoctlSiocgifbrdaddr = 0xc0206923; // _IOWR('i', 3
 constexpr std::uint64_t kDarwinIoctlSiocgifconf = 0xc00c6924;    // _IOWR('i', 36, struct ifconf)
 constexpr std::uint64_t kDarwinIoctlSiocgifnetmask = 0xc0206925; // _IOWR('i', 37, struct ifreq)
 constexpr std::uint64_t kDarwinIoctlSiocgifmtu = 0xc0206933;     // _IOWR('i', 51, struct ifreq)
+constexpr std::uint64_t kDarwinIoctlSiocgifindex = 0xc0206920;   // _IOWR('i', 32, struct ifreq)
+constexpr std::uint64_t kDarwinIoctlFionwrite = 0x40046677;      // _IOR('f', 119, int)
+constexpr std::uint64_t kDarwinIoctlFionspace = 0x40046676;      // _IOR('f', 118, int)
+constexpr std::uint64_t kDarwinIoctlTiocexcl = 0x2000740d;       // _IO('t', 13)
+constexpr std::uint64_t kDarwinIoctlTiocnxcl = 0x2000740e;       // _IO('t', 14)
+constexpr std::uint64_t kDarwinIoctlTiocmget = 0x4004746a;       // _IOR('t', 106, int)
 // XNU syscalls.master #121: user_ssize_t writev(int fd, struct iovec *iovp,
 // u_int iovcnt). #412 writev_nocancel shares its argument and error
 // contract; only the pthread cancellation point differs. iovcnt is a u_int,
