@@ -1,10 +1,15 @@
 #include "macosarm/dynarmic_backend.hpp"
 #include "macosarm/darwin_commpage.hpp"
 
+#include <dynarmic/common/fp/fpcr.h>
+#include <dynarmic/common/fp/fpsr.h>
+#include <dynarmic/common/fp/op/FPMulAdd.h>
+#include <dynarmic/common/fp/op/FPRoundInt.h>
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -13,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 
 namespace macosarm {
@@ -157,6 +163,41 @@ constexpr std::uint32_t kAutibsp = 0xd50323ffU;
     return false;
 }
 
+[[nodiscard]] bool is_lrcpc2_mem(std::uint32_t insn) noexcept {
+    // ARMv8.4-A FEAT_LRCPC2: LDAPUR{B,SB,H,SH,W,SW,X} / STLUR{B,H,W,X}.
+    if ((insn & 0x3f200c00U) != 0x19000000U) return false;
+    const std::uint32_t size = (insn >> 30U) & 3U;
+    const std::uint32_t opc = (insn >> 22U) & 3U;
+    if (opc <= 1U) return true;
+    if (opc == 2U) return size <= 2U;
+    return size <= 1U;
+}
+
+[[nodiscard]] bool is_setf_flagm(std::uint32_t insn) noexcept {
+    // ARMv8.4-A FEAT_FlagM: SETF8, SETF16.
+    return (insn & 0xffffbc1fU) == 0x3a00080dU;
+}
+
+[[nodiscard]] bool is_frintts(std::uint32_t insn) noexcept {
+    // ARMv8.5-A FEAT_FRINTTS: scalar & vector FRINT32Z/X, FRINT64Z/X.
+    // Scalar bits 22, 16 and 15 select D/S, 64/32 and X/Z respectively.
+    if ((insn & 0xffbe7c00U) == 0x1e284000U) return true;
+    if ((insn & 0x9fbfec00U) == 0x0e21e800U) {
+        const bool is_f64 = ((insn >> 22U) & 1U) != 0U;
+        const bool q = ((insn >> 30U) & 1U) != 0U;
+        return !is_f64 || q;
+    }
+    return false;
+}
+
+[[nodiscard]] bool is_fhm_fmlal(std::uint32_t insn) noexcept {
+    // ARMv8.2-A FEAT_FHM: FMLAL/FMLAL2/FMLSL/FMLSL2 (vector & indexed element).
+    return (insn & 0xbf60fc00U) == 0x0e20ec00U ||
+           (insn & 0xbf60fc00U) == 0x2e20cc00U ||
+           (insn & 0xbfc0b400U) == 0x0f800000U ||
+           (insn & 0xbfc0b400U) == 0x2f808000U;
+}
+
 [[nodiscard]] float fp16_to_f32(std::uint16_t h) noexcept {
     const std::uint32_t sign = (static_cast<std::uint32_t>(h) & 0x8000U) << 16U;
     const std::uint32_t exp = (static_cast<std::uint32_t>(h) >> 10U) & 0x1fU;
@@ -265,7 +306,11 @@ struct DynarmicBackend::Impl final : Dynarmic::A64::UserCallbacks {
                is_scalar_lse(instruction) ||                           // LDADD/CAS/SWP/LDCLR/...
                (instruction & 0xbfa07c00U) == 0x08207c00U ||           // CASP
                is_scalar_fp16(instruction) ||                          // ARMv8.2-A FEAT_FP16 scalar
-               is_advsimd_fp16(instruction);                           // ARMv8.2-A FEAT_FP16 AdvSIMD
+               is_advsimd_fp16(instruction) ||                         // ARMv8.2-A FEAT_FP16 AdvSIMD
+               is_lrcpc2_mem(instruction) ||                           // ARMv8.4-A FEAT_LRCPC2
+               is_setf_flagm(instruction) ||                           // ARMv8.4-A FEAT_FlagM
+               is_frintts(instruction) ||                              // ARMv8.5-A FEAT_FRINTTS
+               is_fhm_fmlal(instruction);                              // ARMv8.2-A FEAT_FHM
     }
 
     void emulate_custom_at(std::uint64_t pc, std::uint32_t instruction) {
@@ -310,6 +355,14 @@ struct DynarmicBackend::Impl final : Dynarmic::A64::UserCallbacks {
             emulate_scalar_fp16(instruction);
         } else if (is_advsimd_fp16(instruction)) {
             emulate_advsimd_fp16(instruction);
+        } else if (is_lrcpc2_mem(instruction)) {
+            emulate_lrcpc2_mem(instruction);
+        } else if (is_setf_flagm(instruction)) {
+            emulate_setf_flagm(instruction);
+        } else if (is_frintts(instruction)) {
+            emulate_frintts(instruction);
+        } else if (is_fhm_fmlal(instruction)) {
+            emulate_fhm_fmlal(instruction);
         } else {
             record_stop({StopReason::backend_error, 0, 0, VmError::none});
         }
@@ -1161,6 +1214,162 @@ private:
 
         vecs[rd] = out;
         jit->SetVectors(vecs);
+        jit->SetPC(instruction_pc + 4U);
+    }
+
+    void emulate_lrcpc2_mem(std::uint32_t insn) {
+        if (instruction_pc > std::numeric_limits<std::uint64_t>::max() - 4U) {
+            record_stop({StopReason::backend_error, 0, 0, VmError::none});
+            return;
+        }
+        const std::uint32_t size = (insn >> 30U) & 3U;
+        const std::uint32_t opc = (insn >> 22U) & 3U;
+        const auto imm9 = std::bit_cast<std::int32_t>(insn << 11U) >> 23;
+        const std::uint32_t rn = (insn >> 5U) & 31U;
+        const std::uint32_t rt = insn & 31U;
+        const auto base = rn == 31U ? jit->GetSP() : jit->GetRegister(rn);
+        if (rn == 31U && (base & 15U) != 0U) {
+            record_memory_fault(VmError::unaligned, base);
+            return;
+        }
+        const std::uint64_t addr = base + static_cast<std::uint64_t>(imm9);
+        // Guest execution is serialized. Match LDAPR's natural alignment
+        // requirement on the effective address, independently of SP alignment.
+        const auto width = 1U << size;
+        if ((addr & (width - 1U)) != 0) {
+            record_memory_fault(VmError::unaligned, addr);
+            return;
+        }
+        if (opc == 0U) {
+            const auto val = rt == 31U ? 0ULL : jit->GetRegister(rt);
+            switch (size) {
+            case 0U: MemoryWrite8(addr, static_cast<std::uint8_t>(val)); break;
+            case 1U: MemoryWrite16(addr, static_cast<std::uint16_t>(val)); break;
+            case 2U: MemoryWrite32(addr, static_cast<std::uint32_t>(val)); break;
+            case 3U: MemoryWrite64(addr, val); break;
+            default: break;
+            }
+            if (pending_result) return;
+            clear_exclusive_state();
+        } else {
+            std::uint64_t raw = 0ULL;
+            switch (size) {
+            case 0U: raw = MemoryRead8(addr); break;
+            case 1U: raw = MemoryRead16(addr); break;
+            case 2U: raw = MemoryRead32(addr); break;
+            case 3U: raw = MemoryRead64(addr); break;
+            default: break;
+            }
+            if (pending_result) return;
+            if (opc >= 2U) {
+                const auto sign = std::uint64_t{1} << (width * 8U - 1U);
+                raw = (raw ^ sign) - sign;
+                if (opc == 3U) raw &= UINT32_MAX; // A W write clears the high half of X.
+            }
+            if (rt != 31U) jit->SetRegister(rt, raw);
+        }
+        jit->SetPC(instruction_pc + 4U);
+    }
+
+    void emulate_setf_flagm(std::uint32_t insn) {
+        if (instruction_pc > std::numeric_limits<std::uint64_t>::max() - 4U) {
+            record_stop({StopReason::backend_error, 0, 0, VmError::none});
+            return;
+        }
+        const bool is16 = ((insn >> 14U) & 1U) != 0U;
+        const std::uint32_t rn = (insn >> 5U) & 31U;
+        const std::uint32_t val = rn == 31U ? 0U : static_cast<std::uint32_t>(jit->GetRegister(rn));
+        const unsigned msb = is16 ? 15U : 7U;
+        const std::uint32_t low_mask = is16 ? 0xffffU : 0xffU;
+        const std::uint32_t n = (val >> msb) & 1U;
+        const std::uint32_t z = ((val & low_mask) == 0U) ? 1U : 0U;
+        const std::uint32_t v = ((val >> (msb + 1U)) ^ (val >> msb)) & 1U;
+        const std::uint32_t pstate = (jit->GetPstate() & ~0xd0000000U) | (n << 31U) | (z << 30U) | (v << 28U);
+        jit->SetPstate(pstate);
+        jit->SetPC(instruction_pc + 4U);
+    }
+
+    // The JIT models cumulative exceptions. Disable trap enables for its
+    // software FP helpers, which otherwise assert on guest-controlled FPCR.
+    [[nodiscard]] Dynarmic::FP::FPCR arithmetic_fpcr() const {
+        return Dynarmic::FP::FPCR{jit->GetFpcr() & 0x03c80000U}; // DN, FZ, RMode, FZ16
+    }
+
+    void emulate_frintts(std::uint32_t insn) {
+        const bool scalar = (insn & (1U << 28)) != 0;
+        const bool is_double = (insn & (1U << 22)) != 0;
+        const bool int64 = (insn & (1U << (scalar ? 16 : 12))) != 0;
+        const bool use_fpcr = (insn & (1U << (scalar ? 15 : 29))) != 0;
+        const auto fpcr = arithmetic_fpcr();
+        const auto mode = use_fpcr ? fpcr.RMode() : Dynarmic::FP::RoundingMode::TowardsZero;
+        auto status = jit->GetFpsr();
+        const auto round_lane = [&]<typename UInt, typename Float>(UInt raw, Float limit) {
+            Dynarmic::FP::FPSR lane_status;
+            const auto bits = static_cast<UInt>(Dynarmic::FP::FPRoundInt(raw, fpcr, mode, true, lane_status));
+            const auto value = std::bit_cast<Float>(bits);
+            // FPRoundIntN checks the rounded value. An invalid lane raises
+            // IOC instead of IXC, without losing a previous lane's flags.
+            if (!(value >= -limit && value < limit)) {
+                status |= 1U;
+                return std::bit_cast<UInt>(-limit);
+            }
+            status |= lane_status.Value();
+            return bits;
+        };
+        const auto source = jit->GetVector((insn >> 5) & 31U);
+        Dynarmic::A64::Vector out{};
+        const unsigned lanes = scalar ? 1U : is_double ? 2U : (insn & (1U << 30)) ? 4U : 2U;
+        for (unsigned i = 0; i < lanes; ++i) {
+            if (is_double) {
+                out[i] = round_lane(source[i], int64 ? 0x1p63 : 0x1p31);
+            } else {
+                const auto shift = (i & 1U) * 32U;
+                const auto raw = static_cast<std::uint32_t>(source[i / 2] >> shift);
+                const auto bits = round_lane(raw, int64 ? 0x1p63f : 0x1p31f);
+                out[i / 2] |= std::uint64_t{bits} << shift;
+            }
+        }
+        jit->SetFpsr(status);
+        jit->SetVector(insn & 31U, out);
+        jit->SetPC(instruction_pc + 4U);
+    }
+
+    void emulate_fhm_fmlal(std::uint32_t insn) {
+        const auto fpcr = arithmetic_fpcr();
+        Dynarmic::FP::FPSR fpsr{jit->GetFpsr()};
+        const auto widen = [&](const Dynarmic::A64::Vector& v, unsigned lane) {
+            const auto h = static_cast<std::uint16_t>(v[lane / 4] >> ((lane % 4) * 16));
+            const auto sign = (std::uint32_t{h} & 0x8000U) << 16;
+            if ((h & 0x7c00U) == 0 && fpcr.FZ16()) return sign;
+            // Preserve signaling NaNs until all three operands participate in FPMulAdd.
+            if ((h & 0x7c00U) == 0x7c00U) return sign | 0x7f800000U | ((h & 0x3ffU) << 13);
+            return std::bit_cast<std::uint32_t>(fp16_to_f32(h));
+        };
+        const std::uint32_t rd = insn & 31U;
+        const std::uint32_t rn = (insn >> 5U) & 31U;
+        const bool q = ((insn >> 30U) & 1U) != 0U;
+        const bool is_high = ((insn >> 29U) & 1U) != 0U;
+        const std::uint32_t lanes = q ? 4U : 2U;
+        const std::uint32_t base_lane = is_high ? lanes : 0U;
+        const bool is_elem = ((insn & 0x01000000U) != 0U);
+        const bool is_sub = is_elem ? (((insn >> 14U) & 1U) != 0U) : (((insn >> 23U) & 1U) != 0U);
+        const std::uint32_t rm = is_elem ? ((insn >> 16U) & 0xfU) : ((insn >> 16U) & 31U);
+        const std::uint32_t elem_idx =
+            (((insn >> 11U) & 1U) << 2U) | (((insn >> 21U) & 1U) << 1U) | ((insn >> 20U) & 1U);
+        const auto lhs = jit->GetVector(rn);
+        const auto rhs = jit->GetVector(rm);
+        const auto addend = jit->GetVector(rd);
+        Dynarmic::A64::Vector out{};
+        for (std::uint32_t i = 0U; i < lanes; ++i) {
+            const auto a = widen(lhs, base_lane + i) ^ (is_sub ? 0x80000000U : 0U);
+            const auto b = widen(rhs, is_elem ? elem_idx : base_lane + i);
+            const auto shift = (i & 1U) * 32U;
+            const auto acc = static_cast<std::uint32_t>(addend[i / 2] >> shift);
+            const auto result = Dynarmic::FP::FPMulAdd(acc, a, b, fpcr, fpsr);
+            out[i / 2] |= std::uint64_t{result} << shift;
+        }
+        jit->SetFpsr(fpsr.Value());
+        jit->SetVector(rd, out);
         jit->SetPC(instruction_pc + 4U);
     }
 

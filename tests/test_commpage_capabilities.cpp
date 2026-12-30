@@ -54,12 +54,13 @@ int main() {
     const std::uint32_t caps32 = read_u32(vm, base + 0x020U, ok);
     if (!ok || static_cast<std::uint32_t>(caps64) != caps32) return fail("caps32/64 mismatch");
 
-    // Verify AdvSIMD/NEON, FP16, VFP, FMA, Cache128, LSE, Crypto, CRC32, DotProd, FCMA, LRCPC, JSCVT, PAuth
+    // Verify AdvSIMD/NEON, FP16, FHM, VFP, FMA, Cache128, LSE, Crypto, CRC32, FlagM/FlagM2, DotProd, FRINTTS, FCMA, LRCPC/LRCPC2, JSCVT, PAuth
     constexpr std::uint32_t kNeed32 = 0x00000008U | 0x00000040U | 0x00000100U | 0x00000200U |
-                                      0x00000400U | 0x00002000U | 0x01000000U | 0x02000000U | 0x04000000U;
+                                      0x00000400U | 0x00002000U | 0x00004000U | 0x01000000U | 0x02000000U | 0x04000000U;
     if ((caps32 & kNeed32) != kNeed32) return fail("missing required caps32 bits");
-    constexpr std::uint64_t kNeed64 = 0x0000000200000000ULL | 0x0000040000000000ULL |
-                                      0x0001000000000000ULL | 0x0004000000000000ULL | 0x0008000000000000ULL;
+    constexpr std::uint64_t kNeed64 = 0x0000000200000000ULL | 0x0000010000000000ULL | 0x0000020000000000ULL |
+                                      0x0000040000000000ULL | 0x0000400000000000ULL | 0x0001000000000000ULL |
+                                      0x0002000000000000ULL | 0x0004000000000000ULL | 0x0008000000000000ULL;
     if ((caps64 & kNeed64) != kNeed64) return fail("missing required caps64 bits");
 
     // Do not advertise unemulated SME/SME2 bits

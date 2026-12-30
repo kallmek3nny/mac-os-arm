@@ -22,8 +22,9 @@ public:
             for (std::size_t i = 0U; i < 8U; ++i) bytes_[off + i] = static_cast<std::byte>((v >> (8U * i)) & 0xffU);
         };
         // XNU osfmk/arm/cpu_capabilities.h: honest ARM64 capabilities matching
-        // our Dynarmic + custom-emulated ISA (AdvSIMD/NEON, FP16, VFP, FMA,
-        // Crypto, LSE, CRC32, FCMA, DotProd, LRCPC, JSCVT, PAuth).
+        // our Dynarmic + custom-emulated ISA (AdvSIMD/NEON, FP16, FHM, VFP, FMA,
+        // Crypto, LSE, CRC32, FCMA, FlagM/FlagM2, DotProd, FRINTTS, LRCPC/LRCPC2,
+        // JSCVT, PAuth).
         constexpr std::uint32_t kCaps32 =
             0x00000008U | // kHasFeatFP16
             0x00000040U | // kCache128
@@ -32,6 +33,7 @@ public:
             0x00000400U | // kHasVfp
             0x00001000U | // kHasEvent
             0x00002000U | // kHasFMA
+            0x00004000U | // kHasFeatFHM
             (darwin_machine::cpu_count == 1 ? 0x00008000U : 0U) | // kUP
             (static_cast<std::uint32_t>(darwin_machine::cpu_count) << 16U) | // kNumCPUs
             0x01000000U | // kHasARMv8Crypto
@@ -40,8 +42,12 @@ public:
         constexpr std::uint64_t kCaps64 =
             static_cast<std::uint64_t>(kCaps32) |
             0x0000000200000000ULL | // kHasFeatFCMA
+            0x0000010000000000ULL | // kHasFEATFlagM
+            0x0000020000000000ULL | // kHasFEATFlagM2
             0x0000040000000000ULL | // kHasFeatDotProd
+            0x0000400000000000ULL | // kHasFeatFRINTTS
             0x0001000000000000ULL | // kHasFeatLRCPC
+            0x0002000000000000ULL | // kHasFeatLRCPC2
             0x0004000000000000ULL | // kHasFeatJSCVT
             0x0008000000000000ULL;  // kHasFeatPAuth
         put_u64(0x010U, kCaps64);                    // _COMM_PAGE_CPU_CAPABILITIES64

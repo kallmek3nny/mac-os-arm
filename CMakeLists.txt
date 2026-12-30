@@ -119,7 +119,8 @@ if(MACOSARM_ENABLE_DYNARMIC)
 
     add_library(macosarm_dynarmic src/dynarmic_backend.cpp)
     target_include_directories(macosarm_dynarmic PUBLIC include)
-    target_link_libraries(macosarm_dynarmic PUBLIC macosarm_macho PRIVATE dynarmic)
+    # Dynarmic's software FP helpers use the bundled mcl types in their headers.
+    target_link_libraries(macosarm_dynarmic PUBLIC macosarm_macho PRIVATE dynarmic merry::mcl)
     macosarm_enable_warnings(macosarm_dynarmic)
 
     # Runs supported ARM64 Mach-O images with byte stdio and optional sysroot files.
@@ -868,6 +869,11 @@ if(BUILD_TESTING)
         target_link_libraries(test_dynarmic PRIVATE macosarm_dynarmic)
         macosarm_enable_warnings(test_dynarmic)
         add_test(NAME dynarmic-arm64-jit COMMAND test_dynarmic)
+
+        add_executable(test_dynarmic_arm_extensions tests/test_dynarmic_arm_extensions.cpp)
+        target_link_libraries(test_dynarmic_arm_extensions PRIVATE macosarm_dynarmic)
+        macosarm_enable_warnings(test_dynarmic_arm_extensions)
+        add_test(NAME dynarmic-arm-extensions COMMAND test_dynarmic_arm_extensions)
 
         add_executable(test_session_dynarmic tests/test_session_dynarmic.cpp)
         target_link_libraries(test_session_dynarmic PRIVATE macosarm_dynarmic)

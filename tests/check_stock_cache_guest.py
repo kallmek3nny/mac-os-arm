@@ -260,6 +260,7 @@ def main():
     modes.add_argument("--fdsocket-vimage-ate-shazam", action="store_true", help="Exercise PROC_PIDFDSOCKETINFO (792B), thread_info sched flavors 10/11/12, libdispatch DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, and stock Accelerate/vImage + libate + ShazamKit")
     modes.add_argument("--commpage-neon-vimage-shazam-oslog", action="store_true", help="Verify ARM64 commpage CPU capabilities, Accelerate/vImage NEON fast path without heap corruption, and stock ShazamKit + OSLog")
     modes.add_argument("--task-migs-linalg-quad-multipeer-pencil", action="store_true", help="Exercise 16 Mach task/thread MIGs (identity tokens, suspend2/resume2, inspect, exc_guard, footprint limit, purgable_info, vouchers) and stock libLinearAlgebra + libQuadrature + MultipeerConnectivity + PencilKit + Symbols")
+    modes.add_argument("--arm-extensions", action="store_true", help="Check ARM64 commpage and sysctl features with real instructions and stock framework configurations")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -360,6 +361,7 @@ def main():
             print("The optional CoreText verification requires a host TTF font")
             raise SystemExit(77)
     requires_dyld = (
+        args.arm_extensions or
         args.pthread or args.psynch or args.dispatch_source or args.sqlite or args.spawn or
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
@@ -664,6 +666,10 @@ def main():
         install_name = inspect_name = "/System/Library/Frameworks/ShazamKit.framework/Versions/A/ShazamKit"
         symbol = "_OBJC_CLASS_$_SHMediaItem"
         expected_stdout = b"stock commpage neon vimage shazam oslog ok\n"
+    elif args.arm_extensions:
+        install_name = inspect_name = "/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit"
+        symbol = "_OBJC_CLASS_$_SCStreamConfiguration"
+        expected_stdout = b"stock arm extensions screen capture virtualization motion ok\n"
     elif args.task_migs_linalg_quad_multipeer_pencil:
         install_name = inspect_name = "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libLinearAlgebra.dylib"
         symbol = "_la_matrix_from_double_buffer"
@@ -2169,6 +2175,19 @@ def main():
                 write_stub(root, "/System/Library/Frameworks/OSLog.framework/Versions/A/OSLog", [
                     "_OBJC_CLASS_$_OSLogStore"]),
             ]
+        elif args.arm_extensions:
+            test_source = Path(__file__).resolve().parent / "guest" / "arm_extensions_probe.m"
+            compiler.extend(["-march=armv8.5-a+fp16fml+rcpc+flagm", "-fno-objc-exceptions"])
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_sysctlbyname", "_memcpy", "_memset"]),
+                write_stub(root, "/usr/lib/libobjc.A.dylib", ["_objc_msgSend", "_objc_autoreleasePoolPush",
+                    "_objc_autoreleasePoolPop", "_objc_alloc", "_objc_alloc_init", "_objc_release"]),
+                write_stub(root, install_name, [symbol]),
+                write_stub(root, "/System/Library/Frameworks/Virtualization.framework/Versions/A/Virtualization",
+                           ["_OBJC_CLASS_$_VZVirtualMachineConfiguration"]),
+                write_stub(root, "/System/Library/Frameworks/CoreMotion.framework/Versions/A/CoreMotion",
+                           ["_OBJC_CLASS_$_CMMotionActivity"]),
+            ]
         elif args.task_migs_linalg_quad_multipeer_pencil:
             test_source = Path(__file__).resolve().parent / "guest" / "task_migs_linalg_quad_multipeer_pencil_probe.m"
             compiler.extend(["-fno-objc-exceptions"])
@@ -2989,7 +3008,9 @@ def main():
                 src_tool = src_usr_bin / tool
                 if src_tool.is_file():
                     shutil.copyfile(src_tool, dst_usr_bin / tool)
-        runner = [str(args.runner.resolve()), "--shared-cache", str(args.cache.resolve()), "--trace-syscalls"]
+        runner = [str(args.runner.resolve()), "--shared-cache", str(args.cache.resolve())]
+        if kernel_probe:  # Only the kernel export check below consumes the syscall trace.
+            runner.append("--trace-syscalls")
         guest_image = str(image)
         if args.dylinker:
             dylinker = root / "usr" / "lib" / "dyld"
@@ -3032,7 +3053,9 @@ def main():
             budget = 50000000 if args.graphics else 20000000
             if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.vfs_creds_kdebug or args.procargs_cpu_fdinfo or args.mach_notify_vm_iconv or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync or args.iopolicy_cancel_vdsp or args.policy_fsctl_network_tk or args.accessx_contacts_blas or args.ledger_ntp_gameplay_quartz or args.mach_migs_cfnet_eventkit_modelio or args.ptrace_sfi_mapkit_scenekit_pdf_xslt or args.mac_necp_sprite_cloud_un_expat or args.mach_traps_archive_bz2_lzma_vision or args.sysv_compression_la_photos_storekit or args.vm_migs_fcntl_nghttp2_haptics_speech or args.host_migs_callkit_metrickit_pam_menu or args.sysctl_ext_form_exchandler_devicecheck or args.procinfo_kerberos_gss_ldap_bt_wlan or args.kqueue_vm_fs_cv_imageio_ls_mecab or args.fdsocket_vimage_ate_shazam or args.commpage_neon_vimage_shazam_oslog or args.task_migs_linalg_quad_multipeer_pencil:
                 budget = 100000000
-            if args.sockopts_coremedia_collab_sb_zlib:
+            if args.arm_extensions:
+                budget = 100000000
+            elif args.sockopts_coremedia_collab_sb_zlib:
                 budget = 300000000
             elif args.spawn or args.fork_exec or args.coretext or args.frameworks or args.iokit_skylight or args.metal or args.metal_compute or args.metal_shaders or args.audio_security or args.coreaudio or args.http_net or args.system_stack or args.posix_spawn_nstask:
                 budget = 200000000
@@ -3427,7 +3450,7 @@ def main():
             check_bitmap(result.stdout)
         print(f"Passed stock {args.graphics} drawing (1024 pixels, exit 43)")
         return
-    if result.returncode != 43 or result.stdout != expected_stdout:
+    if result.returncode != 43 or result.stdout != expected_stdout or (args.arm_extensions and result.stderr):
         raise AssertionError(f"stock guest failed with status {result.returncode} and stdout {result.stdout!r}\n"
                              f"{result.stderr[-4096:].decode(errors='replace')}")
     if kernel_probe:
