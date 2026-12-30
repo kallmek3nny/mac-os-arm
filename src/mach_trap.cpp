@@ -3552,6 +3552,27 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                             }
                             replied = true;
                         }
+                    } else if (flavor == 10U /* THREAD_SCHED_TIMESHARE_INFO */ ||
+                               flavor == 11U /* THREAD_SCHED_RR_INFO */ ||
+                               flavor == 12U /* THREAD_SCHED_FIFO_INFO */) {
+                        const std::uint32_t kCount = (flavor == 12U) ? 4U : 5U;
+                        if (max_count < kCount) {
+                            ret = kMachKernInvalidArgument;
+                        } else {
+                            std::vector<std::byte> reply(40U + kCount * 4U, std::byte{0});
+                            write_service_reply_header(reply, reply_port, message_id);
+                            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                            write_u32_le(reply, 32, kMachKernSuccess);
+                            write_u32_le(reply, 36, kCount);
+                            write_u32_le(reply, 40U + 0U, 63U); // max_priority
+                            write_u32_le(reply, 40U + 4U, 31U); // base_priority
+                            if (flavor == 10U) write_u32_le(reply, 40U + 8U, 31U);      // cur_priority
+                            else if (flavor == 11U) write_u32_le(reply, 40U + 8U, 10U); // quantum
+                            if (!context.enqueue_message(reply_port, std::move(reply))) {
+                                return guest_mach_return(state, trap_number, kMachSendNoBuffer);
+                            }
+                            replied = true;
+                        }
                     } else {
                         ret = kMachKernInvalidArgument;
                     }

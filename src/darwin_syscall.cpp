@@ -6029,7 +6029,8 @@ SyscallDispatchResult dispatch_darwin_syscall(
                                 arch_info = 19, coalition_info = 20, region_path_info2 = 22,
                                 region_path_info3 = 23, list_thread_ids = 28, platform_info = 30,
                                 region_path = 31, ipc_table_info = 32;
-        constexpr std::uint32_t fd_vnode_info = 1, fd_vnode_path_info = 2, fd_pipe_info = 6, fd_kqueue_info = 7;
+        constexpr std::uint32_t fd_vnode_info = 1, fd_vnode_path_info = 2, fd_socket_info = 3,
+                                fd_psem_info = 4, fd_pshm_info = 5, fd_pipe_info = 6, fd_kqueue_info = 7;
         const bool is_ext = (syscall_number == kDarwinSysProcInfoExtendedId);
         if (is_ext) {
             const auto flags = static_cast<std::uint32_t>(state.x[3]);
@@ -6180,6 +6181,86 @@ SyscallDispatchResult dispatch_darwin_syscall(
                         else set_error(state, kDarwinErrnoEfault);
                     }
                 }
+            } else if (flavor == fd_socket_info) {
+                constexpr std::size_t kSize = 792U; // 24 (proc_fileinfo) + 768 (socket_info)
+                if (bufsize < static_cast<std::int32_t>(kSize)) {
+                    set_error(state, kDarwinErrnoEnomem);
+                } else {
+                    const auto st = host.file_status(fd);
+                    const auto dflags = host.descriptor_flags(fd);
+                    if (!st || !dflags) {
+                        set_error(state, !st ? st.error : dflags.error);
+                    } else if ((st.status.mode & kDarwinModeTypeMask) != kDarwinModeSocket) {
+                        set_error(state, kDarwinErrnoEnotsup);
+                    } else {
+                        std::vector<std::byte> out(kSize, std::byte{0});
+                        store_guest_word(out, 0x00U, dflags.status_flags, 4U);
+                        store_guest_word(out, 0x10U, 2U /* PROX_FDTYPE_SOCKET */, 4U);
+                        std::vector<std::byte> vtmp(1176U, std::byte{0});
+                        fill_vnode_info_path(vtmp, st.status, {});
+                        std::copy_n(vtmp.begin(), 136U, out.begin() + 24U);
+                        store_guest_word(out, 24U + 136U, 0x10000ULL + static_cast<std::uint64_t>(fd), 8U); // soi_so
+                        store_guest_word(out, 24U + 144U, 0x20000ULL + static_cast<std::uint64_t>(fd), 8U); // soi_pcb
+
+                        std::uint32_t sock_type = kDarwinSockStream;
+                        if (const auto opt = host.get_socket_option(fd, kDarwinSolSocket, kDarwinSoType, 4U);
+                            opt && opt.option_value.size() >= 4U) {
+                            sock_type = pthread_record_u32(opt.option_value, 0U);
+                        }
+                        std::uint32_t family = kDarwinAfInet;
+                        const auto local_addr = host.socket_address(fd, false);
+                        const auto peer_addr = host.socket_address(fd, true);
+                        if (local_addr && local_addr.address.size() >= 2U) {
+                            family = static_cast<std::uint32_t>(std::to_integer<unsigned char>(local_addr.address[1]));
+                        } else if (peer_addr && peer_addr.address.size() >= 2U) {
+                            family = static_cast<std::uint32_t>(std::to_integer<unsigned char>(peer_addr.address[1]));
+                        }
+                        std::uint32_t proto = 0U;
+                        std::uint32_t kind = 0U; // SOCKINFO_GENERIC
+                        if (family == kDarwinAfUnix) {
+                            kind = 3U; // SOCKINFO_UN
+                        } else if (family == kDarwinAfInet || family == kDarwinAfInet6) {
+                            proto = (sock_type == kDarwinSockStream) ? 6U : 17U;
+                            kind = (sock_type == kDarwinSockStream) ? 2U /* SOCKINFO_TCP */ : 1U /* SOCKINFO_IN */;
+                        }
+                        store_guest_word(out, 24U + 152U, sock_type, 4U);
+                        store_guest_word(out, 24U + 156U, proto, 4U);
+                        store_guest_word(out, 24U + 160U, family, 4U);
+                        if (const auto opt = host.get_socket_option(fd, kDarwinSolSocket, kDarwinSoRcvbuf, 4U);
+                            opt && opt.option_value.size() >= 4U) {
+                            store_guest_word(out, 24U + 188U, pthread_record_u32(opt.option_value, 0U), 4U); // soi_rcv.sbi_hiwat
+                        }
+                        if (const auto opt = host.get_socket_option(fd, kDarwinSolSocket, kDarwinSoSndbuf, 4U);
+                            opt && opt.option_value.size() >= 4U) {
+                            store_guest_word(out, 24U + 212U, pthread_record_u32(opt.option_value, 0U), 4U); // soi_snd.sbi_hiwat
+                        }
+                        store_guest_word(out, 24U + 232U, kind, 4U);
+                        if (kind == 1U || kind == 2U) {
+                            if (peer_addr && peer_addr.address.size() >= 4U) {
+                                const std::uint32_t fport =
+                                    static_cast<std::uint32_t>(std::to_integer<unsigned char>(peer_addr.address[2])) |
+                                    (static_cast<std::uint32_t>(std::to_integer<unsigned char>(peer_addr.address[3])) << 8U);
+                                store_guest_word(out, 24U + 240U + 0U, fport, 4U);
+                            }
+                            if (local_addr && local_addr.address.size() >= 4U) {
+                                const std::uint32_t lport =
+                                    static_cast<std::uint32_t>(std::to_integer<unsigned char>(local_addr.address[2])) |
+                                    (static_cast<std::uint32_t>(std::to_integer<unsigned char>(local_addr.address[3])) << 8U);
+                                store_guest_word(out, 24U + 240U + 4U, lport, 4U);
+                            }
+                            out[24U + 240U + 24U] = std::byte{family == kDarwinAfInet6 ? static_cast<unsigned char>(2) : static_cast<unsigned char>(1)};
+                            out[24U + 240U + 25U] = std::byte{64}; // insi_ip_ttl
+                        } else if (kind == 3U && local_addr && !local_addr.address.empty()) {
+                            const std::size_t n = std::min<std::size_t>(local_addr.address.size(), 255U);
+                            std::copy_n(local_addr.address.begin(), n, out.begin() + 24 + 240 + 16);
+                        }
+                        if (address_space.write(buffer, out)) set_success(state, kSize);
+                        else set_error(state, kDarwinErrnoEfault);
+                    }
+                }
+            } else if (flavor == fd_psem_info || flavor == fd_pshm_info) {
+                const auto dflags = host.descriptor_flags(fd);
+                set_error(state, !dflags ? dflags.error : kDarwinErrnoEnotsup);
             } else if (flavor == fd_pipe_info) {
                 constexpr std::size_t kSize = 184U; // 24 (proc_fileinfo) + 160 (pipe_info: 136 vinfo_stat + 24)
                 if (bufsize < static_cast<std::int32_t>(kSize)) {
