@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -168,7 +169,8 @@ void check_slide_and_mapping() {
     GuestAddressSpace address_space;
     const auto original = bytes;
     const auto mapped = map_shared_cache_member(bytes, parsed.index, address_space, config);
-    expect(mapped && read_pointer(address_space, data_address + config.slide + 0x20) == tagged &&
+    expect(mapped && mapped.authenticated_slots == slide.authenticated_slots && mapped.fixup_count == 2 &&
+               read_pointer(address_space, data_address + config.slide + 0x20) == tagged &&
                read_pointer(address_space, auth_slot) == signed_pointer.pointer && bytes == original &&
                address_space.probe_write(auth_slot, 8).error == VmError::protection,
            "cache mapping applies fixups to guest copies and preserves file bytes and protections");
@@ -183,6 +185,19 @@ void check_slide_and_mapping() {
            "cache text is available to the normal guest instruction fetch");
 
     auto input = std::make_shared<const std::vector<std::byte>>(bytes);
+    {
+        const std::array members{SharedCacheFileView{*input, &parsed.index, input}};
+        GuestAddressSpace native;
+        const auto result = map_shared_cache_set(members, native, config, input->size(), false);
+        expect(result && result.mapping.authenticated_slots.empty() && result.mapping.fixup_count == 2 &&
+                   result.mapping.fixup_page_count == 1 && read_pointer(native, data_address + 0x28) ==
+                       read_pointer(preferred_vm, data_address + 0x28),
+               "native mapping signs slots while discarding unused slot metadata");
+        GuestAddressSpace graph;
+        const auto retained = map_shared_cache_set(members, graph, config, input->size(), true);
+        expect(retained && retained.mapping.authenticated_slots == preferred.authenticated_slots &&
+                   retained.mapping.authenticated_slots.size() == 1, "graph mapping retains initializer metadata");
+    }
     std::weak_ptr<const std::vector<std::byte>> retained = input;
     GuestAddressSpace private_vm;
     const auto private_mapping = map_shared_cache_member(*input, parsed.index, private_vm, config,
@@ -259,7 +274,13 @@ void check_older_slide_formats() {
                v2.fixups[0].address == data_vm + config.slide + 4 &&
                v2.fixups[0].value == (tag | (kCacheBase + config.slide + 0x100)) &&
                v2.fixups[1].value == 0 && v2.fixups[2].value == kCacheBase + config.slide + 0x200,
-           "v2 supports four-byte strides, multiple chains, tags and null targets");
+            "v2 supports four-byte strides, multiple chains, tags and null targets");
+    GuestAddressSpace vm;
+    const auto mapped = map_shared_cache_member(bytes, parsed.index, vm, config);
+    expect(mapped && mapped.fixup_count == 3 && mapped.fixup_page_count == 1 &&
+               read_pointer(vm, data_vm + config.slide + 4) == (tag | (kCacheBase + config.slide + 0x100)) &&
+               read_pointer(vm, data_vm + config.slide + 32) == kCacheBase + config.slide + 0x200,
+           "v2 extra chains share the same output page");
     put(bytes, info + 44, 0x8002, 2);
     const auto overlap = decode_shared_cache_slide(bytes, parsed.index, config);
     expect(overlap.error == SharedCacheSlideError::malformed_chain && overlap.fixups.empty(),
@@ -287,6 +308,83 @@ void check_older_slide_formats() {
            "v3 decodes tagged addresses and authenticates using all encoded key bits");
 }
 
+void check_streamed_pages() {
+    using namespace macosarm;
+    using namespace macosarm::dyld;
+    constexpr std::size_t page = GuestAddressSpace::kPageSize;
+    constexpr auto info = 3 * page;
+    auto bytes = std::make_shared<std::vector<std::byte>>(info + 48, std::byte{0x5a});
+    put(*bytes, info, 5);
+    put(*bytes, info + 4, 4096);
+    put(*bytes, info + 8, 12);
+    put(*bytes, info + 16, kCacheBase, 8);
+    for (std::size_t i = 0; i < 12; ++i) put(*bytes, info + 24 + 2 * i, 0xffff, 2);
+    // Two 4 KiB slide pages in one guest page, then an untouched guest page
+    // and a dense chain that reaches the last valid word in the mapping.
+    put(*bytes, info + 24, 0, 2);
+    put(*bytes, info + 30, 4088, 2);
+    put(*bytes, 0, 0x88, 8);
+    put(*bytes, page - 8, 0x100, 8);
+    for (std::size_t i = 8; i < 12; ++i) {
+        put(*bytes, info + 24 + 2 * i, 0, 2);
+        for (std::size_t offset = 0; offset < 4096; offset += 8) {
+            const auto pos = i * 4096 + offset;
+            put(*bytes, pos, pos | (offset == 4088 ? 0ULL : 1ULL << 52), 8);
+        }
+    }
+    SharedCacheIndex index;
+    index.mappings.push_back({kCacheBase, info, 0, 3, 1, info, 48});
+    SharedCacheSlideConfig config;
+    config.slide = page;
+    config.max_fixups = 2050;
+    config.max_fixup_pages = 2;
+    const auto base = kCacheBase + config.slide;
+    {
+        const auto decoded = decode_shared_cache_slide(*bytes, index, config);
+        GuestAddressSpace vm;
+        const auto mapped = map_shared_cache_member(*bytes, index, vm, config, info, bytes);
+        expect(decoded && mapped && mapped.fixup_count == 2050 && mapped.fixup_page_count == 2 &&
+                   vm.resident_page_count() == 2 && vm.page_status(base + page).external,
+               "streaming counts 16 KiB guest pages and leaves skipped pages file-backed");
+        for (const auto& fixup : decoded.fixups) {
+            expect(read_pointer(vm, fixup.address) == fixup.value, "streamed value matches independent decode output");
+        }
+        expect(read_pointer(vm, base + 8) == 0x5a5a5a5a5a5a5a5aULL && (*bytes)[0] == std::byte{0x88} &&
+                   !vm.page_status(base).modified, "staged pages preserve surrounding bytes, source and guest dirty state");
+    }
+    GuestAddressSpace vm;
+    const auto epoch = vm.code_generation();
+    const auto fails = [&](SharedCacheSlideError error) {
+        const auto result = map_shared_cache_member(*bytes, index, vm, config, info, bytes);
+        return result.slide_error == error && result.fixup_count == 0 && result.authenticated_slots.empty() &&
+               vm.mappings().empty() && !vm.resident_page_count() && vm.code_generation() == epoch;
+    };
+    --config.max_fixups;
+    expect(fails(SharedCacheSlideError::fixup_limit), "last fixup over budget publishes no pages");
+    ++config.max_fixups;
+    --config.max_fixup_pages;
+    expect(fails(SharedCacheSlideError::fixup_page_limit), "second guest page over budget publishes no pages");
+    ++config.max_fixup_pages;
+    put(*bytes, info - 8, 1ULL << 52, 8);
+    expect(fails(SharedCacheSlideError::malformed_chain), "late malformed link discards already staged pages");
+    put(*bytes, info - 8, 0, 8);
+
+    SharedCacheIndex second = index;
+    second.mappings[0].address += 4 * page;
+    second.uuid[0] = std::byte{1};
+    index.subcaches.push_back({".01", second.mappings[0].address, second.uuid});
+    const std::array members{SharedCacheFileView{*bytes, &index, bytes}, SharedCacheFileView{*bytes, &second, bytes}};
+    config.max_fixups *= 2;
+    config.max_fixup_pages = 3;
+    const auto limited = map_shared_cache_set(members, vm, config, 2 * info, false);
+    expect(limited.mapping.slide_error == SharedCacheSlideError::fixup_page_limit && !limited.mapping.fixup_count &&
+               vm.mappings().empty() && !vm.resident_page_count(), "cross-member budget failure rolls back the first member");
+    config.max_fixup_pages = 4;
+    const auto combined = map_shared_cache_set(members, vm, config, 2 * info, false);
+    expect(combined && combined.mapping.fixup_count == 4100 && combined.mapping.fixup_page_count == 4 &&
+               vm.resident_page_count() == 4, "set returns cumulative fixup counts");
+}
+
 } // namespace
 
 int main() {
@@ -294,6 +392,7 @@ int main() {
 
     check_slide_and_mapping();
     check_older_slide_formats();
+    check_streamed_pages();
 
     for (const bool modern : {false, true}) {
         const auto bytes = make_cache(modern);
