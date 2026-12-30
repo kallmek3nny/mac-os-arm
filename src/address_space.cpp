@@ -188,9 +188,11 @@ VmResult GuestAddressSpace::install_range(
         // buckets and transferred nodes make the page commit allocation-free.
         pages_.reserve(pages_.size() + prepared.pages_.size());
         const bool changed_code = range_has_execute(base, size) || prepared.range_has_execute(base, size);
-        for (auto it = pages_.begin(); it != pages_.end();) {
-            if (it->first >= base && it->first < end) it = pages_.erase(it);
-            else ++it;
+        if (overwrite) {
+            for (auto it = pages_.begin(); it != pages_.end();) {
+                if (it->first >= base && it->first < end) it = pages_.erase(it);
+                else ++it;
+            }
         }
         while (!prepared.pages_.empty()) {
             pages_.insert(prepared.pages_.extract(prepared.pages_.begin()));
@@ -659,16 +661,29 @@ VmResult GuestAddressSpace::advise_range(std::uint64_t base, std::uint64_t size,
     // this model eagerly reclaims reusable pages and has no malloc VM tags.
     if (advice == MemoryAdvice::will_need || advice == MemoryAdvice::reuse || advice == MemoryAdvice::can_reuse) return {};
 
+    // Reserve one zero frame before changing any page. Shared frames must
+    // remain intact in the other address spaces. Sparse pages stay sparse.
+    std::shared_ptr<PageBytes> zero_frame;
+    if (advice == MemoryAdvice::zero) {
+        for (const auto& [address, page] : pages_) {
+            if (address >= base && address < end && page.bytes.use_count() > 1) {
+                try { zero_frame = std::make_shared<PageBytes>(); }
+                catch (const std::bad_alloc&) { return {VmError::resource_exhausted}; }
+                break;
+            }
+        }
+    }
     bool changed_code = false;
     for (auto it = pages_.begin(); it != pages_.end();) {
         if (it->first < base || it->first >= end) { ++it; continue; }
         const auto mapped = std::prev(mappings_.upper_bound(it->first));
         const auto& mapping = mapped->second;
         if (advice == MemoryAdvice::dont_need) {
-            it->second->referenced = false;
+            it->second.referenced = false;
         } else if (advice == MemoryAdvice::zero) {
-            it->second->bytes.fill(std::byte{0});
-            it->second->modified = true;
+            if (it->second.bytes.use_count() > 1) it->second.bytes = zero_frame;
+            else it->second.bytes->fill(std::byte{0});
+            it->second.modified = true;
         } else if ((advice == MemoryAdvice::free || advice == MemoryAdvice::reusable) &&
                    !mapping.backing && mapping.source == MappingSource::anonymous) {
             changed_code |= has_protection(mapping.protection, Protection::execute);
@@ -689,7 +704,7 @@ PageStatus GuestAddressSpace::page_status(std::uint64_t address) const noexcept 
     if (mapped->second.backing) return {false, false, false, false, true};
     const auto page = pages_.find(page_base(address));
     if (page == pages_.end()) return {false, false, false, false, bool(mapped->second.private_file)};
-    return {true, page->second->referenced, page->second->modified,
+    return {true, page->second.referenced, page->second.modified,
             mapped->second.source == MappingSource::file_snapshot, false};
 }
 
@@ -703,6 +718,11 @@ std::vector<Mapping> GuestAddressSpace::mappings() const {
     return result;
 }
 
+std::size_t GuestAddressSpace::shared_resident_page_count() const noexcept {
+    return static_cast<std::size_t>(std::count_if(pages_.begin(), pages_.end(),
+        [](const auto& entry) { return entry.second.bytes.use_count() > 1; }));
+}
+
 GuestAddressSpace GuestAddressSpace::clone() const {
     GuestAddressSpace copy;
     copy.mappings_ = mappings_;
@@ -710,12 +730,7 @@ GuestAddressSpace GuestAddressSpace::clone() const {
     copy.shared_cache_address_ = shared_cache_address_;
     copy.shared_cache_allocation_ = shared_cache_allocation_;
     copy.code_generation_ = code_generation_;
-    copy.pages_.reserve(pages_.size());
-    for (const auto& [page_addr, page] : pages_) {
-        if (page) {
-            copy.pages_.emplace(page_addr, std::make_unique<Page>(*page));
-        }
-    }
+    copy.pages_ = pages_;
     return copy;
 }
 
@@ -814,8 +829,8 @@ VmResult GuestAddressSpace::copy_out(std::uint64_t address, std::span<std::byte>
         } else {
             const auto page = pages_.find(current_page);
             if (page != pages_.end()) {
-                std::copy_n(page->second->bytes.data() + page_offset, chunk, out.data() + copied);
-                page->second->referenced = true;
+                std::copy_n(page->second.bytes->data() + page_offset, chunk, out.data() + copied);
+                page->second.referenced = true;
             } else if (mapped->second.private_file) {
                 const auto offset = current - mapped->second.base;
                 std::copy_n(mapped->second.private_file.get() + offset, chunk, out.data() + copied);
@@ -844,8 +859,8 @@ VmResult GuestAddressSpace::copy_into(std::uint64_t address, std::span<const std
                 mapped->second.backing_offset + current - mapped->second.base, bytes.subspan(copied, chunk));
             if (!result) return result;
         } else {
-            Page& page = page_for_write(current_page, mapped->second);
-            std::copy_n(bytes.data() + copied, chunk, page.bytes.data() + page_offset);
+            Page& page = page_for_write(current_page, mapped->second, chunk == kPageSize);
+            std::copy_n(bytes.data() + copied, chunk, page.bytes->data() + page_offset);
             if (guest_write) page.referenced = page.modified = true;
         }
         copied += chunk;
@@ -853,16 +868,26 @@ VmResult GuestAddressSpace::copy_into(std::uint64_t address, std::span<const std
     return {};
 }
 
-GuestAddressSpace::Page& GuestAddressSpace::page_for_write(std::uint64_t base, const Mapping& mapping) {
+GuestAddressSpace::Page& GuestAddressSpace::page_for_write(std::uint64_t base, const Mapping& mapping, bool full_page) {
     const auto found = pages_.find(base);
-    if (found != pages_.end()) return *found->second;
+    if (found != pages_.end()) {
+        auto& page = found->second;
+        if (page.bytes.use_count() > 1) {
+            // Both guest stores and loader fixups go through this path. A
+            // complete replacement needs none of the previous contents.
+            page.bytes = full_page ? std::make_shared_for_overwrite<PageBytes>()
+                                   : std::make_shared<PageBytes>(*page.bytes);
+        }
+        return page;
+    }
     // Allocate before publishing: an allocation failure must not leave a null
     // resident-page entry that a later write or residency query could observe.
-    auto page = std::make_unique<Page>();
-    if (mapping.private_file) {
-        std::copy_n(mapping.private_file.get() + (base - mapping.base), kPageSize, page->bytes.data());
+    auto bytes = full_page || mapping.private_file ? std::make_shared_for_overwrite<PageBytes>()
+                                                   : std::make_shared<PageBytes>();
+    if (!full_page && mapping.private_file) {
+        std::copy_n(mapping.private_file.get() + (base - mapping.base), kPageSize, bytes->data());
     }
-    return *pages_.emplace(base, std::move(page)).first->second;
+    return pages_.emplace(base, Page{std::move(bytes)}).first->second;
 }
 
 std::string_view vm_error_name(VmError error) noexcept {

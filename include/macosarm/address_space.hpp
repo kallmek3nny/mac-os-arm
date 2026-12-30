@@ -103,6 +103,11 @@ public:
 class GuestAddressSpace {
 public:
     static constexpr std::uint64_t kPageSize = 0x4000;
+    GuestAddressSpace() = default;
+    GuestAddressSpace(const GuestAddressSpace&) = delete;
+    GuestAddressSpace& operator=(const GuestAddressSpace&) = delete;
+    GuestAddressSpace(GuestAddressSpace&&) noexcept = default;
+    GuestAddressSpace& operator=(GuestAddressSpace&&) noexcept = default;
 
     [[nodiscard]] VmResult map(std::uint64_t base, std::uint64_t size, Protection protection);
     [[nodiscard]] std::optional<std::uint64_t> find_free_range(
@@ -176,6 +181,8 @@ public:
 
     [[nodiscard]] std::vector<Mapping> mappings() const;
     [[nodiscard]] std::size_t resident_page_count() const noexcept { return pages_.size(); }
+    // Host diagnostic: resident pages whose bytes are shared until the next write.
+    [[nodiscard]] std::size_t shared_resident_page_count() const noexcept;
 
     // Monotonic code-invalidation epoch for translating execution backends.
     // It advances whenever a successful operation may change what an
@@ -190,14 +197,14 @@ public:
         return code_generation_;
     }
 
-    // Create an isolated fork snapshot: shares read-only private_file snapshots
-    // (such as dyld_shared_cache) and MAP_SHARED backings by shared_ptr while
-    // deep-copying touched private pages.
+    // Fork shares private page bytes until a write, with independent page
+    // status and mappings. Live MAP_SHARED backings stay shared across writes.
     [[nodiscard]] GuestAddressSpace clone() const;
 
 private:
+    using PageBytes = std::array<std::byte, kPageSize>;
     struct Page {
-        std::array<std::byte, kPageSize> bytes{};
+        std::shared_ptr<PageBytes> bytes;
         mutable bool referenced{};
         bool modified{};
     };
@@ -214,14 +221,14 @@ private:
     [[nodiscard]] Mapping* find_exact_mapping(std::uint64_t base, std::uint64_t size);
     [[nodiscard]] VmResult copy_out(std::uint64_t address, std::span<std::byte> out) const;
     [[nodiscard]] VmResult copy_into(std::uint64_t address, std::span<const std::byte> bytes, bool guest_write);
-    [[nodiscard]] Page& page_for_write(std::uint64_t page_base, const Mapping& mapping);
+    [[nodiscard]] Page& page_for_write(std::uint64_t page_base, const Mapping& mapping, bool full_page);
 
     std::map<std::uint64_t, Mapping> mappings_;
     std::uint64_t next_allocation_id_{1};
     std::uint64_t shared_cache_address_{};
     std::optional<std::uint64_t> shared_cache_allocation_{};
     std::uint64_t code_generation_{0};
-    std::unordered_map<std::uint64_t, std::unique_ptr<Page>> pages_;
+    std::unordered_map<std::uint64_t, Page> pages_;
 };
 
 [[nodiscard]] std::string_view vm_error_name(VmError error) noexcept;

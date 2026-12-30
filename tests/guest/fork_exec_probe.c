@@ -15,9 +15,11 @@ extern int puts(const char *);
 extern void _exit(int);
 
 static volatile int g_shared_var = 100;
+static volatile unsigned char pages[4 * 16384] __attribute__((aligned(16384)));
 
 int main(void) {
     int parent_pid = getpid();
+    for (int i = 0; i < 4; ++i) pages[i * 16384] = (unsigned char)(i + 1);
 
     // 1. Pure fork() + COW isolation + pipe + getpid()/getppid() + waitpid().
     int p1[2];
@@ -26,6 +28,10 @@ int main(void) {
     if (pid1 < 0) return 2;
     if (pid1 == 0) {
         close(p1[0]);
+        if (pages[0] != 1 || pages[16384] != 2 || pages[32768] != 3 || pages[49152] != 4) _exit(90);
+        pages[16384] = 77;
+        pages[49152] = 88;
+        if (pages[0] != 1 || pages[16384] != 77 || pages[32768] != 3 || pages[49152] != 88) _exit(91);
         g_shared_var = 999;
         int info[3] = { getpid(), getppid(), g_shared_var };
         (void)write(p1[1], info, sizeof(info));
@@ -38,6 +44,7 @@ int main(void) {
     close(p1[0]);
     int st1 = 0;
     if (waitpid(pid1, &st1, 0) != pid1) return 4;
+    for (int i = 0; i < 4; ++i) if (pages[i * 16384] != i + 1) return 12;
     if (g_shared_var != 100 || child_info[2] != 999 || child_info[0] != pid1 ||
         child_info[1] != parent_pid || ((st1 >> 8) & 0xff) != 27) {
         return 5;

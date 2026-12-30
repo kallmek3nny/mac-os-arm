@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -469,6 +471,71 @@ int main() {
                    vm.code_generation() > generation &&
                    vm.fetch_code(code, scratch).error == VmError::unmapped,
                "reaping an executable allocation advances the code generation");
+    }
+
+    {
+        constexpr auto page = GuestAddressSpace::kPageSize;
+        constexpr std::uint64_t base = 0x600000000ULL;
+        constexpr auto rw = Protection::read | Protection::write;
+        const std::array original{std::byte{0xaa}, std::byte{0xbb}};
+        const std::array changed{std::byte{0x33}, std::byte{0x44}};
+        std::array<std::byte, 2> bytes{};
+        GuestAddressSpace parent;
+        expect(parent.map(base, 6 * page, rw) && parent.load_bytes(base + page - 1, original) &&
+                   parent.load_bytes(base + 2 * page, original) && parent.load_bytes(base + 3 * page, original) &&
+                   parent.load_bytes(base + 4 * page, original), "populate five pages and leave one sparse");
+        auto child = parent.clone();
+        expect(parent.shared_resident_page_count() == 5 && child.shared_resident_page_count() == 5 &&
+                   child.resident_page_count() == 5 && child.allocation_id_at(base) == parent.allocation_id_at(base),
+               "fork shares resident bytes and preserves sparse mappings and allocation IDs");
+        expect(child.read(base + page - 1, bytes) && bytes == original && child.page_status(base).referenced &&
+                   !parent.page_status(base).referenced && child.shared_resident_page_count() == 5,
+               "reading shared bytes changes only the reader's reference state");
+        expect(child.protect_range(base + page, page, Protection::read) &&
+                   child.write(base + page - 1, changed).error == VmError::protection &&
+                   child.shared_resident_page_count() == 5 && child.read(base + page - 1, bytes) && bytes == original,
+               "fault across a protection split does not detach the first page");
+        expect(child.protect_range(base + page, page, rw) && child.write(base + page - 1, changed) &&
+                   child.read(base + page - 1, bytes) && bytes == changed && parent.read(base + page - 1, bytes) &&
+                   bytes == original && child.shared_resident_page_count() == 3 && child.page_status(base).modified &&
+                   !parent.page_status(base).modified, "cross-page writes detach exactly the touched pages");
+        expect(parent.load_bytes(base + 2 * page, changed) && child.read(base + 2 * page, bytes) && bytes == original &&
+                   parent.shared_resident_page_count() == 2, "loader writes detach the parent's copy");
+        expect(child.advise_range(base + 3 * page, 3 * page, macosarm::MemoryAdvice::zero) &&
+                   child.read(base + 3 * page, bytes) && bytes == decltype(bytes){} &&
+                   parent.read(base + 3 * page, bytes) && bytes == original && child.resident_page_count() == 5 &&
+                   !child.page_status(base + 5 * page).resident, "MADV_ZERO keeps parent data and sparse pages intact");
+        expect(child.write(base + 3 * page, changed) && child.read(base + 4 * page, bytes) && bytes == decltype(bytes){} &&
+                   parent.read(base + 4 * page, bytes) && bytes == original, "zeroed neighbors remain independent");
+        auto grandchild = child.clone();
+        expect(child.advise_range(base, 2 * page, macosarm::MemoryAdvice::free) &&
+                   grandchild.read(base + page - 1, bytes) && bytes == changed && !child.page_status(base).resident &&
+                   parent.read(base + page - 1, bytes) && bytes == original, "nested fork survives page reclamation");
+    }
+
+    {
+        constexpr auto page = GuestAddressSpace::kPageSize;
+        constexpr std::uint64_t base = 0x800000000ULL;
+        constexpr auto rx = Protection::read | Protection::execute;
+        auto source = std::make_shared<std::array<std::byte, page>>();
+        source->fill(std::byte{0x45});
+        GuestAddressSpace parent;
+        const std::array marker{std::byte{0x99}};
+        expect(parent.map_private_file(base, page, rx, rx, {source, source->data()}) &&
+                   parent.load_bytes(base + 1, marker), "prepare private executable file page");
+        parent.set_shared_cache_base(base);
+        auto child = parent.clone();
+        const auto epoch = parent.code_generation();
+        std::array<std::byte, page> replacement{};
+        replacement.fill(std::byte{0x67});
+        std::array<std::byte, 2> bytes{};
+        expect(child.shared_cache_base() == base && child.shared_resident_page_count() == 1 &&
+                   child.load_bytes(base, replacement) && child.code_generation() > epoch && parent.code_generation() == epoch &&
+                   !child.shared_resident_page_count() && parent.fetch_code(base, bytes) && bytes[0] == std::byte{0x45} &&
+                   bytes[1] == marker[0] && child.fetch_code(base, bytes) && bytes[1] == std::byte{0x67} &&
+                   (*source)[1] == std::byte{0x45}, "whole-page replacement invalidates only the writer's translations");
+        expect(child.unmap(base, page) && !child.shared_cache_base() && parent.shared_cache_base() == base,
+               "child unmap preserves parent cache identity");
     }
 
     if (failures != 0) {
