@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -628,6 +629,10 @@ public:
     static constexpr std::size_t kMaxSemaphores = 4096;
     static constexpr std::uint32_t kFirstEventlinkPort = 0x50000000U;
     static constexpr std::size_t kMaxEventlinkPairs = 1024;
+    static constexpr std::uint32_t kFirstTaskSuspendTokenPort = 0x60000000U;
+    static constexpr std::size_t kMaxTaskSuspendTokens = 256;
+    static constexpr std::uint32_t kFirstTaskIdentityTokenPort = 0x61000000U;
+    static constexpr std::size_t kMaxTaskIdentityTokens = 256;
     static constexpr std::uint64_t kVmAnywhereBase = 0x1000000000ULL;
 
     MachContext();
@@ -1013,6 +1018,43 @@ public:
         --task_suspend_count_;
         return true;
     }
+    [[nodiscard]] std::int32_t task_phys_footprint_limit_mb() const noexcept { return task_phys_footprint_limit_mb_; }
+    [[nodiscard]] std::int32_t set_task_phys_footprint_limit_mb(std::int32_t new_limit_mb) noexcept {
+        const std::int32_t old = task_phys_footprint_limit_mb_;
+        task_phys_footprint_limit_mb_ = new_limit_mb;
+        return old;
+    }
+    [[nodiscard]] std::uint32_t task_exc_guard_behavior() const noexcept { return task_exc_guard_behavior_; }
+    void set_task_exc_guard_behavior(std::uint32_t behavior) noexcept { task_exc_guard_behavior_ = behavior; }
+    [[nodiscard]] std::uint32_t task_mach_voucher() const noexcept { return task_mach_voucher_; }
+    void set_task_mach_voucher(std::uint32_t voucher) noexcept { task_mach_voucher_ = voucher; }
+    [[nodiscard]] std::uint32_t thread_mach_voucher(std::uint32_t thread_port) const noexcept {
+        const auto it = thread_mach_vouchers_.find(thread_port);
+        return it != thread_mach_vouchers_.end() ? it->second : 0U;
+    }
+    void set_thread_mach_voucher(std::uint32_t thread_port, std::uint32_t voucher) {
+        if (voucher == 0U) thread_mach_vouchers_.erase(thread_port);
+        else thread_mach_vouchers_[thread_port] = voucher;
+    }
+    void retain_voucher_send_right(std::uint32_t name) noexcept;
+    [[nodiscard]] std::optional<std::uint32_t> create_task_suspend_token();
+    [[nodiscard]] bool is_task_suspend_token_port(std::uint32_t port) const noexcept {
+        return task_suspend_tokens_.find(port) != task_suspend_tokens_.end();
+    }
+    [[nodiscard]] bool consume_task_suspend_token(std::uint32_t port) noexcept;
+    [[nodiscard]] bool release_task_suspend_token(std::uint32_t port) noexcept {
+        return consume_task_suspend_token(port);
+    }
+    [[nodiscard]] std::optional<std::uint32_t> create_task_identity_token();
+    [[nodiscard]] bool is_task_identity_token_port(std::uint32_t port) const noexcept {
+        return task_identity_tokens_.find(port) != task_identity_tokens_.end();
+    }
+    [[nodiscard]] bool release_task_identity_token(std::uint32_t port) noexcept {
+        return task_identity_tokens_.erase(port) > 0U;
+    }
+    [[nodiscard]] const std::unordered_map<std::uint64_t, std::uint32_t>& purgable_states() const noexcept {
+        return purgable_states_;
+    }
     [[nodiscard]] bool deny_attach() const noexcept { return deny_attach_; }
     void set_deny_attach(bool v) noexcept { deny_attach_ = v; }
     [[nodiscard]] bool privexec() const noexcept { return privexec_; }
@@ -1228,6 +1270,14 @@ private:
     std::array<std::uint32_t, 2> task_override_qos_{};
     std::array<std::uint32_t, 16> task_suppression_policy_{};
     std::uint32_t task_suspend_count_{0};
+    std::int32_t task_phys_footprint_limit_mb_{-1};
+    std::uint32_t task_exc_guard_behavior_{0};
+    std::uint32_t task_mach_voucher_{0};
+    std::unordered_map<std::uint32_t, std::uint32_t> thread_mach_vouchers_;
+    std::unordered_set<std::uint32_t> task_suspend_tokens_;
+    std::uint32_t next_task_suspend_token_port_{kFirstTaskSuspendTokenPort};
+    std::unordered_set<std::uint32_t> task_identity_tokens_;
+    std::uint32_t next_task_identity_token_port_{kFirstTaskIdentityTokenPort};
     bool deny_attach_{false};
     bool privexec_{false};
     std::unordered_map<std::int32_t, std::int32_t> fd_owners_;

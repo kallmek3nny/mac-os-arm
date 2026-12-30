@@ -315,6 +315,48 @@ std::uint32_t MachContext::create_task_voucher(GuestAddressSpace& memory, std::u
     }
 }
 
+void MachContext::retain_voucher_send_right(std::uint32_t name) noexcept {
+    if (name == 0U || name == kMachPortDead) return;
+    if (const auto it = local_ports_.find(name); it != local_ports_.end()) {
+        if (it->second.refs < kMachPortUrefsMax) ++it->second.refs;
+    }
+}
+
+std::optional<std::uint32_t> MachContext::create_task_suspend_token() {
+    if (task_suspend_tokens_.size() >= kMaxTaskSuspendTokens) return std::nullopt;
+    for (std::size_t attempts = 0U; attempts < kMaxTaskSuspendTokens * 4U; ++attempts) {
+        const std::uint32_t candidate = next_task_suspend_token_port_;
+        next_task_suspend_token_port_ = (candidate + 4U < kFirstTaskSuspendTokenPort + 0x00100000U)
+            ? (candidate + 4U) : kFirstTaskSuspendTokenPort;
+        if (task_suspend_tokens_.find(candidate) == task_suspend_tokens_.end()) {
+            task_suspend_tokens_.insert(candidate);
+            ++task_suspend_count_;
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
+bool MachContext::consume_task_suspend_token(std::uint32_t port) noexcept {
+    if (task_suspend_tokens_.erase(port) == 0U) return false;
+    if (task_suspend_count_ > 0U) --task_suspend_count_;
+    return true;
+}
+
+std::optional<std::uint32_t> MachContext::create_task_identity_token() {
+    if (task_identity_tokens_.size() >= kMaxTaskIdentityTokens) return std::nullopt;
+    for (std::size_t attempts = 0U; attempts < kMaxTaskIdentityTokens * 4U; ++attempts) {
+        const std::uint32_t candidate = next_task_identity_token_port_;
+        next_task_identity_token_port_ = (candidate + 4U < kFirstTaskIdentityTokenPort + 0x00100000U)
+            ? (candidate + 4U) : kFirstTaskIdentityTokenPort;
+        if (task_identity_tokens_.find(candidate) == task_identity_tokens_.end()) {
+            task_identity_tokens_.insert(candidate);
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<std::uint32_t> MachContext::create_fileport(std::shared_ptr<void> object) {
     if (!object) return std::nullopt;
     try {
@@ -367,8 +409,9 @@ MachPortResult MachContext::port_type(std::uint32_t name) const noexcept {
         }
     }
     if (name == task_self_port_ || has_thread_port(name) || (name == host_self_port_ && has_host_self_send_right()) ||
-        has_clock_send_right(name) || semaphore_status(name) == 0 || is_eventlink_port(name) || is_host_service_port(name)) return {0, send};
-    if (is_exception_reply_port(name)) return {0, once};
+        has_clock_send_right(name) || semaphore_status(name) == 0 || is_eventlink_port(name) || is_host_service_port(name) ||
+        is_task_identity_token_port(name)) return {0, send};
+    if (is_exception_reply_port(name) || is_task_suspend_token_port(name)) return {0, once};
     if (retired_thread_ports_.find(name) != retired_thread_ports_.end()) return {0, dead};
     return {kMachKernInvalidName};
 }
@@ -526,6 +569,8 @@ void MachContext::snapshot_port_names(std::vector<std::byte>& names, std::vector
     for (const auto& entry : local_ports_) add(entry.first);
     for (const auto& entry : semaphores_) add(entry.first);
     for (const auto& entry : eventlinks_) add(entry.first);
+    for (const auto port : task_suspend_tokens_) add(port);
+    for (const auto port : task_identity_tokens_) add(port);
     std::sort(entries.begin(), entries.end());
     names.resize(entries.size() * sizeof(std::uint32_t));
     types.resize(names.size());
@@ -1066,6 +1111,8 @@ MachPortSpaceBasicInfo MachContext::port_space_basic_info() const noexcept {
     for (const auto& entry : local_ports_) count_if_valid(entry.first);
     for (const auto& entry : semaphores_) count_if_valid(entry.first);
     for (const auto& entry : eventlinks_) count_if_valid(entry.first);
+    for (const auto port : task_suspend_tokens_) count_if_valid(port);
+    for (const auto port : task_identity_tokens_) count_if_valid(port);
     return MachPortSpaceBasicInfo{
         0xffU, // MACH_PORT_NGEN(MACH_PORT_DEAD)
         static_cast<std::uint32_t>(kMaxReplyPorts),
@@ -1123,6 +1170,24 @@ std::uint32_t MachContext::mod_port_refs(std::uint32_t name, std::uint32_t right
             } else {
                 el->second.refs = static_cast<std::uint32_t>(std::min<std::int64_t>(next, kMachPortUrefsMax));
             }
+            return 0;
+        }
+        if (is_task_suspend_token_port(name)) {
+            if (right != kMachPortRightSendOnce) return kMachKernInvalidRight;
+            if (delta == 0) return 0;
+            if (delta != -1) return kMachKernInvalidValue;
+            (void)release_task_suspend_token(name);
+            return 0;
+        }
+        if (is_task_identity_token_port(name)) {
+            if (right != kMachPortRightSend) return kMachKernInvalidRight;
+            if (delta == 0) return 0;
+            if (delta == -1) {
+                (void)release_task_identity_token(name);
+                return 0;
+            }
+            if (delta < -static_cast<std::int32_t>(kMachPortUrefsMax) ||
+                delta > static_cast<std::int32_t>(kMachPortUrefsMax)) return kMachKernInvalidValue;
             return 0;
         }
         if (name == task_self_port_ || has_thread_port(name)) {
@@ -1199,7 +1264,8 @@ std::uint32_t MachContext::deallocate_port(std::uint32_t name) noexcept {
         return 0;
     }
     const bool released = name == host_self_port_ ? release_host_self_send_right()
-        : (release_clock_send_right(name) || release_semaphore(name) || release_eventlink(name));
+        : (release_clock_send_right(name) || release_semaphore(name) || release_eventlink(name) ||
+           release_task_suspend_token(name) || release_task_identity_token(name));
     return released ? 0 : kMachKernInvalidName;
 }
 
