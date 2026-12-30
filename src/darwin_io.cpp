@@ -518,8 +518,36 @@ public:
     std::uint32_t tcp_keepalive_{7200U};
     std::uint32_t tcp_keepintvl_{75U};
     std::uint32_t tcp_keepcnt_{8U};
+    std::uint32_t tcp_nopush_{0U};
+    std::uint32_t tcp_noopt_{0U};
+    std::uint32_t tcp_conn_timeout_{0U};
+    std::uint32_t tcp_sendmoreacks_{0U};
+    std::uint32_t tcp_enable_ecn_{0U};
+    std::uint32_t tcp_fastopen_{0U};
+    std::uint32_t tcp_notsent_lowat_{0U};
     std::uint32_t ip_pktinfo_{0U};
+    std::uint32_t ip_recvif_{0U};
+    std::uint32_t ip_recvttl_{0U};
+    std::uint32_t ip_dontfrag_{0U};
     std::uint32_t ipv6_pktinfo_{0U};
+    std::uint32_t ipv6_tclass_{0U};
+    std::uint32_t ipv6_recvtclass_{0U};
+    std::uint32_t ipv6_recvhoplimit_{0U};
+    std::uint32_t ipv6_dontfrag_{0U};
+    std::uint32_t so_reuseport_{0U};
+    std::uint32_t so_nosigpipe_{0U};
+    std::uint32_t so_dontroute_{0U};
+    std::uint32_t so_oobinline_{0U};
+    std::uint32_t so_timestamp_{0U};
+    std::uint32_t so_timestamp_mono_{0U};
+    std::uint32_t so_sndlowat_{2048U};
+    std::uint32_t so_rcvlowat_{1U};
+    std::uint32_t so_noaddrerr_{0U};
+    std::uint32_t so_randomport_{0U};
+    std::uint32_t so_traffic_class_{0U};
+    std::uint32_t so_net_service_type_{0U};
+    std::uint32_t so_recv_anyif_{0U};
+    std::uint32_t so_defunctok_{1U};
 };
 
 // ---------- General kqueue ----------
@@ -2531,10 +2559,34 @@ std::uint32_t GuestIoEngine::set_option(
             else sock.snd_timeout_ns_ = ns;
             return 0U;
         }
-        if (option == kDarwinSoReuseport || option == 0x1109 /* SO_NECP_ATTRIBUTES */ ||
+        if (option == 0x1109 /* SO_NECP_ATTRIBUTES */ ||
             option == 0x1111 /* SO_NECP_CLIENTUUID */ || option == 0x1120 /* SO_NECP_LISTENUUID */ ||
-            option == 0x1105 /* SO_NET_SERVICE_TYPE */ || option == 0x1106 /* SO_RECV_ANYIF */ ||
-            option == 0x1022 /* SO_NOSIGPIPE */ || option == 0x20000 /* SO_NOAPNFALLBK */) {
+            option == 0x1105 || option == 0x1106 || option == 0x20000 /* SO_NOAPNFALLBK */) {
+            return 0;
+        }
+        if (option == kDarwinSoReuseport || option == 0x1022 /* SO_NOSIGPIPE */ ||
+            option == 0x0010 /* SO_DONTROUTE */ || option == 0x0100 /* SO_OOBINLINE */ ||
+            option == 0x0400 /* SO_TIMESTAMP */ || option == 0x0800 /* SO_TIMESTAMP_MONOTONIC */ ||
+            option == 0x1003 /* SO_SNDLOWAT */ || option == 0x1004 /* SO_RCVLOWAT */ ||
+            option == 0x1023 /* SO_NOADDRERR */ || option == 0x1082 /* SO_RANDOMPORT */ ||
+            option == 0x1086 /* SO_TRAFFIC_CLASS */ || option == 0x1116 /* SO_NET_SERVICE_TYPE */ ||
+            option == 0x1104 /* SO_RECV_ANYIF */ || option == 0x1100 /* SO_DEFUNCTOK */) {
+            if (value.size() < 4U) return kDarwinErrnoEinval;
+            const std::uint32_t uval = read_u32_le(value, 0);
+            if (option == kDarwinSoReuseport) sock.so_reuseport_ = uval ? 1U : 0U;
+            else if (option == 0x1022) { sock.so_nosigpipe_ = uval ? 1U : 0U; sock.set_no_sigpipe(uval != 0U); }
+            else if (option == 0x0010) sock.so_dontroute_ = uval ? 1U : 0U;
+            else if (option == 0x0100) sock.so_oobinline_ = uval ? 1U : 0U;
+            else if (option == 0x0400) sock.so_timestamp_ = uval ? 1U : 0U;
+            else if (option == 0x0800) sock.so_timestamp_mono_ = uval ? 1U : 0U;
+            else if (option == 0x1003) { if (uval == 0U) return kDarwinErrnoEinval; sock.so_sndlowat_ = uval; }
+            else if (option == 0x1004) { if (uval == 0U) return kDarwinErrnoEinval; sock.so_rcvlowat_ = uval; }
+            else if (option == 0x1023) sock.so_noaddrerr_ = uval ? 1U : 0U;
+            else if (option == 0x1082) sock.so_randomport_ = uval ? 1U : 0U;
+            else if (option == 0x1086) sock.so_traffic_class_ = uval;
+            else if (option == 0x1116) sock.so_net_service_type_ = uval;
+            else if (option == 0x1104) sock.so_recv_anyif_ = uval ? 1U : 0U;
+            else if (option == 0x1100) sock.so_defunctok_ = uval ? 1U : 0U;
             return 0;
         }
         if (option == kDarwinSoLinger || option == kDarwinSoLingerSec) {
@@ -2580,9 +2632,17 @@ std::uint32_t GuestIoEngine::set_option(
             }
             return 0;
         }
+        if (option == 0x02 /* TCP_MAXSEG */) { return 0; }
+        if (option == 0x04 /* TCP_NOPUSH */) { sock.tcp_nopush_ = uval ? 1U : 0U; return 0; }
+        if (option == 0x08 /* TCP_NOOPT */) { sock.tcp_noopt_ = uval ? 1U : 0U; return 0; }
         if (option == 0x10 /* TCP_KEEPALIVE */) { sock.tcp_keepalive_ = uval; return 0; }
+        if (option == 0x20 /* TCP_CONNECTIONTIMEOUT */) { sock.tcp_conn_timeout_ = uval; return 0; }
         if (option == 0x101 /* TCP_KEEPINTVL */) { sock.tcp_keepintvl_ = uval; return 0; }
         if (option == 0x102 /* TCP_KEEPCNT */) { sock.tcp_keepcnt_ = uval; return 0; }
+        if (option == 0x103 /* TCP_SENDMOREACKS */) { sock.tcp_sendmoreacks_ = uval ? 1U : 0U; return 0; }
+        if (option == 0x104 /* TCP_ENABLE_ECN */) { sock.tcp_enable_ecn_ = uval ? 1U : 0U; return 0; }
+        if (option == 0x105 /* TCP_FASTOPEN */) { sock.tcp_fastopen_ = uval ? 1U : 0U; return 0; }
+        if (option == 0x201 /* TCP_NOTSENT_LOWAT */) { sock.tcp_notsent_lowat_ = uval; return 0; }
         return kDarwinErrnoEnoprotoopt;
     }
     if (level == kDarwinIpprotoIpv6) {
@@ -2599,7 +2659,11 @@ std::uint32_t GuestIoEngine::set_option(
         if (option == 125 /* IPV6_BOUND_IF */) { sock.bound_if_ = uval; return 0; }
         if (option == 4 /* IPV6_UNICAST_HOPS */ || option == 10 /* IPV6_MULTICAST_HOPS */) { sock.ipv6_hops_ = uval; return 0; }
         if (option == 11 /* IPV6_MULTICAST_LOOP */) { sock.ip_mcast_loop_ = uval ? 1U : 0U; return 0; }
+        if (option == 35 /* IPV6_RECVTCLASS */) { sock.ipv6_recvtclass_ = uval ? 1U : 0U; return 0; }
+        if (option == 36 /* IPV6_TCLASS */) { sock.ipv6_tclass_ = uval; return 0; }
+        if (option == 37 /* IPV6_RECVHOPLIMIT */) { sock.ipv6_recvhoplimit_ = uval ? 1U : 0U; return 0; }
         if (option == 61 /* IPV6_RECVPKTINFO */) { sock.ipv6_pktinfo_ = uval ? 1U : 0U; return 0; }
+        if (option == 62 /* IPV6_DONTFRAG */) { sock.ipv6_dontfrag_ = uval ? 1U : 0U; return 0; }
         return kDarwinErrnoEnoprotoopt;
     }
     if (level == 0 /* IPPROTO_IP */) {
@@ -2615,7 +2679,10 @@ std::uint32_t GuestIoEngine::set_option(
         if (option == 3 /* IP_TOS */) { sock.ip_tos_ = uval; return 0; }
         if (option == 10 /* IP_MULTICAST_TTL */) { sock.ip_mcast_ttl_ = uval; return 0; }
         if (option == 11 /* IP_MULTICAST_LOOP */) { sock.ip_mcast_loop_ = uval ? 1U : 0U; return 0; }
+        if (option == 20 /* IP_RECVIF */) { sock.ip_recvif_ = uval ? 1U : 0U; return 0; }
+        if (option == 24 /* IP_RECVTTL */) { sock.ip_recvttl_ = uval ? 1U : 0U; return 0; }
         if (option == 26 /* IP_PKTINFO / IP_RECVPKTINFO */) { sock.ip_pktinfo_ = uval ? 1U : 0U; return 0; }
+        if (option == 28 /* IP_DONTFRAG */) { sock.ip_dontfrag_ = uval ? 1U : 0U; return 0; }
         return kDarwinErrnoEnoprotoopt;
     }
     return kDarwinErrnoEnoprotoopt;
@@ -2746,6 +2813,40 @@ DarwinHostServices::HostSocketTransferResult GuestIoEngine::get_option(
             if (result.option_value.size() > max_len) result.option_value.resize(max_len);
             return result;
         }
+        {
+            std::uint32_t sval = 0U;
+            bool matched = true;
+            switch (option) {
+            case kDarwinSoReuseport: sval = sock.so_reuseport_; break;
+            case 0x1022 /* SO_NOSIGPIPE */: sval = sock.no_sigpipe() ? 1U : 0U; break;
+            case 0x0010 /* SO_DONTROUTE */: sval = sock.so_dontroute_; break;
+            case 0x0100 /* SO_OOBINLINE */: sval = sock.so_oobinline_; break;
+            case 0x0400 /* SO_TIMESTAMP */: sval = sock.so_timestamp_; break;
+            case 0x0800 /* SO_TIMESTAMP_MONOTONIC */: sval = sock.so_timestamp_mono_; break;
+            case 0x1003 /* SO_SNDLOWAT */: sval = sock.so_sndlowat_; break;
+            case 0x1004 /* SO_RCVLOWAT */: sval = sock.so_rcvlowat_; break;
+            case 0x1020 /* SO_NREAD */: {
+                std::uint32_t avail = 0U;
+                (void)bytes_available(object, avail);
+                sval = avail;
+                break;
+            }
+            case 0x1023 /* SO_NOADDRERR */: sval = sock.so_noaddrerr_; break;
+            case 0x1024 /* SO_NWRITE */: sval = 0U; break;
+            case 0x1082 /* SO_RANDOMPORT */: sval = sock.so_randomport_; break;
+            case 0x1086 /* SO_TRAFFIC_CLASS */: sval = sock.so_traffic_class_; break;
+            case 0x1116 /* SO_NET_SERVICE_TYPE */: sval = sock.so_net_service_type_; break;
+            case 0x1104 /* SO_RECV_ANYIF */: sval = sock.so_recv_anyif_; break;
+            case 0x1100 /* SO_DEFUNCTOK */: sval = sock.so_defunctok_; break;
+            case 0x1101 /* SO_ISDEFUNCT */: sval = 0U; break;
+            default: matched = false; break;
+            }
+            if (matched) {
+                result.option_value = encode_u32(sval);
+                if (result.option_value.size() > max_len) result.option_value.resize(max_len);
+                return result;
+            }
+        }
         int native_opt = 0;
         switch (option) {
         case kDarwinSoError: native_opt = SO_ERROR; break;
@@ -2783,10 +2884,41 @@ DarwinHostServices::HostSocketTransferResult GuestIoEngine::get_option(
             if (result.option_value.size() > max_len) result.option_value.resize(max_len);
             return result;
         }
+        if (option == 0x106 /* TCP_CONNECTION_INFO */) {
+            constexpr std::size_t kInfoSize = 112U;
+            std::vector<std::byte> info(kInfoSize, std::byte{0});
+            const auto put32 = [&](std::size_t off, std::uint32_t v) {
+                for (std::size_t i = 0U; i < 4U; ++i) info[off + i] = static_cast<std::byte>((v >> (i * 8U)) & 0xffU);
+            };
+            info[0] = static_cast<std::byte>(sock.listening_ ? 1U : 4U); // TCPS_LISTEN / TCPS_ESTABLISHED
+            info[1] = std::byte{6}; // tcpi_snd_wscale
+            info[2] = std::byte{6}; // tcpi_rcv_wscale
+            put32(4U, 7U | (sock.tcp_enable_ecn_ ? 8U : 0U)); // TIMESTAMPS|SACK|WSCALE[|ECN]
+            put32(12U, 200U);    // tcpi_rto
+            put32(16U, 1460U);   // tcpi_maxseg
+            put32(20U, 65536U);  // tcpi_snd_ssthresh
+            put32(24U, 14600U);  // tcpi_snd_cwnd
+            put32(28U, 65536U);  // tcpi_snd_wnd
+            put32(36U, 131072U); // tcpi_rcv_wnd
+            put32(40U, 1U);      // tcpi_rttcur
+            put32(44U, 1U);      // tcpi_srtt
+            put32(48U, 1U);      // tcpi_rttvar
+            if (info.size() > max_len) info.resize(max_len);
+            result.option_value = std::move(info);
+            return result;
+        }
         std::uint32_t val = 0U;
-        if (option == 0x10 /* TCP_KEEPALIVE */) val = sock.tcp_keepalive_;
+        if (option == 0x02 /* TCP_MAXSEG */) val = 1460U;
+        else if (option == 0x04 /* TCP_NOPUSH */) val = sock.tcp_nopush_;
+        else if (option == 0x08 /* TCP_NOOPT */) val = sock.tcp_noopt_;
+        else if (option == 0x10 /* TCP_KEEPALIVE */) val = sock.tcp_keepalive_;
+        else if (option == 0x20 /* TCP_CONNECTIONTIMEOUT */) val = sock.tcp_conn_timeout_;
         else if (option == 0x101 /* TCP_KEEPINTVL */) val = sock.tcp_keepintvl_;
         else if (option == 0x102 /* TCP_KEEPCNT */) val = sock.tcp_keepcnt_;
+        else if (option == 0x103 /* TCP_SENDMOREACKS */) val = sock.tcp_sendmoreacks_;
+        else if (option == 0x104 /* TCP_ENABLE_ECN */) val = sock.tcp_enable_ecn_;
+        else if (option == 0x105 /* TCP_FASTOPEN */) val = sock.tcp_fastopen_;
+        else if (option == 0x201 /* TCP_NOTSENT_LOWAT */) val = sock.tcp_notsent_lowat_;
         else { result.error = kDarwinErrnoEnoprotoopt; return result; }
         result.option_value = encode_u32(val);
         if (result.option_value.size() > max_len) result.option_value.resize(max_len);
@@ -2799,30 +2931,31 @@ DarwinHostServices::HostSocketTransferResult GuestIoEngine::get_option(
         else if (option == 3 /* IP_TOS */) val = sock.ip_tos_;
         else if (option == 10 /* IP_MULTICAST_TTL */) val = sock.ip_mcast_ttl_;
         else if (option == 11 /* IP_MULTICAST_LOOP */) val = sock.ip_mcast_loop_;
+        else if (option == 20 /* IP_RECVIF */) val = sock.ip_recvif_;
+        else if (option == 24 /* IP_RECVTTL */) val = sock.ip_recvttl_;
         else if (option == 26 /* IP_PKTINFO */) val = sock.ip_pktinfo_;
+        else if (option == 28 /* IP_DONTFRAG */) val = sock.ip_dontfrag_;
         else { result.error = kDarwinErrnoEnoprotoopt; return result; }
         result.option_value = encode_u32(val);
         if (result.option_value.size() > max_len) result.option_value.resize(max_len);
         return result;
     }
     if (level == kDarwinIpprotoIpv6) {
-        if (option == 125 /* IPV6_BOUND_IF */) {
-            result.option_value = encode_u32(sock.bound_if_);
-            if (result.option_value.size() > max_len) result.option_value.resize(max_len);
-            return result;
-        }
-        if (option == 4 /* IPV6_UNICAST_HOPS */ || option == 10 /* IPV6_MULTICAST_HOPS */) {
-            result.option_value = encode_u32(sock.ipv6_hops_);
-            if (result.option_value.size() > max_len) result.option_value.resize(max_len);
-            return result;
-        }
-        if (option == 11 /* IPV6_MULTICAST_LOOP */) {
-            result.option_value = encode_u32(sock.ip_mcast_loop_);
-            if (result.option_value.size() > max_len) result.option_value.resize(max_len);
-            return result;
-        }
-        if (option == 61 /* IPV6_RECVPKTINFO */) {
-            result.option_value = encode_u32(sock.ipv6_pktinfo_);
+        if (option == 125 /* IPV6_BOUND_IF */ || option == 4 /* IPV6_UNICAST_HOPS */ ||
+            option == 10 /* IPV6_MULTICAST_HOPS */ || option == 11 /* IPV6_MULTICAST_LOOP */ ||
+            option == 35 /* IPV6_RECVTCLASS */ || option == 36 /* IPV6_TCLASS */ ||
+            option == 37 /* IPV6_RECVHOPLIMIT */ || option == 61 /* IPV6_RECVPKTINFO */ ||
+            option == 62 /* IPV6_DONTFRAG */) {
+            std::uint32_t val = 0U;
+            if (option == 125) val = sock.bound_if_;
+            else if (option == 4 || option == 10) val = sock.ipv6_hops_;
+            else if (option == 11) val = sock.ip_mcast_loop_;
+            else if (option == 35) val = sock.ipv6_recvtclass_;
+            else if (option == 36) val = sock.ipv6_tclass_;
+            else if (option == 37) val = sock.ipv6_recvhoplimit_;
+            else if (option == 61) val = sock.ipv6_pktinfo_;
+            else if (option == 62) val = sock.ipv6_dontfrag_;
+            result.option_value = encode_u32(val);
             if (result.option_value.size() > max_len) result.option_value.resize(max_len);
             return result;
         }

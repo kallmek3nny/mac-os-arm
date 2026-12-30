@@ -1,8 +1,8 @@
 {
   "verified_date": "2026-12-29",
-  "source_revision": "14ad5a5794be63471cd2d0b66a2cac062e0bbe8f",
+  "source_revision": "288db7aa42b3c2c8bfa317b61c43d218df38fb7a",
   "platform": "Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3",
-  "core_test_count": 103,
+  "core_test_count": 104,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
   "tests": [
     "macos-system-boot-control",
@@ -95,6 +95,7 @@
     "host-migs-port-assert-ioctl",
     "darwin-sysctl-extended",
     "procinfo-extended",
+    "socket-options-extended",
     "mach-host-discovery",
     "mach-clock-services",
     "mach-deadline-waits",
