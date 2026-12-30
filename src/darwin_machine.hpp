@@ -37,17 +37,13 @@ struct MemoryPages {
             physical = reported.bytes;
         }
     }
-    std::uint64_t resident = 0U;
-    for (const auto& mapping : memory.mappings()) {
-        if (mapping.protection != Protection::none) resident += mapping.size;
-    }
     MemoryPages pages;
     pages.total = physical / GuestAddressSpace::kPageSize;
-    pages.active = std::max<std::uint64_t>(1U, resident / GuestAddressSpace::kPageSize);
     pages.wired = std::min<std::uint64_t>(pages.total / 16U, 16384U);
-    pages.inactive = std::min<std::uint64_t>(pages.total / 8U, 32768U);
-    const std::uint64_t used = pages.active + pages.wired + pages.inactive;
-    pages.free = pages.total > used ? pages.total - used : 1024U;
+    pages.active = std::min<std::uint64_t>(pages.total - pages.wired, memory.resident_page_count());
+    const auto remaining = pages.total - pages.wired - pages.active;
+    pages.inactive = std::min<std::uint64_t>({remaining, pages.total / 8U, 32768U});
+    pages.free = remaining - pages.inactive;
     return pages;
 }
 

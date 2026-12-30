@@ -228,6 +228,10 @@ int main() {
         st = {}; st.x[0] = 0U; st.x[1] = 0U;
         if (!run_sys(st, vm, host, mach, kDarwinSysGetpriority) || st.x[0] != 9U) return fail("getpriority");
 
+        const std::array marker{std::byte{1}};
+        if (!vm.write(scratch + GuestAddressSpace::kPageSize, marker) ||
+            !vm.advise_range(scratch + GuestAddressSpace::kPageSize, GuestAddressSpace::kPageSize, MemoryAdvice::free) ||
+            vm.resident_page_count() != 1) return fail("prepare peak RSS after reclaim");
         st = {}; st.x[0] = 0U; st.x[1] = scratch + 0x500U;
         if (!run_sys(st, vm, host, mach, kDarwinSysGetrusage) || (st.pstate & kA64PstateCarry) != 0U) return fail("getrusage");
         std::array<std::byte, 48> ru{};

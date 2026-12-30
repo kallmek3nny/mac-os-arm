@@ -291,7 +291,8 @@ int main() {
         st.x[5] = 96U;
         if (!run_sys(st, vm, host, mach, kDarwinSysProcInfo, main_id) || st.x[0] != 96U) return fail("PIDTASKINFO");
         std::array<std::byte, 96> ti{};
-        if (!vm.read(out_addr, ti) || read_u64(ti, 0U) == 0U || read_u32(ti, 84U) != 2U) return fail("PIDTASKINFO fields");
+        if (!vm.read(out_addr, ti) || read_u64(ti, 0U) != vm.virtual_bytes() || read_u64(ti, 8U) != vm.resident_bytes() ||
+            read_u64(ti, 8U) >= read_u64(ti, 0U) || read_u32(ti, 84U) != 2U) return fail("PIDTASKINFO fields");
 
         st = {};
         st.x[0] = 2U;
@@ -301,7 +302,8 @@ int main() {
         st.x[5] = 232U;
         if (!run_sys(st, vm, host, mach, kDarwinSysProcInfo, main_id) || st.x[0] != 232U) return fail("PIDTASKALLINFO");
         std::array<std::byte, 232> tai{};
-        if (!vm.read(out_addr, tai) || read_u32(tai, 12U) != mach.process_id() || read_u32(tai, 136U + 84U) != 2U) {
+        if (!vm.read(out_addr, tai) || read_u32(tai, 12U) != mach.process_id() || read_u32(tai, 136U + 84U) != 2U ||
+            read_u64(tai, 136U) != read_u64(ti, 0U) || read_u64(tai, 144U) != read_u64(ti, 8U)) {
             return fail("PIDTASKALLINFO fields");
         }
 

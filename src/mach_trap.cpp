@@ -574,15 +574,19 @@ constexpr std::uint32_t kTaskInfoMessageId = 3405U;
 constexpr std::uint32_t kTaskAbsoluteTimeInfoFlavor = 1U;
 constexpr std::uint32_t kTaskEventsInfoFlavor = 2U;
 constexpr std::uint32_t kTaskThreadTimesInfoFlavor = 3U;
-constexpr std::uint32_t kTaskBasicInfo64Flavor = 5U;
+constexpr std::uint32_t kTaskBasicInfo32Flavor = 4U;
+constexpr std::uint32_t kTaskBasicInfoLegacyFlavor = 5U;
+constexpr std::uint32_t kTaskBasicPeakFlavor = 6U;
 constexpr std::uint32_t kTaskSecurityTokenFlavor = 13U;
 constexpr std::uint32_t kTaskAuditTokenFlavor = 15U;
 constexpr std::uint32_t kTaskAffinityTagInfoFlavor = 16U;
 constexpr std::uint32_t kTaskDyldInfoFlavor = 17U;
+constexpr std::uint32_t kTaskBasicInfo64Flavor = 18U; // ARM64 TASK_BASIC_INFO_64_2
 constexpr std::uint32_t kTaskExtmodInfoFlavor = 19U;
 constexpr std::uint32_t kMachTaskBasicInfoFlavor = 20U;
 constexpr std::uint32_t kTaskPowerInfoFlavor = 21U;
 constexpr std::uint32_t kTaskVmInfoFlavor = 22U;
+constexpr std::uint32_t kTaskVmInfoPurgeableFlavor = 23U;
 constexpr std::uint32_t kTaskFlagsInfoFlavor = 28U;
 constexpr std::uint32_t kTaskSuspendMessageId = 3407U;
 constexpr std::uint32_t kTaskResumeMessageId = 3408U;
@@ -1259,6 +1263,51 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
     }
     return prepared.map_private_file(target, size, rx, rx, std::move(contents))
         ? kMachKernSuccess : kMachKernResourceShortage;
+}
+
+// XNU mach/task_info.h packs this record on four-byte boundaries. A caller
+// can supply any capacity, but only complete revisions may be copied out.
+[[nodiscard]] std::vector<std::uint32_t> task_vm_info(const GuestAddressSpace& vm, const MachContext& context,
+    std::uint32_t requested, bool include_purgeable) {
+    constexpr std::array revisions{36U, 38U, 42U, 84U, 86U, 87U, 89U, 93U};
+    const auto end = std::upper_bound(revisions.begin(), revisions.end(), requested);
+    if (end == revisions.begin()) return {};
+    std::vector<std::uint32_t> words(*(end - 1));
+    const auto wide = [&](std::size_t offset, std::uint64_t value) {
+        if (offset + 1 >= words.size()) return;
+        words[offset] = static_cast<std::uint32_t>(value);
+        words[offset + 1] = static_cast<std::uint32_t>(value >> 32);
+    };
+    const auto current = vm.resident_bytes();
+    const auto peak = vm.peak_resident_bytes();
+    wide(0, vm.virtual_bytes());
+    words[2] = static_cast<std::uint32_t>(vm.region_count());
+    words[3] = GuestAddressSpace::kPageSize;
+    wide(4, current);
+    wide(6, peak);
+    wide(12, current); // internal: materialized guest pages
+    wide(14, peak);
+    if (include_purgeable && !context.purgable_states().empty()) {
+        std::uint64_t resident = 0, allocated = 0;
+        for (const auto& mapping : vm.mappings()) {
+            if (context.purgable_state(mapping.allocation_id) != 1U) continue;
+            allocated += mapping.size;
+            resident += vm.resident_bytes_in(mapping);
+        }
+        wide(24, resident); // purgeable_volatile_pmap
+        wide(26, resident);
+        wide(28, allocated);
+    }
+    // No guest compressor: compressed, compressed_peak and lifetime stay zero.
+    wide(36, current); // phys_footprint
+    wide(38, 0);
+    wide(40, 0x00007ffffe000000ULL); // same upper bound as the platform trap
+    wide(42, peak);
+    if (context.task_phys_footprint_limit_mb() > 0) {
+        const auto limit = static_cast<std::uint64_t>(context.task_phys_footprint_limit_mb()) << 20;
+        wide(84, limit > current ? limit - current : 0);
+    }
+    return words;
 }
 
 [[nodiscard]] ServiceRequestResult dispatch_task_request(
@@ -2621,12 +2670,15 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                     dynamic_values.assign(4U, 0U); // TASK_THREAD_TIMES_INFO_COUNT = 4 (user_time + system_time)
                     dynamic_values[1] = 100U;      // 100 us non-zero user_time
                     values = dynamic_values;
+                } else if (flavor == kTaskBasicInfo32Flavor || flavor == kTaskBasicInfoLegacyFlavor ||
+                           flavor == kTaskBasicPeakFlavor) {
+                    const auto rss = flavor == kTaskBasicPeakFlavor ? address_space.peak_resident_bytes() : address_space.resident_bytes();
+                    dynamic_values = {context.task_suspend_count(), static_cast<std::uint32_t>(address_space.virtual_bytes()),
+                        static_cast<std::uint32_t>(std::min<std::uint64_t>(rss, UINT32_MAX)), 0, 100, 0, 0, 1};
+                    values = dynamic_values;
                 } else if (flavor == kTaskBasicInfo64Flavor) {
-                    std::uint64_t total_vm = 0U, rss_vm = 0U;
-                    for (const auto& m : address_space.mappings()) {
-                        total_vm += m.size;
-                        if (m.protection != Protection::none) rss_vm += m.size;
-                    }
+                    const auto total_vm = address_space.virtual_bytes();
+                    const auto rss_vm = address_space.resident_bytes();
                     dynamic_values.assign(10U, 0U); // TASK_BASIC_INFO_64_COUNT = 10 (40 bytes)
                     // suspend_count(0), virtual_size(1..2), resident_size(3..4), user_time(5..6), sys_time(7..8), policy(9)
                     dynamic_values[0] = context.task_suspend_count();
@@ -2638,42 +2690,27 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                     dynamic_values[9] = 1U; // POLICY_TIMESHARE
                     values = dynamic_values;
                 } else if (flavor == kTaskExtmodInfoFlavor) {
-                    dynamic_values.assign(12U, 0U); // TASK_EXTMOD_INFO_COUNT = 12
+                    // task_uuid[16] precedes the six int64_t external-modification counters.
+                    dynamic_values.assign(16U, 0U);
+                    const auto uuid = std::as_bytes(std::span{context.executable_uuid()});
+                    for (std::size_t i = 0; i < 4; ++i) dynamic_values[i] = read_u32_le(uuid, i * 4);
                     values = dynamic_values;
                 } else if (flavor == kMachTaskBasicInfoFlavor) {
-                    std::uint64_t total_vm = 0U, rss_vm = 0U;
-                    for (const auto& m : address_space.mappings()) {
-                        total_vm += m.size;
-                        if (m.protection != Protection::none) rss_vm += m.size;
-                    }
+                    const auto total_vm = address_space.virtual_bytes();
+                    const auto rss_vm = address_space.resident_bytes();
+                    const auto peak = address_space.peak_resident_bytes();
                     dynamic_values.assign(12U, 0U); // MACH_TASK_BASIC_INFO_COUNT = 12 (48 bytes)
                     dynamic_values[0] = static_cast<std::uint32_t>(total_vm);
                     dynamic_values[1] = static_cast<std::uint32_t>(total_vm >> 32U);
                     dynamic_values[2] = static_cast<std::uint32_t>(rss_vm);
                     dynamic_values[3] = static_cast<std::uint32_t>(rss_vm >> 32U);
-                    dynamic_values[4] = static_cast<std::uint32_t>(rss_vm);
-                    dynamic_values[5] = static_cast<std::uint32_t>(rss_vm >> 32U);
+                    dynamic_values[4] = static_cast<std::uint32_t>(peak);
+                    dynamic_values[5] = static_cast<std::uint32_t>(peak >> 32U);
                     dynamic_values[10] = 1U; // POLICY_TIMESHARE
+                    dynamic_values[11] = context.task_suspend_count();
                     values = dynamic_values;
-                } else if (flavor == kTaskVmInfoFlavor && requested >= 38U) {
-                    const std::uint32_t count = std::min<std::uint32_t>(requested, 95U);
-                    std::uint64_t total_vm = 0U, rss_vm = 0U;
-                    for (const auto& m : address_space.mappings()) {
-                        total_vm += m.size;
-                        if (m.protection != Protection::none) rss_vm += m.size;
-                    }
-                    dynamic_values.assign(count, 0U);
-                    dynamic_values[0] = static_cast<std::uint32_t>(total_vm);
-                    dynamic_values[1] = static_cast<std::uint32_t>(total_vm >> 32U);
-                    dynamic_values[2] = static_cast<std::uint32_t>(address_space.mappings().size());
-                    dynamic_values[3] = static_cast<std::uint32_t>(GuestAddressSpace::kPageSize);
-                    dynamic_values[4] = static_cast<std::uint32_t>(rss_vm);
-                    dynamic_values[5] = static_cast<std::uint32_t>(rss_vm >> 32U);
-                    if (count > 31U) {
-                        // phys_footprint at offset 120 (words 30..31 in task_vm_info_data_t)
-                        dynamic_values[30] = static_cast<std::uint32_t>(rss_vm);
-                        dynamic_values[31] = static_cast<std::uint32_t>(rss_vm >> 32U);
-                    }
+                } else if (flavor == kTaskVmInfoFlavor || flavor == kTaskVmInfoPurgeableFlavor) {
+                    dynamic_values = task_vm_info(address_space, context, requested, flavor == kTaskVmInfoPurgeableFlavor);
                     values = dynamic_values;
                 }
                 if (values.empty() || requested < values.size()) {

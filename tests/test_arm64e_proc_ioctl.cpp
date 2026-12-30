@@ -196,6 +196,11 @@ int main() {
 
     // 3. PROC_INFO_CALL_PIDRUSAGE (9) V6 and PROC_INFO_CALL_SET_DYLD_IMAGES (15)
     {
+        const std::array marker{std::byte{1}};
+        if (!vm.write(kDataBase + GuestAddressSpace::kPageSize, marker) ||
+            !vm.advise_range(kDataBase + GuestAddressSpace::kPageSize, GuestAddressSpace::kPageSize, MemoryAdvice::free)) {
+            return fail("prepare peak residency");
+        }
         CpuState st{};
         st.x[0] = 9U;
         st.x[1] = self_pid;
@@ -209,7 +214,7 @@ int main() {
         std::array<std::byte, 464> ru{};
         if (!vm.read(kDataBase + 0x2000U, ru)) return fail("read rusage_info_v6");
         if (std::memcmp(ru.data(), uuid.data(), 16U) != 0 ||
-            read_u64(ru, 0x40U) != 49152ULL || read_u64(ru, 0xf0U) != 49152ULL) {
+            read_u64(ru, 0x40U) != 16384ULL || read_u64(ru, 0x48U) != 16384ULL || read_u64(ru, 0xf0U) != 32768ULL) {
             return fail("rusage_info_v6 content mismatch");
         }
 

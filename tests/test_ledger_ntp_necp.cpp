@@ -111,8 +111,8 @@ int main() {
         std::array<std::byte, kDarwinLedgerEntryInfoV2Size * 3U> ents{};
         if (!vm.read(buf_va, ents) ||
             get_u64(ents, 0U) != 4321ULL ||
-            get_u64(ents, kDarwinLedgerEntryInfoV2Size) != 0x10000ULL ||
-            get_u64(ents, kDarwinLedgerEntryInfoV2Size + 48U) != 0x10000ULL) {
+            get_u64(ents, kDarwinLedgerEntryInfoV2Size) != GuestAddressSpace::kPageSize ||
+            get_u64(ents, kDarwinLedgerEntryInfoV2Size + 48U) != GuestAddressSpace::kPageSize) {
             return fail("ledger ENTRY_INFO_V2 values");
         }
 

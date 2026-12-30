@@ -686,6 +686,7 @@ public:
         umask_ = parent.umask_;
         process_priority_ = parent.process_priority_;
         sysv_shm_attachments_ = parent.sysv_shm_attachments_;
+        purgable_states_ = parent.purgable_states_;
         pthread_registration_ = parent.pthread_registration_;
         pthread_registration_preflight_ = parent.pthread_registration_preflight_;
         signals_.actions = parent.signals_.actions;

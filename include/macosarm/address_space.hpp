@@ -181,6 +181,13 @@ public:
 
     [[nodiscard]] std::vector<Mapping> mappings() const;
     [[nodiscard]] std::size_t resident_page_count() const noexcept { return pages_.size(); }
+    // Guest accounting covers materialized local pages, including private
+    // snapshots. Unfaulted file views and host-owned backings are external.
+    [[nodiscard]] std::uint64_t resident_bytes() const noexcept { return pages_.size() * kPageSize; }
+    [[nodiscard]] std::uint64_t peak_resident_bytes() const noexcept { return peak_pages_ * kPageSize; }
+    [[nodiscard]] std::uint64_t resident_bytes_in(const Mapping& mapping) const noexcept;
+    [[nodiscard]] std::uint64_t virtual_bytes() const noexcept;
+    [[nodiscard]] std::size_t region_count() const noexcept { return mappings_.size(); }
     // Host diagnostic: resident pages whose bytes are shared until the next write.
     [[nodiscard]] std::size_t shared_resident_page_count() const noexcept;
 
@@ -229,6 +236,7 @@ private:
     std::optional<std::uint64_t> shared_cache_allocation_{};
     std::uint64_t code_generation_{0};
     std::unordered_map<std::uint64_t, Page> pages_;
+    std::size_t peak_pages_{};
 };
 
 [[nodiscard]] std::string_view vm_error_name(VmError error) noexcept;

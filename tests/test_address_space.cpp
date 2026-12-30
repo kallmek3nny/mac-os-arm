@@ -511,6 +511,9 @@ int main() {
         expect(child.advise_range(base, 2 * page, macosarm::MemoryAdvice::free) &&
                    grandchild.read(base + page - 1, bytes) && bytes == changed && !child.page_status(base).resident &&
                    parent.read(base + page - 1, bytes) && bytes == original, "nested fork survives page reclamation");
+        expect(child.virtual_bytes() == 6 * page && child.resident_bytes() == 3 * page &&
+                   child.peak_resident_bytes() == 5 * page && child.clone().peak_resident_bytes() == 3 * page &&
+                   grandchild.resident_bytes() == 5 * page, "fork starts a separate resident high-water mark");
     }
 
     {

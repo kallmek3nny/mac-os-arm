@@ -197,6 +197,7 @@ VmResult GuestAddressSpace::install_range(
         while (!prepared.pages_.empty()) {
             pages_.insert(prepared.pages_.extract(prepared.pages_.begin()));
         }
+        peak_pages_ = std::max(peak_pages_, pages_.size());
         mappings_.swap(updated);
         next_allocation_id_ = next_id;
         prepared.mappings_.clear();
@@ -718,6 +719,25 @@ std::vector<Mapping> GuestAddressSpace::mappings() const {
     return result;
 }
 
+std::uint64_t GuestAddressSpace::virtual_bytes() const noexcept {
+    std::uint64_t total = 0;
+    for (const auto& entry : mappings_) total += entry.second.size;
+    return total;
+}
+
+std::uint64_t GuestAddressSpace::resident_bytes_in(const Mapping& mapping) const noexcept {
+    std::uint64_t count = 0;
+    const auto size = mapping.size / kPageSize;
+    if (size < pages_.size()) {
+        for (std::uint64_t i = 0; i < size; ++i) count += pages_.contains(mapping.base + i * kPageSize);
+    } else {
+        for (const auto& page : pages_) {
+            count += page.first >= mapping.base && page.first - mapping.base < mapping.size;
+        }
+    }
+    return count * kPageSize;
+}
+
 std::size_t GuestAddressSpace::shared_resident_page_count() const noexcept {
     return static_cast<std::size_t>(std::count_if(pages_.begin(), pages_.end(),
         [](const auto& entry) { return entry.second.bytes.use_count() > 1; }));
@@ -731,6 +751,7 @@ GuestAddressSpace GuestAddressSpace::clone() const {
     copy.shared_cache_allocation_ = shared_cache_allocation_;
     copy.code_generation_ = code_generation_;
     copy.pages_ = pages_;
+    copy.peak_pages_ = copy.pages_.size(); // the child's lifetime begins at fork
     return copy;
 }
 
@@ -887,7 +908,9 @@ GuestAddressSpace::Page& GuestAddressSpace::page_for_write(std::uint64_t base, c
     if (!full_page && mapping.private_file) {
         std::copy_n(mapping.private_file.get() + (base - mapping.base), kPageSize, bytes->data());
     }
-    return pages_.emplace(base, Page{std::move(bytes)}).first->second;
+    const auto entry = pages_.emplace(base, Page{std::move(bytes)}).first;
+    peak_pages_ = std::max(peak_pages_, pages_.size());
+    return entry->second;
 }
 
 std::string_view vm_error_name(VmError error) noexcept {

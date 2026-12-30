@@ -6068,19 +6068,13 @@ SyscallDispatchResult dispatch_darwin_syscall(
         };
 
         const auto fill_task_info = [&](std::span<std::byte> info) {
-            std::uint64_t vsize = 0U;
-            std::uint64_t rsize = 0U;
-            for (const auto& m : address_space.mappings()) {
-                vsize += m.size;
-                if (m.protection != Protection::none) rsize += m.size;
-            }
             const auto ports = context.active_thread_ports();
             std::uint32_t running = 0U;
             for (const auto p : ports) {
                 if (context.thread_suspend_count(p) == 0U) ++running;
             }
-            store_guest_word(info, 0, vsize, 8);
-            store_guest_word(info, 8, rsize, 8);
+            store_guest_word(info, 0, address_space.virtual_bytes(), 8);
+            store_guest_word(info, 8, address_space.resident_bytes(), 8);
             store_guest_word(info, 48, 1U, 4); // POLICY_TIMESHARE
             store_guest_word(info, 84, static_cast<std::uint32_t>(ports.size()), 4);
             store_guest_word(info, 88, std::max<std::uint32_t>(1U, running), 4);
@@ -6371,10 +6365,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
             std::vector<std::byte> out(kRusageSizes[flavor], std::byte{0});
             const auto uuid = std::as_bytes(std::span{context.executable_uuid()});
             std::copy(uuid.begin(), uuid.end(), out.begin());
-            std::uint64_t rsize = 0U;
-            for (const auto& m : address_space.mappings()) {
-                if (m.protection != Protection::none) rsize += m.size;
-            }
+            const auto rsize = address_space.resident_bytes();
             const auto mono = host.monotonic_time();
             const std::uint64_t now_ns = mono ? mono.nanoseconds : 1000ULL;
             const std::uint64_t ticks = std::max<std::uint64_t>(1ULL, (now_ns * 3ULL) / 125ULL);
@@ -6383,8 +6374,8 @@ SyscallDispatchResult dispatch_darwin_syscall(
             store_guest_word(out, 0x48U, rsize, 8U);                                          // ri_phys_footprint
             store_guest_word(out, 0x50U, ticks, 8U);                                          // ri_proc_start_abstime
             if (flavor >= 4U) {
-                store_guest_word(out, 0xf0U, rsize, 8U);  // ri_lifetime_max_phys_footprint
-                store_guest_word(out, 0x118U, rsize, 8U); // ri_interval_max_phys_footprint
+                store_guest_word(out, 0xf0U, address_space.peak_resident_bytes(), 8U);  // ri_lifetime_max_phys_footprint
+                store_guest_word(out, 0x118U, address_space.peak_resident_bytes(), 8U); // ri_interval_max_phys_footprint
             }
             if (address_space.write(buffer, out)) set_success(state, 0U);
             else set_error(state, kDarwinErrnoEfault);
@@ -6810,17 +6801,13 @@ SyscallDispatchResult dispatch_darwin_syscall(
         } else {
             std::array<std::byte, 144> usage{};
             if (who == 0 /* RUSAGE_SELF */) {
-                std::uint64_t rss_bytes = 0U;
-                for (const auto& m : address_space.mappings()) {
-                    if (m.protection != Protection::none) rss_bytes += m.size;
-                }
                 // Darwin rusage LP64: ru_utime (16B @ 0), ru_stime (16B @ 16), ru_maxrss (8B @ 32, in bytes on macOS!).
                 if (const auto t = host.monotonic_time(); t) {
                     const std::uint64_t usec = (t.nanoseconds / 1000ULL) % 1000000ULL;
                     store_guest_word(usage, 0U, 0ULL, 8U);
                     store_guest_word(usage, 8U, static_cast<std::uint32_t>(usec == 0U ? 1U : usec), 4U);
                 }
-                store_guest_word(usage, 32U, rss_bytes, 8U);
+                store_guest_word(usage, 32U, address_space.peak_resident_bytes(), 8U);
             }
             if (address_space.write(state.x[1], usage)) set_success(state, 0U);
             else set_error(state, kDarwinErrnoEfault);
@@ -7667,10 +7654,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
         if (auto* inspector = context.thread_inspector()) {
             if (const auto info = inspector->inspect_thread(self_port)) retired = info->instructions;
         }
-        std::uint64_t resident = 0U;
-        for (const auto& m : address_space.mappings()) {
-            if (m.protection != Protection::none) resident += m.size;
-        }
+        const auto resident = address_space.resident_bytes();
         const std::array<std::uint64_t, 3> balances{retired, resident, resident};
         constexpr std::uint64_t kLimitInf = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
         std::vector<std::byte> out(static_cast<std::size_t>(n) * esize, std::byte{0});
@@ -7680,7 +7664,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
             store_guest_word(out, off + 0U, bal, 8U);       // lei_balance
             store_guest_word(out, off + 8U, bal, 8U);       // lei_credit
             store_guest_word(out, off + 24U, kLimitInf, 8U); // lei_limit
-            if (v2) store_guest_word(out, off + 48U, bal, 8U); // lei_lifetime_max
+            if (v2) store_guest_word(out, off + 48U, i == 0 ? bal : address_space.peak_resident_bytes(), 8U);
         }
         store_guest_word(lenb, 0U, static_cast<std::uint32_t>(n), 4U);
         if ((n > 0 && !address_space.write(arg2, out)) || !address_space.write(arg3, lenb)) {
@@ -8435,16 +8419,12 @@ SyscallDispatchResult dispatch_darwin_syscall(
             if (auto* inspector = context.thread_inspector()) {
                 if (const auto info = inspector->inspect_thread(self)) retired = info->instructions;
             }
-            std::uint64_t resident = 0U;
-            for (const auto& m : address_space.mappings()) {
-                if (m.protection != Protection::none) resident += m.size;
-            }
             store_guest_word(cru, 0U, 1ULL, 8U);         // tasks_started
             store_guest_word(cru, 24U, retired, 8U);     // cpu_time (mach ticks)
             store_guest_word(cru, 184U, 7ULL, 8U);       // cpu_time_eqos_len
             store_guest_word(cru, 248U, retired, 8U);    // cpu_instructions
             store_guest_word(cru, 256U, retired, 8U);    // cpu_cycles
-            store_guest_word(cru, 320U, resident, 8U);   // phys_footprint
+            store_guest_word(cru, 320U, address_space.resident_bytes(), 8U); // phys_footprint
             const auto copy_n = static_cast<std::size_t>(std::min<std::uint64_t>(bufsize, cru.size()));
             if (copy_n != 0U && !address_space.write(buffer, std::span{cru}.first(copy_n))) {
                 set_error(state, kDarwinErrnoEfault);

@@ -23,10 +23,11 @@ typedef int32_t pid_t;
 
 #define TASK_EVENTS_INFO       2
 #define TASK_THREAD_TIMES_INFO 3
-#define TASK_BASIC_INFO_64     5
+#define TASK_BASIC_INFO_64     18
 #define TASK_EXTMOD_INFO       19
 #define MACH_TASK_BASIC_INFO   20
 #define TASK_VM_INFO           22
+#define TASK_VM_INFO_PURGEABLE 23
 
 #define TASK_KERNEL_PORT        1
 #define TASK_HOST_PORT          2
@@ -152,9 +153,9 @@ int main(void) {
     cnt = 10;
     if (task_info(task, TASK_BASIC_INFO_64, tb64, &cnt) != KERN_SUCCESS || cnt != 10 || tb64[9] != 1) return 25;
 
-    uint32_t extmod[12];
-    cnt = 12;
-    if (task_info(task, TASK_EXTMOD_INFO, extmod, &cnt) != KERN_SUCCESS || cnt != 12) return 26;
+    uint32_t extmod[16];
+    cnt = 16;
+    if (task_info(task, TASK_EXTMOD_INFO, extmod, &cnt) != KERN_SUCCESS || cnt != 16) return 26;
 
     struct mach_task_basic_info mtbi;
     memset(&mtbi, 0, sizeof(mtbi));
@@ -162,12 +163,14 @@ int main(void) {
     if (task_info(task, MACH_TASK_BASIC_INFO, &mtbi, &cnt) != KERN_SUCCESS || cnt != 12) return 27;
     if (mtbi.virtual_size == 0 || mtbi.resident_size == 0 || mtbi.resident_size > mtbi.virtual_size) return 28;
 
-    uint32_t tvm[40];
+    uint32_t tvm[93];
     memset(tvm, 0, sizeof(tvm));
     cnt = 40;
-    if (task_info(task, TASK_VM_INFO, tvm, &cnt) != KERN_SUCCESS || cnt != 40) return 29;
-    uint64_t footprint = (uint64_t)tvm[30] | ((uint64_t)tvm[31] << 32);
-    if (footprint != mtbi.resident_size) return 30;
+    if (task_info(task, TASK_VM_INFO, tvm, &cnt) != KERN_SUCCESS || cnt != 38) return 29;
+    uint64_t footprint = (uint64_t)tvm[36] | ((uint64_t)tvm[37] << 32);
+    if (footprint != mtbi.resident_size || tvm[30] || tvm[31] || mtbi.resident_size_max < footprint) return 30;
+    cnt = 93;
+    if (task_info(task, TASK_VM_INFO_PURGEABLE, tvm, &cnt) != KERN_SUCCESS || cnt != 93 || tvm[3] != 16384) return 42;
 
     /* 6. task_get_special_port + task_set_special_port + pid_for_task / task_for_pid */
     mach_port_t sp = 0;

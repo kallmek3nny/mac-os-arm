@@ -2,11 +2,13 @@
 #include "macosarm/darwin_syscall.hpp"
 #include "macosarm/mach_trap.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <span>
 #include <vector>
 
 namespace {
@@ -151,21 +153,58 @@ int main() {
         }
     }
 
-    // 5. Expanded task_info (3405): flavors 2, 3, 5, 19, 20, 22 (resident excludes PROT_NONE!)
+    // 5. ARM64 task_info: 32-bit compatibility flavors, real residency,
+    // revision boundaries, and a volatile allocation split by protection.
     {
         std::array<std::byte, 16> body{};
         body[4] = std::byte{1};
-        write_u32(body, 8U, 5U); write_u32(body, 12U, 10U); // TASK_BASIC_INFO_64
-        const auto r5 = mig_rpc(vm, host, mach, reply_port, task_port, 3405U, body, false, 128U);
-        if (r5.size() != 80U || read_u32(r5, 32U) != 0U || read_u32(r5, 36U) != 10U) return fail("TASK_BASIC_INFO_64");
-        const std::uint64_t vsize = read_u64(r5, 44U);
-        const std::uint64_t rsize = read_u64(r5, 52U);
-        if (vsize != 0x48000ULL || rsize != 0x8000ULL) return fail("TASK_BASIC_INFO_64 vm/rss split");
-
-        write_u32(body, 8U, 22U); write_u32(body, 12U, 40U); // TASK_VM_INFO
-        const auto r22 = mig_rpc(vm, host, mach, reply_port, task_port, 3405U, body, false, 256U);
-        if (r22.size() != 200U || read_u32(r22, 32U) != 0U || read_u64(r22, 40U + 30U * 4U) != 0x8000ULL) {
-            return fail("TASK_VM_INFO phys_footprint");
+        const auto query = [&](std::uint32_t flavor, std::uint32_t capacity) {
+            write_u32(body, 8, flavor);
+            write_u32(body, 12, capacity);
+            return mig_rpc(vm, host, mach, reply_port, task_port, 3405, body, false, 512);
+        };
+        constexpr auto page = GuestAddressSpace::kPageSize;
+        for (const auto flavor : {4U, 5U, 6U}) {
+            const auto narrow = query(flavor, 10);
+            if (narrow.size() != 72 || read_u32(narrow, 36) != 8 || read_u32(narrow, 44) != 0x48000 ||
+                read_u32(narrow, 48) != (flavor == 6 ? 2 * page : page) || read_u32(narrow, 68) != 1) {
+                return fail("legacy basic task info and peak after OOL unmap");
+            }
+        }
+        const auto wide = query(18, 10);
+        if (wide.size() != 80 || read_u32(wide, 36) != 10 || read_u64(wide, 44) != 0x48000 ||
+            read_u64(wide, 52) != page) return fail("TASK_BASIC_INFO_64_2 uses materialized pages");
+        mach.increment_task_suspend_count();
+        const auto basic = query(20, 12);
+        if (basic.size() != 88 || read_u64(basic, 48) != page || read_u64(basic, 56) != 2 * page ||
+            read_u32(basic, 84) != 1 || !mach.decrement_task_suspend_count()) return fail("MACH_TASK_BASIC_INFO peak and suspension");
+        mach.set_executable_uuid({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
+        const auto ext = query(19, 16);
+        if (ext.size() != 104 || read_u32(ext, 36) != 16 || std::memcmp(ext.data() + 40, mach.executable_uuid().data(), 16)) {
+            return fail("TASK_EXTMOD_INFO begins with executable UUID");
+        }
+        const auto small = query(22, 35);
+        if (small.size() != 36 || read_u32(small, 32) != kMachKernInvalidArgument) return fail("short VM info");
+        for (const auto [capacity, count] : std::array<std::array<unsigned, 2>, 13>{{
+                 {36, 36}, {37, 36}, {38, 38}, {40, 38}, {42, 42}, {83, 42}, {84, 84}, {85, 84},
+                 {86, 86}, {87, 87}, {88, 87}, {89, 89}, {94, 93}}}) {
+            const auto reply_bytes = query(22, capacity);
+            if (reply_bytes.size() != 40 + count * 4 || read_u32(reply_bytes, 36) != count ||
+                read_u64(reply_bytes, 56) != page || read_u64(reply_bytes, 64) != 2 * page ||
+                read_u64(reply_bytes, 160) != 0 || (count >= 38 && read_u64(reply_bytes, 184) != page) ||
+                (count >= 84 && read_u64(reply_bytes, 208) != 2 * page)) return fail("TASK_VM_INFO revision packing");
+        }
+        constexpr auto addr = 0x800000ULL;
+        if (!vm.map(addr, 3 * page, Protection::read | Protection::write) || !vm.write(addr, body) ||
+            !vm.write(addr + 2 * page, body) || !vm.protect_range(addr + page, page, Protection::read)) return fail("volatile setup");
+        mach.set_purgable_state(vm.allocation_id_at(addr).value(), 1);
+        (void)mach.set_task_phys_footprint_limit_mb(1);
+        const auto purgeable = query(23, 93);
+        const auto ordinary = query(22, 93);
+        if (purgeable.size() != 412 || ordinary.size() != 412 || read_u64(purgeable, 136) != 2 * page ||
+            read_u64(purgeable, 144) != 2 * page || read_u64(purgeable, 152) != 3 * page ||
+            read_u64(purgeable, 376) != (1U << 20) - 3 * page || read_u64(ordinary, 152) != 0) {
+            return fail("purgeable VM residency and limit");
         }
     }
 
