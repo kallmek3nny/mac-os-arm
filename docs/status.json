@@ -1,7 +1,7 @@
 {
-  "verified_date": "2026-12-29",
-  "source_revision": "e25ee8acc45cdf25239d0394fd024c081de556a0",
-  "platform": "Windows x86_64, GCC 16.1, Release; guest Clang/LLD 22.1.3",
+  "verified_date": "2026-12-30",
+  "source_revision": "43b100661b8ca924bca7b88d63baeb10f48a80f7",
+  "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 108,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
   "tests": [
@@ -115,6 +115,7 @@
     "dynarmic-clock-counter",
     "dynarmic-yield-hint",
     "dynarmic-arm64-jit",
+    "dynarmic-arm-extensions",
     "raw-macho-dynarmic-session",
     "raw-macho-dynarmic-session-program-vars",
     "dynarmic-mach-msg-transport",
@@ -327,8 +328,11 @@
           "id": "E1",
           "label": "Execute ARM64 instructions with pinned Dynarmic",
           "status": "verified",
+          "note": "The JIT also handles RCpc2 load/store offsets, SETF8/16, bounded FRINT32/64 rounding and FP16 widening multiply-add/subtract. The stock ARM64 probe checks instruction results against the CPU extensions advertised through the commpage and sysctl.",
           "tests": [
-            "dynarmic-arm64-jit"
+            "dynarmic-arm64-jit",
+            "dynarmic-arm-extensions",
+            "commpage-capabilities"
           ],
           "source": "src/dynarmic_backend.cpp"
         },
