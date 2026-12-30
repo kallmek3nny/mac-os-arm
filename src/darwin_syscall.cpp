@@ -6022,9 +6022,13 @@ SyscallDispatchResult dispatch_darwin_syscall(
         constexpr std::uint32_t list_pids = 1, pid_info = 2, pid_fd_info = 3,
                                 set_control = 5, pid_rusage = 9, set_dyld_images = 15;
         constexpr std::uint32_t list_fds = 1, task_all_info = 2, bsd_info = 3, task_info = 4,
-                                list_threads = 6, region_info = 7, vnode_path_info = 9,
-                                pid_path_info = 11, short_bsd_info = 13, list_fileports = 14,
-                                unique_identifier = 17, arch_info = 19;
+                                thread_info = 5, list_threads = 6, region_info = 7, region_path_info = 8,
+                                vnode_path_info = 9, thread_path_info = 10, pid_path_info = 11,
+                                workqueue_info = 12, short_bsd_info = 13, list_fileports = 14,
+                                thread_id64_info = 15, unique_identifier = 17, bsd_info_with_uniqid = 18,
+                                arch_info = 19, coalition_info = 20, region_path_info2 = 22,
+                                region_path_info3 = 23, list_thread_ids = 28, platform_info = 30,
+                                region_path = 31, ipc_table_info = 32;
         constexpr std::uint32_t fd_vnode_info = 1, fd_vnode_path_info = 2, fd_pipe_info = 6, fd_kqueue_info = 7;
         const bool is_ext = (syscall_number == kDarwinSysProcInfoExtendedId);
         if (is_ext) {
@@ -6372,7 +6376,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
                 if (address_space.write(buffer, info)) set_success(state, info.size());
                 else set_error(state, kDarwinErrnoEfault);
             }
-        } else if (flavor == list_threads) {
+        } else if (flavor == list_threads || flavor == list_thread_ids) {
             const auto ports = context.active_thread_ports();
             std::vector<std::uint64_t> tids;
             tids.reserve(ports.size());
@@ -6391,6 +6395,106 @@ SyscallDispatchResult dispatch_darwin_syscall(
                     store_guest_word(out, i * 8U, tids[i], 8);
                 }
                 if (count == 0U || address_space.write(buffer, out)) set_success(state, out.size());
+                else set_error(state, kDarwinErrnoEfault);
+            }
+        } else if (flavor == thread_info || flavor == thread_id64_info || flavor == thread_path_info) {
+            const bool with_path = (flavor == thread_path_info);
+            const std::size_t kSize = with_path ? 1288U : 112U;
+            if (bufsize < static_cast<std::int32_t>(kSize)) {
+                set_error(state, kDarwinErrnoEnomem);
+            } else {
+                const auto caller = current_thread != nullptr ? *current_thread : context.main_thread_identity();
+                const std::uint64_t target_tid = (arg == 0U) ? caller.thread_id : arg;
+                bool found_tid = (target_tid == caller.thread_id);
+                std::uint32_t target_port = caller.thread_self_port;
+                if (!found_tid) {
+                    for (const auto p : context.active_thread_ports()) {
+                        if (const auto id_opt = context.find_thread_by_port(p); id_opt && id_opt->thread_id == target_tid) {
+                            found_tid = true;
+                            target_port = p;
+                            break;
+                        }
+                    }
+                }
+                if (!found_tid && flavor == thread_id64_info) {
+                    set_error(state, kDarwinErrnoEsrch);
+                } else {
+                    std::vector<std::byte> out(kSize, std::byte{0});
+                    std::uint64_t ticks = std::max<std::uint64_t>(context.slice_instructions(), 100ULL);
+                    if (auto* inspector = context.thread_inspector()) {
+                        if (const auto insp = inspector->inspect_thread(target_port)) {
+                            ticks = std::max<std::uint64_t>(insp->instructions, 100ULL);
+                        }
+                    }
+                    store_guest_word(out, 0U, ticks, 8U);   // pth_user_time
+                    store_guest_word(out, 20U, 1U, 4U);     // pth_policy = POLICY_TIMESHARE
+                    store_guest_word(out, 24U, context.thread_suspend_count(target_port) != 0U ? 2U : 1U, 4U); // pth_run_state
+                    store_guest_word(out, 36U, 31U, 4U);    // pth_curpri
+                    store_guest_word(out, 40U, 31U, 4U);    // pth_priority
+                    store_guest_word(out, 44U, 63U, 4U);    // pth_maxpriority
+                    const std::string tname = context.thread_name(target_tid);
+                    const std::size_t n = std::min<std::size_t>(tname.size(), 63U);
+                    for (std::size_t i = 0U; i < n; ++i) {
+                        out[48U + i] = static_cast<std::byte>(static_cast<unsigned char>(tname[i]));
+                    }
+                    if (address_space.write(buffer, out)) set_success(state, kSize);
+                    else set_error(state, kDarwinErrnoEfault);
+                }
+            }
+        } else if (flavor == workqueue_info) {
+            std::array<std::byte, 16> info{};
+            if (bufsize < static_cast<std::int32_t>(info.size())) {
+                set_error(state, kDarwinErrnoEnomem);
+            } else {
+                const auto nthreads = static_cast<std::uint32_t>(context.active_thread_ports().size());
+                store_guest_word(info, 0U, nthreads, 4U);
+                store_guest_word(info, 4U, nthreads, 4U);
+                store_guest_word(info, 12U, 0x4U, 4U); // WQ_FLAGS_AVAILABLE
+                if (address_space.write(buffer, info)) set_success(state, info.size());
+                else set_error(state, kDarwinErrnoEfault);
+            }
+        } else if (flavor == bsd_info_with_uniqid) {
+            std::array<std::byte, 192> info{};
+            if (bufsize < static_cast<std::int32_t>(info.size())) {
+                set_error(state, kDarwinErrnoEnomem);
+            } else {
+                fill_bsd_info(std::span{info}.first(136U));
+                const auto uuid = std::as_bytes(std::span{context.executable_uuid()});
+                std::copy(uuid.begin(), uuid.end(), info.begin() + 136);
+                store_guest_word(info, 136U + 16U, context.process_id(), 8U);
+                store_guest_word(info, 136U + 24U, context.parent_process_id(), 8U);
+                store_guest_word(info, 136U + 32U, 1U, 4U);
+                store_guest_word(info, 136U + 36U, 1U, 4U);
+                if (address_space.write(buffer, info)) set_success(state, info.size());
+                else set_error(state, kDarwinErrnoEfault);
+            }
+        } else if (flavor == coalition_info) {
+            std::array<std::byte, 40> info{}; // uint64_t coalition_id[2] + reserved[3]
+            if (bufsize < static_cast<std::int32_t>(info.size())) {
+                set_error(state, kDarwinErrnoEnomem);
+            } else {
+                store_guest_word(info, 0U, 1ULL, 8U); // COALITION_TYPE_RESOURCE
+                store_guest_word(info, 8U, 2ULL, 8U); // COALITION_TYPE_JETSAM
+                if (address_space.write(buffer, info)) set_success(state, info.size());
+                else set_error(state, kDarwinErrnoEfault);
+            }
+        } else if (flavor == platform_info) {
+            std::array<std::byte, 4> info{};
+            if (bufsize < 4) {
+                set_error(state, kDarwinErrnoEnomem);
+            } else {
+                store_guest_word(info, 0U, 1U, 4U); // PLATFORM_MACOS
+                if (address_space.write(buffer, info)) set_success(state, info.size());
+                else set_error(state, kDarwinErrnoEfault);
+            }
+        } else if (flavor == ipc_table_info) {
+            std::array<std::byte, 8> info{};
+            if (bufsize < 8) {
+                set_error(state, kDarwinErrnoEnomem);
+            } else {
+                store_guest_word(info, 0U, 1024U, 4U); // table_size
+                store_guest_word(info, 4U, 960U, 4U);  // table_free
+                if (address_space.write(buffer, info)) set_success(state, info.size());
                 else set_error(state, kDarwinErrnoEfault);
             }
         } else if (flavor == vnode_path_info) {
@@ -6469,9 +6573,13 @@ SyscallDispatchResult dispatch_darwin_syscall(
                 if (address_space.write(buffer, info)) set_success(state, info.size());
                 else set_error(state, kDarwinErrnoEfault);
             }
-        } else if (flavor == region_info) {
-            std::array<std::byte, 96> info{};
-            if (bufsize < static_cast<std::int32_t>(info.size())) {
+        } else if (flavor == region_info || flavor == region_path_info ||
+                   flavor == region_path_info2 || flavor == region_path_info3 ||
+                   flavor == region_path) {
+            const bool is_short_rp = (flavor == region_path);
+            const bool with_path = (flavor != region_info && !is_short_rp);
+            const std::size_t kSize = is_short_rp ? 1040U : (with_path ? 1272U : 96U);
+            if (bufsize < static_cast<std::int32_t>(kSize)) {
                 set_error(state, kDarwinErrnoEnomem);
             } else {
                 const auto all_mappings = address_space.mappings();
@@ -6484,25 +6592,45 @@ SyscallDispatchResult dispatch_darwin_syscall(
                 if (found == nullptr) {
                     set_error(state, kDarwinErrnoEinval);
                 } else {
-                    std::uint32_t prot = 0U;
-                    if (has_protection(found->protection, Protection::read)) prot |= 1U;
-                    if (has_protection(found->protection, Protection::write)) prot |= 2U;
-                    if (has_protection(found->protection, Protection::execute)) prot |= 4U;
-                    const bool is_shared = (found->backing != nullptr);
-                    const std::uint32_t pages = static_cast<std::uint32_t>(
-                        found->protection == Protection::none ? 0ULL : ((found->size + 16383ULL) / 16384ULL));
-                    store_guest_word(info, 0, prot, 4);
-                    store_guest_word(info, 4, prot | 3U, 4);
-                    store_guest_word(info, 8, is_shared ? 0U : 1U, 4);   // VM_INHERIT_SHARE / COPY
-                    store_guest_word(info, 12, is_shared ? 2U : 0U, 4);  // PROC_REGION_SHARED
-                    store_guest_word(info, 36, pages, 4);                // pri_pages_resident
-                    store_guest_word(info, 52, 1U, 4);                   // pri_ref_count
-                    store_guest_word(info, 60, is_shared ? 4U : 2U, 4);  // SM_SHARED / SM_PRIVATE
-                    store_guest_word(info, 64, is_shared ? 0U : pages, 4);
-                    store_guest_word(info, 68, is_shared ? pages : 0U, 4);
-                    store_guest_word(info, 80, found->base, 8);
-                    store_guest_word(info, 88, found->size, 8);
-                    if (address_space.write(buffer, info)) set_success(state, info.size());
+                    std::vector<std::byte> info(kSize, std::byte{0});
+                    if (is_short_rp) {
+                        store_guest_word(info, 0U, found->base, 8U);
+                        store_guest_word(info, 8U, found->size, 8U);
+                        const auto ep = context.executable_path();
+                        const std::size_t n = std::min<std::size_t>(ep.size(), 1023U);
+                        for (std::size_t i = 0U; i < n; ++i) {
+                            info[16U + i] = static_cast<std::byte>(static_cast<unsigned char>(ep[i]));
+                        }
+                    } else {
+                        std::uint32_t prot = 0U;
+                        if (has_protection(found->protection, Protection::read)) prot |= 1U;
+                        if (has_protection(found->protection, Protection::write)) prot |= 2U;
+                        if (has_protection(found->protection, Protection::execute)) prot |= 4U;
+                        const bool is_shared = (found->backing != nullptr);
+                        const std::uint32_t pages = static_cast<std::uint32_t>(
+                            found->protection == Protection::none ? 0ULL : ((found->size + 16383ULL) / 16384ULL));
+                        store_guest_word(info, 0, prot, 4);
+                        store_guest_word(info, 4, prot | 3U, 4);
+                        store_guest_word(info, 8, is_shared ? 0U : 1U, 4);   // VM_INHERIT_SHARE / COPY
+                        store_guest_word(info, 12, is_shared ? 2U : 0U, 4);  // PROC_REGION_SHARED
+                        store_guest_word(info, 36, pages, 4);                // pri_pages_resident
+                        store_guest_word(info, 52, 1U, 4);                   // pri_ref_count
+                        store_guest_word(info, 60, is_shared ? 4U : 2U, 4);  // SM_SHARED / SM_PRIVATE
+                        store_guest_word(info, 64, is_shared ? 0U : pages, 4);
+                        store_guest_word(info, 68, is_shared ? pages : 0U, 4);
+                        store_guest_word(info, 80, found->base, 8);
+                        store_guest_word(info, 88, found->size, 8);
+                        if (with_path) {
+                            HostFileStatus vst{};
+                            vst.mode = static_cast<std::uint16_t>(kDarwinModeRegular | 0755U);
+                            const auto ep = context.executable_path();
+                            if (!ep.empty()) {
+                                if (const auto r = host.path_status(ep); r) vst = r.status;
+                                fill_vnode_info_path(std::span{info}.subspan(96U, 1176U), vst, ep);
+                            }
+                        }
+                    }
+                    if (address_space.write(buffer, info)) set_success(state, kSize);
                     else set_error(state, kDarwinErrnoEfault);
                 }
             }
