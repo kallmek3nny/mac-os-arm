@@ -17,6 +17,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -567,6 +568,8 @@ constexpr std::uint32_t kHostGetBootInfoMessageId = 400U;   // 0x0190 -> reply 0
 constexpr std::uint32_t kClockGetTimeMessageId = 1000U;
 constexpr std::uint32_t kClockGetAttributesMessageId = 1001U;
 constexpr std::uint32_t kTaskThreadsMessageId = 3402U; // 0x0d4a -> reply 0x0dae (complex OOL ports)
+constexpr std::uint32_t kPortsRegisterMessageId = 3403U;
+constexpr std::uint32_t kPortsLookupMessageId = 3404U;
 constexpr std::uint32_t kTaskInfoMessageId = 3405U;
 constexpr std::uint32_t kTaskAbsoluteTimeInfoFlavor = 1U;
 constexpr std::uint32_t kTaskEventsInfoFlavor = 2U;
@@ -654,6 +657,7 @@ constexpr std::uint32_t kVmPageRangeQueryMessageId = 4820U;    // 0x12d4 -> repl
 constexpr std::uint32_t kVmRemapNewMessageId = 4821U;          // 0x12d5 -> reply 0x1339
 constexpr std::uint32_t kPortNamesMessageId = 3200U;
 constexpr std::uint32_t kPortTypeMessageId = 3201U;
+constexpr std::uint32_t kPortAllocateNameMessageId = 3203U;
 constexpr std::uint32_t kPortAllocateMessageId = 3204U;
 constexpr std::uint32_t kPortDestroyMessageId = 3205U;
 constexpr std::uint32_t kPortDeallocateMessageId = 3206U;
@@ -664,10 +668,13 @@ constexpr std::uint32_t kPortSetMakeSendCountMessageId = 3210U;
 constexpr std::uint32_t kPortGetSetStatusMessageId = 3211U;
 constexpr std::uint32_t kPortMoveMemberMessageId = 3212U;
 constexpr std::uint32_t kPortRequestNotificationMessageId = 3213U;
+constexpr std::uint32_t kPortInsertRightMessageId = 3214U;
 constexpr std::uint32_t kPortExtractRightMessageId = 3215U;
 constexpr std::uint32_t kPortSetSeqnoMessageId = 3216U;
 constexpr std::uint32_t kPortGetAttributesMessageId = 3217U;
 constexpr std::uint32_t kPortSetAttributesMessageId = 3218U;
+constexpr std::uint32_t kPortAllocateQosMessageId = 3219U;
+constexpr std::uint32_t kPortAllocateFullMessageId = 3220U;
 constexpr std::uint32_t kPortLimitsInfoFlavor = 1U;
 constexpr std::uint32_t kPortReceiveStatusFlavor = 2U;
 constexpr std::uint32_t kPortExtendedInfoFlavor = 7U;
@@ -682,12 +689,15 @@ constexpr std::uint32_t kPortInsertMemberMessageId = 3226U;
 constexpr std::uint32_t kPortExtractMemberMessageId = 3227U;
 constexpr std::uint32_t kPortGetContextMessageId = 3228U;
 constexpr std::uint32_t kPortSetContextMessageId = 3229U;
+constexpr std::uint32_t kPortKobjectMessageId = 3230U;
+constexpr std::uint32_t kPortConstructMessageId = 3231U;
 constexpr std::uint32_t kPortDestructMessageId = 3232U;
 constexpr std::uint32_t kPortGuardMessageId = 3233U;
 constexpr std::uint32_t kPortUnguardMessageId = 3234U;
 constexpr std::uint32_t kPortSpaceBasicInfoMessageId = 3235U;
 constexpr std::uint32_t kPortGuardWithFlagsMessageId = 3237U;
 constexpr std::uint32_t kPortSwapGuardMessageId = 3238U;
+constexpr std::uint32_t kPortKobjectDescriptionMessageId = 3239U;
 constexpr std::uint32_t kPortIsConnectionForServiceMessageId = 3240U; // 0xca8
 constexpr std::uint32_t kPortGetServicePortInfoMessageId = 3241U;
 constexpr std::uint32_t kPortAssertAttributesMessageId = 3242U;
@@ -2388,17 +2398,60 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
             if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
             return {};
         }
-        if (id == kPortAllocateMessageId) {
-            std::vector<std::byte> reply(40, std::byte{0});
+        if (id == kPortAllocateMessageId || id == kPortAllocateNameMessageId || id == kPortConstructMessageId ||
+            id == kPortAllocateQosMessageId || id == kPortAllocateFullMessageId) {
+            // allocate_full carries a prototype port. construct instead passes
+            // a 24-byte mach_port_options_t through a single OOL descriptor.
+            const bool full = id == kPortAllocateFullMessageId;
+            const bool construct = id == kPortConstructMessageId;
+            const bool named = id == kPortAllocateNameMessageId;
+            const bool qos = full || id == kPortAllocateQosMessageId;
+            const auto ndr = construct ? 44U : full ? 40U : 24U;
+            const auto expected = construct ? 60U : full ? 64U : qos ? 44U : named ? 40U : 36U;
+            std::vector<std::byte> reply(qos ? 48U : named ? 36U : 40U, std::byte{0});
             std::uint32_t result = kMigBadArguments;
-            if (!complex && bytes.size() == 36 &&
-                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+            if (complex == (full || construct) && bytes.size() == expected &&
+                (!full || (read_u32_le(bytes, 24) == 1 && read_u32_le(bytes, 32) == 0 &&
+                           read_u32_le(bytes, 36) == (kMachMsgTypeCopySend << 16))) &&
+                (!construct || (read_u32_le(bytes, 24) == 1 && read_u32_le(bytes, 40) == kMachPortOptionsSize &&
+                                (read_u32_le(bytes, 36) & ~0x100U) == 0x01000000U)) &&
+                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + ndr)) {
                 if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
-                const auto allocation = context.allocate_port(read_u32_le(bytes, 32));
-                result = allocation.result;
-                if (allocation) {
-                    unpublished_port = allocation.value;
-                    write_u32_le(reply, 36, allocation.value);
+                const auto right = construct ? kMachPortRightReceive : read_u32_le(bytes, ndr + 8);
+                const auto flags = qos ? read_u32_le(bytes, ndr + 12) : 0U;
+                const auto length = qos ? read_u32_le(bytes, ndr + 16) : 0U;
+                MachPortConstruction plan;
+                std::uint64_t port_context = 0;
+                result = kMachKernSuccess;
+                if (construct) {
+                    const auto address = read_u32_le(bytes, 28) | (std::uint64_t{read_u32_le(bytes, 32)} << 32);
+                    std::array<std::byte, kMachPortOptionsSize> options{};
+                    if (!address || !address_space.read(address, options)) return {kMachSendInvalidMemory};
+                    port_context = read_u32_le(bytes, 52) | (std::uint64_t{read_u32_le(bytes, 56)} << 32);
+                    result = decode_port_options(context, options, plan);
+                }
+                std::optional<std::uint32_t> requested;
+                if (named) requested = read_u32_le(bytes, 36);
+                if (full && (flags & 1U)) requested = read_u32_le(bytes, 60);
+                if (id == kPortAllocateQosMessageId && (flags & 1U)) result = kMachKernInvalidArgument;
+                else if (full && read_u32_le(bytes, 28)) result = kMachKernInvalidValue;
+                else if (requested && (!*requested || *requested == kMachPortDead)) result = kMachKernInvalidValue;
+                else if ((flags & 2U) && length > UINT32_MAX - mach_trailer_size(kMachRcvTrailerAV)) result = kMachKernResourceShortage;
+                else if ((flags & 2U) && right != kMachPortRightReceive) result = kMachKernInvalidValue;
+                if (result == kMachKernSuccess) {
+                    const auto allocation = context.allocate_port(right, plan.limit, (plan.flags & kMachPortOptionsInsertSend) != 0,
+                                                                  port_context, plan.flags, requested);
+                    result = allocation.result;
+                    if (allocation) {
+                        unpublished_port = allocation.value;
+                        if (plan.service) context.set_port_connection_service(allocation.value, plan.service);
+                        if (qos) {
+                            // XNU validates legacy preallocation requests, then clears the bit.
+                            write_u32_le(reply, 36, flags & ~2U);
+                            write_u32_le(reply, 40, length);
+                            write_u32_le(reply, 44, allocation.value);
+                        } else if (!named) write_u32_le(reply, 36, allocation.value);
+                    }
                 }
             }
             if (result != 0) reply.resize(36);
@@ -2449,7 +2502,69 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
         std::uint32_t result = 0;
         std::optional<std::uint32_t> destroy;
         bool update_port = false;
-        if (id == kTaskInfoMessageId) {
+        if (id == kPortsRegisterMessageId) {
+            // libsyscall/mach/task.c pads the public array to exactly three
+            // COPY_SEND descriptors, with no NDR or trailing inline count.
+            if (!complex || bytes.size() != 64 || read_u32_le(bytes, 24) != 3) {
+                result = kMigBadArguments;
+            } else {
+                std::array<std::uint32_t, 3> ports{};
+                for (std::size_t i = 0; i < ports.size(); ++i) {
+                    const auto off = 28U + i * 12U;
+                    if (read_u32_le(bytes, off + 4) != 0 || read_u32_le(bytes, off + 8) != (kMachMsgTypeCopySend << 16)) {
+                        result = kMigBadArguments;
+                        break;
+                    }
+                    ports[i] = read_u32_le(bytes, off);
+                }
+                if (!result) {
+                    std::vector<std::byte> reply(36);
+                    write_service_reply_header(reply, reply_port, id);
+                    std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                    result = context.register_task_ports(reply_port, ports, std::move(reply));
+                    if (result == kMachKernSuccess || result == kMachSendNoBuffer || result == kMachSendInvalidRight) {
+                        return {result};
+                    }
+                }
+            }
+        } else if (id == kPortsLookupMessageId) {
+            if (complex || bytes.size() != kMachMsgHeaderSize) result = kMigBadArguments;
+            else {
+                std::vector<std::byte> reply(64);
+                write_service_reply_header(reply, reply_port, id, true);
+                if (!context.enqueue_registered_ports(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+                return {};
+            }
+        } else if (id == kPortKobjectMessageId || id == kPortKobjectDescriptionMessageId) {
+            if (complex || bytes.size() != 36 ||
+                !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
+                result = kMigBadArguments;
+            } else {
+                const auto name = read_u32_le(bytes, 32);
+                const auto object = context.port_kobject_type(name);
+                result = object.result;
+                if (object) {
+                    const bool describe = id == kPortKobjectDescriptionMessageId;
+                    std::string text;
+                    if (describe && context.is_task_identity_token_port(name)) {
+                        const auto pid = std::to_string(context.process_id());
+                        text = pid + "," + pid + ",1"; // PROC_PIDUNIQIDENTIFIERINFO
+                    }
+                    const auto length = static_cast<std::uint32_t>(text.size() + 1U);
+                    std::vector<std::byte> reply(describe ? 56U + ((length + 3U) & ~3U) : 48U);
+                    write_service_reply_header(reply, reply_port, id);
+                    std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
+                    write_u32_le(reply, 36, object.value);
+                    // Release kernels leave the 64-bit address at +40 zero.
+                    if (describe) {
+                        write_u32_le(reply, 52, length); // c_string offset = 0, count includes NUL
+                        for (std::size_t i = 0; i < text.size(); ++i) reply[56 + i] = static_cast<std::byte>(text[i]);
+                    }
+                    if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
+                    return {};
+                }
+            }
+        } else if (id == kTaskInfoMessageId) {
             if (complex || bytes.size() != 40 ||
                 !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
                 result = kMigBadArguments;
@@ -2670,6 +2785,12 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                     return {};
                 }
             }
+        } else if (id == kPortInsertRightMessageId) {
+            if (!complex || bytes.size() != 52 || read_u32_le(bytes, 24) != 1 || read_u32_le(bytes, 32) != 0 ||
+                (read_u32_le(bytes, 36) & 0xff00ffffU) != 0 ||
+                !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 40)) {
+                result = kMigBadArguments;
+            } else update_port = true;
         } else if (id == kPortExtractRightMessageId) {
             if (complex || request.size() != 40 ||
                 !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), request.begin() + 24)) {
@@ -3264,6 +3385,9 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
             const auto argument = bytes.size() >= 40 ? read_u32_le(bytes, 36) : 0U;
             switch (id) {
             case kPortDeallocateMessageId: result = context.deallocate_port(name); break;
+            case kPortInsertRightMessageId:
+                result = context.insert_port_right(read_u32_le(bytes, 48), read_u32_le(bytes, 28), argument >> 16);
+                break;
             case kPortModRefsMessageId:
                 result = context.mod_port_refs(name, argument, std::bit_cast<std::int32_t>(read_u32_le(bytes, 40)));
                 break;
@@ -3603,6 +3727,8 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
              message_id == kVmMakeMemoryEntry64MessageId ||
              message_id == kVmRemapMessageId || message_id == kVmRemapNewMessageId ||
              message_id == kPortRequestNotificationMessageId ||
+             message_id == kPortAllocateFullMessageId || message_id == kPortInsertRightMessageId ||
+             message_id == kPortConstructMessageId || message_id == kPortsRegisterMessageId ||
              message_id == kTaskSetSpecialPortMessageId ||
              message_id == kTaskSetExceptionPortsMessageId ||
              message_id == kTaskSwapExceptionPortsMessageId ||
@@ -4345,10 +4471,13 @@ std::optional<MachThreadIdentity> MachContext::allocate_worker_thread_identity()
     const auto free = std::find_if(
         active_worker_threads_.begin(), active_worker_threads_.end(),
         [](const auto& identity) { return !identity.has_value(); });
-    if (free == active_worker_threads_.end() ||
-        next_worker_serial_ > (kFirstSemaphorePort - 1U - kFirstWorkerThreadPort) / 4U) {
-        return std::nullopt;
+    if (free == active_worker_threads_.end()) return std::nullopt;
+    // Explicit allocations can reserve a future worker's table index. Each
+    // index has 64 consecutive worker names (the low two bits are fixed).
+    while (named_generations_.contains(static_cast<std::uint32_t>((kFirstWorkerThreadPort + 4U * next_worker_serial_) >> 8))) {
+        next_worker_serial_ = (next_worker_serial_ | 63U) + 1U;
     }
+    if (next_worker_serial_ > (kFirstSemaphorePort - 1U - kFirstWorkerThreadPort) / 4U) return std::nullopt;
     const std::uint64_t serial = next_worker_serial_++;
     const MachThreadIdentity identity{
         kSyntheticMainThreadId + 1U + serial,

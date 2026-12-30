@@ -37,6 +37,15 @@ struct MachMessageReceive {
 void write_mach_trailer(std::span<std::byte> trailer, std::uint32_t reported_size, std::uint32_t sequence,
     std::optional<std::uint32_t> sender_pid, std::uint64_t port_context = 0) noexcept;
 
+struct MachPortConstruction {
+    std::uint32_t flags{};
+    std::uint32_t limit{kMachPortDefaultQueueLimit};
+    std::uint32_t service{};
+};
+
+[[nodiscard]] std::uint32_t decode_port_options(const MachContext& context,
+    std::span<const std::byte, kMachPortOptionsSize> options, MachPortConstruction& result) noexcept;
+
 [[nodiscard]] MachTrapDispatchResult dispatch_mach_port(
     CpuState& state, GuestAddressSpace& memory, MachContext& context, std::int64_t number);
 [[nodiscard]] MachTrapDispatchResult dispatch_mach_receive(CpuState& state, GuestAddressSpace& memory,

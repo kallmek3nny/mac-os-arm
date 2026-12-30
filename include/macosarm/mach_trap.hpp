@@ -932,8 +932,13 @@ public:
     void expire_semaphore_waits(std::uint64_t now) noexcept { expire_waits(now); }
     [[nodiscard]] MachPortResult allocate_port(std::uint32_t right,
         std::uint32_t queue_limit = kMachPortDefaultQueueLimit, bool insert_send = false,
-        std::uint64_t context = 0, std::uint32_t options = 0);
+        std::uint64_t context = 0, std::uint32_t options = 0,
+        std::optional<std::uint32_t> requested_name = std::nullopt);
     [[nodiscard]] MachPortResult port_type(std::uint32_t name) const noexcept;
+    [[nodiscard]] MachPortResult port_kobject_type(std::uint32_t name) const noexcept;
+    [[nodiscard]] std::uint32_t register_task_ports(std::uint32_t reply_port,
+        const std::array<std::uint32_t, 3>& names, std::vector<std::byte> reply);
+    [[nodiscard]] bool enqueue_registered_ports(std::uint32_t reply_port, std::vector<std::byte> reply);
     [[nodiscard]] MachPortResult port_refs(std::uint32_t name, std::uint32_t right) const noexcept;
     [[nodiscard]] std::uint32_t mod_port_refs(std::uint32_t name, std::uint32_t right, std::int32_t delta) noexcept;
     [[nodiscard]] std::uint32_t insert_port_right(std::uint32_t name, std::uint32_t source, std::uint32_t disposition) noexcept;
@@ -1419,6 +1424,10 @@ private:
         std::optional<std::uint64_t> timer_deadline;
     };
     std::unordered_map<std::uint32_t, LocalPort> local_ports_;
+    // Explicit names reserve an XNU index; never recycle a published generation
+    // while queued guest messages can still identify the old port by name.
+    std::unordered_map<std::uint32_t, std::uint64_t> named_generations_;
+    std::array<QueuedMessage::ReplyRight, 3> registered_ports_{};
     std::size_t port_set_memberships_{};
     [[nodiscard]] std::uint32_t port_membership_status(std::uint32_t member, std::uint32_t set) const noexcept;
     [[nodiscard]] std::uint32_t receive_right_status(std::uint32_t name) const noexcept;
