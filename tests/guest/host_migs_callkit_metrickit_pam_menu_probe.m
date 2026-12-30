@@ -19,6 +19,8 @@ extern int host_get_atm_diagnostic_flag(uint32_t host, uint32_t* flag);
 extern int host_get_multiuser_config_flags(uint32_t host, uint32_t* flags);
 extern int host_check_multiuser_mode(uint32_t host, uint32_t* mode);
 extern int mach_port_allocate(uint32_t task, int right, uint32_t* name);
+extern int mach_port_guard(uint32_t task, uint32_t name, uint64_t guard, int strict);
+extern int mach_port_unguard(uint32_t task, uint32_t name, uint64_t guard);
 extern int mach_port_assert_attributes(uint32_t task, uint32_t name, int flavor, const int* info, uint32_t count);
 extern int mach_port_destroy(uint32_t task, uint32_t name);
 
@@ -90,8 +92,11 @@ int main(void) {
             uint32_t p = 0;
             if (mach_port_allocate(mach_task_self_, 1 /* RECEIVE */, &p) != 0 || p == 0) return 16;
             int lim = 5;
-            if (mach_port_assert_attributes(mach_task_self_, p, 1, &lim, 1) != 0) return 17;
-            mach_port_destroy(mach_task_self_, p);
+            if (mach_port_assert_attributes(mach_task_self_, p, 1, &lim, 1) != 4) return 17;
+            const int guard[2] = {5, 1};
+            if (mach_port_guard(mach_task_self_, p, 0x100000005ULL, 1) ||
+                mach_port_assert_attributes(mach_task_self_, p, 8, guard, 2)) return 18;
+            if (mach_port_unguard(mach_task_self_, p, 0x100000005ULL) || mach_port_destroy(mach_task_self_, p)) return 19;
         }
 
         // 2. ioctl FIONWRITE, FIONSPACE, SIOCGIFINDEX

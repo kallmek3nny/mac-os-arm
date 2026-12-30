@@ -574,6 +574,7 @@ struct MachPortReceiveStatus {
     bool has_send_rights{};
     bool port_destroyed_requested{};
     bool no_senders_requested{};
+    std::uint32_t flags{};
 };
 
 struct MachPortSpaceBasicInfo {
@@ -935,6 +936,10 @@ public:
         std::uint64_t context = 0, std::uint32_t options = 0,
         std::optional<std::uint32_t> requested_name = std::nullopt);
     [[nodiscard]] MachPortResult port_type(std::uint32_t name) const noexcept;
+    [[nodiscard]] std::uint32_t assert_port_guard(std::uint32_t name, std::uint64_t guard) const noexcept;
+    [[nodiscard]] std::uint32_t set_port_importance(std::uint32_t name, bool temporary_owner) noexcept;
+    [[nodiscard]] MachPortResult service_port_throttled(std::uint32_t name) const noexcept;
+    [[nodiscard]] std::uint32_t set_service_port_throttled(std::uint32_t name, bool throttled) noexcept;
     [[nodiscard]] MachPortResult port_kobject_type(std::uint32_t name) const noexcept;
     [[nodiscard]] std::uint32_t register_task_ports(std::uint32_t reply_port,
         const std::array<std::uint32_t, 3>& names, std::vector<std::byte> reply);
@@ -949,6 +954,7 @@ public:
     [[nodiscard]] std::uint32_t extract_port_member(std::uint32_t member, std::uint32_t set) noexcept;
     [[nodiscard]] std::uint32_t port_set_members(std::uint32_t set, std::vector<std::byte>& names) const;
     void snapshot_port_names(std::vector<std::byte>& names, std::vector<std::byte>& types) const;
+    [[nodiscard]] MachPortSpaceBasicInfo snapshot_port_space(std::vector<std::byte>& table) const;
     [[nodiscard]] std::uint32_t port_receive_status(std::uint32_t name, MachPortReceiveStatus& status) const noexcept;
     [[nodiscard]] std::uint32_t set_port_make_send_count(std::uint32_t name, std::uint32_t count) noexcept;
     [[nodiscard]] std::uint32_t set_port_sequence(std::uint32_t name, std::uint32_t sequence) noexcept;
@@ -1414,6 +1420,7 @@ private:
         std::optional<std::uint64_t> guard;
         std::uint32_t options{};
         std::uint32_t connection_service_port{};
+        bool service_throttled{};
         std::uint32_t destroyed_notify{};
         std::uint32_t no_senders_notify{};
         std::uint32_t dead_name_notify{};
@@ -1428,6 +1435,7 @@ private:
     // while queued guest messages can still identify the old port by name.
     std::unordered_map<std::uint32_t, std::uint64_t> named_generations_;
     std::array<QueuedMessage::ReplyRight, 3> registered_ports_{};
+    template <class Visitor> void visit_port_names(Visitor&& visit) const;
     std::size_t port_set_memberships_{};
     [[nodiscard]] std::uint32_t port_membership_status(std::uint32_t member, std::uint32_t set) const noexcept;
     [[nodiscard]] std::uint32_t receive_right_status(std::uint32_t name) const noexcept;

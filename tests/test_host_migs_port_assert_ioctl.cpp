@@ -168,8 +168,17 @@ int main() {
         put_u32(aa, 40U, 1U /* count */);
         put_u32(aa, 44U, 5U);
         if (!mig_rpc(vm, host, ctx, buf, ctx.task_self_port(), reply_port, 3242U, aa, false, rep) ||
-            get_u32(rep, 32U) != 0U) {
-            return fail("mach_port_assert_attributes 3242");
+            get_u32(rep, 32U) != kMachKernInvalidArgument) {
+            return fail("mach_port_assert_attributes rejects the queue-limit flavor");
+        }
+        aa.resize(52);
+        put_u32(aa, 36, 8);
+        put_u32(aa, 40, 2);
+        put_u32(aa, 48, 1);
+        if (ctx.guard_port(reply_port, 0x100000005ULL, true) ||
+            !mig_rpc(vm, host, ctx, buf, ctx.task_self_port(), reply_port, 3242U, aa, false, rep) ||
+            get_u32(rep, 32U) != 0U || ctx.unguard_port(reply_port, 0x100000005ULL)) {
+            return fail("mach_port_assert_attributes validates a strict guard");
         }
     }
 

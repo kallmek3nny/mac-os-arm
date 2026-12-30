@@ -483,6 +483,34 @@ MachPortResult MachContext::port_kobject_type(std::uint32_t name) const noexcept
     return {0, UINT32_MAX}; // IPC_OTYPE_UNKNOWN, including ordinary user ports
 }
 
+std::uint32_t MachContext::assert_port_guard(std::uint32_t name, std::uint64_t guard) const noexcept {
+    if (const auto error = receive_right_status(name)) return error;
+    const auto& port = local_ports_.at(name);
+    return (port.options & kMachPortOptionsStrict) && port.guard == guard
+        ? kMachKernSuccess : kMachKernInvalidArgument;
+}
+
+std::uint32_t MachContext::set_port_importance(std::uint32_t name, bool temporary_owner) noexcept {
+    if (const auto error = receive_right_status(name)) return error;
+    auto& port = local_ports_.at(name);
+    if (port.timer || port.special_reply_owner) return kMachKernInvalidArgument;
+    port.options |= kMachPortOptionsImportanceReceiver;
+    if (temporary_owner) port.options |= kMachPortOptionsTempOwner;
+    return kMachKernSuccess;
+}
+
+MachPortResult MachContext::service_port_throttled(std::uint32_t name) const noexcept {
+    if (const auto error = receive_right_status(name)) return {error};
+    if (!is_bootstrap_service_port(name)) return {kMachKernInvalidCapability};
+    return {0, local_ports_.at(name).service_throttled};
+}
+
+std::uint32_t MachContext::set_service_port_throttled(std::uint32_t name, bool throttled) noexcept {
+    if (const auto status = service_port_throttled(name); !status) return status.result;
+    local_ports_.at(name).service_throttled = throttled;
+    return kMachKernSuccess;
+}
+
 MachPortResult MachContext::port_refs(std::uint32_t name, std::uint32_t right) const noexcept {
     if (right >= 6) return {kMachKernInvalidValue};
     if (name == 0 || name == kMachPortDead) {
@@ -666,11 +694,10 @@ std::uint32_t MachContext::port_set_members(std::uint32_t set, std::vector<std::
     return kMachKernSuccess;
 }
 
-void MachContext::snapshot_port_names(std::vector<std::byte>& names, std::vector<std::byte>& types) const {
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> entries;
-    entries.reserve(local_ports_.size() + semaphores_.size() + kMaxGuestThreads + 4);
+template <class Visitor>
+void MachContext::visit_port_names(Visitor&& visit) const {
     const auto add = [&](std::uint32_t name) {
-        if (const auto type = port_type(name)) entries.emplace_back(name, type.value);
+        if (const auto type = port_type(name)) visit(name, type.value);
     };
     add(task_self_port_);
     add(thread_self_port_);
@@ -685,6 +712,15 @@ void MachContext::snapshot_port_names(std::vector<std::byte>& names, std::vector
     for (const auto& entry : eventlinks_) add(entry.first);
     for (const auto port : task_suspend_tokens_) add(port);
     for (const auto port : task_identity_tokens_) add(port);
+    for (const auto& entry : host_services_) add(entry.first);
+    for (const auto& entry : retired_thread_ports_) add(entry.first);
+    for (const auto& entry : pending_exception_replies_) add(entry.first);
+}
+
+void MachContext::snapshot_port_names(std::vector<std::byte>& names, std::vector<std::byte>& types) const {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> entries;
+    entries.reserve(local_ports_.size() + semaphores_.size() + kMaxGuestThreads + 4);
+    visit_port_names([&](auto name, auto type) { entries.emplace_back(name, type); });
     std::sort(entries.begin(), entries.end());
     names.resize(entries.size() * sizeof(std::uint32_t));
     types.resize(names.size());
@@ -707,6 +743,16 @@ std::uint32_t MachContext::port_receive_status(std::uint32_t name, MachPortRecei
     status = {!port.member_sets.empty(), port.receive_sequence, port.make_send_count,
         port.queue_limit, static_cast<std::uint32_t>(port.messages.size()), 0, port.refs != 0 || port.timer,
         port.destroyed_notify != 0, port.no_senders_notify != 0};
+    // XNU mach_port_get_status_helper: report guard properties without exposing the guard value.
+    if (port.guard) {
+        status.flags |= 0x02U;
+        if (port.options & kMachPortOptionsStrict) status.flags |= 0x04U;
+        if (port.options & kMachPortOptionsImmovableReceive) status.flags |= 0x40U;
+    }
+    if (port.options & (kMachPortOptionsImportanceReceiver | kMachPortOptionsDenapReceiver | kMachPortOptionsTempOwner)) {
+        status.flags |= 0x08U;
+        if (port.options & kMachPortOptionsTempOwner) status.flags |= 0x01U;
+    }
     for (const auto& grant : registered_ports_) status.has_send_rights |= grant.target == name;
 
     // A message owns its destination right until delivery and can also carry
@@ -1213,28 +1259,63 @@ std::uint32_t MachContext::port_dnrequest_info(std::uint32_t name, std::uint32_t
 
 MachPortSpaceBasicInfo MachContext::port_space_basic_info() const noexcept {
     std::uint32_t inuse = 0U;
-    const auto count_if_valid = [&](std::uint32_t n) noexcept {
-        if (port_type(n)) ++inuse;
-    };
-    count_if_valid(task_self_port_);
-    count_if_valid(thread_self_port_);
-    count_if_valid(host_self_port_);
-    count_if_valid(kSystemClockPort);
-    count_if_valid(kCalendarClockPort);
-    for (const auto& thread : active_worker_threads_) {
-        if (thread) count_if_valid(thread->thread_self_port);
-    }
-    for (const auto& entry : local_ports_) count_if_valid(entry.first);
-    for (const auto& entry : semaphores_) count_if_valid(entry.first);
-    for (const auto& entry : eventlinks_) count_if_valid(entry.first);
-    for (const auto port : task_suspend_tokens_) count_if_valid(port);
-    for (const auto port : task_identity_tokens_) count_if_valid(port);
+    visit_port_names([&](auto, auto) { ++inuse; });
     return MachPortSpaceBasicInfo{
         0xffU, // MACH_PORT_NGEN(MACH_PORT_DEAD)
-        static_cast<std::uint32_t>(kMaxReplyPorts),
+        std::max(static_cast<std::uint32_t>(kMaxReplyPorts), inuse + 1U),
         0U,
         inuse,
     };
+}
+
+MachPortSpaceBasicInfo MachContext::snapshot_port_space(std::vector<std::byte>& table) const {
+    // mach_debug/ipc_info.h: seven natural_t fields per table entry. The
+    // synthetic namespace has dense names and high kernel-object ranges.
+    // Preserve the real index for explicit names and put collisions in free
+    // slots without sizing an array from a guest-controlled name.
+    constexpr std::size_t stride = 7 * sizeof(std::uint32_t);
+    const auto info = port_space_basic_info();
+    if (info.table_size > kMachMsgMaxOolSize / stride) throw std::bad_alloc{};
+    table.assign(info.table_size * stride, std::byte{0});
+    std::vector<std::byte> names, types;
+    snapshot_port_names(names, types);
+    std::vector<std::uint32_t> slots(info.table_size);
+    for (std::size_t i = 0; i < names.size(); i += 4) {
+        const auto index = read32(names, i) >> 8;
+        if (index && index < slots.size() && !slots[index]) slots[index] = read32(names, i);
+    }
+    std::size_t free = 1;
+    for (std::size_t i = 0; i < names.size(); i += 4) {
+        const auto name = read32(names, i), type = read32(types, i);
+        std::size_t index = name >> 8;
+        if (!index || index >= slots.size() || slots[index] != name) {
+            while (slots[free]) ++free;
+            slots[free] = name;
+            index = free;
+        }
+        const auto offset = index * stride;
+        write32(table, offset, name);
+        write32(table, offset + 8, type);
+        // A receive right or port set alone has no user references in ie_bits.
+        if (type & (1U << 16)) write32(table, offset + 12, port_refs(name, kMachPortRightSend).value);
+        else if (type & (1U << 20)) write32(table, offset + 12, port_refs(name, kMachPortRightDeadName).value);
+        else if (type & (1U << 18)) write32(table, offset + 12, 1);
+        // iin_object is an opaque guest identifier. Never expose a host address.
+        if (!(type & (1U << 20))) {
+            const auto port = local_ports_.find(name);
+            const auto object = port != local_ports_.end() && port->second.kind == PortKind::send_once
+                ? port->second.target : name;
+            write32(table, offset + 16, object);
+        }
+    }
+    std::uint32_t next = 0;
+    for (auto i = info.table_size; i-- > 0;) {
+        if (slots[i]) continue;
+        write32(table, i * stride, (i << 8) | info.genno_mask);
+        write32(table, i * stride + 20, next);
+        next = i;
+    }
+    return info;
 }
 
 std::uint32_t MachContext::destroy_port(std::uint32_t name) noexcept {

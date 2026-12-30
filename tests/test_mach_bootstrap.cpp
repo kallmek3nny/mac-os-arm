@@ -466,8 +466,8 @@ void test_skylight_carenderserver_and_workloop_sync() {
            static_cast<bool>(f.vm.read(out_slot, u32_tmp)) && get_u32(u32_tmp, 0) == f.ctx.process_id(),
            "pid_for_task(-46) returns current pid");
 
-    // 2. mach_port_set_attributes MIG 3218 accepts MACH_PORT_IMPORTANCE_RECEIVER (6) & DENAP (8).
-    for (std::uint32_t flavor : {6U, 8U}) {
+    // XNU mach/port.h: MACH_PORT_IMPORTANCE_RECEIVER (5) and MACH_PORT_DENAP_RECEIVER (6).
+    for (std::uint32_t flavor : {5U, 6U}) {
         std::array<std::byte, 44> attr_req{};
         put_u32(attr_req, 0, kMachMsgTypeCopySend | (kMachMsgTypeMakeSendOnce << 8U));
         put_u32(attr_req, 4, 44U);

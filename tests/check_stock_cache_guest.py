@@ -262,6 +262,7 @@ def main():
     modes.add_argument("--task-migs-linalg-quad-multipeer-pencil", action="store_true", help="Exercise 16 Mach task/thread MIGs (identity tokens, suspend2/resume2, inspect, exc_guard, footprint limit, purgable_info, vouchers) and stock libLinearAlgebra + libQuadrature + MultipeerConnectivity + PencilKit + Symbols")
     modes.add_argument("--arm-extensions", action="store_true", help="Check ARM64 commpage and sysctl features with real instructions and stock framework configurations")
     modes.add_argument("--registered-ports", action="store_true", help="Exercise stock Mach port registration, allocation and kernel object queries")
+    modes.add_argument("--port-namespace", action="store_true", help="Check stock Mach IPC space snapshots, set membership, receive status and strict guards")
     modes.add_argument("--ml-frameworks", type=Path, metavar="SYSROOT", help="Exercise stock Accelerate (BLAS/LAPACK/vImage/BNNS), on-disk SQLite WAL CoreData, CoreML MLMultiArray, and SceneKit")
     modes.add_argument("--avfoundation-media", type=Path, metavar="SYSROOT", help="Exercise stock ImageIO (PNG+JPEG), CoreVideo, CoreMedia, VideoToolbox (VTPixelTransfer + JPEG encode/decode), AVFAudio AVAudioFile, and AVFoundation AVAssetWriter/AVAssetReader QuickTime .mov round-trip")
     modes.add_argument("--http-net", action="store_true", help="Exercise stock libcurl HTTP/1.1 GET+POST over multi-threaded loopback TCP plus libarchive ustar + libbz2")
@@ -362,7 +363,7 @@ def main():
             print("The optional CoreText verification requires a host TTF font")
             raise SystemExit(77)
     requires_dyld = (
-        args.arm_extensions or args.registered_ports or
+        args.arm_extensions or args.registered_ports or args.port_namespace or
         args.pthread or args.psynch or args.dispatch_source or args.sqlite or args.spawn or
         args.fork_exec or args.jsc or args.jsc_jit or args.map_jit or args.dlopen or args.cpp_eh or
         args.coretext or args.frameworks or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or
@@ -675,6 +676,10 @@ def main():
         install_name = inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
         symbol = "_mach_ports_lookup"
         expected_stdout = b"stock registered ports allocation kobject ok\n"
+    elif args.port_namespace:
+        install_name = inspect_name = "/usr/lib/system/libsystem_kernel.dylib"
+        symbol = "_mach_port_space_info"
+        expected_stdout = b"stock port namespace metadata ok\n"
     elif args.task_migs_linalg_quad_multipeer_pencil:
         install_name = inspect_name = "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libLinearAlgebra.dylib"
         symbol = "_la_matrix_from_double_buffer"
@@ -2032,7 +2037,7 @@ def main():
                     "_mach_host_self", "_mach_task_self_", "_host_kernel_version", "_host_info",
                     "_host_get_atm_diagnostic_flag", "_host_get_multiuser_config_flags",
                     "_host_check_multiuser_mode", "_mach_port_allocate",
-                    "_mach_port_assert_attributes", "_mach_port_destroy"]),
+                    "_mach_port_assert_attributes", "_mach_port_guard", "_mach_port_unguard", "_mach_port_destroy"]),
                 write_stub(root, "/usr/lib/libobjc.A.dylib", [
                     "_objc_msgSend", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop",
                     "_objc_alloc", "_objc_alloc_init", "_objc_opt_new", "_objc_release", "_objc_retain"]),
@@ -2203,6 +2208,16 @@ def main():
                     "_mach_port_insert_right", "_mach_port_get_refs", "_mach_port_deallocate", "_mach_port_destroy",
                     "_mach_port_kobject", "_mach_port_kernel_object", "_mach_port_kobject_description",
                     "_task_create_identity_token", "_mach_vm_deallocate"]),
+            ]
+        elif args.port_namespace:
+            test_source = Path(__file__).resolve().parent / "guest" / "port_namespace_probe.c"
+            stubs = [
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_memset"]),
+                write_stub(root, install_name, [symbol, "_mach_task_self_", "_mach_port_allocate", "_mach_port_rename",
+                    "_mach_port_set_mscount", "_mach_port_set_seqno", "_mach_port_insert_member", "_mach_port_get_set_status",
+                    "_mach_port_space_basic_info", "_mach_port_get_attributes", "__kernelrpc_mach_port_get_attributes",
+                    "_mach_port_guard", "_mach_port_assert_attributes", "_mach_port_unguard", "_mach_vm_deallocate",
+                    "_mach_port_get_service_port_info", "__kernelrpc_mach_port_special_reply_port_reset_link", "_mach_port_destroy"]),
             ]
         elif args.task_migs_linalg_quad_multipeer_pencil:
             test_source = Path(__file__).resolve().parent / "guest" / "task_migs_linalg_quad_multipeer_pencil_probe.m"
@@ -3069,7 +3084,7 @@ def main():
             budget = 50000000 if args.graphics else 20000000
             if args.psynch or args.dispatch_source or args.sqlite or args.map_jit or args.dlopen or args.fault_recovery or args.mach_exc or args.arm64e_proc_ioctl or args.mach_vm_shmem_remap or args.vfs_creds_kdebug or args.procargs_cpu_fdinfo or args.mach_notify_vm_iconv or args.modern_bsd_applearchive or args.aio_chdir_tidy_ffi or args.eventlink_persona_colorsync or args.iopolicy_cancel_vdsp or args.policy_fsctl_network_tk or args.accessx_contacts_blas or args.ledger_ntp_gameplay_quartz or args.mach_migs_cfnet_eventkit_modelio or args.ptrace_sfi_mapkit_scenekit_pdf_xslt or args.mac_necp_sprite_cloud_un_expat or args.mach_traps_archive_bz2_lzma_vision or args.sysv_compression_la_photos_storekit or args.vm_migs_fcntl_nghttp2_haptics_speech or args.host_migs_callkit_metrickit_pam_menu or args.sysctl_ext_form_exchandler_devicecheck or args.procinfo_kerberos_gss_ldap_bt_wlan or args.kqueue_vm_fs_cv_imageio_ls_mecab or args.fdsocket_vimage_ate_shazam or args.commpage_neon_vimage_shazam_oslog or args.task_migs_linalg_quad_multipeer_pencil:
                 budget = 100000000
-            if args.arm_extensions or args.registered_ports:
+            if args.arm_extensions or args.registered_ports or args.port_namespace:
                 budget = 100000000
             elif args.sockopts_coremedia_collab_sb_zlib:
                 budget = 300000000
@@ -3466,7 +3481,7 @@ def main():
             check_bitmap(result.stdout)
         print(f"Passed stock {args.graphics} drawing (1024 pixels, exit 43)")
         return
-    strict_stderr = args.arm_extensions or args.registered_ports
+    strict_stderr = args.arm_extensions or args.registered_ports or args.port_namespace
     if result.returncode != 43 or result.stdout != expected_stdout or (strict_stderr and result.stderr):
         raise AssertionError(f"stock guest failed with status {result.returncode} and stdout {result.stdout!r}\n"
                              f"{result.stderr[-4096:].decode(errors='replace')}")

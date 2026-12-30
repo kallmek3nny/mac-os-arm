@@ -657,6 +657,7 @@ constexpr std::uint32_t kVmPageRangeQueryMessageId = 4820U;    // 0x12d4 -> repl
 constexpr std::uint32_t kVmRemapNewMessageId = 4821U;          // 0x12d5 -> reply 0x1339
 constexpr std::uint32_t kPortNamesMessageId = 3200U;
 constexpr std::uint32_t kPortTypeMessageId = 3201U;
+// XNU mach_port.defs skips 3202 (obsolete mach_port_rename) and 3225.
 constexpr std::uint32_t kPortAllocateNameMessageId = 3203U;
 constexpr std::uint32_t kPortAllocateMessageId = 3204U;
 constexpr std::uint32_t kPortDestroyMessageId = 3205U;
@@ -677,13 +678,20 @@ constexpr std::uint32_t kPortAllocateQosMessageId = 3219U;
 constexpr std::uint32_t kPortAllocateFullMessageId = 3220U;
 constexpr std::uint32_t kPortLimitsInfoFlavor = 1U;
 constexpr std::uint32_t kPortReceiveStatusFlavor = 2U;
+constexpr std::uint32_t kPortDnrequestsSizeFlavor = 3U;
+constexpr std::uint32_t kPortTempOwnerFlavor = 4U;
+constexpr std::uint32_t kPortImportanceFlavor = 5U;
+constexpr std::uint32_t kPortDenapFlavor = 6U;
 constexpr std::uint32_t kPortExtendedInfoFlavor = 7U;
+constexpr std::uint32_t kPortGuardInfoFlavor = 8U;
+constexpr std::uint32_t kPortServiceThrottledFlavor = 9U;
 constexpr std::uint32_t kPortReceiveStatusCount = 10U;
 constexpr std::uint32_t kPortExtendedInfoCount = kPortReceiveStatusCount + 1U + 6U;
 constexpr std::uint32_t kPortInfoMaxCount = 17U;
 static_assert(kPortExtendedInfoCount == kPortInfoMaxCount);
 constexpr std::uint32_t kTaskSetPortSpaceMessageId = 3221U;
 constexpr std::uint32_t kPortGetSrightsMessageId = 3222U;
+constexpr std::uint32_t kPortSpaceInfoMessageId = 3223U;
 constexpr std::uint32_t kPortDnrequestInfoMessageId = 3224U;
 constexpr std::uint32_t kPortInsertMemberMessageId = 3226U;
 constexpr std::uint32_t kPortExtractMemberMessageId = 3227U;
@@ -695,6 +703,7 @@ constexpr std::uint32_t kPortDestructMessageId = 3232U;
 constexpr std::uint32_t kPortGuardMessageId = 3233U;
 constexpr std::uint32_t kPortUnguardMessageId = 3234U;
 constexpr std::uint32_t kPortSpaceBasicInfoMessageId = 3235U;
+constexpr std::uint32_t kPortResetSpecialReplyLinkMessageId = 3236U;
 constexpr std::uint32_t kPortGuardWithFlagsMessageId = 3237U;
 constexpr std::uint32_t kPortSwapGuardMessageId = 3238U;
 constexpr std::uint32_t kPortKobjectDescriptionMessageId = 3239U;
@@ -732,6 +741,40 @@ struct ServiceRequestResult {
     std::uint32_t status{};
     MachTrapDispatchError error{MachTrapDispatchError::none};
 };
+
+// The fast trap and MIG use the same host-independent mach_port_info_t words.
+// Only MIG has an in-flight send-once right for the current RPC's reply port.
+[[nodiscard]] MachPortResult port_attributes(const MachContext& context, std::uint32_t name,
+    std::uint32_t flavor, std::uint32_t capacity, std::array<std::uint32_t, kPortInfoMaxCount>& values,
+    std::uint32_t reply_port = 0) noexcept {
+    if (flavor == kPortLimitsInfoFlavor || flavor == kPortDnrequestsSizeFlavor) {
+        if (!capacity) return {kMachKernFailure};
+        if (!name || name == kMachPortDead) return {0, flavor == kPortLimitsInfoFlavor ? 0U : 1U};
+        if (flavor == kPortLimitsInfoFlavor) {
+            const auto limit = context.port_queue_limit(name);
+            values[0] = limit.value;
+            return {limit.result, 1};
+        }
+        std::uint32_t used = 0;
+        return {context.port_dnrequest_info(name, values[0], used), 1};
+    }
+    if (flavor == kPortServiceThrottledFlavor) {
+        if (!capacity) return {kMachKernFailure};
+        const auto query = context.service_port_throttled(name);
+        values[0] = query.value;
+        return {query.result, 1};
+    }
+    if (flavor != kPortReceiveStatusFlavor && flavor != kPortExtendedInfoFlavor) return {kMachKernInvalidArgument};
+    const auto count = flavor == kPortExtendedInfoFlavor ? kPortExtendedInfoCount : kPortReceiveStatusCount;
+    if (capacity < count) return {kMachKernFailure};
+    MachPortReceiveStatus status{};
+    if (const auto error = context.port_receive_status(name, status)) return {error};
+    if (name == reply_port) ++status.send_once_rights;
+    values = {status.in_port_set, status.sequence, status.make_send_count, status.queue_limit,
+        status.message_count, status.send_once_rights, status.has_send_rights,
+        status.port_destroyed_requested, status.no_senders_requested, status.flags};
+    return {0, count};
+}
 
 [[nodiscard]] std::uint32_t validate_service_header(std::span<const std::byte> bytes, const MachContext& context, bool complex = false) {
     if (read_u32_le(bytes, 4U) != bytes.size()) return kMachSendInvalidData;
@@ -2370,34 +2413,6 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
             if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
             return {};
         }
-        if (id == kPortGetServicePortInfoMessageId) {
-            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
-            std::vector<std::byte> reply(36U, std::byte{0});
-            write_service_reply_header(reply, reply_port, id);
-            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
-            write_u32_le(reply, 32U, kMachKernNotSupported);
-            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
-            return {};
-        }
-        if (id == kPortAssertAttributesMessageId) {
-            if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
-            std::uint32_t ret = kMigBadArguments;
-            if (!complex && bytes.size() >= 44U &&
-                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)) {
-                const auto name = read_u32_le(bytes, 32U);
-                const auto cnt = read_u32_le(bytes, 40U);
-                if (cnt <= kPortInfoMaxCount && bytes.size() == 44U + static_cast<std::size_t>(cnt) * 4U) {
-                    const auto t = context.port_type(name);
-                    ret = t ? kMachKernSuccess : t.result;
-                }
-            }
-            std::vector<std::byte> reply(36U, std::byte{0});
-            write_service_reply_header(reply, reply_port, id);
-            std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
-            write_u32_le(reply, 32U, ret);
-            if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
-            return {};
-        }
         if (id == kPortAllocateMessageId || id == kPortAllocateNameMessageId || id == kPortConstructMessageId ||
             id == kPortAllocateQosMessageId || id == kPortAllocateFullMessageId) {
             // allocate_full carries a prototype port. construct instead passes
@@ -2701,21 +2716,36 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 const std::uint32_t which = read_u32_le(bytes, 48);
                 result = context.set_task_special_port(which, new_port) ? kMachKernSuccess : kMachKernInvalidArgument;
             }
-        } else if (id == kPortNamesMessageId) {
+        } else if (id == kPortGetServicePortInfoMessageId || id == kPortResetSpecialReplyLinkMessageId) {
+            // Release configuration: CONFIG_SERVICE_PORT_INFO and DEBUG/DEVELOPMENT are off.
+            result = !complex && bytes.size() == 36 &&
+                std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), bytes.begin() + 24)
+                ? kMachKernNotSupported : kMigBadArguments;
+        } else if (id == kPortNamesMessageId || id == kPortSpaceInfoMessageId) {
             if (complex || request.size() != kMachMsgHeaderSize) {
                 result = kMigBadArguments;
             } else {
                 if (context.queued_message_count(reply_port) >= kMachMsgMaxQueueDepth) return {kMachSendNoBuffer};
                 std::vector<MachMessageOolMemory> arrays{{{}, 28}, {{}, 44}};
-                context.snapshot_port_names(arrays[0].bytes, arrays[1].bytes);
-                const auto count = static_cast<std::uint32_t>(arrays[0].bytes.size() / sizeof(std::uint32_t));
-                std::vector<std::byte> reply(76, std::byte{0});
+                const bool space = id == kPortSpaceInfoMessageId;
+                std::vector<std::byte> reply(space ? 100 : 76, std::byte{0});
+                if (space) {
+                    // ipc_info_space_t followed by tableCnt and treeCnt. XNU
+                    // still requires the empty descriptor for the obsolete tree.
+                    const auto info = context.snapshot_port_space(arrays[0].bytes);
+                    write_u32_le(reply, 68, info.genno_mask);
+                    write_u32_le(reply, 72, info.table_size);
+                    write_u32_le(reply, 92, info.table_size);
+                } else {
+                    context.snapshot_port_names(arrays[0].bytes, arrays[1].bytes);
+                    const auto count = static_cast<std::uint32_t>(arrays[0].bytes.size() / sizeof(std::uint32_t));
+                    write_u32_le(reply, 68, count);
+                    write_u32_le(reply, 72, count);
+                }
                 write_service_reply_header(reply, reply_port, id, true);
                 write_u32_le(reply, 24, 2);
                 for (const auto& array : arrays) write_ool_array_descriptor(reply, array);
                 std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 60);
-                write_u32_le(reply, 68, count);
-                write_u32_le(reply, 72, count);
                 if (!context.enqueue_ool_reply(reply_port, std::move(reply), std::move(arrays))) return {kMachSendNoBuffer};
                 return {};
             }
@@ -2838,31 +2868,9 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 const auto name = read_u32_le(bytes, 32);
                 const auto flavor = read_u32_le(bytes, 36), capacity = read_u32_le(bytes, 40);
                 std::array<std::uint32_t, kPortInfoMaxCount> values{};
-                std::uint32_t count = 0;
-                if (flavor == kPortLimitsInfoFlavor) {
-                    if (capacity == 0) result = kMachKernFailure;
-                    else if (name != 0 && name != kMachPortDead) {
-                        const auto limit = context.port_queue_limit(name);
-                        result = limit.result;
-                        values[0] = limit.value;
-                        count = 1;
-                    }
-                } else if (flavor == kPortReceiveStatusFlavor || flavor == kPortExtendedInfoFlavor) {
-                    count = flavor == kPortExtendedInfoFlavor ? kPortExtendedInfoCount : kPortReceiveStatusCount;
-                    if (capacity < count) result = kMachKernFailure;
-                    else {
-                        MachPortReceiveStatus status{};
-                        result = context.port_receive_status(name, status);
-                        // The current service request holds a MAKE_SEND_ONCE
-                        // reply right even before its response is queued.
-                        if (name == reply_port) ++status.send_once_rights;
-                        // Local ports have no importance assertions. Boost count
-                        // and reserved words in the extended record stay zero.
-                        values = {status.in_port_set, status.sequence, status.make_send_count, status.queue_limit,
-                            status.message_count, status.send_once_rights, status.has_send_rights,
-                            status.port_destroyed_requested, status.no_senders_requested};
-                    }
-                } else result = kMachKernInvalidArgument;
+                const auto attributes = port_attributes(context, name, flavor, capacity, values, reply_port);
+                result = attributes.result;
+                const auto count = attributes.value;
                 if (result == 0) {
                     std::vector<std::byte> reply(40U + count * 4U, std::byte{0});
                     write_service_reply_header(reply, reply_port, id);
@@ -2875,18 +2883,23 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                     return {};
                 }
             }
-        } else if (id == kPortSetAttributesMessageId) {
+        } else if (id == kPortSetAttributesMessageId || id == kPortAssertAttributesMessageId) {
             if (complex || request.size() < 44 || !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), request.begin() + 24)) {
                 result = kMigBadArguments;
             } else {
                 const auto flavor = read_u32_le(bytes, 36);
                 const auto count = read_u32_le(bytes, 40);
                 if (count > kPortInfoMaxCount || request.size() != 44U + count * 4U) result = kMigBadArguments;
-                else if (flavor == kPortLimitsInfoFlavor) {
+                else if (id == kPortAssertAttributesMessageId) {
+                    if (flavor != kPortGuardInfoFlavor) result = kMachKernInvalidArgument;
+                    else if (count < 2) result = kMachKernFailure;
+                    else result = context.assert_port_guard(read_u32_le(bytes, 32),
+                        read_u32_le(bytes, 44) | (std::uint64_t{read_u32_le(bytes, 48)} << 32));
+                } else if (flavor == kPortLimitsInfoFlavor || flavor == kPortDnrequestsSizeFlavor ||
+                           flavor == kPortServiceThrottledFlavor) {
                     if (count == 0) result = kMachKernFailure;
                     else update_port = true;
-                } else if ((flavor == 6U || flavor == 8U) && count == 0U) {
-                    // MACH_PORT_IMPORTANCE_RECEIVER (6) / MACH_PORT_DENAP_RECEIVER (8)
+                } else if (flavor == kPortTempOwnerFlavor || flavor == kPortImportanceFlavor || flavor == kPortDenapFlavor) {
                     update_port = true;
                 } else {
                     result = kMachKernInvalidArgument;
@@ -3401,10 +3414,15 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
             case kPortSetMakeSendCountMessageId: result = context.set_port_make_send_count(name, argument); break;
             case kPortSetSeqnoMessageId: result = context.set_port_sequence(name, argument); break;
             case kPortSetAttributesMessageId:
-                if (read_u32_le(bytes, 36) == kPortLimitsInfoFlavor) {
+                if (argument == kPortLimitsInfoFlavor) {
                     result = context.set_port_queue_limit(name, read_u32_le(bytes, 44));
+                } else if (argument == kPortDnrequestsSizeFlavor) {
+                    // The obsolete resize request only validates the receive right.
+                    result = context.port_queue_limit(name).result;
+                } else if (argument == kPortServiceThrottledFlavor) {
+                    result = context.set_service_port_throttled(name, read_u32_le(bytes, 44) != 0);
                 } else {
-                    result = context.is_receive_port(name) ? kMachKernSuccess : kMachKernInvalidRight;
+                    result = context.set_port_importance(name, argument == kPortTempOwnerFlavor);
                 }
                 break;
             case kPortSetContextMessageId:
@@ -4677,38 +4695,7 @@ MachTrapDispatchResult dispatch_mach_trap(
         }
         const std::uint32_t capacity = read_u32_le(cnt_bytes, 0);
         std::array<std::uint32_t, kPortExtendedInfoCount> values{};
-        std::uint32_t count = 0U;
-        std::uint32_t result = kMachKernSuccess;
-        if (flavor == kPortLimitsInfoFlavor) {
-            if (capacity < 1U) {
-                result = kMachKernFailure;
-            } else {
-                const auto limit = context.port_queue_limit(name);
-                result = limit.result;
-                values[0] = limit.value;
-                count = 1U;
-            }
-        } else if (flavor == kPortReceiveStatusFlavor || flavor == kPortExtendedInfoFlavor) {
-            count = (flavor == kPortExtendedInfoFlavor) ? kPortExtendedInfoCount : kPortReceiveStatusCount;
-            if (capacity < count) {
-                result = kMachKernFailure;
-            } else {
-                MachPortReceiveStatus status{};
-                result = context.port_receive_status(name, status);
-                values = {status.in_port_set, status.sequence, status.make_send_count, status.queue_limit,
-                    status.message_count, status.send_once_rights, status.has_send_rights,
-                    status.port_destroyed_requested, status.no_senders_requested};
-            }
-        } else if (flavor == 3U || flavor == 9U) { // MACH_PORT_DNREQUESTS_SIZE / MACH_PORT_SERVICE_THROTTLED
-            if (capacity < 1U) {
-                result = kMachKernFailure;
-            } else {
-                values[0] = 0U;
-                count = 1U;
-            }
-        } else {
-            result = kMachKernInvalidArgument;
-        }
+        const auto [result, count] = port_attributes(context, name, flavor, capacity, values);
         if (result == kMachKernSuccess) {
             std::vector<std::byte> out_buf(static_cast<std::size_t>(count) * 4U, std::byte{0});
             for (std::uint32_t i = 0; i < count; ++i) write_u32_le(out_buf, static_cast<std::size_t>(i) * 4U, values[i]);

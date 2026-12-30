@@ -214,11 +214,113 @@ void objects() {
           std::string(reinterpret_cast<const char*>(f.out.data() + 14), text.size()) == text,
           "identity token describes the synthetic process");
 }
+
+void namespace_and_services() {
+    Fixture f;
+    const auto port = f.ctx.allocate_port(kMachPortRightReceive, 5, true).value;
+    auto rename = f.request(3202, 40);
+    rename[8] = port;
+    rename[9] = 0x2b03;
+    check(f.rpc(rename) == static_cast<std::uint32_t>(-303) && f.ctx.is_receive_port(port) &&
+          !f.ctx.port_type(rename[9]), "obsolete rename leaves the namespace unchanged");
+    for (const auto id : {3236U, 3241U}) {
+        check(f.rpc(f.request(id, 24)) == static_cast<std::uint32_t>(-304), "missing name is a bad request");
+        auto query = f.request(id, 36);
+        query[8] = port;
+        check(f.rpc(query) == kMachKernNotSupported && f.out[1] == 36, "release kernel rejects debug-only calls");
+    }
+    const auto service = f.ctx.register_host_service("com.example.host",
+        [](MachContext&, const MachContext::HostMachRequest&) { return kMachMsgSuccess; });
+    const auto named = f.ctx.allocate_port(kMachPortRightPortSet, 5, false, 0, 0, 0x7903).value;
+    const auto token = f.ctx.create_task_identity_token().value();
+    const auto dead = f.ctx.allocate_port(kMachPortRightDeadName).value;
+    check(f.ctx.mod_port_refs(port, kMachPortRightSend, 2) == 0, "three send references");
+    check(f.rpc(f.request(3223, 36)) == static_cast<std::uint32_t>(-304), "space info requires header only");
+    const auto info = f.ctx.port_space_basic_info();
+    check(f.rpc(f.request(3223, 24), false) == 0 && !f.ctx.pop_message(f.reply), "space snapshot requires copyout");
+    check(f.ctx.destroy_port(port) == 0 && f.ctx.deallocate_port(token) == 0, "retire names after snapshot");
+    check(f.ctx.receive_message(f.reply, f.vm, base, 99) == kMachRcvTooLarge &&
+          f.ctx.receive_message(f.reply, f.vm, base + f.vm.kPageSize, 100) == kMachRcvInvalidData &&
+          !f.vm.probe_mapped(MachContext::kVmAnywhereBase, 1), "failed receives retain the table without mapping it");
+    check(f.ctx.receive_message(f.reply, f.vm, base, 100) == 0 &&
+          f.vm.read(base, std::as_writable_bytes(std::span{f.out})), "retry space snapshot");
+    check(f.out[1] == 100 && f.out[5] == 3323 && f.out[6] == 2 && f.out[9] == 0x01000101 &&
+          f.out[10] == 28 * info.table_size && !f.out[11] && !f.out[12] && f.out[13] == 0x01000101 && !f.out[14] &&
+          f.out[16] == 1 && f.out[17] == 255 && f.out[18] == info.table_size && f.out[23] == info.table_size && !f.out[24],
+          "LP64 descriptors, counts and obsolete empty tree");
+    using Entry = std::array<std::uint32_t, 7>;
+    std::vector<Entry> entries(info.table_size);
+    const auto address = f.out[7] | (std::uint64_t{f.out[8]} << 32);
+    check(f.vm.read(address, std::as_writable_bytes(std::span{entries})) && entries[0][0] == 255 &&
+          entries[0][2] == 0 && entries[0x79][0] == named && entries[0x79][2] == 0x80000, "named slot and reserved slot");
+    std::uint32_t inuse = 0;
+    bool found_port = false, found_token = false, found_service = false, found_dead = false;
+    for (const auto& entry : entries) {
+        if (!entry[2]) continue;
+        ++inuse;
+        if (entry[0] == port) found_port = entry[2] == 0x30000 && entry[3] == 3;
+        if (entry[0] == token) found_token = entry[2] == 0x10000 && entry[3] == 1;
+        if (entry[0] == service) found_service = entry[2] == 0x10000 && entry[3] == 1;
+        if (entry[0] == dead) found_dead = entry[2] == 0x100000 && entry[3] == 1 && entry[4] == 0;
+    }
+    check(inuse == info.table_inuse && found_port && found_token && found_service && found_dead,
+          "full table preserves colliding, retired and high names with send-time counts");
+}
+
+void attributes() {
+    Fixture f;
+    const auto port = f.ctx.allocate_port(kMachPortRightReceive, 5, true).value;
+    auto assertion = f.request(3242, 52);
+    assertion[8] = port;
+    assertion[9] = 8;
+    assertion[10] = 2;
+    assertion[11] = 0x12345678;
+    assertion[12] = 0x98765432;
+    constexpr auto guard = 0x9876543212345678ULL;
+    check(f.rpc(assertion) == kMachKernInvalidArgument && !f.ctx.guard_port(port, guard, false) &&
+          f.rpc(assertion) == kMachKernInvalidArgument, "guard assertion requires strict guarding");
+    check(!f.ctx.unguard_port(port, guard) && !f.ctx.guard_port(port, guard, true) && !f.rpc(assertion), "matching strict guard");
+    assertion[12] ^= 1;
+    check(f.rpc(assertion) == kMachKernInvalidArgument, "upper guard word participates");
+    assertion[10] = 1;
+    check(f.rpc(assertion) == static_cast<std::uint32_t>(-304), "mismatched assertion count");
+    assertion.resize(12);
+    assertion[1] = 48;
+    check(f.rpc(assertion) == kMachKernFailure, "short guard");
+    auto set = f.request(3218, 44);
+    set[8] = port;
+    set[9] = 8;
+    check(f.rpc(set) == kMachKernInvalidArgument, "guard info is assertion-only");
+    set[9] = 4;
+    check(f.rpc(set) == 0, "temporary owner");
+    auto get = f.request(3217, 44);
+    get[8] = port;
+    get[9] = 7;
+    get[10] = 17;
+    check(!f.rpc(get) && f.out[19] == 15, "extended status shows strict guard and donation flags");
+    auto throttle = f.request(3218, 48);
+    throttle[8] = port;
+    throttle[9] = 9;
+    throttle[10] = throttle[11] = 1;
+    get[9] = 9;
+    get[10] = 1;
+    check(f.rpc(throttle) == kMachKernInvalidCapability && f.rpc(get) == kMachKernInvalidCapability,
+          "ordinary receive ports have no service throttle");
+    check(f.ctx.register_guest_bootstrap_service("test.throttle", port) && !f.rpc(get) && !f.out[10] &&
+          !f.rpc(throttle) && !f.rpc(get) && f.out[10] == 1, "guest service throttle round trip");
+    std::uint32_t previous{};
+    check(!f.ctx.request_dead_name(port, kMachNotifyDeadName, 0, f.reply, kMachMsgTypeMakeSendOnce, previous),
+          "register dead-name notification");
+    get[9] = 3;
+    check(!f.rpc(get) && f.out[9] == 1 && f.out[10] == 16, "DNREQUESTS_SIZE reports live allocation");
+}
 } // namespace
 
 int main() {
     allocations();
     registered_rights();
     objects();
+    namespace_and_services();
+    attributes();
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
