@@ -467,6 +467,11 @@ public:
     bool dgram_shut_wr_{};
     std::uint32_t sndbuf_{static_cast<std::uint32_t>(GuestIoEngine::kSocketBufferCapacity)};
     std::uint32_t rcvbuf_{static_cast<std::uint32_t>(GuestIoEngine::kSocketBufferCapacity)};
+    std::uint32_t sndlowat_{2048U};
+    std::uint32_t rcvlowat_{1U};
+    std::uint32_t oobinline_{0U};
+    std::uint32_t timestamp_{0U};
+    std::uint32_t defunctok_{1U};
     std::uint32_t pending_error_{};
 };
 
@@ -2541,10 +2546,14 @@ std::uint32_t GuestIoEngine::set_option(
         switch (option) {
         case kDarwinSoSndbuf: sock.sndbuf_ = std::clamp(v, 1024U, 1024U * 1024U); return 0;
         case kDarwinSoRcvbuf: sock.rcvbuf_ = std::clamp(v, 1024U, 1024U * 1024U); return 0;
+        case 0x1003 /* SO_SNDLOWAT */: if (v == 0U) return kDarwinErrnoEinval; sock.sndlowat_ = v; return 0;
+        case 0x1004 /* SO_RCVLOWAT */: if (v == 0U) return kDarwinErrnoEinval; sock.rcvlowat_ = v; return 0;
+        case 0x0100 /* SO_OOBINLINE */: sock.oobinline_ = v ? 1U : 0U; return 0;
+        case 0x0400 /* SO_TIMESTAMP */: sock.timestamp_ = v ? 1U : 0U; return 0;
+        case 0x1100 /* SO_DEFUNCTOK */: sock.defunctok_ = v ? 1U : 0U; return 0;
         case kDarwinSoReuseaddr:
         case kDarwinSoReuseport:
         case kDarwinSoKeepalive:
-        case 0x1100: /* SO_DEFUNCTOK */
             return 0;
         default:
             return kDarwinErrnoEnoprotoopt;
@@ -2781,6 +2790,13 @@ DarwinHostServices::HostSocketTransferResult GuestIoEngine::get_option(
         case kDarwinSoAcceptconn: val = sock.listening_ ? 1U : 0U; break;
         case kDarwinSoSndbuf: val = sock.sndbuf_; break;
         case kDarwinSoRcvbuf: val = sock.rcvbuf_; break;
+        case 0x1003 /* SO_SNDLOWAT */: val = sock.sndlowat_; break;
+        case 0x1004 /* SO_RCVLOWAT */: val = sock.rcvlowat_; break;
+        case 0x0100 /* SO_OOBINLINE */: val = sock.oobinline_; break;
+        case 0x0400 /* SO_TIMESTAMP */: val = sock.timestamp_; break;
+        case 0x1024 /* SO_NWRITE */: val = 0U; break;
+        case 0x1100 /* SO_DEFUNCTOK */: val = sock.defunctok_; break;
+        case 0x1101 /* SO_ISDEFUNCT */: val = 0U; break;
         default: result.error = kDarwinErrnoEnoprotoopt; return result;
         }
         result.option_value = encode_u32(val);
@@ -3010,9 +3026,11 @@ DarwinHostServices::HostKeventResult GuestIoEngine::poll_kqueue(
         const bool supported_filter =
             change.filter == kDarwinEvfiltRead || change.filter == kDarwinEvfiltWrite ||
             change.filter == kDarwinEvfiltAio ||
-            change.filter == kDarwinEvfiltTimer || change.filter == kDarwinEvfiltUser ||
+            change.filter == kDarwinEvfiltTimer || change.filter == kDarwinEvfiltFs ||
+            change.filter == kDarwinEvfiltUser || change.filter == kDarwinEvfiltVm ||
             change.filter == kDarwinEvfiltSignal || change.filter == kDarwinEvfiltVnode ||
-            change.filter == kDarwinEvfiltProc || change.filter == kDarwinEvfiltSock;
+            change.filter == kDarwinEvfiltProc || change.filter == kDarwinEvfiltSock ||
+            change.filter == kDarwinEvfiltMemorystatus || change.filter == kDarwinEvfiltExcept;
         if (!supported_filter) {
             emit_receipt_or_error(change, kDarwinErrnoEinval);
             continue;
@@ -3038,7 +3056,8 @@ DarwinHostServices::HostKeventResult GuestIoEngine::poll_kqueue(
         if (change.flags & kDarwinEvAdd) {
             // Validate descriptor-backed filters exist on add.
             if (change.filter == kDarwinEvfiltRead || change.filter == kDarwinEvfiltWrite ||
-                change.filter == kDarwinEvfiltVnode || change.filter == kDarwinEvfiltSock) {
+                change.filter == kDarwinEvfiltVnode || change.filter == kDarwinEvfiltSock ||
+                change.filter == kDarwinEvfiltExcept) {
                 if (change.ident > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
                     emit_receipt_or_error(change, kDarwinErrnoEbadf);
                     continue;

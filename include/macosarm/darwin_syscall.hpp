@@ -932,8 +932,12 @@ constexpr std::int16_t kDarwinEvfiltVnode = -4;
 constexpr std::int16_t kDarwinEvfiltProc = -5;
 constexpr std::int16_t kDarwinEvfiltSignal = -6;
 constexpr std::int16_t kDarwinEvfiltTimer = -7;
+constexpr std::int16_t kDarwinEvfiltFs = -9;
 constexpr std::int16_t kDarwinEvfiltUser = -10;
+constexpr std::int16_t kDarwinEvfiltVm = -12;
 constexpr std::int16_t kDarwinEvfiltSock = -13;
+constexpr std::int16_t kDarwinEvfiltMemorystatus = -14;
+constexpr std::int16_t kDarwinEvfiltExcept = -15;
 
 constexpr std::uint32_t kDarwinNoteDelete = 0x00000001U;
 constexpr std::uint32_t kDarwinNoteWrite = 0x00000002U;

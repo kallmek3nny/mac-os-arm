@@ -6910,6 +6910,10 @@ int run_cli(int argc, char** argv) {
             (void)macosarm::install_host_gpu(*host_mach_context, std::move(gpu_present));
         }
         config.mach_context = &*host_mach_context;
+    } else {
+        host_mach_context.emplace();
+        host.set_process_id(host_mach_context->process_id());
+        config.mach_context = &*host_mach_context;
     }
 
     host.set_spawn_environment(SpawnEnvironment{
