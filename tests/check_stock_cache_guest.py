@@ -2498,16 +2498,15 @@ def main():
                     fonts_dir.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
                 stubs = [
-                    write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_fflush"]),
+                    write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_fflush", "_memset", "_bzero", "__NSConcreteStackBlock"]),
                     write_stub(root, "/usr/lib/libobjc.A.dylib", [
-                        "_objc_getClass", "_objc_allocateClassPair", "_objc_registerClassPair",
-                        "_class_addMethod", "_sel_registerName", "_objc_msgSend",
+                        "_objc_alloc", "_objc_alloc_init", "_objc_msgSend", "_objc_release", "__objc_empty_cache",
                         "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
                     write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
                         "_CFDictionaryCreateMutable", "_CFDictionarySetValue", "_CFNumberCreate", "_CFRelease",
                         "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),
                     write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
-                        "_OBJC_CLASS_$_NSString"]),
+                        "_OBJC_CLASS_$_NSString", "_OBJC_METACLASS_$_NSObject"]),
                     write_stub(root, "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface", [
                         "_IOSurfaceCreate", "_kIOSurfaceWidth", "_kIOSurfaceHeight",
                         "_kIOSurfaceBytesPerElement", "_kIOSurfacePixelFormat"]),
@@ -2518,7 +2517,7 @@ def main():
                     write_stub(root, "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore", [
                         "_OBJC_CLASS_$_CATransaction", "_OBJC_CLASS_$_CAMetalLayer"]),
                     write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", [
-                        "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow", "_OBJC_CLASS_$_NSView"]),
+                        "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow", "_OBJC_CLASS_$_NSView", "_OBJC_METACLASS_$_NSView"]),
                 ]
             else:
                 stubs = [
@@ -3168,7 +3167,7 @@ def main():
                     "--wait-budget-ms", "15000",
                     "--host-bootstrap", "--host-windowserver", "--host-gpu",
                     "--save-png", str(appkit_metal_png),
-                    "--inject-text", "rq",
+                    "--inject-text", "rrrq",
                 ])
             if args.metal:
                 metal_png = root / "metal_presented.png"
@@ -3328,8 +3327,7 @@ def main():
                     raise AssertionError(f"unexpected AppKit+Metal PNG geometry/mode: {img.size}, {img.mode}")
                 img.verify()
             with Image.open(appkit_metal_png, formats=["PNG"]) as img:
-                # Verify live RTX 4060 Metal GPU triangle pixels were composited inside the AppKit window!
-                # Check the 128x128 viewport region (or whole window) for bright red, green, AND blue GPU pixels!
+                # The guest checks each drawable. Verify the final orientation in the compositor output too.
                 px = img.load()
                 saw_red_bottom = saw_green = saw_blue = False
                 for y in range(28, img.height):
@@ -3343,7 +3341,7 @@ def main():
                             saw_blue = True
                 if not (saw_red_bottom and saw_green and saw_blue):
                     raise AssertionError(
-                        f"AppKit+Metal PNG missing live Frame-2 rotated Metal GPU triangle colors "
+                        f"AppKit+Metal PNG missing the fourth frame's rotated triangle colors "
                         f"(red_bottom={saw_red_bottom}, green={saw_green}, blue={saw_blue})")
             if args.save_png:
                 shutil.copyfile(appkit_metal_png, args.save_png)
