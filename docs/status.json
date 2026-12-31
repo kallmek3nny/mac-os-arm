@@ -1,6 +1,6 @@
 {
   "verified_date": "2026-12-30",
-  "source_revision": "447d8eb9145032e8fd4cc3d43b7a240dbe331804",
+  "source_revision": "35614438de8ff87bd4d87f4c22e23549dd44faad",
   "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 Dynarmic JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
@@ -683,8 +683,10 @@
           "id": "B10",
           "label": "Connect guest Mach IPC to required host services",
           "status": "verified",
-          "note": "Local Mach IPC covers host/clock/io_main/task_info/task_policy_set, task/thread exception port management & live thread-to-thread Mach exception delivery (mach_exception_raise_state_identity 2407 with ARM_THREAD_STATE64 recovery & KERN_FAILURE POSIX fallback), semaphore/clock waits, port lifecycle + guard/unguard + MPO_EXCEPTION_PORT, non-strict guard context/trailer propagation, port sets, cooperative send/receive, mach_msg2 scalar/vector/aux/OOL/sync-wait/audit trailers, and mach_vm_map (including host memory-entry ports)/protect/purgable_control. Host Mach services cover TASK_BOOTSTRAP_PORT XPC v5 bootstrap_look_up3, legacy MIG bootstrap_look_up2, cfprefsd, IOKit kernel service (host_get_io_main 205 + iokit 2800 MIG server + iokit_user_client_trap -100 + IOSurfaceRootUserClient), SkyLight WindowServer connection (com.apple.windowserver.active), and com.apple.macosarm.display Mach OOL framebuffer/input transport (verified in mach-bootstrap-services, darwin-iokit, macho-run-stock-mach-exc, macho-run-stock-iokit-skylight, and macho-run-stock-nswindow).",
+          "note": "Local Mach IPC covers exception delivery and recovery, cooperative waits, guarded ports, port sets, mach_msg2 transfers and VM operations. Host services include XPC and MIG bootstrap lookup, cfprefsd, IOKit, IOSurface, SkyLight, display input, audiohald and MIDI loopback. The audio sink captures complete interleaved PCM16, PCM24, PCM32 and Float32 frames. The stock HAL probe stops and restarts an IOProc at a different frame size; the AudioToolbox probe compares mixed-width capture against the stock WAV sample stream.",
           "tests": [
+            "host-audio-output",
+            "posix-shm-and-midi",
             "cooperative-clock-waits",
             "cooperative-semaphore-waits",
             "darwin-bsd-extra",
@@ -843,7 +845,7 @@
           "id": "A3",
           "label": "Run an unmodified Foundation program",
           "status": "verified",
-          "note": "Stock macOS 27 Foundation (NSJSONSerialization, NSRegularExpression, NSCondition+NSThread, NSTask+NSPipe), CoreFoundation (CFRunLoop), libsqlite3, JavaScriptCore (interpreter + real ARM64 Baseline/DFG JIT + WebAssembly), MAP_JIT dynamic codegen, on-disk dyld dlopen, real fork()/execve() COW process trees, synchronous SIGSEGV/SIGTRAP hardware fault recovery, Mach EXC_BAD_ACCESS exception port delivery, IOKit + IOSurface + SkyLight connection + full Metal GPU compute/blit/3D render pipeline, CommonCrypto, zlib, libcompression (LZFSE), libxml2, Accelerate (vDSP), libswiftCore, CoreText, ImageIO, QuartzCore and all 18 unmodified stock CLI utilities are verified in the local 31-test stock suite.",
+          "note": "Local stock runs cover Foundation JSON, regex, threads, NSTask and NSPipe, CoreFoundation run loops, SQLite, JavaScriptCore, MAP_JIT, dlopen, fork/exec, signal and exception recovery, graphics, compression, Accelerate and 18 CLI utilities. The JavaScriptCore probe confirms Baseline and DFG compilation and checks WebAssembly memory growth, preservation, zero-fill, old-view detachment and the maximum-page limit.",
           "tests": [
             "darwin-bsd-extra",
             "darwin-io-sockets",
@@ -891,7 +893,7 @@
           "id": "G2",
           "label": "Connect the architecture-neutral GPU handoff",
           "status": "verified",
-          "note": "HostGpuDevice connects IOAccelerator requests to guest buffers, IOSurface textures, a software renderer and an optional D3D11 backend tested on an RTX 4060. Aliased compute bindings use shared software storage. Blits support padded buffer rows and overlapping 2D texture regions at mip level and slice zero. The separate Ubuntu stock Metal probe verified upload, texture copy, readback sentinels, depth-tested rendering and a nonblank 128×128 RGBA framebuffer.",
+          "note": "HostGpuDevice connects IOAccelerator to software rendering and D3D11, tested on an RTX 4060. Aliased compute bindings share software storage. Both renderers validate vertex, index and matrix ranges. Blits support padded rows and overlapping 2D texture regions at mip level and slice zero. The guest plug-in retains resources through synchronous commit and calls scheduled and completion handlers in order. Stock Metal probes check early releases, callback status, offset draws, texture transfers and a 128×128 RGBA framebuffer.",
           "tests": [
             "host-gpu-translation",
             "darwin-iokit"
@@ -913,7 +915,7 @@
           "id": "G4",
           "label": "Demonstrate an unmodified graphical application end to end",
           "status": "verified",
-          "note": "Unmodified macOS 27 AppKit graphical application (tests/guest/unmodified_appkit_probe.m, zero custom display/event hooks) boots into [NSApp run], renders a real CoreGraphics NSView drawRect: banner + stock NSButton through QuartzCore CABackingStore -> com.apple.CARenderServer -> HostWindowServer, receives a live injected host mouse click through SkyLight -> HIToolbox -> NSEvent -> NSButton target/action, redraws the banner from blue to emerald green (verified pixel-for-pixel in the presented 420x288 RGBA PNG), and exits [NSApp run] cleanly with status 43 in macho-run-stock-unmodified-appkit.",
+          "note": "The AppKit window probe renders a custom NSView and a stock NSButton, then checks the banner color after a click. In a separate AppKit and Metal run, three key events advance a CAMetalLayer through four frames. The guest checks each completion and the position of the red vertex in every drawable. The harness verifies the final orientation and three vertex colors in the composited window before accepting exit 43.",
           "tests": [
             "mach-bootstrap-services",
             "dynarmic-arm64-jit",
