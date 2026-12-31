@@ -42,6 +42,20 @@ struct MockFpObj {
     std::string name;
 };
 
+struct ShortBacking final : MemoryBacking {
+    static constexpr char text[] = "value";
+    VmResult probe(std::uint64_t offset, std::uint64_t size, bool) const noexcept override {
+        return {offset > sizeof(text) || size > sizeof(text) - offset ? VmError::backing_unavailable : VmError::none};
+    }
+    VmResult read(std::uint64_t offset, std::span<std::byte> out) const noexcept override {
+        if (auto result = probe(offset, out.size(), false); !result) return result;
+        std::memcpy(out.data(), text + offset, out.size());
+        return {};
+    }
+    VmResult write(std::uint64_t, std::span<const std::byte>) noexcept override { return {VmError::protection}; }
+    VmResult sync(std::uint64_t, std::uint64_t, bool, bool) noexcept override { return {}; }
+};
+
 class MockSpawnHost final : public DarwinHostServices {
 public:
     HostSpawnRequest last_spawn{};
@@ -142,6 +156,71 @@ int main() {
     if (!vm.write(argv_addr, ptrs)) return fail("write argv");
     ptrs.fill(std::byte{0});
     if (!vm.write(envp_addr, ptrs)) return fail("write envp");
+
+    // XNU counts the strings, their NULs, and the LP64 pointer tables for
+    // argv and envp together. The last byte of each string is the last mapped
+    // byte. Reusing the same pointer must still charge every occurrence.
+    {
+        constexpr auto end = kMem + 65536;
+        constexpr auto arg = end - 8184;
+        constexpr auto vector = kMem + 32768;
+        constexpr auto env = vector + 2048;
+        std::string text(8183, 'x');
+        text.back() = 'Z';
+        std::array<std::byte, 128 * 8> many{};
+        for (unsigned i = 0; i < 127; ++i) write_u64(many, i * 8, arg);
+        std::array<std::byte, 16> vars{};
+        write_u64(vars, 0, arg + 16);
+        if (!vm.write(arg, std::as_bytes(std::span{text.c_str(), text.size() + 1})) ||
+            !vm.write(vector, many) || !vm.write(env, vars)) return fail("prepare long exec vectors");
+
+        const auto invoke = [&](bool replace, std::uint64_t args, std::uint64_t envp, unsigned error) {
+            host.saw_spawn = host.saw_exec = false;
+            std::array<std::byte, 4> marker{};
+            marker.fill(std::byte{0x71});
+            if (!vm.write(pid_addr, marker)) return false;
+            CpuState st{};
+            st.x[16] = replace ? kDarwinSysExecve : kDarwinSysPosixSpawn;
+            st.x[0] = replace ? path_addr : pid_addr;
+            st.x[1] = replace ? args : path_addr;
+            st.x[2] = replace ? envp : 0;
+            st.x[3] = args;
+            st.x[4] = envp;
+            const auto result = dispatch_darwin_syscall(st, vm, exec, host, ctx, &main_id, false);
+            if (!result || carry_set(st) != (error != 0)) return false;
+            if (error) {
+                std::array<std::byte, 4> got{};
+                return st.x[0] == error && result.action == SyscallAction::resume && !host.saw_exec && !host.saw_spawn &&
+                       vm.read(pid_addr, got) && got == marker;
+            }
+            return replace ? host.saw_exec && !host.saw_spawn && result.action == SyscallAction::exit_process && result.exit_status == 42
+                           : host.saw_spawn && !host.saw_exec && st.x[0] == 0;
+        };
+        // 127 * (8184 + 8) + (8168 + 8) + two null pointers = 1 MiB.
+        for (bool replace : {false, true}) {
+            if (!invoke(replace, vector, env, 0)) return fail("exact ARG_MAX rejected");
+            const auto& req = replace ? host.last_exec : host.last_spawn;
+            if (req.arguments.size() != 127 || req.arguments.front() != text || req.arguments.back() != text ||
+                req.environment.size() != 1 || req.environment.front() != text.substr(16)) {
+                return fail("long argument or environment truncated");
+            }
+        }
+        write_u64(vars, 0, arg + 15);
+        if (!vm.write(env, vars) || !invoke(false, vector, env, 7 /* E2BIG */) || !invoke(true, vector, env, 7)) {
+            return fail("combined vector exceeds ARG_MAX by one byte");
+        }
+        const std::array<std::byte, 1> nonzero{std::byte{'!'}};
+        if (!vm.write(end - 1, nonzero) || !invoke(false, vector, 0, kDarwinErrnoEfault) ||
+            !invoke(true, argv_addr, env, kDarwinErrnoEfault)) return fail("missing terminator beyond 4096 bytes");
+        write_u64(vars, 0, path_addr);
+        if (!vm.write(end - 8, std::span{vars}.first(8)) || !invoke(false, end - 8, 0, kDarwinErrnoEfault) ||
+            !invoke(true, argv_addr, UINT64_MAX - 3, kDarwinErrnoEfault)) return fail("unterminated or overflowing pointer table");
+        const auto backing_addr = end + vm.kPageSize;
+        write_u64(vars, 0, backing_addr);
+        if (!vm.map_backed(backing_addr, vm.kPageSize, Protection::read, Protection::read, std::make_shared<ShortBacking>(), 0) ||
+            !vm.write(env, vars) || !invoke(true, argv_addr, env, 0) || host.last_exec.environment.size() != 1 ||
+            host.last_exec.environment.front() != "value") return fail("fault beyond a string terminator");
+    }
 
     // Populate _posix_spawnattr (flags=SETPGROUP|SETSIGDEF|SETSIGMASK|CLOEXEC_DEFAULT, sigdef=USR1, sigmask=SIGTERM, pgroup=0)
     std::array<std::byte, 16> attr{};

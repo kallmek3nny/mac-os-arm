@@ -72,13 +72,22 @@ static int pipeline(void) {
 
 // Re-enter through the stock dynamic linker in a forked process. Report its
 // actual PID and parent from inside the replacement image over a private pipe.
+// The last argument crosses the old 4096-byte cutoff and the vector includes
+// empty strings past the former 128-entry limit.
 static int check_exec_identity(void) {
     int fds[2];
     if (pipe(fds)) return 31;
     const int child = fork();
     if (child < 0) return 32;
     if (child == 0) {
-        char *args[] = {"/stock-probe.arm64", "pid", 0};
+        static char long_arg[5001];
+        char *args[131];
+        for (int i = 0; i < 5000; ++i) long_arg[i] = 'a' + i % 26;
+        args[0] = "/stock-probe.arm64";
+        args[1] = "pid";
+        for (int i = 2; i < 129; ++i) args[i] = "";
+        args[129] = long_arg;
+        args[130] = 0;
         char *env[] = {0};
         if (close(fds[0]) || dup2(fds[1], 9) != 9 || (fds[1] != 9 && close(fds[1]))) _exit(92);
         execve(args[0], args, env);
@@ -91,7 +100,10 @@ static int check_exec_identity(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && argv[1][0] == 'p') {
+    if (argc > 1 && argv[1][0] == 'p') {
+        if (argc != 130 || *argv[2] || *argv[128] || argv[130]) return 95;
+        for (int i = 0; i < 5000; ++i) if (argv[129][i] != 'a' + i % 26) return 96;
+        if (argv[129][5000]) return 97;
         const int ids[2] = {getpid(), getppid()};
         return write(9, ids, sizeof(ids)) == (long)sizeof(ids) ? 0 : 94;
     }

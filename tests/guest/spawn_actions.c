@@ -135,7 +135,28 @@ static int check_relay(const char *role, unsigned code, unsigned value, int pack
            !darwin_sysctl(mib, 4, kp, &len, 0, 0) && len == 0;
 }
 
-int main(int argc, char **argv) {
+// Exceed both the former syscall count limits and the startup configuration's
+// default of 4096 strings. The two tables together still fit easily in ARG_MAX.
+static int large_spawn(void) {
+    static const char *args[4099], *env[258];
+    static char long_arg[5001];
+    for (int i = 0; i < 5000; ++i) long_arg[i] = 'z';
+    args[0] = "/spawn";
+    for (int i = 1; i < 4097; ++i) args[i] = "";
+    args[4097] = long_arg;
+    for (int i = 0; i < 256; ++i) env[i] = "A=x";
+    env[256] = "TAIL=y";
+    int pid = -1, status = -1;
+    return !darwin_spawn(&pid, args[0], 0, args, env) && pid > 0 &&
+           darwin_wait4(pid, &status, 0, 0) == pid && status == 0x2b00;
+}
+
+int main(int argc, char **argv, char **envp) {
+    if (argc == 4098) {
+        if (*argv[1] || *argv[4096] || argv[4098] || envp[257] || envp[256][5] != 'y') return 41;
+        for (int i = 0; i < 5000; ++i) if (argv[4097][i] != 'z') return 42;
+        return argv[4097][5000] == 0 ? 43 : 44;
+    }
     if (argc == 2) {
         const char mode = argv[1][0];
         if (mode == 'r' || mode == 's' || mode == 'k' || mode == 'n') return relay(argv[1]);
@@ -167,6 +188,7 @@ int main(int argc, char **argv) {
         return 43;
     }
 
+    if (!large_spawn()) return 17;
     if (darwin_umask(0077) != 0022 || darwin_setpriority(0, 0, 7) || darwin_getpgrp() != darwin_getpid()) return 11;
     if (darwin_open("/payload", 0x100000, 0) != 3 || darwin_fcntl(1, 67, 10) != 10 ||
         darwin_fcntl(1, 0, 11) != 11 || fdflags(10) != 1) return 1;

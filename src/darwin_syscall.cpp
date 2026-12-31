@@ -4728,6 +4728,53 @@ void list_guest_pids(CpuState& state, GuestAddressSpace& memory, const MachConte
     }
 }
 
+// XNU exec_extract_strings charges argv and envp to one NCARGS budget,
+// including string terminators, LP64 pointers and both null pointers. Since
+// the limit and all pointer costs are multiples of eight, rounding the final
+// string area up to the next pointer boundary cannot exceed the budget.
+[[nodiscard]] std::uint32_t copy_exec_vector(const GuestAddressSpace& memory, std::uint64_t array,
+                                            std::size_t& remaining, std::vector<std::string>& out) {
+    constexpr std::size_t width = 8;
+    std::array<std::byte, width> pointer{};
+    std::array<std::byte, 256> chunk{};
+    while (array) {
+        if (!memory.read(array, pointer)) return kDarwinErrnoEfault;
+        auto address = guest_record_u64(pointer, 0);
+        if (!address) break;
+        std::string text;
+        for (;;) {
+            if (!remaining) return kDarwinErrnoE2big;
+            // Never touch a later page until we've checked this page for NUL.
+            const std::size_t page_left = memory.kPageSize - address % memory.kPageSize;
+            auto bytes = std::span{chunk}.first(std::min({chunk.size(), page_left, remaining}));
+            // A live backing may end inside this page. A fault beyond the
+            // terminator does not invalidate an otherwise readable string.
+            while (!memory.read(address, bytes)) {
+                if (bytes.size() == 1) return kDarwinErrnoEfault;
+                bytes = bytes.first(bytes.size() / 2);
+            }
+            const auto end = std::find(bytes.begin(), bytes.end(), std::byte{});
+            const auto count = static_cast<std::size_t>(end - bytes.begin());
+            text.append(reinterpret_cast<const char*>(bytes.data()), count);
+            remaining -= count;
+            if (end != bytes.end()) {
+                --remaining;
+                break;
+            }
+            if (address > UINT64_MAX - count) return kDarwinErrnoEfault;
+            address += count;
+        }
+        if (remaining < width) return kDarwinErrnoE2big;
+        remaining -= width;
+        out.push_back(std::move(text));
+        if (array > UINT64_MAX - width) return kDarwinErrnoEfault;
+        array += width;
+    }
+    if (remaining < width) return kDarwinErrnoE2big;
+    remaining -= width;
+    return 0;
+}
+
 [[nodiscard]] SyscallDispatchResult finish_exec(CpuState& state, std::uint64_t number,
                                                 DarwinHostServices::HostExecResult result) {
     if (!result.executed || result.error) {
@@ -5742,69 +5789,15 @@ SyscallDispatchResult dispatch_darwin_syscall(
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
     }
 
-    case kDarwinSysExecve: {
-        // XNU bsd/kern/syscalls.master #59: int execve(const char *path, char **argv, char **envp)
-        const auto copied_path = copy_guest_path(address_space, state.x[0]);
-        if (copied_path.error != 0U) {
-            set_error(state, copied_path.error);
-            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-        }
-        const auto read_string_array = [&](std::uint64_t array_ptr, std::size_t max_entries,
-                                           std::vector<std::string>& out) -> std::uint32_t {
-            if (array_ptr == 0U) return 0U;
-            for (std::size_t i = 0; i < max_entries; ++i) {
-                std::array<std::byte, 8> ptr_bytes{};
-                if (!address_space.read(array_ptr + i * 8U, ptr_bytes)) return kDarwinErrnoEfault;
-                const std::uint64_t str_ptr = guest_record_u64(ptr_bytes, 0);
-                if (str_ptr == 0U) return 0U;
-                std::string text;
-                constexpr std::size_t kMaxArgLen = 4096U;
-                for (std::size_t off = 0; off < kMaxArgLen; ++off) {
-                    std::array<std::byte, 1> ch{};
-                    if (!address_space.read(str_ptr + off, ch)) return kDarwinErrnoEfault;
-                    const char c = static_cast<char>(std::to_integer<unsigned char>(ch[0]));
-                    if (c == '\0') break;
-                    text.push_back(c);
-                }
-                out.push_back(std::move(text));
-            }
-            return kDarwinErrnoEinval;
-        };
-        DarwinHostServices::HostSpawnRequest req{};
-        req.path = copied_path.path;
-        req.parent_pgroup = context.process_group_id();
-        req.parent_sid = context.session_id();
-        {
-            const auto caller = current_thread != nullptr ? *current_thread : context.main_thread_identity();
-            if (const auto* ts = context.find_thread_signals(caller.thread_id)) {
-                req.parent_sigmask = ts->mask;
-            }
-            for (std::uint32_t sig = 1U; sig < 32U; ++sig) {
-                if (context.signals().actions[sig].handler == 1U /* SIG_IGN */) {
-                    req.parent_ignored_signals |= (1U << (sig - 1U));
-                }
-            }
-        }
-        if (const auto err = read_string_array(state.x[1], 128U, req.arguments)) {
-            set_error(state, err);
-            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-        }
-        if (req.arguments.empty()) req.arguments.push_back(req.path);
-        if (const auto err = read_string_array(state.x[2], 256U, req.environment)) {
-            set_error(state, err);
-            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-        }
-        return finish_exec(state, syscall_number, host.exec_image(req));
-    }
-
+    case kDarwinSysExecve:
     case kDarwinSysPosixSpawn: {
-        // XNU syscalls.master #244: posix_spawn(pid_t *pid, const char *path,
-        // const struct _posix_spawn_args_desc *adesc, char **argv, char **envp)
-        const std::uint64_t pid_ptr = state.x[0];
-        const std::uint64_t path_ptr = state.x[1];
-        const std::uint64_t adesc_ptr = state.x[2];
-        const std::uint64_t argv_ptr = state.x[3];
-        const std::uint64_t envp_ptr = state.x[4];
+        // #59 execve(path, argv, envp), #244 posix_spawn(pid, path, adesc, argv, envp).
+        const bool execve = syscall_number == kDarwinSysExecve;
+        const std::uint64_t pid_ptr = execve ? 0 : state.x[0];
+        const std::uint64_t path_ptr = state.x[execve ? 0 : 1];
+        const std::uint64_t adesc_ptr = execve ? 0 : state.x[2];
+        const std::uint64_t argv_ptr = state.x[execve ? 1 : 3];
+        const std::uint64_t envp_ptr = state.x[execve ? 2 : 4];
 
         const auto copied_path = copy_guest_path(address_space, path_ptr);
         if (copied_path.error != 0U) {
@@ -5816,30 +5809,21 @@ SyscallDispatchResult dispatch_darwin_syscall(
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
 
-        const auto read_string_array = [&](std::uint64_t array_ptr, std::size_t max_entries,
-                                           std::vector<std::string>& out) -> std::uint32_t {
-            if (array_ptr == 0U) return 0U;
-            for (std::size_t i = 0; i < max_entries; ++i) {
-                std::array<std::byte, 8> ptr_bytes{};
-                if (!address_space.read(array_ptr + i * 8U, ptr_bytes)) return kDarwinErrnoEfault;
-                const std::uint64_t str_ptr = guest_record_u64(ptr_bytes, 0);
-                if (str_ptr == 0U) return 0U;
-                std::string text;
-                constexpr std::size_t kMaxArgLen = 4096U;
-                for (std::size_t off = 0; off < kMaxArgLen; ++off) {
-                    std::array<std::byte, 1> ch{};
-                    if (!address_space.read(str_ptr + off, ch)) return kDarwinErrnoEfault;
-                    const char c = static_cast<char>(std::to_integer<unsigned char>(ch[0]));
-                    if (c == '\0') break;
-                    text.push_back(c);
-                }
-                out.push_back(std::move(text));
-            }
-            return kDarwinErrnoEinval;
-        };
-
         DarwinHostServices::HostSpawnRequest req{};
-        req.path = copied_path.path;
+        try {
+            req.path = copied_path.path;
+            std::size_t remaining = kDarwinArgMax;
+            auto error = copy_exec_vector(address_space, argv_ptr, remaining, req.arguments);
+            if (!error) error = copy_exec_vector(address_space, envp_ptr, remaining, req.environment);
+            if (error) {
+                set_error(state, error);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            if (req.arguments.empty()) req.arguments.push_back(req.path);
+        } catch (const std::bad_alloc&) {
+            set_error(state, kDarwinErrnoEnomem);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
         req.parent_pgroup = context.process_group_id();
         req.parent_sid = context.session_id();
         {
@@ -5853,16 +5837,6 @@ SyscallDispatchResult dispatch_darwin_syscall(
                 }
             }
         }
-        if (const auto err = read_string_array(argv_ptr, 128U, req.arguments)) {
-            set_error(state, err);
-            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-        }
-        if (req.arguments.empty()) req.arguments.push_back(req.path);
-        if (const auto err = read_string_array(envp_ptr, 256U, req.environment)) {
-            set_error(state, err);
-            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-        }
-
         if (adesc_ptr != 0U) {
             std::array<std::byte, 32> adesc{};
             if (!address_space.read(adesc_ptr, adesc)) {
@@ -5938,7 +5912,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
             }
         }
 
-        if ((req.flags & 0x0040U) != 0U) { // POSIX_SPAWN_SETEXEC
+        if (execve || (req.flags & 0x0040U) != 0U) { // POSIX_SPAWN_SETEXEC
             return finish_exec(state, syscall_number, host.exec_image(req));
         }
 

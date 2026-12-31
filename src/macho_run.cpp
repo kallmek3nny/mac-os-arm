@@ -5896,6 +5896,24 @@ macosarm::dyld::ImageLookupResult read_image(const std::filesystem::path& path) 
     return {macosarm::dyld::ImageLookupStatus::found, std::move(bytes)};
 }
 
+// The syscall has already charged both pointer tables and all guest strings
+// to ARG_MAX. Allow the session to add its five apple[] entries (including
+// the executable path) without charging them against the caller's budget.
+struct SpawnStrings {
+    std::vector<std::string_view> arguments, environment;
+
+    explicit SpawnStrings(const macosarm::DarwinHostServices::HostSpawnRequest& request)
+        : arguments(request.arguments.begin(), request.arguments.end()),
+          environment(request.environment.begin(), request.environment.end()) {}
+
+    void configure(macosarm::ProcessStartupConfig& startup) const {
+        startup.arguments = arguments;
+        startup.environment = environment;
+        startup.max_entries = arguments.size() + environment.size() + 5;
+        startup.max_string_bytes += macosarm::GuestAddressSpace::kPageSize;
+    }
+};
+
 // A new child and an exec replacement have different identities. Both apply
 // the same spawn attributes before entering the dynamic linker.
 void apply_spawn_attributes(macosarm::MachContext& image,
@@ -6035,13 +6053,7 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
 
     if (const auto error = child_host.prepare_spawn_files(*this, request)) return {0, error};
 
-    std::vector<std::string_view> arg_views;
-    arg_views.reserve(request.arguments.size());
-    for (const auto& a : request.arguments) arg_views.emplace_back(a);
-    std::vector<std::string_view> env_views;
-    env_views.reserve(request.environment.size());
-    for (const auto& e : request.environment) env_views.emplace_back(e);
-
+    const SpawnStrings strings(request);
     macosarm::MachContext child_mach;
     child_mach.set_parent_process_id(process_id_);
     (void)child_mach.set_umask(spawn_env_->process.get().umask());
@@ -6055,8 +6067,7 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     }
     macosarm::SessionConfig child_cfg{};
     child_cfg.instruction_budget = spawn_env_->instruction_budget;
-    child_cfg.startup.arguments = arg_views;
-    child_cfg.startup.environment = env_views;
+    strings.configure(child_cfg.startup);
     child_cfg.mach_context = &child_mach;
     child_cfg.trace_sink = spawn_env_->trace_sink;
     child_cfg.dyld.emplace();
@@ -6201,13 +6212,7 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     exec_host.controlling_tty_ = controlling_tty_;
     if (const auto error = exec_host.prepare_spawn_files(*this, request)) return {error, false, 0, 0};
 
-    std::vector<std::string_view> arg_views;
-    arg_views.reserve(request.arguments.size());
-    for (const auto& a : request.arguments) arg_views.emplace_back(a);
-    std::vector<std::string_view> env_views;
-    env_views.reserve(request.environment.size());
-    for (const auto& e : request.environment) env_views.emplace_back(e);
-
+    const SpawnStrings strings(request);
     macosarm::MachContext exec_mach{macosarm::MachContext::ExecImage{spawn_env_->process.get()}};
     apply_spawn_attributes(exec_mach, request);
     exec_host.set_process_id(exec_mach.process_id());
@@ -6216,8 +6221,7 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     }
     macosarm::SessionConfig exec_cfg{};
     exec_cfg.instruction_budget = spawn_env_->instruction_budget;
-    exec_cfg.startup.arguments = arg_views;
-    exec_cfg.startup.environment = env_views;
+    strings.configure(exec_cfg.startup);
     exec_cfg.mach_context = &exec_mach;
     exec_cfg.trace_sink = spawn_env_->trace_sink;
     exec_cfg.dyld.emplace();

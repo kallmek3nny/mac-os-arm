@@ -14,7 +14,6 @@ namespace {
 
 enum class Action { branch, name, next, name2oid, format, description, integer, quad, string, physical_memory,
                     boottime, clockrate, loadavg, swapusage, processes, procargs };
-constexpr std::size_t kArgMax = 1024 * 1024; // XNU_TARGET_OS_OSX, bsd/sys/syslimits.h
 constexpr std::uint32_t readable = 0x80000000U, writable = 0x40000000U, anybody = 0x10000000U, masked = 0x04000000U;
 
 struct Node {
@@ -67,7 +66,7 @@ constexpr Node nodes[] = {
     {{1, 5}, 2, "kern.maxvnodes", Action::integer, 263168, "", "Maximum cached vnodes"},
     {{1, 6}, 2, "kern.maxproc", Action::integer, 4096, "", "Maximum simultaneous processes"},
     {{1, 7}, 2, "kern.maxfiles", Action::integer, 122880, "", "Maximum open files system-wide"},
-    {{1, 8}, 2, "kern.argmax", Action::integer, kArgMax, "", "Maximum bytes of arguments to exec"},
+    {{1, 8}, 2, "kern.argmax", Action::integer, kDarwinArgMax, "", "Maximum bytes of arguments to exec"},
     {{1, 10}, 2, "kern.hostname", Action::string, 0, "macosarm", "Guest host name"},
     {{1, 12}, 2, "kern.clockrate", Action::clockrate, 0, "", "Kernel clock rates"},
     {{1, 14}, 2, "kern.proc", Action::branch, 0, "", "Guest processes"},
@@ -592,7 +591,7 @@ constexpr std::size_t kKinfoSize = 648;
     const auto pid = context ? context->process_id() : 0x10000U;
     if (tail.empty() || static_cast<std::uint32_t>(tail[0]) != pid) return kDarwinErrnoEinval;
     const std::size_t prefix = include_argc ? 4 : 0;
-    if (output.address && (output.capacity <= prefix || output.capacity - prefix > kArgMax)) return kDarwinErrnoEinval;
+    if (output.address && (output.capacity <= prefix || output.capacity - prefix > kDarwinArgMax)) return kDarwinErrnoEinval;
 
     const auto path = context && !context->executable_path().empty() ? context->executable_path() : std::string_view{"/guest"};
     if (path.size() >= kDarwinMaxPathLength) return kDarwinErrnoEnametoolong;
@@ -605,7 +604,7 @@ constexpr std::size_t kKinfoSize = 648;
     std::size_t arg_bytes = args.empty() ? path.size() + 1 : 0;
     for (const auto list : {args, env}) {
         for (const auto& s : list) {
-            if (s.size() >= kArgMax - arg_bytes) return kDarwinErrnoEoverflow;
+            if (s.size() >= kDarwinArgMax - arg_bytes) return kDarwinErrnoEoverflow;
             arg_bytes += s.size() + 1;
         }
     }
