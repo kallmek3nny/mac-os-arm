@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -40,6 +41,37 @@ void write_u32(std::vector<std::byte>& b, std::size_t off, std::uint32_t v) {
 } // namespace
 
 int main() {
+    {
+        HostAudioSession sink(false);
+        const std::array<std::uint8_t, 12> packed24{
+            0xff, 0xff, 0x7f, 0x00, 0x00, 0x80, 0x56, 0x34, 0x12, 0xff, 0xff, 0xff};
+        const auto bytes = std::as_bytes(std::span{packed24});
+        expect(sink.configure({48000, 2, 24, false}) && !sink.submit_pcm_bytes(bytes.first(3)) &&
+               !sink.submit_pcm_bytes(bytes.first(7)) && !sink.submitted_buffers() && sink.captured_pcm16().empty(),
+               "reject incomplete stereo frames before capturing a prefix");
+        expect(sink.submit_pcm_bytes(bytes) && sink.captured_pcm16().size() == 4 &&
+               sink.captured_pcm16()[0] == 32767 && sink.captured_pcm16()[1] == -32768 &&
+               sink.captured_pcm16()[2] == 0x1234 && sink.captured_pcm16()[3] == -1, "packed PCM24 sign and byte order");
+        const std::array<std::int32_t, 2> integers{INT32_MIN, INT32_MAX};
+        expect(sink.configure({48000, 2, 32, false}) && sink.submit_pcm_bytes(std::as_bytes(std::span{integers})) &&
+               sink.captured_pcm16().size() == 6 && sink.captured_pcm16()[4] == -32768 && sink.captured_pcm16()[5] == 32767,
+               "PCM32 conversion preserves existing same-layout samples");
+        const std::array<float, 4> floats{2.0f, -2.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()};
+        expect(sink.configure({48000, 2, 32, true}) && sink.submit_pcm_bytes(std::as_bytes(std::span{floats})) &&
+               sink.captured_pcm16().size() == 10 && sink.captured_pcm16()[6] == 32767 && sink.captured_pcm16()[7] == -32767 &&
+               !sink.captured_pcm16()[8] && !sink.captured_pcm16()[9] && !sink.configure({48000, 2, 24, true}) &&
+               sink.submitted_buffers() == 3, "Float32 clipping and invalid reconfiguration preserve capture");
+        expect(sink.configure({44100, 2, 16, false}) && sink.captured_pcm16().empty() && !sink.submitted_buffers() &&
+               sink.submit_pcm_bytes(bytes) && sink.configure({44100, 7, 16, false}) && sink.captured_pcm16().empty(),
+               "start a fresh capture on rate or channel change");
+        constexpr std::size_t limit = 48000 * 2 * 30;
+        const std::vector<std::int16_t> block(7 * 2048, 17);
+        for (std::size_t n = 0; n < limit; n += block.size()) {
+            expect(sink.submit_pcm_bytes(std::as_bytes(std::span{block})), "submit bounded capture block");
+        }
+        expect(sink.captured_pcm16().size() == limit - limit % 7 && sink.captured_pcm16().back() == 17,
+               "capture cap keeps all complete frames of the final block");
+    }
     GuestAddressSpace vm;
     constexpr std::uint64_t kMsgBuf = 0x100000ULL;
     constexpr std::uint64_t kPcmBuf = 0x200000ULL;
@@ -124,6 +156,8 @@ int main() {
     // 3. Write WAV file and validate RIFF/WAVE header + non-silent waveform.
     const auto wav_path = std::filesystem::temp_directory_path() / "macosarm_host_audio_test.wav";
     std::string wav_err;
+    expect(!write_wav_pcm16(wav_path, 44100, 2, audio.captured_pcm16().first(3), &wav_err),
+           "WAV writer rejects a partial channel frame");
     expect(write_wav_pcm16(wav_path, audio.format().sample_rate, audio.format().channels,
                            audio.captured_pcm16(), &wav_err), "write_wav_pcm16 succeeded");
     std::ifstream in(wav_path, std::ios::binary);
@@ -180,6 +214,17 @@ int main() {
             expect(static_cast<bool>(vm.read(kMsgBuf, rep)), "read hal reply");
             return rep;
         };
+
+        for (const auto [field, value] : std::array<std::array<unsigned, 2>, 3>{{{28, 65538}, {32, 65568}, {36, 2}}}) {
+            auto invalid = cfg;
+            write_u32(invalid, field, value);
+            expect(read_u32(hal_rpc(invalid, 64), 32) == kMachKernInvalidArgument && audio.format().is_float &&
+                   audio.submitted_buffers() == 1, "AUDC validates full-width fields before narrowing");
+        }
+        auto incomplete = sub;
+        write_u32(incomplete, 40, 4);
+        expect(read_u32(hal_rpc(incomplete, 64), 32) == kMachKernInvalidArgument && audio.submitted_buffers() == 1,
+               "AUDP rejects a partial OOL stereo frame");
 
         // 4a. GetPropertyData_DI32 (op=16): system 'vers' == 1, 'dOut' == 42
         auto make_prop_req = [&](std::uint32_t op, std::uint32_t obj, std::uint32_t sel, std::uint32_t scope) {
@@ -316,6 +361,54 @@ int main() {
         std::array<std::byte, 4> stop_flag{};
         expect(read_u32(rep_stop, 32U) == 0U && vm.read(kShmBase + 0x12cU, stop_flag) &&
                read_u32(stop_flag, 0U) == 1U, "IOContext_Stop sets mStopFlag=1");
+
+        const auto send_cycle = [&](std::uint64_t time) {
+            TestClockHost host;
+            host.now = time;
+            CpuState c{};
+            c.x[0] = kMsgBuf;
+            c.x[1] = kMachSendMsg;
+            c.x[2] = io_msg.size();
+            c.x[16] = static_cast<std::uint64_t>(kMachTrapMessageOverwrite);
+            return vm.write(kMsgBuf, io_msg) && dispatch_mach_trap(c, vm, svc, mach, nullptr, &host) && !c.x[0];
+        };
+        const auto stopped = audio.submitted_buffers();
+        expect(send_cycle(20000000) && audio.submitted_buffers() == stopped && !mach.next_timer_deadline(),
+               "late work request after stop cannot re-submit stale PCM");
+        const auto fsiz = fourcc('f','s','i','z'), glob = fourcc('g','l','o','b');
+        auto has_size = make_prop_req(13, io_id, fsiz, glob);
+        auto can_set = make_prop_req(14, io_id, fsiz, glob);
+        expect(read_u32(hal_rpc(has_size, 64), 36) && read_u32(hal_rpc(can_set, 64), 36),
+               "stock HAL discovers frame size on its IO context");
+        auto resize = make_prop_req(30, io_id, fsiz, glob);
+        resize.resize(52);
+        write_u32(resize, 4, 52);
+        write_u32(resize, 48, 4097);
+        expect(read_u32(hal_rpc(resize, 64), 32) != 0, "reject frame count beyond shmem extent");
+        write_u32(resize, 48, 256);
+        expect(!read_u32(hal_rpc(resize, 64), 32), "set HAL buffer size while stopped");
+        auto context_size = make_prop_req(16, io_id, fsiz, glob);
+        auto device_size = make_prop_req(16, 42, fsiz, glob);
+        expect(read_u32(hal_rpc(context_size, 64), 36) == 256 && read_u32(hal_rpc(device_size, 64), 36) == 512,
+               "per-IOProc size preserves the device default");
+        auto set_rate = make_prop_req(32, 42, fourcc('n','s','r','t'), fourcc('g','l','o','b'));
+        set_rate.resize(56);
+        write_u32(set_rate, 4, 56);
+        const auto new_rate = std::bit_cast<std::uint64_t>(48000.0);
+        write_u32(set_rate, 48, static_cast<std::uint32_t>(new_rate));
+        write_u32(set_rate, 52, static_cast<std::uint32_t>(new_rate >> 32));
+        expect(!read_u32(hal_rpc(set_rate, 64), 32), "set HAL sample rate while stopped");
+        const auto restart = hal_rpc(req_start, 72);
+        const auto new_shmem = read_u32(restart, 40);
+        const auto* contents = mach.host_memory_entry(new_shmem);
+        expect(read_u32(restart, 28) == work_port && contents && read_u32(*contents, 0x4004) == 2048 &&
+               vm.write(kShmBase, *contents) && audio.format().sample_rate == 48000 && audio.captured_pcm16().empty(),
+               "restart reuses the work port with fresh dimensions and capture");
+        mach.record_host_memory_mapping(new_shmem, kShmBase);
+        expect(send_cycle(30000000) && vm.write(kShmBase + 0x8000, std::as_bytes(std::span{hal_pcm})) &&
+               send_cycle(40000000) && audio.submitted_buffers() == 1 && audio.captured_pcm16().size() == 512 &&
+               mach.next_timer_deadline() == 45333333ULL, "restarted HAL uses 256 stereo frames at 48 kHz");
+        expect(!read_u32(hal_rpc(req_stop, 64), 32) && !mach.next_timer_deadline(), "stop cancels the new cycle deadline");
     }
 
     // 5. Verify thread_policy_set (3617) + thread_policy_get (3618) Mach RPCs and

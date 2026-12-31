@@ -1118,7 +1118,7 @@ def main():
                 write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
                     "_CFStringGetCString", "_CFRelease"]),
                 write_stub(root, "/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio", [
-                    "_AudioObjectGetPropertyData", "_AudioDeviceCreateIOProcID",
+                    "_AudioObjectGetPropertyData", "_AudioObjectSetPropertyData", "_AudioDeviceCreateIOProcID",
                     "_AudioDeviceStart", "_AudioDeviceStop", "_AudioDeviceDestroyIOProcID"]),
             ]
         elif args.audioqueue:
@@ -3411,6 +3411,9 @@ def main():
                 peak = max(abs(s) for s in samples)
                 if peak < 10000:
                     raise AssertionError(f"WAV audio looks silent (peak={peak})")
+            with wave.open(str(root / "audiofile_probe.wav"), "rb") as original:
+                if original.getnframes() != 2048 or original.readframes(2048) != raw_pcm:
+                    raise AssertionError("PCM16/24/32 capture differs from the stock AudioFile sample stream")
         if args.coreaudio and result.returncode == 43:
             import wave
             if not coreaudio_wav.is_file() or coreaudio_wav.stat().st_size < 44:
@@ -3426,6 +3429,8 @@ def main():
                 smin, smax = min(samples), max(samples)
                 if smax < 8000 or smin > -8000:
                     raise AssertionError(f"CoreAudio WAV sine wave looks silent/flat (min={smin}, max={smax})")
+                if nframes < 3 * (512 + 256) or nframes % 256 or samples[::2] != samples[1::2]:
+                    raise AssertionError(f"CoreAudio restart lost frames or stereo alignment ({nframes} frames)")
         if args.ml_frameworks and result.returncode == 43:
             db_path = root / "cd_wal_test.sqlite"
             if not db_path.is_file() or db_path.stat().st_size < 4096:

@@ -41,6 +41,9 @@ public:
     HostAudioSession(const HostAudioSession&) = delete;
     HostAudioSession& operator=(const HostAudioSession&) = delete;
 
+    // Interleaved little-endian signed PCM16, packed PCM24, PCM32 or Float32.
+    // A channel-count or sample-rate change begins a new WAV capture. Changes
+    // in input representation preserve the already converted samples.
     [[nodiscard]] bool configure(HostAudioFormat format);
     [[nodiscard]] bool submit_pcm_bytes(std::span<const std::byte> bytes);
     void flush_playback();

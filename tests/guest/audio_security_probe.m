@@ -25,6 +25,13 @@ typedef struct {
 extern Class objc_getClass(const char *);
 extern SEL sel_registerName(const char *);
 extern id objc_msgSend(id, SEL, ...);
+@protocol ProbeValues
+- (const char *)UTF8String;
+- (void)setValue:(id)value forKey:(id)key;
+- (double)red;
+- (double)green;
+- (double)blue;
+@end
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *);
 
@@ -127,7 +134,7 @@ int main(void) {
     void *privKey = SecKeyCreateRandomKey(kparams, &secErr);
     if (!privKey && secErr) {
         id desc = ((id (*)(id, SEL))objc_msgSend)((id)secErr, sel_registerName("description"));
-        if (desc) puts(((const char *(*)(id, SEL))objc_msgSend)(desc, sel_registerName("UTF8String")));
+        if (desc) puts([desc UTF8String]);
     }
     CFRelease(bitsNum);
     CFRelease(kparams);
@@ -159,12 +166,12 @@ int main(void) {
     id filter = ((id (*)(id, SEL, id))objc_msgSend)(
         (id)objc_getClass("CIFilter"), sel_registerName("filterWithName:"), make_str("CIColorInvert"));
     if (!ciColor || !ciImg || !filter) return 8;
-    ((void (*)(id, SEL, id, id))objc_msgSend)(filter, sel_registerName("setValue:forKey:"), ciImg, make_str("inputImage"));
+    [filter setValue:ciImg forKey:make_str("inputImage")];
     id outImg = ((id (*)(id, SEL, id))objc_msgSend)(filter, sel_registerName("valueForKey:"), make_str("outputImage"));
     if (!outImg) return 91;
-    double cr = ((double (*)(id, SEL))objc_msgSend)(ciColor, sel_registerName("red"));
-    double cg = ((double (*)(id, SEL))objc_msgSend)(ciColor, sel_registerName("green"));
-    double cb = ((double (*)(id, SEL))objc_msgSend)(ciColor, sel_registerName("blue"));
+    double cr = [ciColor red];
+    double cg = [ciColor green];
+    double cb = [ciColor blue];
     if (cr < 0.19 || cr > 0.21 || cg < 0.59 || cg > 0.61 || cb < 0.89 || cb > 0.91) return 10;
 
     // 3. Stock AudioToolboxCore: Float32 stereo 440Hz+554Hz -> AudioConverterConvertBuffer -> Int16 PCM!
@@ -191,7 +198,9 @@ int main(void) {
     AudioConverterDispose(conv);
     if (outSize != (uint32_t)sizeof(s16_buf)) return 13;
 
-    // 4. Stream AudioConverter PCM16 output to host com.apple.macosarm.audio -> RIFF/WAVE WAV!
+    // 4. Send the same AudioConverter output as consecutive PCM16, packed
+    // PCM24 and PCM32 chunks. The harness compares every captured sample
+    // with the stock AudioFile output written below.
     uint32_t audioPort = 0;
     if (bootstrap_look_up(bootstrap_port, "com.apple.macosarm.audio", &audioPort) != 0 || audioPort == 0) return 14;
     uint32_t replyPort = 0;
@@ -202,19 +211,8 @@ int main(void) {
             uint32_t bits, size, remote, local, voucher, id;
             uint32_t rate, ch, bps, is_float;
         } req;
-        uint8_t raw[64];
+        uint32_t reply[16];
     } cfg;
-    cfg.req.bits = 19U | (20U << 8U);
-    cfg.req.size = 40U;
-    cfg.req.remote = audioPort;
-    cfg.req.local = replyPort;
-    cfg.req.voucher = 0U;
-    cfg.req.id = 0x41554443U /* AUDC */;
-    cfg.req.rate = 44100U;
-    cfg.req.ch = 2U;
-    cfg.req.bps = 16U;
-    cfg.req.is_float = 0U;
-    if (mach_msg(&cfg, 3U /* SEND|RCV */, 40U, 64U, replyPort, 0U, 0U) != 0) return 16;
 
     union {
         struct {
@@ -224,22 +222,42 @@ int main(void) {
             uint8_t dealloc, copy, pad, type;
             uint32_t ool_size;
         } __attribute__((packed)) req;
-        uint8_t raw[64];
+        uint32_t reply[16];
     } sub;
-    sub.req.bits = 0x80000000U | 19U | (20U << 8U);
-    sub.req.size = 44U;
-    sub.req.remote = audioPort;
-    sub.req.local = replyPort;
-    sub.req.voucher = 0U;
-    sub.req.id = 0x41554450U /* AUDP */;
-    sub.req.desc_count = 1U;
-    sub.req.ool_addr = (uint64_t)(uintptr_t)s16_buf;
-    sub.req.dealloc = 0U;
-    sub.req.copy = 0U;
-    sub.req.pad = 0U;
-    sub.req.type = 1U;
-    sub.req.ool_size = outSize;
-    if (mach_msg(&sub, 3U /* SEND|RCV */, 44U, 64U, replyPort, 0U, 0U) != 0) return 17;
+    static uint8_t packed[4096];
+    for (unsigned width = 2; width <= 4; ++width) {
+        cfg.req.bits = 19U | (20U << 8U);
+        cfg.req.size = 40;
+        cfg.req.remote = audioPort;
+        cfg.req.local = replyPort;
+        cfg.req.voucher = 0;
+        cfg.req.id = 0x41554443U; // AUDC
+        cfg.req.rate = 44100;
+        cfg.req.ch = 2;
+        cfg.req.bps = width * 8;
+        cfg.req.is_float = 0;
+        if (mach_msg(&cfg, 3, 40, 64, replyPort, 0, 0) || cfg.reply[8]) return 16;
+        const unsigned count = width == 2 ? 2048 : 1024;
+        const unsigned first = width == 2 ? 0 : (width - 1) * 1024;
+        for (unsigned i = 0; i < count; ++i) {
+            const uint16_t sample = (uint16_t)s16_buf[first + i];
+            for (unsigned byte = 0; byte < width - 2; ++byte) packed[i * width + byte] = 0;
+            packed[i * width + width - 2] = (uint8_t)sample;
+            packed[i * width + width - 1] = (uint8_t)(sample >> 8);
+        }
+        sub.req.bits = 0x80000000U | 19U | (20U << 8U);
+        sub.req.size = 44;
+        sub.req.remote = audioPort;
+        sub.req.local = replyPort;
+        sub.req.voucher = 0;
+        sub.req.id = 0x41554450U; // AUDP
+        sub.req.desc_count = 1;
+        sub.req.ool_addr = (uint64_t)(uintptr_t)packed;
+        sub.req.dealloc = sub.req.copy = sub.req.pad = 0;
+        sub.req.type = 1;
+        sub.req.ool_size = count * width;
+        if (mach_msg(&sub, 3, 44, 64, replyPort, 0, 0) || sub.reply[8]) return 17;
+    }
 
     // 5. Stock Security.framework Data Protection Keychain (com.apple.securityd.xpc):
     //    SecItemAdd -> duplicate (-25299) -> SecItemCopyMatching -> SecItemUpdate -> SecItemDelete -> not-found (-25300)!

@@ -104,6 +104,10 @@ bool write_wav_pcm16(
         if (error) *error = "invalid WAV format parameters";
         return false;
     }
+    if (samples.size() % channels != 0) {
+        if (error) *error = "incomplete interleaved PCM frame";
+        return false;
+    }
     const std::uint64_t data_bytes_64 = static_cast<std::uint64_t>(samples.size()) * 2ULL;
     if (data_bytes_64 > std::numeric_limits<std::uint32_t>::max() - 44U) {
         if (error) *error = "WAV payload exceeds 32-bit RIFF size";
@@ -235,24 +239,34 @@ bool HostAudioSession::configure(HostAudioFormat format) {
         return false;
     }
     if (format.is_float && format.bits_per_sample != 32U) return false;
-    if (!format.is_float && format.bits_per_sample != 16U) return false;
+    if (!format.is_float && format.bits_per_sample != 16U && format.bits_per_sample != 24U &&
+        format.bits_per_sample != 32U) return false;
+    // A WAV capture has a single rate and channel layout. Representation-only
+    // changes can continue the same stream after conversion to PCM16.
+    if (format.sample_rate != impl_->fmt.sample_rate || format.channels != impl_->fmt.channels) {
+        impl_->pcm16.clear();
+        impl_->buffer_count = 0;
 #if defined(_WIN32)
-    impl_->close_wave_out();
+        impl_->close_wave_out();
 #endif
+    }
     impl_->fmt = format;
     return true;
 }
 
 bool HostAudioSession::submit_pcm_bytes(std::span<const std::byte> bytes) {
     if (bytes.empty()) return true;
-    const std::size_t sample_bytes = impl_->fmt.is_float ? 4U : 2U;
+    const std::size_t sample_bytes = impl_->fmt.bits_per_sample / 8U;
+    const auto channels = impl_->fmt.channels;
+    if (bytes.size() % (sample_bytes * channels)) return false;
     const std::size_t sample_count = bytes.size() / sample_bytes;
-    if (sample_count == 0U) return false;
-
+    const auto remaining = kMaxCapturedSamples - impl_->pcm16.size();
+    const auto capture_count = std::min(sample_count, remaining - remaining % channels);
+    const auto convert_count = impl_->play_native ? sample_count : capture_count;
     std::vector<std::int16_t> converted;
-    converted.reserve(sample_count);
+    converted.reserve(convert_count);
     if (impl_->fmt.is_float) {
-        for (std::size_t i = 0U; i < sample_count; ++i) {
+        for (std::size_t i = 0U; i < convert_count; ++i) {
             const std::uint32_t bits = read_u32(bytes, i * 4U);
             float v = std::bit_cast<float>(bits);
             if (!std::isfinite(v)) v = 0.0f;
@@ -260,17 +274,17 @@ bool HostAudioSession::submit_pcm_bytes(std::span<const std::byte> bytes) {
             converted.push_back(static_cast<std::int16_t>(std::lround(v * 32767.0f)));
         }
     } else {
-        for (std::size_t i = 0U; i < sample_count; ++i) {
-            const std::uint16_t raw =
-                static_cast<std::uint16_t>(std::to_integer<unsigned char>(bytes[i * 2U])) |
-                static_cast<std::uint16_t>(static_cast<std::uint16_t>(std::to_integer<unsigned char>(bytes[i * 2U + 1U])) << 8U);
-            converted.push_back(static_cast<std::int16_t>(raw));
+        // Signed packed little-endian PCM: the high two bytes retain the sign
+        // and most significant amplitude bits for all three integer widths.
+        for (std::size_t i = 0; i < convert_count; ++i) {
+            const auto off = (i + 1) * sample_bytes - 2;
+            const auto raw = static_cast<std::uint16_t>(std::to_integer<unsigned>(bytes[off]) |
+                (std::to_integer<unsigned>(bytes[off + 1]) << 8));
+            converted.push_back(std::bit_cast<std::int16_t>(raw));
         }
     }
 
-    if (impl_->pcm16.size() + converted.size() <= kMaxCapturedSamples) {
-        impl_->pcm16.insert(impl_->pcm16.end(), converted.begin(), converted.end());
-    }
+    impl_->pcm16.insert(impl_->pcm16.end(), converted.begin(), converted.begin() + static_cast<std::ptrdiff_t>(capture_count));
     ++impl_->buffer_count;
 #if defined(_WIN32)
     if (impl_->play_native) {
@@ -313,6 +327,9 @@ struct HalIoContextState {
     std::uint32_t server_work_port{};
     std::uint32_t shmem_port{};
     std::uint32_t cycle_seq{};
+    std::uint32_t requested_frames{}; // zero follows the device default
+    std::uint32_t frames{};
+    double sample_rate{};
     bool active{false};
 };
 
@@ -441,6 +458,11 @@ void send_hal_utf16_reply(MachContext& ctx, std::uint32_t reply_port, std::uint3
 [[nodiscard]] bool hal_query_u32(
     const CoreAudioHalState& st, std::uint32_t obj, std::uint32_t sel, std::uint32_t scope, std::uint32_t& out) {
     const bool is_in = (scope == fourcc('i', 'n', 'p', 't'));
+    if (const auto io = st.io_contexts.find(obj); io != st.io_contexts.end() && sel == fourcc('f','s','i','z')) {
+        const auto frames = io->second->requested_frames;
+        out = frames ? frames : st.buffer_frames;
+        return true;
+    }
     if (obj == kHalObjSystem) {
         switch (sel) {
         case fourcc('c', 'l', 'a', 's'): out = fourcc('a', 's', 'y', 's'); return true;
@@ -629,6 +651,7 @@ void send_hal_utf16_reply(MachContext& ctx, std::uint32_t reply_port, std::uint3
 }
 
 [[nodiscard]] bool hal_has_property(const CoreAudioHalState& st, std::uint32_t obj, std::uint32_t sel, std::uint32_t scope) {
+    if (st.io_contexts.contains(obj) && sel == fourcc('f','s','i','z')) return true;
     if (obj != kHalObjSystem && obj != kHalObjOutputDevice && obj != kHalObjOutputStream) return false;
     std::uint32_t u32v = 0U;
     if (hal_query_u32(st, obj, sel, scope, u32v)) return true;
@@ -660,10 +683,11 @@ void install_coreaudio_hal_daemon(MachContext& context, HostAudioSession& sessio
                 op == 46U || op == 53U || op == 60U || op == 61U || op == 62U || op == 66U || op == 71U ||
                 op == 8U || op == 9U || op == 10U || op == 4U || op == 12U) {
                 if (op == 12U) { // IOContext_Stop
-                    state->running = false;
                     const std::uint32_t stop_id = read_u32(req.bytes, 0x20U);
-                    if (const auto it = state->io_contexts.find(stop_id); it != state->io_contexts.end()) {
+                    if (const auto it = state->io_contexts.find(stop_id); it != state->io_contexts.end() && it->second->active) {
                         it->second->active = false;
+                        state->running = std::any_of(state->io_contexts.begin(), state->io_contexts.end(),
+                            [](const auto& entry) { return entry.second->active; });
                         if (it->second->client_port != 0U) {
                             ctx.cancel_scheduled_host_replies(it->second->client_port);
                         }
@@ -718,6 +742,8 @@ void install_coreaudio_hal_daemon(MachContext& context, HostAudioSession& sessio
                 }
                 io_ctx->client_port = client_port;
                 io_ctx->cycle_seq = 0U;
+                io_ctx->frames = io_ctx->requested_frames ? io_ctx->requested_frames : state->buffer_frames;
+                io_ctx->sample_rate = state->sample_rate;
                 io_ctx->active = true;
                 state->running = true;
 
@@ -734,7 +760,7 @@ void install_coreaudio_hal_daemon(MachContext& context, HostAudioSession& sessio
                 //   Page 1 (+0x4000): HALB_IOBufferManager size table: {out_count=1, out_bytes=frames*8, in_count=0}
                 //   Page 2 (+0x8000): Output PCM buffer (stereo Float32, frames * 8 bytes)
                 constexpr std::uint32_t kShmemSize = 0x10000U;
-                const std::uint32_t frames = state->buffer_frames;
+                const std::uint32_t frames = io_ctx->frames;
                 const std::uint32_t out_bytes = frames * 8U;
                 std::vector<std::byte> shmem_init(kShmemSize, std::byte{0});
                 write_u64_b(shmem_init, 0x00U, std::bit_cast<std::uint64_t>(1000000000.0 / state->sample_rate));
@@ -750,22 +776,25 @@ void install_coreaudio_hal_daemon(MachContext& context, HostAudioSession& sessio
                     const std::string svc_name = "com.apple.audio.audiohald.io." + std::to_string(io_id);
                     io_ctx->server_work_port = ctx.register_host_service(
                         svc_name,
-                        [state, io_ctx, &session, frames, out_bytes](
+                        [io_ctx, &session](
                             MachContext& wctx, const MachContext::HostMachRequest& wreq) -> std::uint32_t {
+                            if (!io_ctx->active) return kMachMsgSuccess;
+                            // Work ports survive Stop/Start. Read the current stream
+                            // dimensions on every cycle, including after a resize.
+                            const auto frames = io_ctx->frames;
                             const std::uint64_t shm_addr = wctx.host_memory_mapped_address(io_ctx->shmem_port);
                             // If this is cycle >= 1, harvest the fresh Float32 stereo PCM written by guest IOProc!
                             if (io_ctx->cycle_seq >= 1U && shm_addr != 0U && wreq.address_space != nullptr) {
-                                std::vector<std::byte> pcm(out_bytes);
+                                std::vector<std::byte> pcm(frames * 8U);
                                 if (wreq.address_space->read(shm_addr + 0x8000U, pcm)) {
                                     (void)session.submit_pcm_bytes(pcm);
                                 }
                             }
-                            if (!io_ctx->active) return kMachMsgSuccess;
                             const std::uint32_t prev_cycle = io_ctx->cycle_seq;
                             ++io_ctx->cycle_seq;
                             if (shm_addr != 0U && wreq.address_space != nullptr) {
                                 std::vector<std::byte> hdr(0x130U, std::byte{0});
-                                const double ticks_per_frame = 1000000000.0 / state->sample_rate;
+                                const double ticks_per_frame = 1000000000.0 / io_ctx->sample_rate;
                                 const double sample_time = static_cast<double>(io_ctx->cycle_seq - 1U) * static_cast<double>(frames);
                                 const std::uint64_t host_time = wreq.now_nanoseconds != 0ULL
                                     ? wreq.now_nanoseconds
@@ -806,8 +835,9 @@ void install_coreaudio_hal_daemon(MachContext& context, HostAudioSession& sessio
                                 write_u32_buf(rmsg, 20U, io_ctx->active ? io_ctx->cycle_seq : 0U);
                                 if (prev_cycle >= 1U && wreq.now_nanoseconds != 0ULL) {
                                     const auto period_ns = static_cast<std::uint64_t>(
-                                        (static_cast<double>(frames) * 1000000000.0) / state->sample_rate);
-                                    wctx.schedule_host_reply(dst_port, wreq.now_nanoseconds + period_ns, std::move(rmsg));
+                                        (static_cast<double>(frames) * 1000000000.0) / io_ctx->sample_rate);
+                                    const auto now = wreq.now_nanoseconds;
+                                    wctx.schedule_host_reply(dst_port, now + std::min<std::uint64_t>(period_ns, UINT64_MAX - now), std::move(rmsg));
                                 } else {
                                     (void)wctx.enqueue_host_reply(dst_port, std::move(rmsg));
                                 }
@@ -866,6 +896,9 @@ void install_coreaudio_hal_daemon(MachContext& context, HostAudioSession& sessio
             }
             if (op == 3U) { // CreateIOContext
                 const std::uint32_t io_id = state->next_io_ctx_id++;
+                auto io = std::make_shared<HalIoContextState>();
+                io->io_id = io_id;
+                state->io_contexts.emplace(io_id, std::move(io));
                 send_hal_u32_reply(ctx, req.reply_port, id, io_id);
                 return kMachMsgSuccess;
             }
@@ -875,7 +908,8 @@ void install_coreaudio_hal_daemon(MachContext& context, HostAudioSession& sessio
                 const std::uint32_t scope = read_u32(req.bytes, 0x28U);
                 const bool ans = (op == 13U)
                     ? hal_has_property(*state, obj, sel, scope)
-                    : (obj == kHalObjOutputDevice && (sel == fourcc('f', 's', 'i', 'z') || sel == fourcc('n', 's', 'r', 't')));
+                    : ((obj == kHalObjOutputDevice && (sel == fourcc('f', 's', 'i', 'z') || sel == fourcc('n', 's', 'r', 't'))) ||
+                       (state->io_contexts.contains(obj) && sel == fourcc('f', 's', 'i', 'z')));
                 send_hal_u32_reply(ctx, req.reply_port, id, ans ? 1U : 0U);
                 return kMachMsgSuccess;
             }
@@ -970,8 +1004,20 @@ void install_coreaudio_hal_daemon(MachContext& context, HostAudioSession& sessio
                 const std::uint32_t obj = read_u32(req.bytes, 0x20U);
                 const std::uint32_t sel = read_u32(req.bytes, 0x24U);
                 const std::uint32_t val = read_u32(req.bytes, 0x30U);
-                if (obj == kHalObjOutputDevice && sel == fourcc('f', 's', 'i', 'z') && val >= 64U && val <= 4096U) {
-                    state->buffer_frames = val;
+                if (sel == fourcc('f', 's', 'i', 'z')) {
+                    // After registering an IOProc, stock CoreAudio addresses
+                    // the IO context directly for buffer frame size changes.
+                    if (val < 64U || val > 4096U) {
+                        send_hal_simple_reply(ctx, req.reply_port, id, fourcc('n','o','p','e'));
+                        return kMachMsgSuccess;
+                    }
+                    if (obj == kHalObjOutputDevice) state->buffer_frames = val;
+                    else if (const auto io = state->io_contexts.find(obj); io != state->io_contexts.end()) {
+                        io->second->requested_frames = val;
+                    } else {
+                        send_hal_simple_reply(ctx, req.reply_port, id, kHalErrBadObject);
+                        return kMachMsgSuccess;
+                    }
                 }
                 send_hal_simple_reply(ctx, req.reply_port, id, 0U);
                 return kMachMsgSuccess;
@@ -1013,7 +1059,8 @@ std::uint32_t install_host_audio_service(MachContext& context, HostAudioSession&
         [&session](MachContext& ctx, const MachContext::HostMachRequest& req) -> std::uint32_t {
             if (req.message_id == kHostAudioConfigureMessageId) {
                 // Payload after 24-byte Mach header: u32 sample_rate, u32 channels, u32 bits, u32 is_float.
-                if (req.bytes.size() < 40U) {
+                if (req.bytes.size() != 40U || read_u32(req.bytes, 28) > 8 || read_u32(req.bytes, 32) > 32 ||
+                    read_u32(req.bytes, 36) > 1 || (read_u32(req.bytes, 0) & kMachMsgBitsComplex)) {
                     send_audio_reply(ctx, req.reply_port, req.message_id, 4U /* KERN_INVALID_ARGUMENT */);
                     return kMachMsgSuccess;
                 }
@@ -1028,11 +1075,11 @@ std::uint32_t install_host_audio_service(MachContext& context, HostAudioSession&
             }
             if (req.message_id == kHostAudioSubmitMessageId) {
                 bool ok = false;
-                if (!req.out_of_line_memory.empty()) {
+                if (req.out_of_line_memory.size() == 1 && req.bytes.size() == 44 && read_u32(req.bytes, 24) == 1) {
                     ok = session.submit_pcm_bytes(req.out_of_line_memory[0].bytes);
-                } else if (req.bytes.size() > 28U) {
+                } else if (req.bytes.size() >= 28U && !(read_u32(req.bytes, 0) & kMachMsgBitsComplex)) {
                     const std::uint32_t byte_len = read_u32(req.bytes, 24U);
-                    if (byte_len <= req.bytes.size() - 28U) {
+                    if (byte_len <= req.bytes.size() - 28U && req.bytes.size() - 28U - byte_len < 4) {
                         ok = session.submit_pcm_bytes(req.bytes.subspan(28U, byte_len));
                     }
                 }

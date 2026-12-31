@@ -49,6 +49,8 @@ extern int32_t AudioObjectGetPropertyData(
     const void* inQualifierData,
     uint32_t* ioDataSize,
     void* outData);
+extern int32_t AudioObjectSetPropertyData(uint32_t object, const AudioObjectPropertyAddress* address,
+    uint32_t qualifierSize, const void* qualifier, uint32_t dataSize, const void* data);
 extern int32_t AudioDeviceCreateIOProcID(
     uint32_t inDevice,
     AudioDeviceIOProc inProc,
@@ -158,6 +160,20 @@ int main(void) {
     if (AudioDeviceStop(def_dev, proc_id) != 0) {
         return 18;
     }
+    // Reuse the same IOProc at a new frame size and verify what the stock
+    // HAL actually delivers to the callback after the restart.
+    const AudioObjectPropertyAddress frame_size = {0x6673697aU /* 'fsiz' */, 0x676c6f62U, 0};
+    const uint32_t requested = 256;
+    if (AudioObjectSetPropertyData(def_dev, &frame_size, 0, NULL, sizeof(requested), &requested)) return 21;
+    uint32_t observed = 0;
+    sz = sizeof(observed);
+    if (AudioObjectGetPropertyData(def_dev, &frame_size, 0, NULL, &sz, &observed) || observed != requested) return 22;
+    g_last_bytes = 0;
+    g_io_calls = 0;
+    if (AudioDeviceStart(def_dev, proc_id)) return 23;
+    for (int k = 0; k < 40 && g_io_calls < 4; ++k) usleep(10000U);
+    if (AudioDeviceStop(def_dev, proc_id)) return 24;
+    if (g_io_calls < 4 || g_last_bytes != requested * 8) return 25;
     if (AudioDeviceDestroyIOProcID(def_dev, proc_id) != 0) {
         return 19;
     }
