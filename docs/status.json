@@ -1,7 +1,7 @@
 {
   "verified_date": "2026-12-30",
-  "source_revision": "030f6b9992b5da379f99ad62bb18b1c96e5fa387",
-  "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 JIT baseline (GCC 15.2), Release; guest Clang/LLD 21.1.8",
+  "source_revision": "62d74ece18e03d9c78c4229823c3eb272ab6cc47",
+  "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 Dynarmic JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
   "tests": [
@@ -100,6 +100,7 @@
     "proc-fdsocket-and-thread-sched",
     "commpage-capabilities",
     "task-identity-voucher-migs",
+    "mach-registered-ports",
     "mach-host-discovery",
     "mach-clock-services",
     "mach-deadline-waits",
@@ -110,7 +111,6 @@
     "cooperative-clock-waits",
     "continuous-time-services",
     "mach-port-rights",
-    "mach-registered-ports",
     "process-runner",
     "macho-session-bootstrap",
     "dynarmic-clock-counter",
@@ -261,6 +261,7 @@
           "id": "M1",
           "label": "Enforce guest mapping bounds and permissions",
           "status": "verified",
+          "note": "Private pages share storage across fork until a write detaches them. Tests cover nested forks, sparse ranges, independent dirty and reference state, executable invalidation, and peak residency. The separate stock fork/exec probe checked parent and child writes, pipes, waitpid and /usr/bin/sort.",
           "tests": [
             "guest-address-space"
           ],
@@ -279,7 +280,10 @@
           "id": "M3",
           "label": "Create and reclaim bounded anonymous and file mappings",
           "status": "verified",
+          "note": "Purgeable anonymous allocations retain their identity across protection splits. EMPTY and PURGE_ALL reclaim resident pages in the current guest address space. Tests cover the 17 volatile queues, DEBUG_EMPTY and DEBUG_FAULT, copyout failures, replacement mappings and child isolation. Shared entries cannot be made purgeable.",
           "tests": [
+            "mach-vm-shmem-remap",
+            "mach-host-task-stats",
             "dynarmic-arm64-jit",
             "darwin-file-mmap",
             "darwin-shared-mmap",
@@ -467,7 +471,7 @@
           "id": "D7",
           "label": "Load and execute a stock dyld shared-cache dependency closure",
           "status": "verified",
-          "note": "The separate stock-cache probe ran against macOS 27.0 build 26A428. Its cache-linked getpid issued a syscall from stock libsystem_kernel.dylib, stdout was `stock cache closure`, and the process exited 43. The registered tests cover synthetic caches and run without Apple binary inputs.",
+          "note": "The stock-cache probe on macOS 27.0 build 26A428 reached getpid in libsystem_kernel.dylib, printed `stock cache closure` and exited 43. Slide chains for cache versions 2, 3 and 5 are applied one guest page at a time. The synthetic suite checks immutable input, optional authenticated slot retention, cache-set totals and rollback without Apple binaries.",
           "tests": [
             "dyld-shared-cache-index",
             "macho-run-compiled-dylib"
@@ -571,7 +575,12 @@
           "id": "B5",
           "label": "Report synthetic identity, limits and scoped machine discovery",
           "status": "verified",
+          "note": "Host and task VM statistics use complete ARM64 revisions and report materialized guest memory. Task events, proc_pidinfo and getrusage share counters for local page allocation and copy-on-write. Host VM replies distinguish cumulative purges from currently volatile pages. Guest compression and swap remain unmodeled.",
           "tests": [
+            "mach-host-task-stats",
+            "posix-sem-and-proc-info",
+            "fileport-threadname-mlock",
+            "ledger-ntp-necp",
             "darwin-syscall-dispatch",
             "macho-run-getrlimit-stack",
             "macho-run-getdtablesize",
@@ -584,7 +593,7 @@
           "id": "B6",
           "label": "Handle modeled Mach VM, port and guest IPC operations",
           "status": "verified",
-          "note": "Adds XNU task port registration/lookup, named receive/dead-name allocation generation rules, port construction validation, and stable mach_port_kobject / kobject_description type mapping. The Windows core suite verifies delayed copyout, queue-full rollback and registered send rights surviving caller deallocation.",
+          "note": "Stock libsystem_kernel probes passed for registered ports, named allocation, construction, kernel-object queries, strict guards and mach_port_space_info. The fast trap and MIG paths agree on receive attributes. Core tests cover delayed copyout, queue-full rollback, registration lifetime, table enumeration and out-of-line buffer ownership.",
           "tests": [
             "mach-trap-dispatch",
             "mach-msg-transport",
@@ -602,6 +611,8 @@
             "dynarmic-scheduled-clock-threads",
             "mach-port-rights",
             "mach-registered-ports",
+            "host-migs-port-assert-ioctl",
+            "mach-vm-shmem-remap",
             "macho-run-compiled-mach-ports",
             "dynarmic-compiled-mach-port-threads"
           ],

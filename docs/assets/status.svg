@@ -647,47 +647,47 @@
 <rect x="863.60" y="563.09" width="41.40" height="5.45" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="884.30" y="570.82" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">95</text>
 </g>
-<g id="suite-96"><title>PASS: mach-host-discovery</title>
+<g id="suite-96"><title>PASS: mach-registered-ports</title>
 <rect x="911.00" y="563.09" width="41.40" height="5.45" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="931.70" y="570.82" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">96</text>
 </g>
-<g id="suite-97"><title>PASS: mach-clock-services</title>
+<g id="suite-97"><title>PASS: mach-host-discovery</title>
 <rect x="958.40" y="563.09" width="41.40" height="5.45" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="979.10" y="570.82" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">97</text>
 </g>
-<g id="suite-98"><title>PASS: mach-deadline-waits</title>
+<g id="suite-98"><title>PASS: mach-clock-services</title>
 <rect x="1005.80" y="563.09" width="41.40" height="5.45" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="1026.50" y="570.82" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">98</text>
 </g>
-<g id="suite-99"><title>PASS: mach-semaphore-services</title>
+<g id="suite-99"><title>PASS: mach-deadline-waits</title>
 <rect x="1053.20" y="563.09" width="41.40" height="5.45" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="1073.90" y="570.82" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">99</text>
 </g>
-<g id="suite-100"><title>PASS: darwin-semwait-signal</title>
+<g id="suite-100"><title>PASS: mach-semaphore-services</title>
 <rect x="1100.60" y="563.09" width="41.40" height="5.45" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="1121.30" y="570.82" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">100</text>
 </g>
-<g id="suite-101"><title>PASS: cooperative-semaphore-waits</title>
+<g id="suite-101"><title>PASS: darwin-semwait-signal</title>
 <rect x="674.00" y="574.55" width="41.40" height="5.45" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="694.70" y="582.27" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">101</text>
 </g>
-<g id="suite-102"><title>PASS: guest-thread-scheduler</title>
+<g id="suite-102"><title>PASS: cooperative-semaphore-waits</title>
 <rect x="721.40" y="574.55" width="41.40" height="5.45" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="742.10" y="582.27" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">102</text>
 </g>
-<g id="suite-103"><title>PASS: cooperative-clock-waits</title>
+<g id="suite-103"><title>PASS: guest-thread-scheduler</title>
 <rect x="768.80" y="574.55" width="41.40" height="5.45" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="789.50" y="582.27" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">103</text>
 </g>
-<g id="suite-104"><title>PASS: continuous-time-services</title>
+<g id="suite-104"><title>PASS: cooperative-clock-waits</title>
 <rect x="816.20" y="574.55" width="41.40" height="5.45" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="836.90" y="582.27" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">104</text>
 </g>
-<g id="suite-105"><title>PASS: mach-port-rights</title>
+<g id="suite-105"><title>PASS: continuous-time-services</title>
 <rect x="863.60" y="574.55" width="41.40" height="5.45" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="884.30" y="582.27" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">105</text>
 </g>
-<g id="suite-106"><title>PASS: mach-registered-ports</title>
+<g id="suite-106"><title>PASS: mach-port-rights</title>
 <rect x="911.00" y="574.55" width="41.40" height="5.45" rx="5" fill="#153b32" stroke="#2b6853"/>
 <text x="931.70" y="582.27" font-size="14" fill="#65dfad" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">106</text>
 </g>
@@ -1015,6 +1015,6 @@
 <rect x="44.00" y="976.00" width="1112.00" height="76.00" rx="10" fill="#172130" stroke="#303e51"/>
 <text x="64.00" y="1005.00" font-size="17" fill="#edf3fc" font-weight="600" >Stock apps and graphics remain undemonstrated.</text>
 <text x="64.00" y="1031.00" font-size="15" fill="#9eafc6" font-weight="400" >Percentages refer to the curated checklist; overall macOS compatibility remains unmeasured.</text>
-<text x="44.00" y="1085.00" font-size="12" fill="#9eafc6" font-weight="400" letter-spacing="1">TESTED SOURCE  030f6b9</text>
+<text x="44.00" y="1085.00" font-size="12" fill="#9eafc6" font-weight="400" letter-spacing="1">TESTED SOURCE  62d74ec</text>
 <text x="1156.00" y="1085.00" font-size="13" fill="#9eafc6" font-weight="400" text-anchor="end">Definitions and evidence: docs/PROGRESS.md</text>
 </g></svg>
