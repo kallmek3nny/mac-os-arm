@@ -1,6 +1,6 @@
 {
   "verified_date": "2026-12-31",
-  "source_revision": "fe886f51f42f6a76847573fc5a3d2ff5b6056855",
+  "source_revision": "41de7916337e8f6d7e2b81544896fb3a96003651",
   "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 Dynarmic JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
@@ -919,10 +919,11 @@
           "id": "G3",
           "label": "Present guest windows through the required display services",
           "status": "verified",
-          "note": "Full SkyLight WindowServer (com.apple.windowserver.active: 1280x800@60Hz CGSDisplaySystemState OOL encoder, display shmem, CGSNewWindowWithOpaqueShape, SLSCreateLayerContext, SLSTransactionCommitSync/PostCommit completion notifications, _CGSSnarfAndDispatchDatagrams TokenizedCoding v2 event delivery, client_event_port pings) + com.apple.CARenderServer (_CASRegisterClient, _CASCreateFencePort, CA::Render::Layer/Image/Shmem compositor reading live CABackingStore buffers via mach_make_memory_entry_64) + bidirectional host Mach display/Win32/PNG presentation (--save-png, --present, --inject-click, --inject-close) are verified in mach-bootstrap-services, macho-run-stock-unmodified-appkit, macho-run-stock-nswindow, and macho-run-stock-iokit-skylight.",
+          "note": "SkyLight delivers mouse, keyboard and scroll events over Mach IPC. The native test reads signed scroll values from the out-of-line datagrams, including 16.16 and pixel saturation at both extremes. A translated CLI fixture rejects malformed input and accepts full-range drag coordinates. The stock AppKit window and controls probes cover text entry, scroll, click, slider tracking and resize through the event loop and CARenderServer.",
           "tests": [
             "mach-bootstrap-services",
-            "darwin-iokit"
+            "darwin-iokit",
+            "macho-run-compiled-args"
           ],
           "source": "src/host_windowserver.cpp"
         },
