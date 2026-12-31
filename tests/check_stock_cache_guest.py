@@ -171,7 +171,7 @@ def check_bitmap(data):
 LINK_PROBES = (
     "arm-extensions", "registered-ports", "port-namespace", "mach-host-task-stats", "mach-vm-shmem-remap",
     "fork-exec", "spawn", "dlopen", "jsc-jit", "coreaudio", "audio-security", "coremidi", "metal-compute", "metal-shaders",
-    "metal", "appkit-metal", "posix-sem-proc-info", "procargs-cpu-fdinfo",
+    "metal", "appkit-metal", "posix-sem-proc-info", "procargs-cpu-fdinfo", "unmodified-appkit",
 )
 
 
@@ -293,7 +293,7 @@ def main(argv=None, *, link_only=False):
             parser.error("--check-links takes --clang and --linker without runtime inputs")
         for probe in LINK_PROBES:
             command = ["--clang", str(args.clang), "--linker", str(args.linker), "--" + probe]
-            if probe in ("appkit-metal", "fork-exec", "spawn"):
+            if probe in ("appkit-metal", "fork-exec", "spawn", "unmodified-appkit"):
                 command.append(".")  # required positional sysroot is never accessed in this mode
             main(command, link_only=True)
         print(f"Linked {len(LINK_PROBES)} ARM64 probes, the POSIX semaphore helper and the Metal driver without Apple binaries")
@@ -1076,8 +1076,10 @@ def main(argv=None, *, link_only=False):
                 write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_fflush"]),
                 write_stub(root, "/usr/lib/libobjc.A.dylib", [
                     "_objc_getClass", "_objc_allocateClassPair", "_objc_registerClassPair", "_class_addMethod",
-                    "_sel_registerName", "_objc_msgSend",
+                    "_sel_registerName", "_objc_msgSend", "_objc_alloc", "_objc_opt_new",
                     "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
+                    "_OBJC_CLASS_$_NSString"]),
                 write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
                     "_CGDataProviderCreateWithFilename", "_CGDataProviderRelease",
                     "_CGFontCreateWithDataProvider", "_CGFontRelease",
@@ -1087,7 +1089,8 @@ def main(argv=None, *, link_only=False):
                 write_stub(root, "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore", [
                     "_OBJC_CLASS_$_CATransaction"]),
                 write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", [
-                    "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow"]),
+                    "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow", "_OBJC_CLASS_$_NSButton",
+                    "_OBJC_CLASS_$_NSTextField", "_OBJC_CLASS_$_NSGraphicsContext"]),
             ]
         elif args.webkit:
             test_source = Path(__file__).resolve().parent / "guest" / "webkit_probe.m"
@@ -3265,7 +3268,7 @@ def main(argv=None, *, link_only=False):
                     "--wait-budget-ms", "15000",
                     "--host-bootstrap", "--host-windowserver", "--host-gpu",
                     "--save-png", str(unmod_png),
-                    "--inject-text", "hi",
+                    "--inject-text", "Hi!+_?7",
                     "--inject-scroll", "210,80,3",
                     "--inject-click", "210,170",
                 ])

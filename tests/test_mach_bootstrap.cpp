@@ -4,6 +4,7 @@
 #include "macosarm/host_windowserver.hpp"
 #include "macosarm/mach_bootstrap.hpp"
 #include "macosarm/mach_trap.hpp"
+#include "macosarm/us_keyboard.hpp"
 
 #include <array>
 #include <bit>
@@ -78,6 +79,36 @@ struct Fixture {
         return static_cast<std::uint32_t>(state.x[0]);
     }
 };
+
+void test_us_keyboard() {
+    using us_keyboard::stroke;
+    std::array<bool, 128> occupied{};
+    for (const auto key : us_keyboard::keys) {
+        expect(key.code < occupied.size() && !occupied[key.code], "unique virtual US keyboard code");
+        if (key.code >= occupied.size()) continue;
+        occupied[key.code] = true;
+        const auto plain = stroke(key.plain, false);
+        const auto shifted = stroke(key.shifted, false);
+        expect(plain && plain->code == key.code && !plain->modifiers, "unshifted layout round trip");
+        expect(shifted && shifted->code == key.code && shifted->modifiers == (key.plain == key.shifted ? 0U : 0x20000U),
+               "shifted layout round trip");
+    }
+    for (unsigned char ch = 32; ch <= 126; ++ch) {
+        const auto key = stroke(ch, false);
+        expect(key && key->character == ch, "US layout covers printable ASCII");
+    }
+    const auto check = [](unsigned char ch, bool command, unsigned code, unsigned mods, unsigned result) {
+        const auto key = stroke(ch, command);
+        return key && key->code == code && key->modifiers == mods && key->character == result;
+    };
+    expect(check('!', false, 0x12, 0x20000, '!') && check('?', false, 0x2c, 0x20000, '?') &&
+           check('C', true, 0x08, 0x100008, 'c') && check('+', true, 0x18, 0x120008, '+') &&
+           check(',', true, 0x2b, 0x100008, ','), "punctuation, command aliases and shifted shortcuts");
+    expect(check('\n', false, 0x24, 0, '\n') && check(127, false, 0x33, 0, 127) &&
+           !stroke(0, false) && !stroke(0xff, true), "control aliases and unrepresentable characters");
+    expect(us_keyboard::Key{0, 'a', 'A'}.caps() == 'A' && us_keyboard::Key{0x12, '1', '!'}.caps() == '1',
+           "Caps Lock only shifts letters");
+}
 
 void test_xpc_codec() {
     XpcDictionary dict{};
@@ -1592,6 +1623,7 @@ void test_guest_bootstrap_checkin_and_register() {
 } // namespace
 
 int main() {
+    test_us_keyboard();
     test_xpc_codec();
     test_host_bootstrap_and_display();
     test_exception_port_and_guard_context();

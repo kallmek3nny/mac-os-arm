@@ -13,6 +13,7 @@
 #include "macosarm/host_fonts.hpp"
 #include "macosarm/host_fsevents.hpp"
 #include "macosarm/host_keychain.hpp"
+#include "macosarm/us_keyboard.hpp"
 #include "macosarm/host_logd.hpp"
 #include "macosarm/host_midi.hpp"
 #include "macosarm/host_notifyd.hpp"
@@ -1506,31 +1507,12 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
             put16(out, t1 + kc * 2U, 0xffffU);
             put16(out, t2 + kc * 2U, 0xffffU);
         }
-        const auto bind_key = [&](std::uint8_t kc, std::uint16_t lo, std::uint16_t hi, bool letter) {
-            put16(out, t0 + static_cast<std::size_t>(kc) * 2U, lo);
-            put16(out, t1 + static_cast<std::size_t>(kc) * 2U, hi);
-            put16(out, t2 + static_cast<std::size_t>(kc) * 2U, letter ? hi : lo);
-        };
-        bind_key(0x00, 'a', 'A', true);  bind_key(0x01, 's', 'S', true);  bind_key(0x02, 'd', 'D', true);
-        bind_key(0x03, 'f', 'F', true);  bind_key(0x04, 'h', 'H', true);  bind_key(0x05, 'g', 'G', true);
-        bind_key(0x06, 'z', 'Z', true);  bind_key(0x07, 'x', 'X', true);  bind_key(0x08, 'c', 'C', true);
-        bind_key(0x09, 'v', 'V', true);  bind_key(0x0b, 'b', 'B', true);  bind_key(0x0c, 'q', 'Q', true);
-        bind_key(0x0d, 'w', 'W', true);  bind_key(0x0e, 'e', 'E', true);  bind_key(0x0f, 'r', 'R', true);
-        bind_key(0x10, 'y', 'Y', true);  bind_key(0x11, 't', 'T', true);  bind_key(0x12, '1', '!', false);
-        bind_key(0x13, '2', '@', false); bind_key(0x14, '3', '#', false); bind_key(0x15, '4', '$', false);
-        bind_key(0x16, '6', '^', false); bind_key(0x17, '5', '%', false); bind_key(0x18, '=', '+', false);
-        bind_key(0x19, '9', '(', false); bind_key(0x1a, '7', '&', false); bind_key(0x1b, '-', '_', false);
-        bind_key(0x1c, '8', '*', false); bind_key(0x1d, '0', ')', false); bind_key(0x1e, ']', '}', false);
-        bind_key(0x1f, 'o', 'O', true);  bind_key(0x20, 'u', 'U', true);  bind_key(0x21, '[', '{', false);
-        bind_key(0x22, 'i', 'I', true);  bind_key(0x23, 'p', 'P', true);  bind_key(0x24, '\r', '\r', false);
-        bind_key(0x25, 'l', 'L', true);  bind_key(0x26, 'j', 'J', true);  bind_key(0x27, '\'', '"', false);
-        bind_key(0x28, 'k', 'K', true);  bind_key(0x29, ';', ':', false); bind_key(0x2a, '\\', '|', false);
-        bind_key(0x2b, ',', '<', false); bind_key(0x2c, '/', '?', false); bind_key(0x2d, 'n', 'N', true);
-        bind_key(0x2e, 'm', 'M', true);  bind_key(0x2f, '.', '>', false); bind_key(0x30, '\t', '\t', false);
-        bind_key(0x31, ' ', ' ', false); bind_key(0x32, '`', '~', false); bind_key(0x33, '\b', '\b', false);
-        bind_key(0x35, 0x1b, 0x1b, false);
-        bind_key(0x7b, 0x1c, 0x1c, false); bind_key(0x7c, 0x1d, 0x1d, false);
-        bind_key(0x7d, 0x1f, 0x1f, false); bind_key(0x7e, 0x1e, 0x1e, false);
+        for (const auto& key : macosarm::us_keyboard::keys) {
+            const auto offset = static_cast<std::size_t>(key.code) * 2;
+            put16(out, t0 + offset, key.plain);
+            put16(out, t1 + offset, key.shifted);
+            put16(out, t2 + offset, key.caps());
+        }
 
         // Header @ 0
         put32(out, 0U, 0xabcdef02U);
@@ -6353,7 +6335,7 @@ int usage() {
     std::cerr << "usage: macho-run [--budget <instructions>] [--wait-budget-ms <milliseconds>] [--trace-syscalls] [--trace-oslog] "
                  "[--sysroot <directory>] [--shared-cache <cache-file>] [--native-dyld] [--writable-files] "
                  "[--allow-network] [--host-bootstrap] [--host-windowserver] [--host-gpu] [--save-png <file>] [--save-wav <file>] [--play-audio] [--present] [--present-ms <ms>] "
-                 "[--inject-click X,Y]... [--inject-drag X1,Y1,X2,Y2]... [--inject-text STR]... [--inject-cmd-key CHAR]... [--inject-scroll X,Y,DY]... [--inject-close] [--env NAME=VALUE]... [--] <arm64-mach-o> [guest-args...]\n";
+                 "[--inject-click X,Y]... [--inject-drag X1,Y1,X2,Y2]... [--inject-text ASCII]... [--inject-cmd-key CHAR]... [--inject-scroll X,Y,DY]... [--inject-close] [--env NAME=VALUE]... [--] <arm64-mach-o> [guest-args...]\n";
     return 2;
 }
 
@@ -6485,67 +6467,17 @@ int run_cli(int argc, char** argv) {
             injected_events.push_back({macosarm::HostInputEvent::kMouseUp, x2, y2, 0U, 0U, 0U});
             host_bootstrap = true;
             index += 2;
-        } else if (option == "--inject-text") {
+        } else if (option == "--inject-text" || option == "--inject-cmd-key") {
             if (index + 1 >= argc) return usage();
+            const bool command = option == "--inject-cmd-key";
             const std::string_view text(argv[index + 1]);
-            const auto ascii_to_macos_vk = [](unsigned char ch, std::uint32_t& mods) noexcept -> std::uint32_t {
-                mods = 0U;
-                if (ch >= 'A' && ch <= 'Z') {
-                    mods = 1U << 17U; // NSEventModifierFlagShift
-                    ch = static_cast<unsigned char>(ch - 'A' + 'a');
-                }
-                switch (ch) {
-                case 'a': return 0x00U; case 's': return 0x01U; case 'd': return 0x02U; case 'f': return 0x03U;
-                case 'h': return 0x04U; case 'g': return 0x05U; case 'z': return 0x06U; case 'x': return 0x07U;
-                case 'c': return 0x08U; case 'v': return 0x09U; case 'b': return 0x0bU; case 'q': return 0x0cU;
-                case 'w': return 0x0dU; case 'e': return 0x0eU; case 'r': return 0x0fU; case 'y': return 0x10U;
-                case 't': return 0x11U; case '1': return 0x12U; case '2': return 0x13U; case '3': return 0x14U;
-                case '4': return 0x15U; case '6': return 0x16U; case '5': return 0x17U; case '=': return 0x18U;
-                case '9': return 0x19U; case '7': return 0x1aU; case '-': return 0x1bU; case '8': return 0x1cU;
-                case '0': return 0x1dU; case ']': return 0x1eU; case 'o': return 0x1fU; case 'u': return 0x20U;
-                case '[': return 0x21U; case 'i': return 0x22U; case 'p': return 0x23U; case '\r': case '\n': return 0x24U;
-                case 'l': return 0x25U; case 'j': return 0x26U; case '\'': return 0x27U; case 'k': return 0x28U;
-                case ';': return 0x29U; case '\\': return 0x2aU; case ',': return 0x2bU; case '/': return 0x2cU;
-                case 'n': return 0x2dU; case 'm': return 0x2eU; case '.': return 0x2fU; case '\t': return 0x30U;
-                case ' ': return 0x31U; case '`': return 0x32U; case 0x7fU: case '\b': return 0x33U;
-                default: return 0x00U;
-                }
-            };
-            for (char c : text) {
-                std::uint32_t mods = 0U;
-                const auto uc = static_cast<unsigned char>(c);
-                const std::uint32_t vk = ascii_to_macos_vk(uc, mods);
-                injected_events.push_back({macosarm::HostInputEvent::kKeyDown, 0, 0, vk, mods, uc});
-                injected_events.push_back({macosarm::HostInputEvent::kKeyUp, 0, 0, vk, mods, uc});
+            if (command && text.size() != 1) return usage();
+            for (const char ch : text) {
+                const auto key = macosarm::us_keyboard::stroke(static_cast<unsigned char>(ch), command);
+                if (!key) return usage();
+                injected_events.push_back({macosarm::HostInputEvent::kKeyDown, 0, 0, key->code, key->modifiers, key->character});
+                injected_events.push_back({macosarm::HostInputEvent::kKeyUp, 0, 0, key->code, key->modifiers, key->character});
             }
-            host_bootstrap = true;
-            index += 2;
-        } else if (option == "--inject-cmd-key") {
-            if (index + 1 >= argc) return usage();
-            const std::string_view text(argv[index + 1]);
-            if (text.empty()) return usage();
-            const auto ch_raw = static_cast<unsigned char>(text[0]);
-            const unsigned char ch = (ch_raw >= 'A' && ch_raw <= 'Z')
-                ? static_cast<unsigned char>(ch_raw - 'A' + 'a') : ch_raw;
-            std::uint32_t vk = 0x00U;
-            switch (ch) {
-            case 'a': vk = 0x00U; break; case 's': vk = 0x01U; break; case 'd': vk = 0x02U; break;
-            case 'f': vk = 0x03U; break; case 'h': vk = 0x04U; break; case 'g': vk = 0x05U; break;
-            case 'z': vk = 0x06U; break; case 'x': vk = 0x07U; break; case 'c': vk = 0x08U; break;
-            case 'v': vk = 0x09U; break; case 'b': vk = 0x0bU; break; case 'q': vk = 0x0cU; break;
-            case 'w': vk = 0x0dU; break; case 'e': vk = 0x0eU; break; case 'r': vk = 0x0fU; break;
-            case 'y': vk = 0x10U; break; case 't': vk = 0x11U; break; case '1': vk = 0x12U; break;
-            case '2': vk = 0x13U; break; case '3': vk = 0x14U; break; case '4': vk = 0x15U; break;
-            case '5': vk = 0x17U; break; case '6': vk = 0x16U; break; case '7': vk = 0x1aU; break;
-            case '8': vk = 0x1cU; break; case '9': vk = 0x19U; break; case '0': vk = 0x1dU; break;
-            case 'o': vk = 0x1fU; break; case 'u': vk = 0x20U; break; case 'i': vk = 0x22U; break;
-            case 'p': vk = 0x23U; break; case 'l': vk = 0x25U; break; case 'j': vk = 0x26U; break;
-            case 'k': vk = 0x28U; break; case 'n': vk = 0x2dU; break; case 'm': vk = 0x2eU; break;
-            default: vk = 0x00U; break;
-            }
-            constexpr std::uint32_t kCmdMod = 0x00100008U; // kCGEventFlagMaskCommand | NX_DEVICELCMDKEYMASK
-            injected_events.push_back({macosarm::HostInputEvent::kKeyDown, 0, 0, vk, kCmdMod, ch});
-            injected_events.push_back({macosarm::HostInputEvent::kKeyUp, 0, 0, vk, kCmdMod, ch});
             host_bootstrap = true;
             index += 2;
         } else if (option == "--inject-scroll") {
