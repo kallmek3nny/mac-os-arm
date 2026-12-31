@@ -436,7 +436,7 @@ void test_host_midi_server() {
     out_ring->store_u32(0x14U, 1U);
 
     // Send 40-byte wakeup to com.apple.midiserver.io
-    {
+    const auto wake_server = [&] {
         std::vector<std::byte> wake(0x28U, std::byte{0});
         write_u32(wake, 0U, 0x13U);
         write_u32(wake, 4U, 0x28U);
@@ -445,7 +445,8 @@ void test_host_midi_server() {
         write_u32(wake, 0x20U, 4U);
         write_u32(wake, 0x24U, pid);
         send_mig(vm, mach, kMsgBuf, 0U, wake);
-    }
+    };
+    wake_server();
 
     expect(out_ring->load_u32(0x0cU) == 0U, "out_ring drained completely");
     expect(session.event_count() == 3U, "HostMidiSession captured all 3 events");
@@ -473,6 +474,82 @@ void test_host_midi_server() {
     check_routed(in_port, kHostMidiLoopbackSourceRef, 1U, 0x20903C64U);
     check_routed(vdest, vdest, 2U, 0x40903C00U);
     check_routed(in_port, vsrc, 1U, 0x20C02A00U);
+
+    const auto control = [&](std::uint32_t op, std::uint32_t ref, std::uint32_t arg = 0U) {
+        std::vector<std::byte> request(op == 8008 ? 40 : 36);
+        write_u32(request, 0, 19U | (20U << 8U));
+        write_u32(request, 4, static_cast<std::uint32_t>(request.size()));
+        write_u32(request, 8, *midi_port);
+        write_u32(request, 12, reply);
+        write_u32(request, 20, op);
+        write_u32(request, 32, ref);
+        if (op == 8008) write_u32(request, 36, arg);
+        send_mig(vm, mach, kMsgBuf, reply, request);
+        std::array<std::byte, 44> response{};
+        expect(vm.read(kMsgBuf, response) && read_u32(response, 20) == op + 100, "MIDI control reply ID");
+        return response;
+    };
+    const auto assign_id = [&](std::uint32_t object, std::uint32_t uid) {
+        const auto key = encode_utf16_bom("uniqueID");
+        const auto aligned = (key.size() + 3) & ~std::size_t{3};
+        std::vector<std::byte> request(44 + aligned);
+        write_u32(request, 0, 19U | (20U << 8U));
+        write_u32(request, 4, static_cast<std::uint32_t>(request.size()));
+        write_u32(request, 8, *midi_port);
+        write_u32(request, 12, reply);
+        write_u32(request, 20, 8014);
+        write_u32(request, 32, object);
+        write_u32(request, 36, static_cast<std::uint32_t>(key.size()));
+        std::copy(key.begin(), key.end(), request.begin() + 40);
+        write_u32(request, 40 + aligned, uid);
+        send_mig(vm, mach, kMsgBuf, reply, request);
+        std::array<std::byte, 36> response{};
+        expect(vm.read(kMsgBuf, response) && read_u32(response, 20) == 8114, "MIDI set uniqueID reply");
+        return static_cast<std::int32_t>(read_u32(response, 32));
+    };
+    expect(assign_id(vsrc, 20006) == 0 && assign_id(vsrc, 20006) == 0 && assign_id(vdest, 20006) == -10843 &&
+           read_u32(control(8023, 20006), 36) == vsrc && read_u32(control(8023, 20004), 36) == vdest,
+           "uniqueID collision preserves the previous object and the prior owner");
+    const auto another = create_obj(8011, client, "Second source", 1);
+    expect(read_u32(control(8023, 20007), 36) == another && read_u32(control(8023, 20006), 36) == vsrc,
+           "automatic IDs skip explicitly reserved values");
+    expect(static_cast<std::int32_t>(read_u32(control(8003, 0), 32)) == -10830 &&
+           static_cast<std::int32_t>(read_u32(control(8003, kHostMidiLoopbackDeviceRef), 32)) == -10830 &&
+           read_u32(control(8023, 10001), 36) == kHostMidiLoopbackDeviceRef, "invalid disposal cannot remove built-in objects");
+
+    // Exactly 21 free bytes: the 20-byte header fits, but the payload does not.
+    constexpr auto capacity = 0x3fe0U;
+    in_ring->store_u32(0, capacity - 22);
+    in_ring->store_u32(4, 0);
+    in_ring->store_u32(12, 0);
+    in_ring->store_u32(20, 0);
+    push_out_pkt(out_port, vdest, 1004, 1, ump_note1);
+    wake_server();
+    expect(in_ring->load_u32(0) == capacity - 22 && !in_ring->load_u32(12) && !in_ring->load_u32(20),
+           "a full input ring cannot expose a header without its payload");
+    in_ring->store_u32(4, capacity - 22);
+    const auto before = out_ring->load_u32(0);
+    push_out_pkt(out_port, vdest, 1005, 1, ump_note1);
+    out_ring->store_u32(0, before + 20);
+    wake_server();
+    expect(out_ring->load_u32(4) == before && out_ring->load_u32(12) == 1 && session.event_count() == 4,
+           "incomplete output record is retryable");
+    out_ring->store_u32(0, before + 24);
+    wake_server();
+    std::array<std::byte, 4> split{};
+    expect(in_ring->load_u32(0) == 2 && in_ring->load_u32(12) == 1 && session.event_count() == 5 &&
+           !out_ring->load_u32(12) && in_ring->read_bytes(32 + capacity - 2, std::span{split}.first(2)) &&
+           in_ring->read_bytes(32, std::span{split}.last(2)) && read_u32(split, 0) == ump_note1[0],
+           "retry publishes the complete wrapped record exactly once");
+    expect(!read_u32(control(8008, in_port, vsrc), 32) &&
+           static_cast<std::int32_t>(read_u32(control(8008, in_port, vsrc), 32)) == -10833,
+           "disconnect reports a missing connection");
+    expect(!read_u32(control(8012, vsrc), 32) && !assign_id(vdest, 20006) && !read_u32(control(8003, client), 32) &&
+           static_cast<std::int32_t>(read_u32(control(8023, 20006), 32)) == -10842,
+           "disposing virtual endpoints frees IDs and client disposal removes owned ports");
+    push_out_pkt(out_port, kHostMidiLoopbackDestinationRef, 1006, 1, ump_note1);
+    wake_server();
+    expect(session.event_count() == 5 && in_ring->load_u32(12) == 1, "disposed output port cannot route a packet");
 }
 
 } // namespace

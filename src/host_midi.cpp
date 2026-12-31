@@ -50,8 +50,11 @@ constexpr std::uint32_t kMidiErrParam = 0xffffffceU;            // -50 (paramErr
 constexpr std::uint32_t kMidiErrInvalidClient = 0xffffd5b2U;    // -10830
 constexpr std::uint32_t kMidiErrInvalidPort = 0xffffd5b1U;      // -10831
 constexpr std::uint32_t kMidiErrWrongEndpoint = 0xffffd5b0U;    // -10832
+constexpr std::uint32_t kMidiErrNoConnection = 0xffffd5afU;     // -10833
+constexpr std::uint32_t kMidiErrUnknownEndpoint = 0xffffd5aeU;  // -10834
 constexpr std::uint32_t kMidiErrUnknownProperty = 0xffffd5adU;  // -10835
 constexpr std::uint32_t kMidiErrObjectNotFound = 0xffffd5a6U;   // -10842
+constexpr std::uint32_t kMidiErrIdNotUnique = 0xffffd5a5U;      // -10843
 constexpr std::uint32_t kMidiErrMigBadId = 0xfffffed1U;         // -303
 constexpr std::uint32_t kMidiErrMigBadArgs = 0xfffffed0U;       // -304
 
@@ -198,10 +201,9 @@ void write_ndr(std::span<std::byte> b, std::size_t off) noexcept {
 
 [[nodiscard]] std::vector<std::byte> encode_ipc_cfstring(std::string_view utf8) {
     // Emit UTF-16LE with BOM (FF FE), matching CFStringGetBytes(kCFStringEncodingUnicode, externalRep=true).
-    std::vector<std::byte> out;
-    out.reserve(2U + utf8.size() * 2U);
-    out.push_back(std::byte{0xff});
-    out.push_back(std::byte{0xfe});
+    std::vector<std::byte> out{std::byte{0xff}, std::byte{0xfe}};
+    if (utf8.size() > (out.max_size() - out.size()) / 2) return {};
+    out.reserve(out.size() + utf8.size() * 2);
     std::size_t i = 0U;
     while (i < utf8.size()) {
         std::uint32_t cp = static_cast<unsigned char>(utf8[i]);
@@ -455,7 +457,6 @@ struct RingPacket {
         std::uint32_t pos = ring.load_u32(kMidiRingOffReadPos);
         std::array<std::byte, kMidiPacketHeaderSize> hdr{};
         if (!ring_read_bytes(ring, pos, hdr)) break;
-        ring.store_u32(kMidiRingOffReadPos, pos);
 
         RingPacket pkt{};
         pkt.field0 = read_u32_le(hdr, 0U);
@@ -463,13 +464,14 @@ struct RingPacket {
         pkt.timestamp = read_u64_le(hdr, 8U);
         pkt.protocol = read_u16_le(hdr, 16U);
         const std::uint16_t byte_len = read_u16_le(hdr, 18U);
+        if (byte_len >= kMidiRingCapacity - kMidiPacketHeaderSize) break;
         pkt.payload.resize(byte_len);
-        if (byte_len > 0U) {
-            if (!ring_read_bytes(ring, pos, pkt.payload)) break;
-            ring.store_u32(kMidiRingOffReadPos, pos);
-        }
-        (void)ring.fetch_add_u32(kMidiRingOffPacketCount, -1);
+        // Commit the cursor only after consuming a complete record. A retry
+        // must still see the header if the writer has not published the body.
+        if (!ring_read_bytes(ring, pos, pkt.payload)) break;
         packets.push_back(std::move(pkt));
+        ring.store_u32(kMidiRingOffReadPos, pos);
+        (void)ring.fetch_add_u32(kMidiRingOffPacketCount, -1);
     }
     return packets;
 }
@@ -483,28 +485,31 @@ void deliver_packet_to_client_ring(
     std::uint16_t protocol,
     std::span<const std::byte> payload) {
     if (!proc.in_ring || proc.client_in_port == 0U) return;
-    if (payload.size() > 0x3e8U) return;
-    std::array<std::byte, kMidiPacketHeaderSize> hdr{};
+    constexpr std::size_t max_payload = 0x3e8U;
+    if (payload.size() > max_payload || !ctx.is_receive_port(proc.client_in_port)) return;
+    std::array<std::byte, kMidiPacketHeaderSize + max_payload> record{};
+    const auto hdr = std::span{record}.first(kMidiPacketHeaderSize);
     write_u32_le(hdr, 0U, field0);
     write_u32_le(hdr, 4U, field1);
     write_u64_le(hdr, 8U, timestamp);
     write_u16_le(hdr, 16U, protocol);
     write_u16_le(hdr, 18U, static_cast<std::uint16_t>(payload.size()));
-    if (!ring_write_bytes(*proc.in_ring, hdr)) return;
-    if (!payload.empty() && !ring_write_bytes(*proc.in_ring, payload)) return;
+    std::copy(payload.begin(), payload.end(), record.begin() + kMidiPacketHeaderSize);
+    if (!ring_write_bytes(*proc.in_ring, std::span{record}.first(kMidiPacketHeaderSize + payload.size()))) return;
     (void)proc.in_ring->fetch_add_u32(kMidiRingOffPacketCount, 1);
 
     // Match ClientProcess::DeliverPacketsToClient wakeup gate: only enqueue a
     // Mach wakeup message when wakeup_pending transitions 0 -> 1.
-    if (proc.in_ring->exchange_u32(kMidiRingOffWakeupPending, 1U) == 0U &&
-        ctx.is_receive_port(proc.client_in_port)) {
+    if (proc.in_ring->exchange_u32(kMidiRingOffWakeupPending, 1U) == 0U) {
         std::vector<std::byte> wakeup(0x24U, std::byte{0});
         write_u32_le(wakeup, 0U, 0x13U); // MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0)
         write_u32_le(wakeup, 4U, 0x24U);
         write_u32_le(wakeup, 12U, proc.client_in_port);
         write_u32_le(wakeup, 0x1cU, 1U); // msg_type = 1 (packets ready in ring)
         write_u32_le(wakeup, 0x20U, 0U); // payload_size = 0
-        (void)ctx.enqueue_host_reply(proc.client_in_port, std::move(wakeup));
+        if (!ctx.enqueue_host_reply(proc.client_in_port, std::move(wakeup))) {
+            proc.in_ring->store_u32(kMidiRingOffWakeupPending, 0U);
+        }
     }
 }
 
@@ -513,7 +518,7 @@ struct MidiServerState {
     HostMidiSession* session{};
     std::mutex mutex;
     std::uint32_t next_ref{0x2001U};
-    std::int32_t next_unique_id{20001};
+    std::uint32_t next_unique_id{20001};
     RegisteredProcess process{};
     std::unordered_map<std::uint32_t, MidiObject> objects;
     std::vector<std::uint32_t> device_order;
@@ -593,13 +598,20 @@ struct MidiServerState {
         destination_order.push_back(kHostMidiLoopbackDestinationRef);
     }
 
+    [[nodiscard]] const MidiObject* find_unique_id(std::int32_t uid) const noexcept {
+        for (const auto& entry : objects) if (entry.second.unique_id == uid) return &entry.second;
+        return nullptr;
+    }
+
     [[nodiscard]] std::uint32_t create_object(
         MidiObjectKind kind, std::uint32_t owner_ref, std::string name, std::int32_t protocol_id, bool is_virtual) {
         MidiObject obj{};
         obj.ref = next_ref++;
         obj.kind = kind;
         obj.owner_ref = owner_ref;
-        obj.unique_id = next_unique_id++;
+        do {
+            obj.unique_id = static_cast<std::int32_t>(next_unique_id++);
+        } while (!obj.unique_id || find_unique_id(obj.unique_id));
         obj.protocol_id = protocol_id > 0 ? protocol_id : 1;
         obj.is_virtual = is_virtual;
         obj.string_props["name"] = name;
@@ -768,6 +780,11 @@ void install_host_midi_server(
             }
             case 3U: { // ClientDispose (8003)
                 const std::uint32_t client_ref = read_u32_le(req.bytes, 0x20U);
+                const auto client = state->objects.find(client_ref);
+                if (client == state->objects.end() || client->second.kind != MidiObjectKind::client) {
+                    send_midi_simple_reply(ctx, req.reply_port, id, kMidiErrInvalidClient);
+                    return kMachMsgSuccess;
+                }
                 std::vector<std::uint32_t> owned;
                 for (const auto& [ref, obj] : state->objects) {
                     if (obj.owner_ref == client_ref) owned.push_back(ref);
@@ -861,10 +878,15 @@ void install_host_midi_server(
             case 8U: { // PortDisconnectSource (8008)
                 const std::uint32_t port_ref = read_u32_le(req.bytes, 0x20U);
                 const std::uint32_t source_ref = read_u32_le(req.bytes, 0x24U);
-                std::erase_if(state->connections, [&](const PortConnection& c) {
+                const auto port = state->objects.find(port_ref), source = state->objects.find(source_ref);
+                std::uint32_t result = kMidiErrSuccess;
+                if (port == state->objects.end() || port->second.kind != MidiObjectKind::input_port) result = kMidiErrInvalidPort;
+                else if (source == state->objects.end()) result = kMidiErrUnknownEndpoint;
+                else if (source->second.kind != MidiObjectKind::source) result = kMidiErrWrongEndpoint;
+                else if (!std::erase_if(state->connections, [&](const PortConnection& c) {
                     return c.input_port_ref == port_ref && c.source_ref == source_ref;
-                });
-                send_midi_simple_reply(ctx, req.reply_port, id, kMidiErrSuccess);
+                })) result = kMidiErrNoConnection;
+                send_midi_simple_reply(ctx, req.reply_port, id, result);
                 return kMachMsgSuccess;
             }
             case 9U: { // GetObjectTree (8009)
@@ -955,6 +977,13 @@ void install_host_midi_server(
                     return kMachMsgSuccess;
                 }
                 const auto val = static_cast<std::int32_t>(read_u32_le(req.bytes, val_off));
+                if (*prop == "uniqueID") {
+                    const auto* existing = state->find_unique_id(val);
+                    if (!val || (existing && existing->ref != obj_ref)) {
+                        send_midi_simple_reply(ctx, req.reply_port, id, val ? kMidiErrIdNotUnique : kMidiErrParam);
+                        return kMachMsgSuccess;
+                    }
+                }
                 it->second.int_props[*prop] = val;
                 if (*prop == "uniqueID") it->second.unique_id = val;
                 if (*prop == "protocolID") it->second.protocol_id = val;
@@ -1115,6 +1144,10 @@ void install_host_midi_server(
                     send_midi_simple_reply(ctx, req.reply_port, id, kMidiErrObjectNotFound);
                     return kMachMsgSuccess;
                 }
+                if (*prop == "uniqueID") {
+                    send_midi_simple_reply(ctx, req.reply_port, id, kMidiErrParam);
+                    return kMachMsgSuccess;
+                }
                 const std::size_t removed = it->second.int_props.erase(*prop) +
                                             it->second.string_props.erase(*prop) +
                                             it->second.data_props.erase(*prop) +
@@ -1124,14 +1157,12 @@ void install_host_midi_server(
             }
             case 23U: { // ObjectFindByUniqueID (8023)
                 const auto uid = static_cast<std::int32_t>(read_u32_le(req.bytes, 0x20U));
-                for (const auto& [ref, obj] : state->objects) {
-                    if (obj.unique_id == uid) {
-                        std::array<std::byte, 8> extra{};
-                        write_u32_le(extra, 0U, ref);
-                        write_u32_le(extra, 4U, static_cast<std::uint32_t>(obj.coremidi_type()));
-                        send_midi_simple_reply(ctx, req.reply_port, id, kMidiErrSuccess, extra);
-                        return kMachMsgSuccess;
-                    }
+                if (const auto* obj = state->find_unique_id(uid)) {
+                    std::array<std::byte, 8> extra{};
+                    write_u32_le(extra, 0U, obj->ref);
+                    write_u32_le(extra, 4U, static_cast<std::uint32_t>(obj->coremidi_type()));
+                    send_midi_simple_reply(ctx, req.reply_port, id, kMidiErrSuccess, extra);
+                    return kMachMsgSuccess;
                 }
                 send_midi_simple_reply(ctx, req.reply_port, id, kMidiErrObjectNotFound);
                 return kMachMsgSuccess;
@@ -1155,6 +1186,13 @@ void install_host_midi_server(
             if (!state->process.out_ring) return kMachMsgSuccess;
             const auto packets = drain_client_out_ring(*state->process.out_ring);
             for (const auto& pkt : packets) {
+                const auto endpoint = state->objects.find(pkt.field1);
+                if (endpoint == state->objects.end()) continue;
+                if (pkt.field0) {
+                    const auto port = state->objects.find(pkt.field0);
+                    if (port == state->objects.end() || port->second.kind != MidiObjectKind::output_port ||
+                        endpoint->second.kind != MidiObjectKind::destination) continue;
+                } else if (!endpoint->second.is_virtual || endpoint->second.kind != MidiObjectKind::source) continue;
                 HostMidiEvent ev{};
                 ev.port_ref = pkt.field0;
                 ev.endpoint_ref = pkt.field1;

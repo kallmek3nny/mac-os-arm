@@ -262,6 +262,16 @@ int main(void) {
             }
         }) != 0 || vDest2 == 0) return 35;
 
+    // A failed reassignment must preserve both the old property and lookup.
+    CFStringRef unique = cfstr("uniqueID");
+    const int32_t chosen = 0x13570001;
+    int32_t oldDest = 0, observed = 0;
+    if (MIDIObjectGetIntegerProperty(vDest, unique, &oldDest) || !oldDest ||
+        MIDIObjectSetIntegerProperty(vSrc, unique, chosen)) return 45;
+    if (MIDIObjectSetIntegerProperty(vDest, unique, chosen) != -10843 /* kMIDIIDNotUnique */) return 46;
+    if (MIDIObjectGetIntegerProperty(vDest, unique, &observed) || observed != oldDest ||
+        MIDIObjectFindByUniqueID(chosen, &foundObj, &foundType) || foundObj != vSrc || foundType != 2) return 47;
+
     // 1. MIDI 1.0 Note-On via built-in virtual loopback -> InPort.
     uint8_t pktBuf[256] = {0};
     MIDIPacketList *pl = (MIDIPacketList *)pktBuf;
@@ -302,14 +312,13 @@ int main(void) {
     if (g_vsrc_hits < 1 || g_vsrc_bytes[0] != 0xC0 || g_vsrc_bytes[1] != 0x2A) return 42;
     if (g_ump_hits < 1 || g_ump_w0 != 0x40903C00U || g_ump_w1 != 0x80000000U) return 44;
 
-    MIDIPortDisconnectSource(inPort, src0);
-    MIDIPortDisconnectSource(inPort, vSrc);
-    MIDIEndpointDispose(vDest);
-    MIDIEndpointDispose(vSrc);
-    MIDIEndpointDispose(vDest2);
-    MIDIPortDispose(inPort);
-    MIDIPortDispose(outPort);
-    MIDIClientDispose(client);
+    if (MIDIPortDisconnectSource(inPort, src0) || MIDIPortDisconnectSource(inPort, vSrc)) return 48;
+    if (MIDIEndpointDispose(vSrc) || MIDIObjectFindByUniqueID(chosen, &foundObj, &foundType) != -10842) return 49;
+    if (MIDIObjectSetIntegerProperty(vDest, unique, chosen) || MIDIObjectFindByUniqueID(chosen, &foundObj, &foundType) ||
+        foundObj != vDest || foundType != 3) return 50;
+    CFRelease(unique);
+    if (MIDIEndpointDispose(vDest) || MIDIEndpointDispose(vDest2) || MIDIPortDispose(inPort) ||
+        MIDIPortDispose(outPort) || MIDIClientDispose(client)) return 51;
 
     puts("stock coremidi ok");
     return 43;

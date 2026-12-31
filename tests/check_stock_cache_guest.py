@@ -175,7 +175,7 @@ def check_bitmap(data):
 # framework resources. Keep link checks separate from translated execution.
 LINK_PROBES = (
     "arm-extensions", "registered-ports", "port-namespace", "mach-host-task-stats", "mach-vm-shmem-remap",
-    "fork-exec", "dlopen", "jsc-jit", "coreaudio", "audio-security", "metal-compute", "metal-shaders",
+    "fork-exec", "dlopen", "jsc-jit", "coreaudio", "audio-security", "coremidi", "metal-compute", "metal-shaders",
     "metal", "appkit-metal",
 )
 
@@ -301,7 +301,7 @@ def main(argv=None, *, link_only=False):
             if probe in ("appkit-metal", "fork-exec"):
                 command.append(".")  # required positional sysroot is never accessed in this mode
             main(command, link_only=True)
-        print(f"Linked {len(LINK_PROBES)} ARM64 probe executables without Apple binaries; execution was not requested")
+        print(f"Linked {len(LINK_PROBES)} ARM64 probes and the Metal driver without Apple binaries")
         return
     if not link_only and not (args.runner and args.cache):
         parser.error("translated execution requires --runner and --cache")
@@ -848,6 +848,7 @@ def main(argv=None, *, link_only=False):
 
     with tempfile.TemporaryDirectory(prefix="macosarm-stock-probe-") as directory:
         root = Path(directory)
+        tool_timeout = 90 if link_only else 30
         compiler = [str(args.clang.resolve()), f"--target=arm64-apple-macos{version}"]
         if link_only:
             compiler.extend(["-Wall", "-Wextra", "-Wpedantic", "-Werror"])
@@ -2509,7 +2510,7 @@ def main(argv=None, *, link_only=False):
             struct.pack_into("<QQ", ghdr, 72, g_bc_off, len(gblob))
             (root / "graphics.metallib").write_bytes(bytes(ghdr) + gflist + gblob)
             subprocess.run([*compiler, "-O2", "-fPIC", "-ffreestanding", "-fno-stack-protector", "-c",
-                            str(plugin_src), "-o", str(plugin_obj)], check=True, timeout=30)
+                            str(plugin_src), "-o", str(plugin_obj)], check=True, timeout=tool_timeout)
             linker = args.linker.resolve()
             flavor = [] if linker.name.startswith("ld64.lld") else ["-flavor", "darwin"]
             subprocess.run([
@@ -2517,7 +2518,7 @@ def main(argv=None, *, link_only=False):
                 "-install_name", "/System/Library/Extensions/MacOSArmMetal.bundle/Contents/MacOS/MacOSArmMetal",
                 "-fixup_chains", "-o", str(bundle_dir / "MacOS" / "MacOSArmMetal"),
                 str(plugin_obj), *plugin_stubs,
-            ], check=True, timeout=30)
+            ], check=True, timeout=tool_timeout)
             if args.appkit_metal:
                 if coretext_font is not None:
                     fonts_dir = root / "System" / "Library" / "Fonts"
@@ -2951,7 +2952,7 @@ def main(argv=None, *, link_only=False):
                                     ["_objc_getClass", "_sel_registerName", "_objc_msgSend", "_objc_release"]))
         guest_object = root / "probe.o"
         subprocess.run([*compiler, "-O2", "-ffreestanding", "-fno-stack-protector", "-c",
-                        str(test_source), "-o", str(guest_object)], check=True, timeout=30)
+                        str(test_source), "-o", str(guest_object)], check=True, timeout=tool_timeout)
         objects = [str(guest_object)]
         if kernel_probe:
             syscalls = Path(__file__).resolve().parent / "guest" / "darwin_syscalls.S"
@@ -2964,7 +2965,7 @@ def main(argv=None, *, link_only=False):
         subprocess.run(
             [str(linker), *flavor, "-arch", "arm64", "-platform_version", "macos", version, version,
              "-fixup_chains", "-e", "_main", "-o", str(image), *objects, *stubs],
-            check=True, timeout=30,
+            check=True, timeout=tool_timeout,
         )
         if link_only:
             with image.open("rb") as stream:
