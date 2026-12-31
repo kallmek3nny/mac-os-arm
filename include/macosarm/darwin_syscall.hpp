@@ -2840,6 +2840,18 @@ public:
         [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
     };
 
+    // Borrowed during one synchronous dispatch. Enumeration and libproc
+    // lookups must leave the child's exit available to wait4 and waitid.
+    struct HostChildExit {
+        std::uint32_t pid{}, pgid{}, sid{};
+        std::int32_t wait_status{};
+        std::optional<std::uint32_t> exit_code{};
+        std::int32_t nice{};
+        std::array<std::uint8_t, 16> uuid{};
+        std::array<char, 32> name{};
+    };
+    [[nodiscard]] virtual std::span<const HostChildExit> unreaped_children() const noexcept { return {}; }
+
     [[nodiscard]] virtual HostChildWaitResult wait_child(std::int32_t pid, std::uint32_t options) {
         static_cast<void>(pid);
         static_cast<void>(options);

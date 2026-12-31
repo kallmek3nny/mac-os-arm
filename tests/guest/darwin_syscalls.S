@@ -68,6 +68,11 @@ _darwin_getpriority:
     mov x16, #100
     b Lsyscall
 
+.globl _darwin_proc_info
+_darwin_proc_info:
+    mov x16, #336
+    b Lsyscall
+
 .globl _darwin_fcntl
 _darwin_fcntl:
     mov x16, #92

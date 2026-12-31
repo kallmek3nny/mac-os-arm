@@ -1328,13 +1328,26 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
         std::uint32_t guard_flags{};
     };
 
-    struct ChildExitRecord {
-        std::uint32_t pid{};
-        std::uint32_t pgid{};
-        std::uint32_t sid{};
-        std::int32_t wait_status{};
-        std::optional<std::uint32_t> exit_code{};
-    };
+    // An exec replacement can change executable metadata, priority and
+    // process group. Carry its final state back through nested exec calls.
+    std::optional<HostChildExit> exec_exit_;
+    [[nodiscard]] HostChildExit describe_exit(const macosarm::MachContext& mach,
+                                              const macosarm::ProcessResult& result) const noexcept {
+        if (exec_exit_) return *exec_exit_;
+        HostChildExit child{mach.process_id(), mach.process_group_id(), mach.session_id(), 1 << 8};
+        child.nice = mach.process_priority();
+        child.uuid = mach.executable_uuid();
+        auto name = mach.executable_path();
+        if (const auto slash = name.rfind('/'); slash != std::string_view::npos) name.remove_prefix(slash + 1);
+        std::copy_n(name.begin(), std::min(name.size(), child.name.size() - 1), child.name.begin());
+        if (result.terminating_signal) {
+            child.wait_status = static_cast<std::int32_t>(result.terminating_signal & 0x7fU);
+        } else if (result.reason == macosarm::ProcessStopReason::exited) {
+            child.wait_status = (result.exit_status & 0xff) << 8;
+            child.exit_code = static_cast<std::uint32_t>(result.exit_status);
+        }
+        return child;
+    }
 
     // The guest descriptor table, keyed by descriptor and holding only the
     // open ones, none of them negative. macho-run enforces no RLIMIT_NOFILE
@@ -1357,7 +1370,7 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     std::unordered_map<std::uint64_t, OpenPosixSem> posix_sems_;
     std::uint64_t next_sem_handle_{0x1000ULL};
     std::optional<SpawnEnvironment> spawn_env_;
-    std::vector<ChildExitRecord> children_;
+    std::vector<HostChildExit> children_;
     // Includes descriptions retained solely by a live shared mapping.
     std::vector<std::weak_ptr<GuestFile>> all_files_;
     std::map<std::uint64_t, std::weak_ptr<SharedFileState>> shared_files_;
@@ -5771,6 +5784,8 @@ public:
         return {notes, latest, false, 0U};
     }
 
+    std::span<const HostChildExit> unreaped_children() const noexcept override { return children_; }
+
     HostChildWaitResult wait_child(std::int32_t pid, std::uint32_t options) override {
         const bool nowait = (options & 0x20U /* WNOWAIT */) != 0U;
         for (auto it = children_.begin(); it != children_.end(); ++it) {
@@ -6088,17 +6103,7 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     child_host.set_spawn_environment(child_env);
 
     const auto child_res = macosarm::run_macho_session(image.bytes, *child_backend, child_host, child_cfg);
-    std::int32_t wait_status = (1 << 8);
-    std::optional<std::uint32_t> exit_code;
-    if (child_res) {
-        if (child_res.process.terminating_signal != 0U) {
-            wait_status = static_cast<std::int32_t>(child_res.process.terminating_signal & 0x7fU);
-        } else if (child_res.process.reason == macosarm::ProcessStopReason::exited) {
-            wait_status = (child_res.process.exit_status & 0xff) << 8;
-            exit_code = static_cast<std::uint32_t>(child_res.process.exit_status);
-        }
-    }
-    children_.push_back({child_pid, child_mach.process_group_id(), child_mach.session_id(), wait_status, exit_code});
+    children_.push_back(child_host.describe_exit(child_mach, child_res ? child_res.process : macosarm::ProcessResult{}));
     return {child_pid, 0};
 }
 
@@ -6155,15 +6160,7 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
     const auto child_proc = child_threads.run_with_workloops(
         child_state, *child_backend, child_host, spawn_env_->trace_sink);
 
-    std::int32_t wait_status = (1 << 8);
-    std::optional<std::uint32_t> exit_code;
-    if (child_proc.terminating_signal != 0U) {
-        wait_status = static_cast<std::int32_t>(child_proc.terminating_signal & 0x7fU);
-    } else if (child_proc.reason == macosarm::ProcessStopReason::exited) {
-        wait_status = (child_proc.exit_status & 0xff) << 8;
-        exit_code = static_cast<std::uint32_t>(child_proc.exit_status);
-    }
-    children_.push_back({child_pid, child_mach.process_group_id(), child_mach.session_id(), wait_status, exit_code});
+    children_.push_back(child_host.describe_exit(child_mach, child_proc));
     return {child_pid, 0};
 }
 
@@ -6274,6 +6271,7 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     // image. All recoverable failures above leave the original table intact.
     exec_host.children_ = std::move(children_);
     const auto exec_res = macosarm::run_macho_session(image.bytes, *exec_backend, exec_host, exec_cfg);
+    exec_exit_ = exec_host.describe_exit(exec_mach, exec_res ? exec_res.process : macosarm::ProcessResult{});
     if (!exec_res) return {0, true, 1, 0};
     return {0, true, exec_res.process.exit_status, exec_res.process.terminating_signal};
 }

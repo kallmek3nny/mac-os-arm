@@ -171,7 +171,7 @@ def check_bitmap(data):
 LINK_PROBES = (
     "arm-extensions", "registered-ports", "port-namespace", "mach-host-task-stats", "mach-vm-shmem-remap",
     "fork-exec", "spawn", "dlopen", "jsc-jit", "coreaudio", "audio-security", "coremidi", "metal-compute", "metal-shaders",
-    "metal", "appkit-metal",
+    "metal", "appkit-metal", "posix-sem-proc-info",
 )
 
 
@@ -944,14 +944,14 @@ def main(argv=None, *, link_only=False):
                 encoding="utf-8",
             )
             plugin_o = root / "plugin.o"
-            subprocess.run([*compiler, "-fPIC", "-fno-stack-protector", "-c", str(plugin_c), "-o", str(plugin_o)], check=True, timeout=30)
+            subprocess.run([*compiler, "-fPIC", "-fno-stack-protector", "-c", str(plugin_c), "-o", str(plugin_o)], check=True, timeout=tool_timeout)
             linker = args.linker.resolve()
             flavor = [] if linker.name.startswith("ld64.lld") else ["-flavor", "darwin"]
             subprocess.run(
                 [str(linker), *flavor, "-dylib", "-arch", "arm64", "-platform_version", "macos", version, version,
                  "-install_name", "/libplugin.dylib", "-fixup_chains", "-o", str(root / "libplugin.dylib"),
                  str(plugin_o), sys_stub],
-                check=True, timeout=30,
+                check=True, timeout=tool_timeout,
             )
             stubs = [sys_stub]
         elif args.nswindow:
@@ -2435,7 +2435,7 @@ def main(argv=None, *, link_only=False):
                 encoding="utf-8",
             )
             subprocess.run([str(args.clang.resolve()), "-target", "arm64-apple-macos15", "-O2", "-ffreestanding",
-                            "-emit-llvm", "-c", str(air_src), "-o", str(air_bc)], check=True, timeout=30)
+                            "-emit-llvm", "-c", str(air_src), "-o", str(air_bc)], check=True, timeout=tool_timeout)
             bc_bytes = air_bc.read_bytes()
             def mtlb_tag(tag: bytes, payload: bytes) -> bytes:
                 return tag + struct.pack("<H", len(payload)) + payload
@@ -2479,7 +2479,7 @@ def main(argv=None, *, link_only=False):
                 encoding="utf-8",
             )
             subprocess.run([str(args.clang.resolve()), "-target", "arm64-apple-macos15", "-O2",
-                            "-emit-llvm", "-c", str(gfx_src), "-o", str(gfx_bc)], check=True, timeout=30)
+                            "-emit-llvm", "-c", str(gfx_src), "-o", str(gfx_bc)], check=True, timeout=tool_timeout)
             gbc = gfx_bc.read_bytes()
             grp_vs = (
                 mtlb_tag(b"NAME", b"air_vs\x00")
@@ -2957,7 +2957,7 @@ def main(argv=None, *, link_only=False):
         if kernel_probe:
             syscalls = Path(__file__).resolve().parent / "guest" / "darwin_syscalls.S"
             syscall_object = root / "syscalls.o"
-            subprocess.run([*compiler, "-c", str(syscalls), "-o", str(syscall_object)], check=True, timeout=30)
+            subprocess.run([*compiler, "-c", str(syscalls), "-o", str(syscall_object)], check=True, timeout=tool_timeout)
             objects.append(str(syscall_object))
         image = root / "stock-probe.arm64"
         linker = args.linker.resolve()
@@ -2967,6 +2967,18 @@ def main(argv=None, *, link_only=False):
              "-fixup_chains", "-e", "_main", "-o", str(image), *objects, *stubs],
             check=True, timeout=tool_timeout,
         )
+        if args.posix_sem_proc_info:
+            helper_src = Path(__file__).resolve().parent / "guest" / "posix_sem_helper.c"
+            helper_obj = root / "sem_helper.o"
+            helper_bin = root / "usr" / "local" / "bin" / "macosarm_sem_helper"
+            helper_bin.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run([*compiler, "-O2", "-ffreestanding", "-fno-stack-protector", "-c",
+                            str(helper_src), "-o", str(helper_obj)], check=True, timeout=tool_timeout)
+            subprocess.run(
+                [str(linker), *flavor, "-arch", "arm64", "-platform_version", "macos", version, version,
+                 "-fixup_chains", "-e", "_main", "-o", str(helper_bin), str(helper_obj), *stubs],
+                check=True, timeout=tool_timeout,
+            )
         if link_only:
             with image.open("rb") as stream:
                 header = stream.read(16)
@@ -3014,18 +3026,6 @@ def main(argv=None, *, link_only=False):
             helper_src = Path(__file__).resolve().parent / "guest" / "fifo_sendfile_helper.c"
             helper_obj = root / "fifo_helper.o"
             helper_bin = root / "usr" / "local" / "bin" / "macosarm_fifo_helper"
-            helper_bin.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run([*compiler, "-O2", "-ffreestanding", "-fno-stack-protector", "-c",
-                            str(helper_src), "-o", str(helper_obj)], check=True, timeout=30)
-            subprocess.run(
-                [str(linker), *flavor, "-arch", "arm64", "-platform_version", "macos", version, version,
-                 "-fixup_chains", "-e", "_main", "-o", str(helper_bin), str(helper_obj), *stubs],
-                check=True, timeout=30,
-            )
-        if args.posix_sem_proc_info:
-            helper_src = Path(__file__).resolve().parent / "guest" / "posix_sem_helper.c"
-            helper_obj = root / "sem_helper.o"
-            helper_bin = root / "usr" / "local" / "bin" / "macosarm_sem_helper"
             helper_bin.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run([*compiler, "-O2", "-ffreestanding", "-fno-stack-protector", "-c",
                             str(helper_src), "-o", str(helper_obj)], check=True, timeout=30)
@@ -3527,7 +3527,7 @@ def main(argv=None, *, link_only=False):
         return
     strict_stderr = (
         args.arm_extensions or args.registered_ports or args.port_namespace or args.mach_vm_shmem_remap
-        or args.spawn or args.posix_spawn_nstask
+        or args.spawn or args.posix_spawn_nstask or args.posix_sem_proc_info
         or args.mach_host_task_stats or args.fork_exec or args.host_migs_callkit_metrickit_pam_menu or args.dlopen
     )
     if result.returncode != 43 or result.stdout != expected_stdout or (strict_stderr and result.stderr):

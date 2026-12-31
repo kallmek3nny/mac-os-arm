@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -37,6 +38,8 @@ std::uint64_t read_u64(std::span<const std::byte> in, std::size_t off) {
 
 class MockSemProcHost final : public DarwinHostServices {
 public:
+    std::vector<HostChildExit> children;
+    std::span<const HostChildExit> unreaped_children() const noexcept override { return children; }
     PosixShmRegistry shm;
     struct OpenSem {
         std::shared_ptr<PosixSemState> state;
@@ -138,9 +141,89 @@ SyscallDispatchResult run_sys(
     return dispatch_darwin_syscall(st, vm, exec, host, mach, &caller, coop);
 }
 
+int check_process_list() {
+    MockSemProcHost host;
+    GuestAddressSpace vm;
+    MachContext mach;
+    mach.set_parent_process_id(707);
+    mach.set_process_group_id(809);
+    mach.set_process_priority(-3);
+    const auto me = mach.process_id();
+    const auto main = mach.main_thread_identity();
+    constexpr std::uint64_t buffer = 0x100000;
+    if (!vm.map(buffer, vm.kPageSize, Protection::read | Protection::write)) return fail("map process list");
+    host.children = {{1101, 809, 800, 0x1b00, 0x6712341bU, 7}, {1102, 900, 900, 15}};
+    host.children[0].uuid[4] = 0x55;
+    std::memcpy(host.children[0].name.data(), "child", 6);
+    const auto query = [&](unsigned call, unsigned pid, unsigned flavor, std::uint64_t arg, std::uint64_t addr,
+                           unsigned size, int expected, unsigned flags = 0, std::uint64_t ext = 0) {
+        CpuState st{};
+        st.x[0] = call;
+        st.x[1] = pid;
+        st.x[2] = flavor;
+        const auto index = flags ? 5 : 3;
+        st.x[3] = flags;
+        st.x[4] = ext;
+        st.x[index] = arg;
+        st.x[index + 1] = addr;
+        st.x[index + 2] = size;
+        return run_sys(st, vm, host, mach, flags ? kDarwinSysProcInfoExtendedId : kDarwinSysProcInfo, main) &&
+               ((st.pstate & kA64PstateCarry) != 0) == (expected < 0) &&
+               st.x[0] == static_cast<unsigned>(expected < 0 ? -expected : expected);
+    };
+    const auto list = [&](unsigned type, unsigned value, unsigned size, std::initializer_list<unsigned> expected) {
+        std::array<std::byte, 16> bytes{};
+        bytes.fill(std::byte{0x71});
+        if (!vm.write(buffer, bytes) || !query(1, type, value, 0, buffer, size, static_cast<int>(expected.size()) * 4) ||
+            !vm.read(buffer, bytes)) return false;
+        std::size_t used = 0;
+        for (auto pid : expected) {
+            if (read_u32(bytes, used) != pid) return false;
+            used += 4;
+        }
+        for (; used < bytes.size(); ++used) if (bytes[used] != std::byte{0x71}) return false;
+        return true;
+    };
+    if (!query(1, 1, 0, 0, 0, 0, 92) || !query(1, 6, 0, 0, 0, 0, 92) ||
+        !query(1, 1, 0, 0, buffer, 3, -12) || !query(1, 1, 0, 0, buffer + vm.kPageSize - 4, 8, -14)) {
+        return fail("listpids estimate, short buffer and failed copyout");
+    }
+    if (!list(1, 0, 16, {me, 1101, 1102}) || !list(1, 0, 11, {me, 1101}) ||
+        !list(2, 809, 16, {me, 1101}) || !list(2, 900, 16, {1102}) || !list(2, me, 16, {}) ||
+        !list(6, me, 7, {1101}) || !list(6, me, 16, {1101, 1102}) || !list(6, 707, 16, {me}) ||
+        !list(6, 1, 16, {}) || !list(7, 0, 16, {}) || !list(4, 501, 16, {me, 1101, 1102}) ||
+        !list(5, 0, 16, {}) || !list(1, 0, UINT32_MAX, {me, 1101, 1102})) return fail("listpids filters and bounds");
+
+    std::array<std::byte, 192> record{};
+    if (!query(2, 1101, 3, 0, buffer, 136, -3) || !query(2, 1101, 4, 1, buffer, 96, -3) ||
+        !query(2, 1101, 3, 1, buffer, 135, -12) || !query(2, 1101, 18, 1, buffer, 192, 192, 2, 1101) ||
+        !vm.read(buffer, record) || read_u32(record, 4) != 5 || read_u32(record, 8) != 0x12341b00U ||
+        read_u32(record, 12) != 1101 || read_u32(record, 16) != me || read_u32(record, 100) != 809 ||
+        read_u32(record, 116) != 7 || std::memcmp(record.data() + 64, "child", 6) ||
+        record[140] != std::byte{0x55} || read_u64(record, 152) != 1101 || read_u64(record, 160) != me) {
+        return fail("unreaped child opt-in, BSD identity, exit status and unique fields");
+    }
+    std::array<std::byte, 56> unique{};
+    if (!query(2, 1101, 17, 1, buffer, 56, 56, 1, 1) || !vm.read(buffer, unique) ||
+        std::memcmp(unique.data(), record.data() + 136, unique.size()) ||
+        !query(2, 1101, 17, 1, buffer, 56, -3, 2, (1ULL << 32) | 1101) ||
+        !query(2, me, 3, 0, buffer, 136, -3, 1, 2) || !query(2, me, 17, 0, buffer, 56, 56) ||
+        !vm.read(buffer, unique) || read_u64(unique, 24) != 707 ||
+        !query(2, me, 3, 0, buffer, 136, 136) || !vm.read(buffer, record) || read_u32(record, 116) != 0xfffffffdU ||
+        !query(2, 1102, 13, 1, buffer, 64, 64) || !vm.read(buffer, record) || read_u32(record, 0) != 1102 ||
+        read_u32(record, 4) != me || read_u32(record, 8) != 900 || read_u32(record, 12) != 5 ||
+        !query(2, 1102, 3, 1, buffer, 136, 136) || !vm.read(buffer, record) || read_u32(record, 8) != 15) {
+        return fail("libproc ID comparison, short records and signal status");
+    }
+    host.children.clear();
+    if (!list(6, me, 16, {}) || !query(2, 1101, 3, 1, buffer, 136, -3)) return fail("reaped child still visible");
+    return 0;
+}
+
 } // namespace
 
 int main() {
+    if (check_process_list()) return 1;
     MockSemProcHost host;
     GuestAddressSpace vm;
     MachContext mach;

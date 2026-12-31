@@ -13,6 +13,7 @@ extern long darwin_getpgrp(void);
 extern long darwin_umask(unsigned);
 extern long darwin_setpriority(int, int, int);
 extern long darwin_getpriority(int, int);
+extern long darwin_proc_info(int, int, int, unsigned long, void *, int);
 extern long darwin_read(int, void *, unsigned long);
 extern long darwin_write(int, const void *, unsigned long);
 
@@ -80,6 +81,12 @@ static int relay(const char *role) {
         return 29;
     }
     for (unsigned i = 1; i < sizeof(identity); ++i) if (role[i] != identity[i]) return 30;
+    // The parent must see the replacement's final nice value. It differs
+    // from the original child's inherited value of 7.
+    if (darwin_setpriority(0, 0, 9)) return 33;
+    unsigned bsd[34];
+    if (darwin_proc_info(2, (int)darwin_getpid(), 3, 0, bsd, sizeof(bsd)) != 136 ||
+        bsd[4] != (unsigned)darwin_getppid() || bsd[25] != (unsigned)darwin_getpgrp() || bsd[29] != 9) return 34;
     if (role[0] == 'k') {
         (void)darwin_kill((int)darwin_getpid(), 15);
         return 31;
@@ -92,8 +99,14 @@ static int check_relay(const char *role, unsigned code, unsigned value, int pack
     unsigned info[26]; // Darwin LP64 siginfo_t
     if (launch(&pid, 0, role) || pid <= 0 ||
         darwin_waitid(1, (unsigned)pid, info, 0x24 /* WEXITED | WNOWAIT */)) return 0;
+    unsigned child[34]; // PROC_PIDTBSDINFO
+    if (darwin_proc_info(2, pid, 3, 0, child, sizeof(child)) != -3 /* ESRCH */ ||
+        darwin_proc_info(2, pid, 3, 1, child, sizeof(child)) != 136 || child[1] != 5 ||
+        child[2] != (unsigned)packed || child[3] != (unsigned)pid || child[4] != (unsigned)darwin_getpid() ||
+        child[25] != (unsigned)darwin_getpgrp() || child[29] != 9) return 0;
     return info[0] == 20 && info[2] == code && info[3] == (unsigned)pid && info[5] == value &&
-           darwin_wait4(pid, &status, 0, 0) == pid && status == packed;
+           darwin_wait4(pid, &status, 0, 0) == pid && status == packed &&
+           darwin_proc_info(2, pid, 3, 1, child, sizeof(child)) == -3;
 }
 
 int main(int argc, char **argv) {
@@ -104,10 +117,13 @@ int main(int argc, char **argv) {
         if (argv[1][0] == 'e') {
             // SETEXEC replaces the original process-group leader. The old
             // image left one completed child for the new image to reap.
-            int status = -1;
+            int status = -1, child = -1;
+            const int me = (int)darwin_getpid();
             if (darwin_getpid() != darwin_getpgrp() || darwin_getppid() != 1) return 26;
-            if (darwin_wait4(-1, &status, 0, 0) <= 0 || status != 0x2b00 ||
+            if (darwin_proc_info(1, 6, me, 0, &child, sizeof(child)) != 4 || child <= 0 || child == me) return 35;
+            if (darwin_wait4(-1, &status, 0, 0) != child || status != 0x2b00 ||
                 darwin_wait4(-1, &status, 1, 0) != -10 /* ECHILD */) return 27;
+            if (darwin_proc_info(1, 6, me, 0, &child, sizeof(child))) return 36;
         } else if (darwin_getpid() == darwin_getppid() || darwin_getppid() != darwin_getpgrp()) {
             return 28;
         }

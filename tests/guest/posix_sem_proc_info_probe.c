@@ -21,8 +21,10 @@ typedef uint16_t mode_t;
 #define SOCK_STREAM 1
 
 #define PROC_ALL_PIDS           1
+#define PROC_PPID_ONLY          6
 #define PROC_PIDLISTFDS         1
 #define PROC_PIDTASKALLINFO     2
+#define PROC_PIDTBSDINFO        3
 #define PROC_PIDTASKINFO        4
 #define PROC_PIDLISTTHREADS     6
 #define PROC_PIDVNODEPATHINFO   9
@@ -205,8 +207,20 @@ int main(void) {
     char* spawn_env[1] = {0};
     pid_t child = -1;
     if (posix_spawn(&child, helper_path, 0, 0, spawn_argv, spawn_env) != 0 || child <= 0) return 15;
+    // Stock libproc sees the completed child until waitpid consumes it.
+    // A nonzero argument opts the BSD-info query into zombie lookup.
+    pid_t listed[2] = {-1, -1};
+    const uint32_t parent = (uint32_t)getpid();
+    struct proc_bsdinfo child_info;
+    if (proc_listpids(PROC_PPID_ONLY, parent, listed, sizeof(listed)) != (int)sizeof(pid_t) ||
+        listed[0] != child || listed[1] != -1) return 51;
+    if (proc_pidinfo(child, PROC_PIDTBSDINFO, 1, &child_info, sizeof(child_info)) != (int)sizeof(child_info) ||
+        child_info.pbi_pid != (uint32_t)child || child_info.pbi_ppid != parent || child_info.pbi_status != 5 ||
+        child_info.pbi_xstatus || strcmp(child_info.pbi_name, "macosarm_sem_helper")) return 52;
     int wstatus = 0;
     if (waitpid(child, &wstatus, 0) != child || wstatus != 0) return 16;
+    if (proc_listpids(PROC_PPID_ONLY, parent, listed, sizeof(listed)) != 0 ||
+        proc_pidinfo(child, PROC_PIDTBSDINFO, 1, &child_info, sizeof(child_info)) > 0) return 53;
 
     /* Child posted twice -> trywait + wait succeed, 3rd trywait -> EAGAIN */
     if (sem_trywait(xsem) != 0) return 17;

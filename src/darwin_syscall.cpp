@@ -4679,6 +4679,55 @@ void deliver_mach_event(MachContext& context, GuestAddressSpace& memory, const M
     }
 }
 
+// proc_info.c walks allproc before zombproc. Our serialized guest namespace
+// contains the caller and its unreaped children, never host processes.
+void list_guest_pids(CpuState& state, GuestAddressSpace& memory, const MachContext& context,
+                     std::span<const DarwinHostServices::HostChildExit> children,
+                     std::uint32_t type, std::uint32_t value, std::uint64_t buffer, std::uint32_t size) {
+    constexpr std::size_t width = sizeof(std::uint32_t);
+    constexpr std::size_t extra = 20; // XNU reserves space for new processes between queries.
+    if (children.size() > INT32_MAX / width - extra - 1) {
+        set_error(state, kDarwinErrnoEoverflow);
+        return;
+    }
+    if (!buffer) {
+        set_success(state, (children.size() + 1 + extra) * width);
+        return;
+    }
+    if (size < width) {
+        set_error(state, kDarwinErrnoEnomem);
+        return;
+    }
+    const auto matches = [&](std::uint32_t group, std::uint32_t parent) {
+        switch (type) {
+        case 1: return true; // PROC_ALL_PIDS
+        case 2: return group == value;
+        case 4: case 5: return value == kDarwinSyntheticUserId;
+        case 6: return parent == value;
+        default: return false; // No device-number or kdebug associations.
+        }
+    };
+    const auto cap = std::min(children.size() + 1, size / width);
+    try {
+        std::vector<std::byte> out(cap * width);
+        std::size_t used = 0;
+        if (matches(context.process_group_id(), context.parent_process_id())) {
+            store_guest_word(out, used, context.process_id(), width);
+            used += width;
+        }
+        for (const auto& child : children) {
+            if (used == out.size()) break;
+            if (!matches(child.pgid, context.process_id())) continue;
+            store_guest_word(out, used, child.pid, width);
+            used += width;
+        }
+        if (!used || memory.write(buffer, std::span{out}.first(used))) set_success(state, used);
+        else set_error(state, kDarwinErrnoEfault);
+    } catch (const std::bad_alloc&) {
+        set_error(state, kDarwinErrnoEnomem);
+    }
+}
+
 [[nodiscard]] SyscallDispatchResult finish_exec(CpuState& state, std::uint64_t number,
                                                 DarwinHostServices::HostExecResult result) {
     if (!result.executed || result.error) {
@@ -6034,12 +6083,10 @@ SyscallDispatchResult dispatch_darwin_syscall(
         constexpr std::uint32_t fd_vnode_info = 1, fd_vnode_path_info = 2, fd_socket_info = 3,
                                 fd_psem_info = 4, fd_pshm_info = 5, fd_pipe_info = 6, fd_kqueue_info = 7;
         const bool is_ext = (syscall_number == kDarwinSysProcInfoExtendedId);
-        if (is_ext) {
-            const auto flags = static_cast<std::uint32_t>(state.x[3]);
-            if ((flags & 3U) == 3U) { // PIF_COMPARE_IDVERSION | PIF_COMPARE_UNIQUEID
-                set_error(state, kDarwinErrnoEinval);
-                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-            }
+        const auto compare = is_ext ? (static_cast<std::uint32_t>(state.x[3]) & 3U) : 0U;
+        if (compare == 3U) { // PIF_COMPARE_IDVERSION | PIF_COMPARE_UNIQUEID
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
         const auto callnum = static_cast<std::uint32_t>(state.x[0]);
         const auto pid = static_cast<std::uint32_t>(state.x[1]);
@@ -6048,26 +6095,84 @@ SyscallDispatchResult dispatch_darwin_syscall(
         const std::uint64_t buffer = is_ext ? state.x[6] : state.x[4];
         const auto bufsize = static_cast<std::int32_t>(is_ext ? state.x[7] : state.x[5]);
 
-        const auto fill_bsd_info = [&](std::span<std::byte> info) {
-            store_guest_word(info, 0, 0x10U, 4); // PROC_FLAG_LP64
-            store_guest_word(info, 4, 2U, 4);    // SRUN
-            store_guest_word(info, 12, context.process_id(), 4);
-            store_guest_word(info, 16, context.parent_process_id(), 4);
-            store_guest_word(info, 20, kDarwinSyntheticUserId, 4);
-            store_guest_word(info, 24, kDarwinSyntheticGroupId, 4);
-            store_guest_word(info, 28, kDarwinSyntheticUserId, 4);
-            store_guest_word(info, 32, kDarwinSyntheticGroupId, 4);
-            store_guest_word(info, 36, kDarwinSyntheticUserId, 4);
-            store_guest_word(info, 40, kDarwinSyntheticGroupId, 4);
-            const auto full = context.executable_path();
+        if (callnum == list_pids) {
+            list_guest_pids(state, address_space, context, host.unreaped_children(), pid, flavor, buffer,
+                            static_cast<std::uint32_t>(bufsize));
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+
+        // Only four PIDINFO flavors accept a nonzero argument requesting a
+        // zombie. Never satisfy task, descriptor or VM queries from the parent.
+        const DarwinHostServices::HostChildExit* zombie = nullptr;
+        const auto identity_size = flavor == bsd_info ? 136U : flavor == short_bsd_info ? 64U :
+            flavor == unique_identifier ? 56U : flavor == bsd_info_with_uniqid ? 192U : 0U;
+        if (callnum == pid_info) {
+            if (static_cast<std::uint32_t>(bufsize) < identity_size) {
+                set_error(state, kDarwinErrnoEnomem);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+            if (pid != context.process_id() && identity_size && arg) {
+                for (const auto& child : host.unreaped_children()) {
+                    if (child.pid == pid) { zombie = &child; break; }
+                }
+            }
+            // Guest PIDs are monotonically allocated and never recycled.
+            // Version 1 and the PID-as-unique-ID match the records below.
+            if ((pid != context.process_id() && !zombie) || (compare == 1 && state.x[4] != 1) ||
+                (compare == 2 && state.x[4] != pid)) {
+                set_error(state, kDarwinErrnoEsrch);
+                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+            }
+        }
+        const auto parent_pid = zombie ? context.process_id() : context.parent_process_id();
+        const auto fill_unique = [&](std::span<std::byte> info) {
+            const auto uuid = std::as_bytes(std::span{zombie ? zombie->uuid : context.executable_uuid()});
+            std::copy(uuid.begin(), uuid.end(), info.begin());
+            store_guest_word(info, 16, pid, 8);
+            store_guest_word(info, 24, parent_pid, 8);
+            store_guest_word(info, 32, 1, 4);
+            store_guest_word(info, 36, 1, 4);
+        };
+        const auto fill_bsd_info = [&](std::span<std::byte> info, bool compact = false) {
+            const auto full = zombie ? std::string_view(zombie->name.data(), zombie->name.size()) : context.executable_path();
             const auto slash = full.rfind('/');
             const auto base = slash == std::string_view::npos ? full : full.substr(slash + 1);
-            const std::size_t comm_n = std::min<std::size_t>(base.size(), 15U);
-            const std::size_t name_n = std::min<std::size_t>(base.size(), 31U);
-            for (std::size_t i = 0; i < comm_n; ++i) info[48 + i] = static_cast<std::byte>(static_cast<unsigned char>(base[i]));
-            for (std::size_t i = 0; i < name_n; ++i) info[64 + i] = static_cast<std::byte>(static_cast<unsigned char>(base[i]));
-            store_guest_word(info, 100, context.process_group_id(), 4); // pbi_pgid
+            const auto bytes = std::as_bytes(std::span{base.data(), base.size()});
+            const auto group = zombie ? zombie->pgid : context.process_group_id();
+            const auto flags = 0x10U | (zombie ? 4U : 0U); // PROC_FLAG_LP64, PROC_FLAG_INEXIT
+            store_guest_word(info, compact ? 32 : 0, flags, 4);
+            store_guest_word(info, compact ? 12 : 4, zombie ? 5 : 2, 4); // SZOMB or SRUN
+            store_guest_word(info, compact ? 0 : 12, pid, 4);
+            store_guest_word(info, compact ? 4 : 16, parent_pid, 4);
+            store_guest_word(info, compact ? 8 : 100, group, 4);
+            for (std::size_t offset = compact ? 36 : 20, i = 0; i < 3; ++i, offset += 8) {
+                store_guest_word(info, offset, kDarwinSyntheticUserId, 4);
+                store_guest_word(info, offset + 4, kDarwinSyntheticGroupId, 4);
+            }
+            std::copy_n(bytes.begin(), std::min<std::size_t>(15, bytes.size()), info.begin() + (compact ? 16 : 48));
+            if (compact) return;
+            std::copy_n(bytes.begin(), std::min<std::size_t>(31, bytes.size()), info.begin() + 64);
+            if (zombie) {
+                const auto status = zombie->exit_code ? *zombie->exit_code << 8 : static_cast<std::uint32_t>(zombie->wait_status);
+                store_guest_word(info, 8, status, 4);
+            }
+            store_guest_word(info, 108, UINT32_MAX, 4); // NODEV
+            store_guest_word(info, 116, static_cast<std::uint32_t>(zombie ? zombie->nice : context.process_priority()), 4);
         };
+
+        if (callnum == pid_info && identity_size) {
+            std::array<std::byte, 192> storage{};
+            const auto out = std::span{storage}.first(identity_size);
+            if (flavor == unique_identifier) {
+                fill_unique(out);
+            } else {
+                fill_bsd_info(out, flavor == short_bsd_info);
+                if (flavor == bsd_info_with_uniqid) fill_unique(out.subspan(136));
+            }
+            if (address_space.write(buffer, out)) set_success(state, out.size());
+            else set_error(state, kDarwinErrnoEfault);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
 
         const auto fill_task_info = [&](std::span<std::byte> info) {
             const auto ports = context.active_thread_ports();
@@ -6126,33 +6231,6 @@ SyscallDispatchResult dispatch_darwin_syscall(
                 out[0x98U + i] = static_cast<std::byte>(static_cast<unsigned char>(p[i]));
             }
         };
-
-        if (callnum == list_pids) {
-            // PROC_INFO_CALL_LISTPIDS(1, type=pid, typeinfo=flavor, 0, buffer, bufsize)
-            const std::uint32_t type = pid;
-            const std::uint32_t typeinfo = flavor;
-            bool match = false;
-            if (type == 1U /* PROC_ALL_PIDS */) match = true;
-            else if (type == 2U /* PROC_PGRP_ONLY */) match = (typeinfo == context.process_id());
-            else if (type == 3U /* PROC_TTY_ONLY */) match = false;
-            else if (type == 4U /* PROC_UID_ONLY */ || type == 5U /* PROC_RUID_ONLY */) match = (typeinfo == kDarwinSyntheticUserId);
-            else if (type == 6U /* PROC_PPID_ONLY */) match = (typeinfo == kDarwinSyntheticParentProcessId);
-            else {
-                set_error(state, kDarwinErrnoEinval);
-                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-            }
-            if (buffer == 0U || bufsize <= 0) {
-                set_success(state, match ? 4U : 0U);
-            } else if (!match || bufsize < 4) {
-                set_success(state, 0U);
-            } else {
-                std::array<std::byte, 4> out{};
-                store_guest_word(out, 0, context.process_id(), 4);
-                if (address_space.write(buffer, out)) set_success(state, 4U);
-                else set_error(state, kDarwinErrnoEfault);
-            }
-            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-        }
 
         if (callnum == pid_fd_info) {
             if (pid != context.process_id()) {
@@ -6400,10 +6478,6 @@ SyscallDispatchResult dispatch_darwin_syscall(
             set_error(state, kDarwinErrnoEinval);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
-        if (pid != context.process_id()) {
-            set_error(state, kDarwinErrnoEsrch);
-            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-        }
         if (flavor == list_fds) {
             const auto fds = host.list_open_descriptors();
             if (buffer == 0U || bufsize <= 0) {
@@ -6530,21 +6604,6 @@ SyscallDispatchResult dispatch_darwin_syscall(
                 if (address_space.write(buffer, info)) set_success(state, info.size());
                 else set_error(state, kDarwinErrnoEfault);
             }
-        } else if (flavor == bsd_info_with_uniqid) {
-            std::array<std::byte, 192> info{};
-            if (bufsize < static_cast<std::int32_t>(info.size())) {
-                set_error(state, kDarwinErrnoEnomem);
-            } else {
-                fill_bsd_info(std::span{info}.first(136U));
-                const auto uuid = std::as_bytes(std::span{context.executable_uuid()});
-                std::copy(uuid.begin(), uuid.end(), info.begin() + 136);
-                store_guest_word(info, 136U + 16U, context.process_id(), 8U);
-                store_guest_word(info, 136U + 24U, context.parent_process_id(), 8U);
-                store_guest_word(info, 136U + 32U, 1U, 4U);
-                store_guest_word(info, 136U + 36U, 1U, 4U);
-                if (address_space.write(buffer, info)) set_success(state, info.size());
-                else set_error(state, kDarwinErrnoEfault);
-            }
         } else if (flavor == coalition_info) {
             std::array<std::byte, 40> info{}; // uint64_t coalition_id[2] + reserved[3]
             if (bufsize < static_cast<std::int32_t>(info.size())) {
@@ -6592,20 +6651,6 @@ SyscallDispatchResult dispatch_darwin_syscall(
                 if (address_space.write(buffer, out)) set_success(state, kSize);
                 else set_error(state, kDarwinErrnoEfault);
             }
-        } else if (flavor == unique_identifier) {
-            std::array<std::byte, 56> info{};
-            if (bufsize < static_cast<std::int32_t>(info.size())) {
-                set_error(state, kDarwinErrnoEnomem);
-            } else {
-                const auto uuid = std::as_bytes(std::span{context.executable_uuid()});
-                std::copy(uuid.begin(), uuid.end(), info.begin());
-                store_guest_word(info, 16, context.process_id(), 8);
-                store_guest_word(info, 24, kDarwinSyntheticParentProcessId, 8);
-                store_guest_word(info, 32, 1, 4);
-                store_guest_word(info, 36, 1, 4);
-                if (address_space.write(buffer, info)) set_success(state, info.size());
-                else set_error(state, kDarwinErrnoEfault);
-            }
         } else if (flavor == pid_path_info) {
             if (bufsize < 1024) {
                 set_error(state, kDarwinErrnoEnomem);
@@ -6615,39 +6660,6 @@ SyscallDispatchResult dispatch_darwin_syscall(
                 std::vector<std::byte> out(n + 1U, std::byte{0});
                 for (std::size_t i = 0; i < n; ++i) out[i] = static_cast<std::byte>(static_cast<unsigned char>(path[i]));
                 if (address_space.write(buffer, out)) set_success(state, n);
-                else set_error(state, kDarwinErrnoEfault);
-            }
-        } else if (flavor == bsd_info) {
-            std::array<std::byte, 136> info{};
-            if (bufsize < static_cast<std::int32_t>(info.size())) {
-                set_error(state, kDarwinErrnoEnomem);
-            } else {
-                fill_bsd_info(info);
-                if (address_space.write(buffer, info)) set_success(state, info.size());
-                else set_error(state, kDarwinErrnoEfault);
-            }
-        } else if (flavor == short_bsd_info) {
-            std::array<std::byte, 64> info{};
-            if (bufsize < static_cast<std::int32_t>(info.size())) {
-                set_error(state, kDarwinErrnoEnomem);
-            } else {
-                store_guest_word(info, 0, context.process_id(), 4);
-                store_guest_word(info, 4, context.parent_process_id(), 4);
-                store_guest_word(info, 8, context.process_group_id(), 4);
-                store_guest_word(info, 12, 2U, 4); // SRUN
-                const auto full = context.executable_path();
-                const auto slash = full.rfind('/');
-                const auto base = slash == std::string_view::npos ? full : full.substr(slash + 1);
-                const std::size_t comm_n = std::min<std::size_t>(base.size(), 15U);
-                for (std::size_t i = 0; i < comm_n; ++i) info[16 + i] = static_cast<std::byte>(static_cast<unsigned char>(base[i]));
-                store_guest_word(info, 32, 0x10U, 4); // PROC_FLAG_LP64
-                store_guest_word(info, 36, kDarwinSyntheticUserId, 4);
-                store_guest_word(info, 40, kDarwinSyntheticGroupId, 4);
-                store_guest_word(info, 44, kDarwinSyntheticUserId, 4);
-                store_guest_word(info, 48, kDarwinSyntheticGroupId, 4);
-                store_guest_word(info, 52, kDarwinSyntheticUserId, 4);
-                store_guest_word(info, 56, kDarwinSyntheticGroupId, 4);
-                if (address_space.write(buffer, info)) set_success(state, info.size());
                 else set_error(state, kDarwinErrnoEfault);
             }
         } else if (flavor == region_info || flavor == region_path_info ||
