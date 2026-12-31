@@ -12,7 +12,9 @@
 namespace macosarm {
 namespace {
 
-enum class Action { branch, name, next, name2oid, format, description, integer, quad, string, physical_memory, boottime, clockrate, loadavg, swapusage, processes };
+enum class Action { branch, name, next, name2oid, format, description, integer, quad, string, physical_memory,
+                    boottime, clockrate, loadavg, swapusage, processes, procargs };
+constexpr std::size_t kArgMax = 1024 * 1024; // XNU_TARGET_OS_OSX, bsd/sys/syslimits.h
 constexpr std::uint32_t readable = 0x80000000U, writable = 0x40000000U, anybody = 0x10000000U, masked = 0x04000000U;
 
 struct Node {
@@ -27,7 +29,7 @@ struct Node {
     [[nodiscard]] std::span<const std::int32_t> oid() const { return {path.data(), depth}; }
     [[nodiscard]] bool has_tail() const {
         return action == Action::name || action == Action::next || action == Action::format ||
-               action == Action::description || action == Action::processes;
+               action == Action::description || action == Action::processes || action == Action::procargs;
     }
     [[nodiscard]] std::uint32_t kind() const {
         const auto type = action == Action::integer ? 2U : action == Action::string ? 3U :
@@ -65,7 +67,7 @@ constexpr Node nodes[] = {
     {{1, 5}, 2, "kern.maxvnodes", Action::integer, 263168, "", "Maximum cached vnodes"},
     {{1, 6}, 2, "kern.maxproc", Action::integer, 4096, "", "Maximum simultaneous processes"},
     {{1, 7}, 2, "kern.maxfiles", Action::integer, 122880, "", "Maximum open files system-wide"},
-    {{1, 8}, 2, "kern.argmax", Action::integer, 1048576, "", "Maximum bytes of arguments to exec"},
+    {{1, 8}, 2, "kern.argmax", Action::integer, kArgMax, "", "Maximum bytes of arguments to exec"},
     {{1, 10}, 2, "kern.hostname", Action::string, 0, "macosarm", "Guest host name"},
     {{1, 12}, 2, "kern.clockrate", Action::clockrate, 0, "", "Kernel clock rates"},
     {{1, 14}, 2, "kern.proc", Action::branch, 0, "", "Guest processes"},
@@ -85,9 +87,11 @@ constexpr Node nodes[] = {
     {{1, 20}, 2, "kern.saved_ids", Action::integer, 1, "", "POSIX saved set-IDs supported"},
     {{1, 21}, 2, "kern.boottime", Action::boottime, 0, "", "System boot time"},
     {{1, 29}, 2, "kern.maxfilesperproc", Action::integer, std::numeric_limits<std::int32_t>::max(), "", "Guest descriptor-table integer ceiling"},
+    {{1, 38}, 2, "kern.procargs", Action::procargs, 0, "", "Legacy process arguments"},
     {{1, 46}, 2, "kern.aiomax", Action::integer, kDarwinAioMax, "", "System-wide POSIX AIO request ceiling"},
     {{1, 47}, 2, "kern.aioprocmax", Action::integer, kDarwinAioProcessMax, "", "Per-process POSIX AIO request ceiling"},
     {{1, 48}, 2, "kern.aiothreads", Action::integer, kDarwinAioThreads, "", "POSIX AIO worker thread ceiling"},
+    {{1, 49}, 2, "kern.procargs2", Action::procargs, 0, "", "Process arguments including argc"},
     {{1, 59}, 2, "kern.usrstack64", Action::quad, 0x0000000700800000LL, "", "Guest 64-bit main stack top"},
     {{1, 65}, 2, "kern.osversion", Action::string, 0, "26A428", "Guest OS build version"},
     {{1, 1000}, 2, "kern.osproductversion", Action::string, 0, "27.0", "Guest macOS product version"},
@@ -581,40 +585,81 @@ constexpr std::size_t kKinfoSize = 648;
     return 0;
 }
 
-[[nodiscard]] std::vector<std::byte> build_darwin_procargs(const MachContext* context, bool include_argc) {
-    // XNU bsd/kern/kern_sysctl.c sysctl_procargsx:
-    //   [int32_t argc (KERN_PROCARGS2 only)]
-    //   exec_path\0 [zero-padding to 8-byte boundary, at least 1 NUL]
-    //   argv[0]\0 ... argv[argc-1]\0
-    //   envp[0]\0 ... envp[k-1]\0 \0
-    const std::string exec_path = (context && !context->executable_path().empty())
-        ? std::string(context->executable_path())
-        : std::string("/guest");
-    std::vector<std::string> args;
-    if (context && !context->executable_arguments().empty()) {
-        args = context->executable_arguments();
-    } else {
-        args.push_back(exec_path);
+// XNU sysctl_procargsx reads the target stack. Reconstruct only the guest's
+// recorded startup strings; the host's environment is never a fallback.
+[[nodiscard]] std::uint32_t write_procargs(Output& output, const MachContext* context,
+                                          std::span<const std::int32_t> tail, bool include_argc) {
+    const auto pid = context ? context->process_id() : 0x10000U;
+    if (tail.empty() || static_cast<std::uint32_t>(tail[0]) != pid) return kDarwinErrnoEinval;
+    const std::size_t prefix = include_argc ? 4 : 0;
+    if (output.address && (output.capacity <= prefix || output.capacity - prefix > kArgMax)) return kDarwinErrnoEinval;
+
+    const auto path = context && !context->executable_path().empty() ? context->executable_path() : std::string_view{"/guest"};
+    if (path.size() >= kDarwinMaxPathLength) return kDarwinErrnoEnametoolong;
+    const auto args = context ? std::span{context->executable_arguments()} : std::span<const std::string>{};
+    const auto env = context ? std::span{context->executable_environment()} : std::span<const std::string>{};
+    // exec_save_path's 16-byte executable_path= key is stripped before
+    // copyout. LP64 padding is relative to the string area, excluding argc.
+    const auto align8 = [](std::size_t n) { return (n + 7) & ~std::size_t{7}; };
+    const auto argv_offset = align8(path.size() + 1);
+    std::size_t arg_bytes = args.empty() ? path.size() + 1 : 0;
+    for (const auto list : {args, env}) {
+        for (const auto& s : list) {
+            if (s.size() >= kArgMax - arg_bytes) return kDarwinErrnoEoverflow;
+            arg_bytes += s.size() + 1;
+        }
     }
-    std::vector<std::byte> out;
-    const auto push_str = [&](std::string_view s) {
-        for (char c : s) out.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
-        out.push_back(std::byte{0});
+    const auto length = argv_offset + align8(arg_bytes + 1);
+    if (!output.address) {
+        output.used = length + (include_argc ? prefix : kDarwinMaxPathLength + 6 * 4);
+        return 0;
+    }
+
+    std::vector<std::byte> strings(length);
+    std::size_t offset = 0;
+    const auto append = [&](std::string_view s) {
+        const auto bytes = std::as_bytes(std::span{s.data(), s.size()});
+        std::copy(bytes.begin(), bytes.end(), strings.data() + offset);
+        offset += s.size() + 1;
     };
+    append(path);
+    offset = argv_offset;
+    if (args.empty()) append(path);
+    for (const auto& s : args) append(s);
+    for (const auto& s : env) append(s);
+
+    const auto capacity = static_cast<std::size_t>(output.capacity - prefix);
+    auto data = std::span{strings};
+    if (capacity < length) {
+        // Preserve XNU's historical short read: return a suffix, zeroing
+        // the last round_page(capacity) - capacity bytes of the stack copy.
+        constexpr std::size_t page = GuestAddressSpace::kPageSize;
+        data = data.last(capacity);
+        const auto zeros = std::min(capacity, (page - capacity % page) % page);
+        std::ranges::fill(data.last(zeros), std::byte{});
+    }
     if (include_argc) {
-        const auto argc = static_cast<std::uint32_t>(args.size());
-        for (std::size_t i = 0; i < 4U; ++i) out.push_back(static_cast<std::byte>((argc >> (i * 8U)) & 0xffU));
+        const auto argc = args.empty() ? 1 : static_cast<std::int64_t>(args.size());
+        if (const auto error = output.number(argc, 4)) return error;
     }
-    push_str(exec_path);
-    // Align past exec_path\0 with at least one extra NUL padding byte (matching XNU).
-    out.push_back(std::byte{0});
-    while ((out.size() & 7U) != 0U) out.push_back(std::byte{0});
-    for (const auto& a : args) push_str(a);
-    if (context) {
-        for (const auto& e : context->executable_environment()) push_str(e);
+    if (const auto error = output.write(data)) return error;
+    if (include_argc) return 0;
+
+    // Legacy KERN_PROCARGS appends three tagged words, the executable path
+    // and a zero word only when the entire aligned extension fits.
+    const auto pad = (0U - (output.address + output.used)) & 3U;
+    const auto path_bytes = path.size() + 1;
+    const auto path_pad = (0U - path_bytes) & 3U;
+    const auto extra = pad + 16 + path_bytes + path_pad;
+    if ((capacity & ~std::size_t{3}) < output.used + extra) return 0;
+    output.used += pad;
+    for (auto word : {0U, 0xbfff0000U, 0U}) {
+        if (const auto error = output.number(word, 4)) return error;
     }
-    out.push_back(std::byte{0});
-    return out;
+    if (const auto error = output.write(data.first(path_bytes))) return error;
+    if (const auto error = output.number(0, 4)) return error;
+    output.used += path_pad;
+    return 0;
 }
 
 } // namespace
@@ -661,21 +706,6 @@ SyscallDispatchResult dispatch_darwin_sysctl(
             count = node->depth;
             std::copy(node->oid().begin(), node->oid().end(), components.begin());
         } else {
-            // CTL_KERN (1) / KERN_PROCARGS (38) | KERN_PROCARGS2 (49) / pid
-            if (count == 3U && components[0] == 1 && (components[1] == 38 || components[1] == 49)) {
-                if (new_address != 0 && new_length != 0) return finish(kDarwinErrnoEperm);
-                const std::uint32_t self_pid = context ? context->process_id() : 0x10000U;
-                if (static_cast<std::uint32_t>(components[2]) != self_pid) return finish(kDarwinErrnoEinval);
-                const auto blob = build_darwin_procargs(context, components[1] == 49);
-                Output output{memory, old_address, capacity, 0};
-                const auto err = output.write(blob);
-                if (err != 0 && err != kDarwinErrnoEnomem) return finish(err);
-                if (length_address != 0) {
-                    const auto bytes = word_bytes(output.used);
-                    if (!memory.write(length_address, bytes)) return finish(kDarwinErrnoEfault);
-                }
-                return finish(err);
-            }
             // CTL_NET (4) / PF_ROUTE (17) / 0 / af / NET_RT_IFLIST (3) | NET_RT_IFLIST2 (6) / ifindex
             if (count == 6U && components[0] == 4 && components[1] == 17 &&
                 (components[4] == 3 || components[4] == 6)) {
@@ -704,6 +734,7 @@ SyscallDispatchResult dispatch_darwin_sysctl(
         std::uint32_t error = 0;
         switch (node->action) {
         case Action::processes: error = write_processes(output, node->path[2], tail, context, host); break;
+        case Action::procargs: error = write_procargs(output, context, tail, node->path[1] == 49); break;
         case Action::integer: error = output.number(node->value, 4); break;
         case Action::quad: error = output.number(node->value, 8); break;
         case Action::string: error = output.string(node->text, true); break;

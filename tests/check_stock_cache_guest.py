@@ -122,7 +122,7 @@ def check_files(runner, cache, sysroot, timeout=120):
         root = Path(directory)
         for name in ('usr/lib/dyld', 'bin/ls', 'usr/bin/plutil', 'usr/bin/sw_vers', version):
             (root / name).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(sysroot / name, root / name)
+            shutil.copy(sysroot / name, root / name)
         (root / 'items/dir').mkdir(parents=True)
         (root / 'items/alpha').write_bytes(b'test')
         (root / 'items/zulu').write_bytes(b'')
@@ -171,7 +171,7 @@ def check_bitmap(data):
 LINK_PROBES = (
     "arm-extensions", "registered-ports", "port-namespace", "mach-host-task-stats", "mach-vm-shmem-remap",
     "fork-exec", "spawn", "dlopen", "jsc-jit", "coreaudio", "audio-security", "coremidi", "metal-compute", "metal-shaders",
-    "metal", "appkit-metal", "posix-sem-proc-info",
+    "metal", "appkit-metal", "posix-sem-proc-info", "procargs-cpu-fdinfo",
 )
 
 
@@ -296,7 +296,7 @@ def main(argv=None, *, link_only=False):
             if probe in ("appkit-metal", "fork-exec", "spawn"):
                 command.append(".")  # required positional sysroot is never accessed in this mode
             main(command, link_only=True)
-        print(f"Linked {len(LINK_PROBES)} ARM64 probes and the Metal driver without Apple binaries")
+        print(f"Linked {len(LINK_PROBES)} ARM64 probes, the POSIX semaphore helper and the Metal driver without Apple binaries")
         return
     if not link_only and not (args.runner and args.cache):
         parser.error("translated execution requires --runner and --cache")
@@ -2980,11 +2980,15 @@ def main(argv=None, *, link_only=False):
                 check=True, timeout=tool_timeout,
             )
         if link_only:
-            with image.open("rb") as stream:
-                header = stream.read(16)
-            magic, cpu, _, filetype = struct.unpack("<4I", header)
-            if (magic, cpu, filetype) != (0xfeedfacf, 0x0100000c, 2):
-                raise AssertionError(f"{test_source.name} did not link as an ARM64 Mach-O executable")
+            executables = [(test_source, image)]
+            if args.posix_sem_proc_info:
+                executables.append((helper_src, helper_bin))
+            for source, binary in executables:
+                with binary.open("rb") as stream:
+                    header = stream.read(16)
+                magic, cpu, _, filetype = struct.unpack("<4I", header)
+                if (magic, cpu, filetype) != (0xfeedfacf, 0x0100000c, 2):
+                    raise AssertionError(f"{source.name} did not link as an ARM64 Mach-O executable")
             return
         if args.multiprocess_ipc:
             helper_src = Path(__file__).resolve().parent / "guest" / "multiprocess_helper.m"
@@ -3086,7 +3090,7 @@ def main(argv=None, *, link_only=False):
         if args.dylinker:
             dylinker = root / "usr" / "lib" / "dyld"
             dylinker.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(args.dylinker, dylinker)
+            shutil.copy(args.dylinker, dylinker)
             if args.view:
                 trampoline = "usr/lib/libobjc-trampolines.dylib"
                 shutil.copyfile(args.view / trampoline, root / trampoline)
@@ -3527,7 +3531,7 @@ def main(argv=None, *, link_only=False):
         return
     strict_stderr = (
         args.arm_extensions or args.registered_ports or args.port_namespace or args.mach_vm_shmem_remap
-        or args.spawn or args.posix_spawn_nstask or args.posix_sem_proc_info
+        or args.spawn or args.posix_spawn_nstask or args.posix_sem_proc_info or args.procargs_cpu_fdinfo
         or args.mach_host_task_stats or args.fork_exec or args.host_migs_callkit_metrickit_pam_menu or args.dlopen
     )
     if result.returncode != 43 or result.stdout != expected_stdout or (strict_stderr and result.stderr):

@@ -46,9 +46,26 @@ int main(void) {
     const char* p = procargs + 4;
     const char* end = procargs + sz;
     if (strlen(p) == 0 || p[0] != '/') return 13; // exec_path
+    const size_t argv_offset = (strlen(p) + 8) & ~(size_t)7;
     p += strlen(p) + 1;
     while (p < end && *p == '\0') ++p;
-    if (p >= end || strlen(p) == 0) return 14; // argv[0]
+    if (p >= end || strlen(p) == 0 || p != procargs + 4 + argv_offset) return 14; // argv[0]
+
+    // The argc header is separate from XNU's string area. Short requests
+    // return the historical zero-padded suffix, and v1 has a path trailer.
+    const size_t body = sz - 4;
+    size_t estimate = 0;
+    if (sysctl(mib, 3, 0, &estimate, 0, 0) || estimate != sz) return 54;
+    uint32_t tiny[3] = {0, 1, 2};
+    size_t short_len = 8;
+    if (sysctl(mib, 3, tiny, &short_len, 0, 0) || short_len != 8 ||
+        tiny[0] != argc || tiny[1] || tiny[2] != 2) return 55;
+    mib[1] = 38; // KERN_PROCARGS
+    if (sysctl(mib, 3, 0, &estimate, 0, 0) || estimate != body + 1024 + 24) return 56;
+    uint32_t legacy[1024];
+    size_t legacy_len = sizeof(legacy);
+    if (sysctl(mib, 3, legacy, &legacy_len, 0, 0) || legacy_len < body + 16 + strlen(procargs + 4) + 1 ||
+        legacy[body / 4 + 1] != 0xbfff0000U || strcmp((const char*)legacy + body + 12, procargs + 4)) return 57;
 
     // 2. Apple Silicon CPU feature & cache topology sysctls
     const char* feats[] = {

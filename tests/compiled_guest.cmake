@@ -161,6 +161,7 @@ add_custom_command(
         tests/guest/mach_host_task_stats_probe.c tests/guest/mach_vm_shmem_remap_probe.c
         tests/guest/fork_exec_probe.c tests/guest/spawn_probe.m tests/guest/dlopen_probe.c tests/guest/jsc_jit_probe.c
         tests/guest/posix_sem_proc_info_probe.c tests/guest/posix_sem_helper.c
+        tests/guest/procargs_cpu_fdinfo_probe.c
         tests/guest/coreaudio_probe.c tests/guest/audio_security_probe.m tests/guest/coremidi_probe.m
         tests/guest/macosarm_metal_plugin.m tests/guest/metal_geometry.inc tests/guest/metal_compute_probe.m
         tests/guest/metal_shaders_probe.m tests/guest/metal_probe.m tests/guest/appkit_metal_probe.m

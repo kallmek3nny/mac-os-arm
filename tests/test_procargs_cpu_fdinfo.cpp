@@ -119,7 +119,8 @@ int main() {
         return !carry_set(st);
     };
 
-    const auto bymib = [&](std::span<const std::int32_t> mib, std::uint64_t cap) {
+    const auto bymib = [&](std::span<const std::int32_t> mib, std::uint64_t cap,
+                           std::uint32_t error = 0, std::uint64_t address = 0) {
         std::vector<std::byte> mb(mib.size() * 4U);
         for (std::size_t i = 0; i < mib.size(); ++i) write_u32(mb, i * 4U, static_cast<std::uint32_t>(mib[i]));
         (void)vm.write(name_buf, mb);
@@ -127,10 +128,9 @@ int main() {
         write_u64(lb, 0U, cap);
         (void)vm.write(len_buf, lb);
         CpuState st{};
-        st.x[0] = name_buf; st.x[1] = mib.size(); st.x[2] = cap ? out_buf : 0U; st.x[3] = len_buf;
+        st.x[0] = name_buf; st.x[1] = mib.size(); st.x[2] = address ? address : (cap ? out_buf : 0U); st.x[3] = len_buf;
         st.x[16] = kDarwinSysSysctl;
-        (void)dispatch_darwin_syscall(st, vm, exec, host, ctx);
-        return !carry_set(st);
+        return dispatch_darwin_syscall(st, vm, exec, host, ctx) && carry_set(st) == (error != 0) && st.x[0] == error;
     };
 
     // 1. KERN_PROCARGS2 ({1, 49, pid}) & KERN_PROCARGS ({1, 38, pid})
@@ -140,7 +140,9 @@ int main() {
         std::array<std::byte, 8> lb{};
         if (!vm.read(len_buf, lb)) return fail("read len");
         const std::uint64_t sz = read_u64(lb, 0U);
-        if (sz < 40U || sz > 1024U) return fail("KERN_PROCARGS2 size invalid");
+        // Four-byte argc, 24-byte padded path and 56 bytes of argv/envp
+        // followed by the terminating NUL and LP64 padding.
+        if (sz != 4 + 24 + 64) return fail("KERN_PROCARGS2 size invalid");
         std::vector<std::byte> buf(static_cast<std::size_t>(sz));
         if (!vm.read(out_buf, buf)) return fail("read procargs2");
         if (read_u32(buf, 0U) != 3U) return fail("KERN_PROCARGS2 argc != 3");
@@ -149,7 +151,8 @@ int main() {
         if (std::strcmp(p, "/usr/local/bin/demo51") != 0) return fail("exec_path mismatch");
         p += std::strlen(p) + 1U;
         while (p < end && *p == '\0') ++p;
-        if (p >= end || std::strcmp(p, "/usr/local/bin/demo51") != 0) return fail("argv[0] mismatch");
+        if (p >= end || p != reinterpret_cast<const char*>(buf.data()) + 4 + 24 ||
+            std::strcmp(p, "/usr/local/bin/demo51") != 0) return fail("argv[0] or path padding mismatch");
         p += std::strlen(p) + 1U;
         if (p >= end || std::strcmp(p, "--mode") != 0) return fail("argv[1] mismatch");
         p += std::strlen(p) + 1U;
@@ -160,7 +163,57 @@ int main() {
         if (p >= end || std::strcmp(p, "M51=YES") != 0) return fail("envp[1] mismatch");
 
         const std::array<std::int32_t, 3> mib_bad{1, 49, 999999};
-        if (bymib(mib_bad, 1024U)) return fail("KERN_PROCARGS2 unknown pid should fail");
+        const std::array<std::int32_t, 3> mib1{1, 38, static_cast<std::int32_t>(pid)};
+        const auto body = sz - 4;
+        const auto length_is = [&](std::uint64_t expected) {
+            return vm.read(len_buf, lb) && read_u64(lb, 0) == expected;
+        };
+        if (!bymib(mib_bad, 1024, kDarwinErrnoEinval) || !length_is(1024) ||
+            !bymib(mib2, 0) || !length_is(sz) || !bymib(mib1, 0) || !length_is(body + 1024 + 24)) {
+            return fail("procargs PID or null-buffer estimates");
+        }
+        constexpr std::uint64_t max_args = 1024 * 1024;
+        if (!bymib(mib2, 4, kDarwinErrnoEinval) || !length_is(4) ||
+            !bymib(mib2, 1, kDarwinErrnoEinval) || !bymib(mib2, UINT64_MAX, kDarwinErrnoEinval) ||
+            !bymib(mib1, 0, kDarwinErrnoEinval, out_buf) || !bymib(mib1, max_args + 1, kDarwinErrnoEinval) ||
+            !bymib(mib2, max_args + 4) || !length_is(sz) || !bymib(mib2, max_args + 5, kDarwinErrnoEinval)) {
+            return fail("ARG_MAX excludes the optional argc header");
+        }
+        std::array<std::byte, 256> legacy{};
+        legacy.fill(std::byte{0x5a});
+        if (!vm.write(out_buf, legacy) || !bymib(mib1, body + 39) || !length_is(body) || !vm.read(out_buf, legacy) ||
+            std::memcmp(legacy.data(), buf.data() + 4, body) || legacy[body] != std::byte{0x5a}) {
+            return fail("legacy procargs partial trailer or different string area");
+        }
+        if (!bymib(mib1, body + 40) || !length_is(body + 40) || !vm.read(out_buf, legacy) ||
+            read_u32(legacy, body) || read_u32(legacy, body + 4) != 0xbfff0000U || read_u32(legacy, body + 8) ||
+            std::memcmp(legacy.data() + body + 12, "/usr/local/bin/demo51", 22) || read_u32(legacy, body + 34) ||
+            legacy[body + 40] != std::byte{0x5a}) return fail("legacy procargs path tags and alignment");
+        if (!bymib(mib1, 256, 0, out_buf + 1) || !length_is(body + 43) || !vm.read(out_buf, legacy) ||
+            read_u32(legacy, body + 8) != 0xbfff0000U) return fail("unaligned legacy destination");
+
+        const auto last = kMem + 65536 - 4;
+        if (!bymib(mib2, 256, kDarwinErrnoEfault, last) || !length_is(256) ||
+            !vm.read(last, std::span{legacy}.first(4)) || read_u32(legacy, 0) != 3) return fail("fault after argc copyout");
+        legacy.fill(std::byte{0x3a});
+        if (!vm.write(out_buf, legacy) || !bymib(mib2, 12) || !length_is(12) || !vm.read(out_buf, legacy) ||
+            read_u32(legacy, 0) != 3 || read_u64(legacy, 4) || legacy[12] != std::byte{0x3a}) {
+            return fail("short procargs2 returns argc and zeroed stack suffix");
+        }
+        ctx.set_executable_path("/abcdef");
+        ctx.set_executable_arguments({"alias", "", "one two"});
+        ctx.set_executable_environment({"MSG=a b"});
+        constexpr char strings[] = "/abcdef\0alias\0\0one two\0MSG=a b\0";
+        if (!bymib(mib2, 128) || !vm.read(out_buf, legacy) || read_u32(legacy, 0) != 3 ||
+            std::memcmp(legacy.data() + 4, strings, sizeof(strings))) return fail("empty argument and independent argv[0]");
+        ctx.set_executable_arguments({"alias", std::string(GuestAddressSpace::kPageSize + 64, 'L')});
+        ctx.set_executable_environment({});
+        constexpr auto cap = GuestAddressSpace::kPageSize - 64 + 4;
+        const auto large = kMem + 32768;
+        if (!bymib(mib2, cap, 0, large) || !length_is(cap) || !vm.read(large + cap - 65, legacy) ||
+            legacy[0] != std::byte{'L'} || legacy[1] != std::byte{} || legacy[64] != std::byte{}) {
+            return fail("page-relative short read preserves the nonzero prefix of the suffix");
+        }
     }
 
     // 2. Apple Silicon CPU feature & cache topology sysctls

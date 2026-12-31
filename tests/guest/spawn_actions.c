@@ -49,7 +49,7 @@ static long launch(int *pid, unsigned flags, const char *role) {
         const void *list;
     } desc = {sizeof(attrs), attrs, sizeof(actions), &actions};
     const char *args[] = {"/spawn", role, 0};
-    const char *env[] = {0};
+    const char *env[] = {"ROLE=spawn", 0};
     return darwin_spawn(pid, args[0], &desc, args, env);
 }
 
@@ -66,22 +66,39 @@ static void put_id(char *dst, unsigned value) {
 }
 
 static int relay(const char *role) {
-    char identity[18];
-    put_id(identity + 1, (unsigned)darwin_getpid());
-    put_id(identity + 9, (unsigned)darwin_getppid());
-    identity[17] = 0;
+    char identity[19];
+    put_id(identity + 2, (unsigned)darwin_getpid());
+    put_id(identity + 10, (unsigned)darwin_getppid());
+    identity[18] = 0;
     if (role[0] == 'r' || role[0] == 's') {
         identity[0] = role[1];
+        identity[1] = role[0];
         if (role[0] == 's') {
             (void)launch(0, SETEXEC, identity);
             return 32;
         }
         const char *args[] = {"/spawn", identity, 0};
-        const char *env[] = {0};
+        const char *env[] = {"ROLE=execv", 0};
         (void)darwin_execve(args[0], args, env);
         return 29;
     }
-    for (unsigned i = 1; i < sizeof(identity); ++i) if (role[i] != identity[i]) return 30;
+    for (unsigned i = 2; i < sizeof(identity); ++i) if (role[i] != identity[i]) return 30;
+    // KERN_PROCARGS2 must describe the replacement image. Its argument
+    // strings start at an eight-byte offset from the path, after argc.
+    const int mib[] = {1, 49, (int)darwin_getpid()};
+    unsigned words[32];
+    unsigned long len = sizeof(words);
+    if (darwin_sysctl(mib, 3, words, &len, 0, 0) || words[0] != 2 ||
+        len < 4 + 8 + sizeof("/spawn") + sizeof(identity) + sizeof("ROLE=spawn")) return 37;
+    const char *path = (const char *)(words + 1);
+    for (unsigned i = 0; i < sizeof("/spawn"); ++i) {
+        if (path[i] != "/spawn"[i] || path[i + 8] != path[i]) return 38;
+    }
+    const char *arg = path + 8 + sizeof("/spawn");
+    for (unsigned i = 0; i < sizeof(identity); ++i) if (arg[i] != role[i]) return 39;
+    const char *env = arg + sizeof(identity);
+    const char *expected = role[1] == 'r' ? "ROLE=execv" : "ROLE=spawn";
+    for (unsigned i = 0; i < sizeof("ROLE=spawn"); ++i) if (env[i] != expected[i]) return 40;
     // The parent must see the replacement's final nice value. It differs
     // from the original child's inherited value of 7.
     if (darwin_setpriority(0, 0, 9)) return 33;
