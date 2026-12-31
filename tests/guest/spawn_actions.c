@@ -14,6 +14,7 @@ extern long darwin_umask(unsigned);
 extern long darwin_setpriority(int, int, int);
 extern long darwin_getpriority(int, int);
 extern long darwin_proc_info(int, int, int, unsigned long, void *, int);
+extern long darwin_sysctl(const int *, unsigned, void *, unsigned long *, const void *, unsigned long);
 extern long darwin_read(int, void *, unsigned long);
 extern long darwin_write(int, const void *, unsigned long);
 
@@ -104,9 +105,17 @@ static int check_relay(const char *role, unsigned code, unsigned value, int pack
         darwin_proc_info(2, pid, 3, 1, child, sizeof(child)) != 136 || child[1] != 5 ||
         child[2] != (unsigned)packed || child[3] != (unsigned)pid || child[4] != (unsigned)darwin_getpid() ||
         child[25] != (unsigned)darwin_getpgrp() || child[29] != 9) return 0;
+    // Unlike libproc's default lookup, KERN_PROC_PID includes zombies.
+    const int mib[] = {1, 14, 1, pid};
+    unsigned kp[162]; // LP64 kinfo_proc
+    unsigned long len = sizeof(kp);
+    if (darwin_sysctl(mib, 4, kp, &len, 0, 0) || len != sizeof(kp) ||
+        (kp[9] & 255) != 5 || kp[10] != child[3] || ((kp[60] >> 16) & 255) != child[29] ||
+        (kp[70] & 0xffff) != child[2] || kp[140] != child[4] || kp[141] != child[25]) return 0;
     return info[0] == 20 && info[2] == code && info[3] == (unsigned)pid && info[5] == value &&
            darwin_wait4(pid, &status, 0, 0) == pid && status == packed &&
-           darwin_proc_info(2, pid, 3, 1, child, sizeof(child)) == -3;
+           darwin_proc_info(2, pid, 3, 1, child, sizeof(child)) == -3 &&
+           !darwin_sysctl(mib, 4, kp, &len, 0, 0) && len == 0;
 }
 
 int main(int argc, char **argv) {

@@ -73,6 +73,11 @@ _darwin_proc_info:
     mov x16, #336
     b Lsyscall
 
+.globl _darwin_sysctl
+_darwin_sysctl:
+    mov x16, #202
+    b Lsyscall
+
 .globl _darwin_fcntl
 _darwin_fcntl:
     mov x16, #92

@@ -162,6 +162,8 @@ extern int pthread_join(pthread_t t, void** ret);
 extern int posix_spawn(pid_t* pid, const char* path, const void* fa, const void* attr,
                        char* const argv[], char* const envp[]);
 extern pid_t waitpid(pid_t pid, int* status, int options);
+extern int sysctl(int*, unsigned, void*, unsigned long*, void*, unsigned long);
+extern int sysctlbyname(const char*, void*, unsigned long*, void*, unsigned long);
 extern sem_t* sem_open(const char* name, int oflag, ...);
 extern int sem_close(sem_t* sem);
 extern int sem_unlink(const char* name);
@@ -217,10 +219,24 @@ int main(void) {
     if (proc_pidinfo(child, PROC_PIDTBSDINFO, 1, &child_info, sizeof(child_info)) != (int)sizeof(child_info) ||
         child_info.pbi_pid != (uint32_t)child || child_info.pbi_ppid != parent || child_info.pbi_status != 5 ||
         child_info.pbi_xstatus || strcmp(child_info.pbi_name, "macosarm_sem_helper")) return 52;
+    // Stock libSystem must be able to size the list, find the same zombie
+    // via the named node, and query it directly by PID without consuming it.
+    int mib[] = {1, 14, 1, child};
+    uint32_t records[2][162]; // LP64 kinfo_proc, 648 bytes per record
+    unsigned long len = 0;
+    if (sysctlbyname("kern.proc.all", 0, &len, 0, 0) || len != 7 * sizeof(records[0])) return 54;
+    len = sizeof(records);
+    if (sysctlbyname("kern.proc.all", records, &len, 0, 0) || len != sizeof(records) ||
+        records[0][10] != parent || records[1][10] != (uint32_t)child || records[1][140] != parent ||
+        (records[1][9] & 255) != 5 || records[1][141] != child_info.pbi_pgid) return 55;
+    len = sizeof(records[0]);
+    if (sysctl(mib, 4, records[0], &len, 0, 0) || len != sizeof(records[0]) ||
+        records[0][10] != (uint32_t)child || strcmp((const char*)records[0] + 243, "macosarm_sem_hel")) return 56;
     int wstatus = 0;
     if (waitpid(child, &wstatus, 0) != child || wstatus != 0) return 16;
     if (proc_listpids(PROC_PPID_ONLY, parent, listed, sizeof(listed)) != 0 ||
         proc_pidinfo(child, PROC_PIDTBSDINFO, 1, &child_info, sizeof(child_info)) > 0) return 53;
+    if (sysctl(mib, 4, records[0], &len, 0, 0) || len) return 57;
 
     /* Child posted twice -> trywait + wait succeed, 3rd trywait -> EAGAIN */
     if (sem_trywait(xsem) != 0) return 17;

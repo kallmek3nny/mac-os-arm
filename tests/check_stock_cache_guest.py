@@ -1487,7 +1487,7 @@ def main(argv=None, *, link_only=False):
                     "_puts", "_strcmp", "_memset", "_sched_yield",
                     "_getpid", "_mkdir", "_chdir", "_open", "_write", "_close", "_unlink",
                     "_pipe", "_socketpair", "_pthread_create", "_pthread_join",
-                    "_posix_spawn", "_waitpid",
+                    "_posix_spawn", "_waitpid", "_sysctl", "_sysctlbyname",
                     "_sem_open", "_sem_close", "_sem_unlink",
                     "_sem_wait", "_sem_trywait", "_sem_post",
                     "_proc_listpids", "_proc_pidinfo", "_proc_pidfdinfo", "_proc_name",

@@ -6,12 +6,13 @@
 #include <array>
 #include <limits>
 #include <new>
+#include <optional>
 #include <string>
 
 namespace macosarm {
 namespace {
 
-enum class Action { branch, name, next, name2oid, format, description, integer, quad, string, physical_memory, boottime, clockrate, loadavg, swapusage };
+enum class Action { branch, name, next, name2oid, format, description, integer, quad, string, physical_memory, boottime, clockrate, loadavg, swapusage, processes };
 constexpr std::uint32_t readable = 0x80000000U, writable = 0x40000000U, anybody = 0x10000000U, masked = 0x04000000U;
 
 struct Node {
@@ -25,7 +26,8 @@ struct Node {
 
     [[nodiscard]] std::span<const std::int32_t> oid() const { return {path.data(), depth}; }
     [[nodiscard]] bool has_tail() const {
-        return action == Action::name || action == Action::next || action == Action::format || action == Action::description;
+        return action == Action::name || action == Action::next || action == Action::format ||
+               action == Action::description || action == Action::processes;
     }
     [[nodiscard]] std::uint32_t kind() const {
         const auto type = action == Action::integer ? 2U : action == Action::string ? 3U :
@@ -66,6 +68,17 @@ constexpr Node nodes[] = {
     {{1, 8}, 2, "kern.argmax", Action::integer, 1048576, "", "Maximum bytes of arguments to exec"},
     {{1, 10}, 2, "kern.hostname", Action::string, 0, "macosarm", "Guest host name"},
     {{1, 12}, 2, "kern.clockrate", Action::clockrate, 0, "", "Kernel clock rates"},
+    {{1, 14}, 2, "kern.proc", Action::branch, 0, "", "Guest processes"},
+    {{1, 14, 0}, 3, "kern.proc.all", Action::processes, 0, "", "All guest processes"},
+    {{1, 14, 1}, 3, "kern.proc.pid", Action::processes, 0, "", "Process ID"},
+    {{1, 14, 2}, 3, "kern.proc.pgrp", Action::processes, 0, "", "Process group ID"},
+    // Retain the runtime's existing session filter. XNU defines the subtype
+    // in sysctl.h but does not register it in kern_sysctl.c.
+    {{1, 14, 3}, 3, "kern.proc.session", Action::processes, 0, "", "Guest session ID", true},
+    {{1, 14, 4}, 3, "kern.proc.tty", Action::processes, 0, "", "Controlling terminal"},
+    {{1, 14, 5}, 3, "kern.proc.uid", Action::processes, 0, "", "Effective user ID"},
+    {{1, 14, 6}, 3, "kern.proc.ruid", Action::processes, 0, "", "Real user ID"},
+    {{1, 14, 7}, 3, "kern.proc.lcid", Action::processes, 0, "", "Login context ID"},
     {{1, 17}, 2, "kern.posix1version", Action::integer, 200112, "", "POSIX.1 version"},
     {{1, 18}, 2, "kern.ngroups", Action::integer, 16, "", "Maximum supplementary group IDs"},
     {{1, 19}, 2, "kern.job_control", Action::integer, 1, "", "POSIX job control supported"},
@@ -464,33 +477,18 @@ std::uint32_t write_oid_name(Output& output, std::span<const std::int32_t> oid) 
     return out;
 }
 
-[[nodiscard]] std::vector<std::byte> build_darwin_kinfo_proc(
-    std::int32_t subtype,
-    std::int32_t arg,
-    const MachContext* context,
-    DarwinHostServices& host) {
-    const std::uint32_t pid = context ? context->process_id() : 0x10000U;
-    const std::uint32_t ppid = context ? context->parent_process_id() : kDarwinSyntheticParentProcessId;
-    const std::uint32_t pgid = context ? context->process_group_id() : pid;
-    const std::uint32_t sid = context ? context->session_id() : pid;
+struct KinfoProcess {
+    std::uint32_t pid, ppid, pgid, sid;
+    std::int32_t nice;
+    std::string_view name;
+    std::optional<std::uint32_t> xstat;
+};
 
-    bool match = false;
-    switch (subtype) {
-    case 0: /* KERN_PROC_ALL */ match = true; break;
-    case 1: /* KERN_PROC_PID */ match = (static_cast<std::uint32_t>(arg) == pid); break;
-    case 2: /* KERN_PROC_PGRP */ match = (static_cast<std::uint32_t>(arg) == pgid); break;
-    case 3: /* KERN_PROC_SESSION */ match = (static_cast<std::uint32_t>(arg) == sid); break;
-    case 5: /* KERN_PROC_UID */
-    case 6: /* KERN_PROC_RUID */
-        match = (static_cast<std::uint32_t>(arg) == kDarwinSyntheticUserId);
-        break;
-    default:
-        return {};
-    }
-    if (!match) return {};
-
-    // LP64 arm64 struct kinfo_proc = 648 bytes (extern_proc 296B + eproc 352B).
-    std::vector<std::byte> kp(648U, std::byte{0});
+// LP64 arm64 struct kinfo_proc: extern_proc (296 bytes) + eproc (352 bytes).
+constexpr std::size_t kKinfoSize = 648;
+[[nodiscard]] std::array<std::byte, kKinfoSize> build_darwin_kinfo_proc(
+    const KinfoProcess& proc, const HostWallClockResult& wall) {
+    std::array<std::byte, kKinfoSize> kp{};
     const auto put16 = [&](std::size_t off, std::uint16_t v) {
         kp[off] = static_cast<std::byte>(v & 0xffU);
         kp[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xffU);
@@ -502,20 +500,21 @@ std::uint32_t write_oid_name(Output& output, std::span<const std::int32_t> oid) 
         for (std::size_t i = 0; i < 8U; ++i) kp[off + i] = static_cast<std::byte>((v >> (i * 8U)) & 0xffU);
     };
 
-    if (const auto wall = host.wall_clock(); wall) {
+    if (wall) {
         put64(0U, static_cast<std::uint64_t>(wall.seconds));
         put32(8U, wall.microseconds);
     }
-    put32(32U, 0x00000004U); // kp_proc.p_flag = P_LP64
-    kp[36U] = std::byte{2};  // kp_proc.p_stat = SRUN
-    put32(40U, pid);         // kp_proc.p_pid
-    put32(44U, ppid);        // kp_proc.p_oppid
-    if (context) {
-        const auto full = context->executable_path();
-        const auto slash = full.rfind('/');
-        const auto base = slash == std::string_view::npos ? full : full.substr(slash + 1);
-        const std::size_t n = std::min<std::size_t>(base.size(), 16U);
-        for (std::size_t i = 0; i < n; ++i) kp[243U + i] = static_cast<std::byte>(static_cast<unsigned char>(base[i]));
+    put32(32U, 0x4U | (proc.xstat ? 0x2000U : 0U)); // P_LP64 | P_WEXIT
+    kp[36U] = proc.xstat ? std::byte{5} : std::byte{2}; // SZOMB or SRUN
+    put32(40U, proc.pid);
+    // p_oppid at 44 is reserved for ptrace reparenting. These guests are
+    // untraced; the actual parent is recorded in e_ppid below.
+    kp[242U] = static_cast<std::byte>(static_cast<unsigned char>(proc.nice));
+    const auto comm = proc.name.substr(0, 16);
+    for (std::size_t i = 0; i < comm.size(); ++i) kp[243U + i] = static_cast<std::byte>(static_cast<unsigned char>(comm[i]));
+    if (proc.xstat) {
+        // fill_user64_externproc saturates the full p_xstat to USHRT_MAX.
+        put16(280U, static_cast<std::uint16_t>(std::min(*proc.xstat, 0xffffU)));
     }
     put32(392U, kDarwinSyntheticUserId);  // kp_eproc.e_pcred.p_ruid
     put32(396U, kDarwinSyntheticUserId);  // kp_eproc.e_pcred.p_svuid
@@ -526,12 +525,60 @@ std::uint32_t write_oid_name(Output& output, std::span<const std::int32_t> oid) 
     put32(420U, kDarwinSyntheticUserId);  // kp_eproc.e_ucred.cr_uid
     put16(424U, 1U);                      // kp_eproc.e_ucred.cr_ngroups
     put32(428U, kDarwinSyntheticGroupId); // kp_eproc.e_ucred.cr_groups[0]
-    put32(560U, ppid);                    // kp_eproc.e_ppid
-    put32(564U, pgid);                    // kp_eproc.e_pgid
+    put32(560U, proc.ppid);               // kp_eproc.e_ppid
+    put32(564U, proc.pgid);               // kp_eproc.e_pgid
     put32(572U, 0xffffffffU);             // kp_eproc.e_tdev = NODEV
+    if (proc.pid == proc.sid) put32(612U, 2U); // EPROC_SLEADER
     constexpr std::string_view kLogin = "macosarm";
     for (std::size_t i = 0; i < kLogin.size(); ++i) kp[616U + i] = static_cast<std::byte>(static_cast<unsigned char>(kLogin[i]));
     return kp;
+}
+
+[[nodiscard]] std::uint32_t write_processes(Output& output, std::int32_t subtype,
+                                           std::span<const std::int32_t> tail,
+                                           const MachContext* context, DarwinHostServices& host) {
+    if (tail.size() != 1 && !(subtype == 0 && tail.empty())) return kDarwinErrnoEinval;
+    if (subtype == 7) return kDarwinErrnoEnotsup; // KERN_PROC_LCID
+    const auto arg = tail.empty() ? 0U : static_cast<std::uint32_t>(tail[0]);
+    const auto children = host.unreaped_children();
+    constexpr std::size_t slop = 5; // KERN_PROCSLOP, only for null-buffer estimates
+    if (children.size() > UINT64_MAX / kKinfoSize - slop - 1) return kDarwinErrnoEoverflow;
+    if (!output.address) output.used = slop * kKinfoSize;
+    std::optional<HostWallClockResult> wall;
+    const auto visit = [&](const KinfoProcess& proc) -> std::uint32_t {
+        // proc_iterate filters PID and group before sysdoproc_callback. The
+        // callback only checks credentials and tty when a record fits.
+        if ((subtype == 1 && arg != proc.pid) || (subtype == 2 && arg != proc.pgid) ||
+            (subtype == 3 && arg != proc.sid)) return 0;
+        if (!output.address) {
+            output.used += kKinfoSize;
+            return 0;
+        }
+        if (output.capacity - output.used < kKinfoSize) {
+            // sysctl_prochandle returns ENOMEM before advancing oldidx.
+            // Complete earlier records remain in the caller's memory.
+            output.used = 0;
+            return kDarwinErrnoEnomem;
+        }
+        if (subtype == 4 || ((subtype == 5 || subtype == 6) && arg != kDarwinSyntheticUserId)) return 0;
+        if (!wall) wall = host.wall_clock();
+        return output.write(build_darwin_kinfo_proc(proc, *wall));
+    };
+
+    const auto pid = context ? context->process_id() : 0x10000U;
+    auto name = context ? context->executable_path() : std::string_view{};
+    if (const auto slash = name.rfind('/'); slash != std::string_view::npos) name.remove_prefix(slash + 1);
+    const KinfoProcess self{pid, context ? context->parent_process_id() : kDarwinSyntheticParentProcessId,
+                            context ? context->process_group_id() : pid, context ? context->session_id() : pid,
+                            context ? context->process_priority() : 0, name, std::nullopt};
+    if (const auto error = visit(self)) return error;
+    for (const auto& child : children) {
+        const auto status = child.exit_code ? *child.exit_code << 8 : static_cast<std::uint32_t>(child.wait_status);
+        const KinfoProcess zombie{child.pid, pid, child.pgid, child.sid, child.nice,
+                                  {child.name.data(), child.name.size()}, status};
+        if (const auto error = visit(zombie)) return error;
+    }
+    return 0;
 }
 
 [[nodiscard]] std::vector<std::byte> build_darwin_procargs(const MachContext* context, bool include_argc) {
@@ -629,23 +676,6 @@ SyscallDispatchResult dispatch_darwin_sysctl(
                 }
                 return finish(err);
             }
-            // CTL_KERN (1) / KERN_PROC (14) / subtype / [arg] -> LP64 struct kinfo_proc (648B)
-            if (count >= 3U && count <= 4U && components[0] == 1 && components[1] == 14) {
-                if (new_address != 0 && new_length != 0) return finish(kDarwinErrnoEperm);
-                const std::int32_t subtype = components[2];
-                if (subtype < 0 || subtype > 7) return finish(kDarwinErrnoEinval);
-                if (subtype != 0 && count < 4U) return finish(kDarwinErrnoEinval);
-                const std::int32_t arg = count >= 4U ? components[3] : 0;
-                const auto blob = build_darwin_kinfo_proc(subtype, arg, context, host);
-                Output output{memory, old_address, capacity, 0};
-                const auto err = output.write(blob);
-                if (err != 0 && err != kDarwinErrnoEnomem) return finish(err);
-                if (length_address != 0) {
-                    const auto bytes = word_bytes(output.used);
-                    if (!memory.write(length_address, bytes)) return finish(kDarwinErrnoEfault);
-                }
-                return finish(err);
-            }
             // CTL_NET (4) / PF_ROUTE (17) / 0 / af / NET_RT_IFLIST (3) | NET_RT_IFLIST2 (6) / ifindex
             if (count == 6U && components[0] == 4 && components[1] == 17 &&
                 (components[4] == 3 || components[4] == 6)) {
@@ -673,6 +703,7 @@ SyscallDispatchResult dispatch_darwin_sysctl(
         const auto tail = std::span<const std::int32_t>{components}.subspan(node->depth, count - node->depth);
         std::uint32_t error = 0;
         switch (node->action) {
+        case Action::processes: error = write_processes(output, node->path[2], tail, context, host); break;
         case Action::integer: error = output.number(node->value, 4); break;
         case Action::quad: error = output.number(node->value, 8); break;
         case Action::string: error = output.string(node->text, true); break;

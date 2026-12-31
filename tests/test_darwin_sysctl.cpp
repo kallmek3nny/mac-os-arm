@@ -260,8 +260,18 @@ int main() {
            "kern.boottime stays constant across consecutive reads");
     expect(named("kern.bootargs", 32) && ok() && word(length) == 1U && word(output, 1) == 0U,
            "kern.bootargs returns an empty NUL-terminated string");
-    expect(numeric({1, 14, 0}, 0, 0) && ok() && word(length) == 648U,
-           "KERN_PROC_ALL size query reports 648-byte LP64 kinfo_proc");
+    expect(numeric({1, 14, 0}, 0, 0) && ok() && word(length) == 6 * 648U &&
+               named("kern.proc.all", 0, 0) && ok() && word(length) == 6 * 648U,
+           "KERN_PROC_ALL size probes reserve five extra LP64 records");
+    expect(named("kern.proc.all", 648) && ok() && word(length) == 648 &&
+               named("kern.proc.pid", 648) && error(kDarwinErrnoEinval) &&
+               numeric({1, 14, 0, 0, 0}, 648) && error(kDarwinErrnoEinval) &&
+               numeric({1, 14, 7, 1}, 648) && error(kDarwinErrnoEnotsup),
+           "process handlers validate their trailing arguments and reject unsupported login contexts");
+    expect(store_name("kern.proc.pid") && store_mib(std::array<std::int32_t, 2>{0, 3}) && store_word(length, 48) &&
+               invoke(kDarwinSysSysctl, mib_address, 2, output, length, text, 13) && ok() && word(length) == 12 &&
+               word(output, 4) == 1 && word(output + 4, 4) == 14 && word(output + 8, 4) == 1,
+           "kern.proc.pid is discoverable through NAME2OID");
     expect(numeric({1, 14, 0}, 1024) && ok() && word(length) == 648U &&
                word(output + 32, 4) == 4U && word(output + 36, 1) == 2U &&
                word(output + 40, 4) >= 0x10000U &&
@@ -272,7 +282,7 @@ int main() {
            "KERN_PROC_ALL emits valid LP64 struct kinfo_proc fields");
     expect(numeric({1, 14, 1, 999999}, 1024) && ok() && word(length) == 0U &&
                numeric({1, 14, 5, static_cast<std::int32_t>(kDarwinSyntheticUserId)}, 1024) && ok() && word(length) == 648U &&
-               numeric({1, 14, 99, 0}, 1024) && error(kDarwinErrnoEinval),
+               numeric({1, 14, 99, 0}, 1024) && error(kDarwinErrnoEnoent),
            "KERN_PROC_UID/non-matching PID/invalid subtype match XNU behavior");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
