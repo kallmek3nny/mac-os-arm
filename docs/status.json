@@ -1,6 +1,6 @@
 {
-  "verified_date": "2026-12-30",
-  "source_revision": "4c03304b975e16f3158d9bc569ab930ce0d01d04",
+  "verified_date": "2026-12-31",
+  "source_revision": "d7233509f26d26e0550e7f06b7625a973740749d",
   "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 Dynarmic JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
@@ -126,6 +126,7 @@
     "macho-run-compiled-enosys",
     "macho-run-compiled-budget",
     "macho-run-compiled-universal",
+    "macho-run-compiled-spawn-actions",
     "macho-run-compiled-dylib",
     "macho-run-compiled-file-read",
     "macho-run-compiled-file-write",
@@ -473,7 +474,7 @@
           "id": "D7",
           "label": "Load and execute a stock dyld shared-cache dependency closure",
           "status": "verified",
-          "note": "The stock-cache probe on macOS 27.0 build 26A428 reached getpid in libsystem_kernel.dylib, printed `stock cache closure` and exited 43. Slide chains for cache versions 2, 3 and 5 are applied one guest page at a time. The synthetic suite checks immutable input, optional authenticated slot retention, cache-set totals and rollback without Apple binaries.",
+          "note": "The stock-cache probe on macOS 27.0 build 26A428 reached getpid in libsystem_kernel.dylib and exited 43. Native dyld validates all slide chains at load time, then relocates retained private data pages on first access. Tests cover v2, v3 and v5 chains, per-process signing, fork isolation, immutable inputs, page budgets and rollback. Stock fork/exec, VM statistics, JavaScriptCore and four-frame AppKit Metal probes passed with on-demand relocation.",
           "tests": [
             "dyld-shared-cache-index",
             "macho-run-compiled-dylib"
@@ -517,7 +518,10 @@
           "id": "B2",
           "label": "Model descriptor close, duplication and fcntl flags",
           "status": "verified",
+          "note": "Spawn and SETEXEC apply file actions in order before filtering close-on-exec descriptors. The compiled ARM64 fixture covers duplicate closes, self-duplication, explicit inheritance, relative open after fchdir, failed actions and parent isolation. Local stock tests pipe data through sort and launch uname and id with Foundation NSTask. The test sysroot preserves the tools' execute permissions.",
           "tests": [
+            "posix-spawn-attrs",
+            "macho-run-compiled-spawn-actions",
             "macho-run-close-stdout",
             "macho-run-dup2-stdout",
             "macho-run-fcntl-dupfd-stdout",
@@ -804,7 +808,7 @@
           "id": "A1",
           "label": "Run a self-contained, independently compiled ARM64 CLI unchanged",
           "status": "verified",
-          "note": "Compiled-guest builds also cross-link 15 ARM64 probes and the Metal driver with Clang, LLD and generated stubs, without an Apple SDK or stock binaries. This build check is separate from the CTest execution totals.",
+          "note": "Compiled-guest builds also cross-link 16 ARM64 probes and the Metal driver with Clang, LLD and generated stubs, without an Apple SDK or stock binaries. This build check is separate from the CTest execution totals.",
           "tests": [
             "macho-run-compiled-args",
             "macho-run-compiled-echo",

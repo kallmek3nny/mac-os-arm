@@ -96,12 +96,14 @@ def tile_group(x, y, width, height, label, cells, columns):
     passed = sum(cell["verified"] for cell in cells)
     pieces.append(text(x + 14, y + 29, label, 17, weight=600))
     complete = passed == len(cells)
-    pieces.append(rect(x + width - 66, y + 12, 52, 24,
+    badge_width = 72 if len(cells) >= 100 else 52
+    pieces.append(rect(x + width - 14 - badge_width, y + 12, badge_width, 24,
                        "#16352f" if complete else "#1d2a3e", 6))
-    pieces.append(text(x + width - 40, y + 29, f"{passed}/{len(cells)}", 13,
+    pieces.append(text(x + width - 14 - badge_width / 2, y + 29, f"{passed}/{len(cells)}", 13,
                        PASS if complete else MUTED, weight=600, extra='text-anchor="middle"'))
     rows = math.ceil(len(cells) / columns)
-    gap = 6
+    gap = 4 if rows >= 6 else 6
+    font_size = 12 if rows >= 6 else 14
     cell_w = (width - 28 - gap * (columns - 1)) / columns
     cell_h = (height - 62 - gap * (rows - 1)) / rows
     for index, cell in enumerate(cells):
@@ -111,8 +113,8 @@ def tile_group(x, y, width, height, label, cells, columns):
         pieces.append(rect(cx, cy, cell_w, cell_h,
                            "#153b32" if cell["verified"] else "#1a273a", 5,
                            "#2b6853" if cell["verified"] else "#35445c"))
-        pieces.append(text(cx + cell_w / 2, cy + cell_h / 2 + 5,
-                           cell["label"], 14, PASS if cell["verified"] else PENDING,
+        pieces.append(text(cx + cell_w / 2, cy + cell_h / 2 + round(font_size * 0.35),
+                           cell["label"], font_size, PASS if cell["verified"] else PENDING,
                            weight=600, extra='text-anchor="middle" font-family="Consolas, monospace"'))
         pieces.append('</g>')
     return "\n".join(pieces)
@@ -177,7 +179,7 @@ def render_svg(data):
         pieces.append(tile_group(44 + index % 2 * 304, 412 + index // 2 * 128,
                                  288, 114, group["short"], cells, columns))
     for key, label, y, height, columns in [
-        ("Core contracts", "Core contracts", 412, 182, 10),
+        ("Core contracts", "Core contracts", 412, 182, 16),
         ("Translated execution", "Translated execution / JIT", 608, 114, 9),
         ("CLI fixtures", "CLI fixtures", 736, 174, 12),
     ]:
@@ -193,7 +195,7 @@ def render_svg(data):
         text(1156, 952, "Tile IDs match the linked evidence report", 14, MUTED,
              extra='text-anchor="end"'),
         rect(44, 976, 1112, 76, "#172130", 10, "#303e51"),
-        text(64, 1005, "Stock apps and graphics remain undemonstrated.", 17, weight=600),
+        text(64, 1005, "Stock app and graphics probes run separately with local macOS inputs.", 17, weight=600),
         text(64, 1031, "Percentages refer to the curated checklist; overall macOS compatibility remains unmeasured.", 15, MUTED),
         text(44, 1085, f"TESTED SOURCE  {data['source_revision'][:7]}"
              + (" + WORKTREE" if data.get("source_worktree", False) else ""), 12, MUTED,
@@ -233,8 +235,8 @@ def render_report(data):
         "Checks differ in difficulty, may share a test suite, and may be revised "
         "as the roadmap changes. A suite may contain many assertions; each suite is counted once on the right-hand map. "
         "The graphics work in the separate mac-os repository does not count toward this runtime.", "",
-        "This snapshot adds a progress inventory; its pending entries are explicit future acceptance targets, not a claim "
-        "that a complete macOS compatibility plan exists. See [runtime status and limitations](STATUS.md) for context.", "",
+        "Stock probes require local macOS inputs. Their results appear in the checklist notes and are excluded "
+        "from the registered CI suite totals. See [runtime status and limitations](STATUS.md) for context.", "",
         f"The [GitHub CI workflow]({data['ci_url']}) covers Ubuntu/macOS core jobs and the complete Linux JIT job, "
         "including CLI fixtures. "
         "The green test map records the dated full local run above; it is not a live GitHub CI badge.", "",

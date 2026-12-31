@@ -24,7 +24,9 @@ jobs:
         timeout-minutes: 3
       - name: check generated status graphic and evidence links
         if: runner.os == 'Linux'
-        run: python3 tools/render_status.py --check
+        run: |
+          python3 tools/render_status.py --check
+          python3 -m unittest discover -s tests -p test_render_status.py -v
         timeout-minutes: 1
       - name: test reference-derived SDK coverage classification
         if: runner.os == 'Linux'
