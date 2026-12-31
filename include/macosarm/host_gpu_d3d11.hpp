@@ -72,6 +72,7 @@ public:
     [[nodiscard]] virtual bool dispatch_compute(
         std::uint32_t kernel_id,
         std::array<std::vector<std::byte>*, 8> buffers,
+        std::span<const std::uint8_t, 8> buffer_strides,
         std::array<GpuComputeTextureBinding, 4> textures,
         std::span<const float, 16> uniforms,
         std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z) = 0;

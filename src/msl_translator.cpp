@@ -45,6 +45,8 @@ struct MslParam {
     bool is_stage_in{};
     std::uint32_t buffer_index{};
     std::uint32_t texture_index{};
+    std::uint8_t lanes{1};
+    std::uint8_t stride_words{1};
 };
 
 [[nodiscard]] bool is_ident_start(char c) noexcept {
@@ -266,6 +268,12 @@ struct MslParam {
                 std::size_t ts = te;
                 while (ts > 0U && is_ident_char(type_part[ts - 1U])) --ts;
                 p.base_type = type_part.substr(ts, te - ts);
+                if (p.is_device_ptr) {
+                    if (p.base_type == "float2") p.lanes = p.stride_words = 2;
+                    if (p.base_type == "packed_float3") p.lanes = p.stride_words = 3;
+                    if (p.base_type == "float3") { p.lanes = 3; p.stride_words = 4; }
+                    if (p.base_type == "float4") p.lanes = p.stride_words = 4;
+                }
                 if (p.base_type == "sampler") p.is_sampler = true;
                 else if (p.base_type == "half") p.base_type = "float";
                 else if (p.base_type == "half2") p.base_type = "float2";
@@ -394,6 +402,7 @@ struct GraphicsHlslContext {
     std::string vs_out_struct_type;
     std::unordered_set<std::string> vs_out_vars;
     std::unordered_map<std::string, std::string> direct_aliases;
+    std::unordered_set<std::string> padded_float3_buffers;
 };
 
 [[nodiscard]] std::string map_graphics_field(std::string_view f) {
@@ -428,6 +437,24 @@ struct GraphicsHlslContext {
     for (std::size_t i = begin; i < end; ++i) {
         const auto& t = toks[i];
         if (t.kind == Tok::Kind::eof) break;
+
+        // A Metal device float3 has 16-byte stride. Keep the fourth word
+        // outside the value being loaded or assigned, including compound stores.
+        if (i + 1 < end && toks[i + 1].text == "[" && gfx.padded_float3_buffers.contains(t.text)) {
+            std::size_t close = i + 2;
+            unsigned depth = 1;
+            for (; close < end; ++close) {
+                if (toks[close].text == "[") ++depth;
+                if (toks[close].text == "]" && --depth == 0) break;
+            }
+            if (close == end) return {};
+            if (prev_alnum) out << ' ';
+            out << t.text << '[' << lower_msl_tokens_to_hlsl(toks, i + 2, close, uniforms, read_texs, write_texs, gfx)
+                << "].value";
+            i = close;
+            prev_alnum = true;
+            continue;
+        }
 
         // Vertex shader return rewriting
         if (gfx.stage == GpuShaderStage::vertex && t.kind == Tok::Kind::ident && t.text == "return") {
@@ -694,6 +721,9 @@ public:
     struct BufInfo {
         std::uint8_t slot{};
         ScalarType scalar_type{ScalarType::f32};
+        std::uint8_t lanes{1};
+        std::uint8_t stride_words{1};
+        bool read_only{};
     };
 
     struct LoopCtx {
@@ -729,7 +759,7 @@ public:
                     ScalarType st = ScalarType::f32;
                     if (p.base_type == "uint" || p.base_type == "uint32_t") st = ScalarType::u32;
                     else if (p.base_type == "int" || p.base_type == "int32_t") st = ScalarType::i32;
-                    buf_slots_[p.name] = {static_cast<std::uint8_t>(p.buffer_index & 7U), st};
+                    buf_slots_[p.name] = {static_cast<std::uint8_t>(p.buffer_index), st, p.lanes, p.stride_words, p.is_const};
                 } else if (p.is_tex_read && p.texture_index < 4U) {
                     read_tex_slots_[p.name] = static_cast<std::uint8_t>(p.texture_index & 3U);
                 } else if (p.is_tex_write && p.texture_index < 4U) {
@@ -833,13 +863,13 @@ private:
         return r;
     }
     std::uint8_t alloc_temp_ureg(std::uint8_t count = 1U) noexcept {
-        if (next_temp_ureg_ + count - 1U > kMaxTempUreg) next_temp_ureg_ = kFirstTempUreg;
+        if (next_temp_ureg_ + count - 1U > kMaxTempUreg) { reg_overflow_ = true; return kFirstTempUreg; }
         const std::uint8_t r = next_temp_ureg_;
         next_temp_ureg_ = static_cast<std::uint8_t>(next_temp_ureg_ + count);
         return r;
     }
     std::uint8_t alloc_temp_freg(std::uint8_t count = 1U) noexcept {
-        if (next_temp_freg_ + count - 1U > kMaxTempFreg) next_temp_freg_ = kFirstTempFreg;
+        if (next_temp_freg_ + count - 1U > kMaxTempFreg) { reg_overflow_ = true; return kFirstTempFreg; }
         const std::uint8_t r = next_temp_freg_;
         next_temp_freg_ = static_cast<std::uint8_t>(next_temp_freg_ + count);
         return r;
@@ -1256,6 +1286,12 @@ private:
         }
     }
 
+    std::uint8_t vector_word_index(const BufInfo& buffer, std::uint8_t index) {
+        const auto base = alloc_temp_ureg();
+        ir_.push_back({GpuIrOp::mul_u32, base, index, emit_imm_u32(buffer.stride_words), 0});
+        return base;
+    }
+
     bool parse_simple_stmt() {
         if (peek().text == "++" || peek().text == "--") {
             const bool inc = (consume().text == "++");
@@ -1282,7 +1318,7 @@ private:
 
         if (match("[")) {
             const auto bit = buf_slots_.find(lhs);
-            if (bit == buf_slots_.end()) return false;
+            if (bit == buf_slots_.end() || bit->second.read_only) return false;
             Val idx_v{};
             if (!parse_expr(idx_v) || !match("]")) return false;
             const std::uint8_t idx = to_u32(idx_v);
@@ -1290,7 +1326,25 @@ private:
             if (op != "=" && op != "+=" && op != "-=" && op != "*=" && op != "/=") return false;
             Val rhs{};
             if (!parse_expr(rhs)) return false;
-            if (bit->second.scalar_type == ScalarType::f32) {
+            const auto& buffer = bit->second;
+            if (buffer.lanes > 1) {
+                if (is_fvec_kind(rhs.kind) && fvec_len(rhs.kind) != buffer.lanes) return false;
+                const auto first = to_fvec(rhs, buffer.lanes);
+                const auto word = vector_word_index(buffer, idx), one = emit_imm_u32(1);
+                const auto current = alloc_temp_freg();
+                for (unsigned i = 0; i < buffer.lanes; ++i) {
+                    if (i) ir_.push_back({GpuIrOp::add_u32, word, word, one, 0});
+                    auto value = static_cast<std::uint8_t>(first + i);
+                    if (op != "=") {
+                        const auto arithmetic = op == "+=" ? GpuIrOp::add_f32 : op == "-=" ? GpuIrOp::sub_f32 :
+                                                op == "*=" ? GpuIrOp::mul_f32 : GpuIrOp::div_f32;
+                        ir_.push_back({GpuIrOp::load_f32, current, buffer.slot, word, 0});
+                        ir_.push_back({arithmetic, current, current, value, 0});
+                        value = current;
+                    }
+                    ir_.push_back({GpuIrOp::store_f32, buffer.slot, word, value, 0});
+                }
+            } else if (buffer.scalar_type == ScalarType::f32) {
                 std::uint8_t val = to_f32(rhs);
                 if (op != "=") {
                     const std::uint8_t cur = alloc_temp_freg();
@@ -1753,6 +1807,105 @@ private:
         return acc;
     }
 
+    bool emit_geometry(std::string_view id, const std::vector<Val>& args, Val& out) {
+        const bool third = id == "faceforward" || id == "refract";
+        if (args.size() != (third ? 3U : 2U) || !is_fvec_kind(args[0].kind) || args[0].kind != args[1].kind) return false;
+        const auto n = fvec_len(args[0].kind);
+        if ((id == "cross" && n != 3) || (id == "faceforward" && args[2].kind != args[0].kind) ||
+            (id == "refract" && args[2].kind != ValKind::f32 && !is_int_kind(args[2].kind))) return false;
+        const auto a = args[0].reg, b = args[1].reg, d = alloc_temp_freg(n);
+        out = {args[0].kind, d};
+        const auto lane = [](std::uint8_t base, unsigned i) { return static_cast<std::uint8_t>(base + i); };
+        if (id == "cross") {
+            const auto p = alloc_temp_freg(), q = alloc_temp_freg();
+            for (unsigned i = 0; i < 3; ++i) {
+                const auto j = (i + 1) % 3, k = (i + 2) % 3;
+                ir_.push_back({GpuIrOp::mul_f32, p, lane(a, j), lane(b, k), 0});
+                ir_.push_back({GpuIrOp::mul_f32, q, lane(a, k), lane(b, j), 0});
+                ir_.push_back({GpuIrOp::sub_f32, lane(d, i), p, q, 0});
+            }
+            return true;
+        }
+        if (id == "faceforward") {
+            const auto dot = emit_dot_fvec(args[2].reg, b, n);
+            const auto facing = alloc_temp_ureg(), neg = alloc_temp_freg();
+            ir_.push_back({GpuIrOp::cmp_f32, facing, dot, emit_imm_f32(0.0f), 2U}); // dot(Nref,I) < 0
+            for (unsigned i = 0; i < n; ++i) {
+                ir_.push_back({GpuIrOp::neg_f32, neg, lane(a, i), 0, 0});
+                ir_.push_back({GpuIrOp::select_f32, lane(d, i), lane(a, i), neg, facing});
+            }
+            return true;
+        }
+        const auto dot = emit_dot_fvec(b, a, n);
+        const auto scale = alloc_temp_freg(), prod = alloc_temp_freg();
+        if (id == "reflect") {
+            ir_.push_back({GpuIrOp::add_f32, scale, dot, dot, 0});
+            for (unsigned i = 0; i < n; ++i) {
+                ir_.push_back({GpuIrOp::mul_f32, prod, scale, lane(b, i), 0});
+                ir_.push_back({GpuIrOp::sub_f32, lane(d, i), lane(a, i), prod, 0});
+            }
+            return true;
+        }
+        // k = 1 - eta^2 * (1 - dot(N,I)^2). Total internal reflection
+        // returns a zero vector, including the tangential components.
+        const auto eta = to_f32(args[2]), one = emit_imm_f32(1.0f), zero = emit_imm_f32(0.0f);
+        const auto k = alloc_temp_freg(), valid = alloc_temp_ureg(), incident = alloc_temp_freg();
+        ir_.push_back({GpuIrOp::mul_f32, k, dot, dot, 0});
+        ir_.push_back({GpuIrOp::sub_f32, k, one, k, 0});
+        ir_.push_back({GpuIrOp::mul_f32, prod, eta, eta, 0});
+        ir_.push_back({GpuIrOp::mul_f32, k, prod, k, 0});
+        ir_.push_back({GpuIrOp::sub_f32, k, one, k, 0});
+        ir_.push_back({GpuIrOp::cmp_f32, valid, k, zero, 5U});
+        ir_.push_back({GpuIrOp::max_f32, k, k, zero, 0});
+        ir_.push_back({GpuIrOp::sqrt_f32, k, k, 0, 0});
+        ir_.push_back({GpuIrOp::mul_f32, scale, eta, dot, 0});
+        ir_.push_back({GpuIrOp::add_f32, scale, scale, k, 0});
+        for (unsigned i = 0; i < n; ++i) {
+            ir_.push_back({GpuIrOp::mul_f32, incident, eta, lane(a, i), 0});
+            ir_.push_back({GpuIrOp::mul_f32, prod, scale, lane(b, i), 0});
+            ir_.push_back({GpuIrOp::sub_f32, incident, incident, prod, 0});
+            ir_.push_back({GpuIrOp::select_f32, lane(d, i), incident, zero, valid});
+        }
+        return true;
+    }
+
+    bool emit_step(const std::vector<Val>& args, Val& out) {
+        const bool smooth = args.size() == 3;
+        const auto n = fvec_len(args.back().kind);
+        for (const auto& arg : args) {
+            if (!(arg.kind == ValKind::f32 || is_int_kind(arg.kind) ||
+                  (is_fvec_kind(arg.kind) && fvec_len(arg.kind) == n))) return false;
+        }
+        const auto x = to_f32(args.back()), lo = to_f32(args[0]);
+        const auto hi = smooth ? to_f32(args[1]) : lo;
+        const auto zero = emit_imm_f32(0.0f), one = emit_imm_f32(1.0f);
+        const auto d = alloc_temp_freg(n);
+        out = {fvec_kind_for_len(n), d};
+        // Reuse scratch registers across lanes. A scalar edge applies to every lane.
+        const auto cmp = alloc_temp_ureg(), t = alloc_temp_freg(), tmp = alloc_temp_freg();
+        const auto three = smooth ? emit_imm_f32(3.0f) : zero;
+        for (unsigned i = 0; i < n; ++i) {
+            const auto value = static_cast<std::uint8_t>(x + i), dst = static_cast<std::uint8_t>(d + i);
+            const auto e0 = static_cast<std::uint8_t>(lo + (is_fvec_kind(args[0].kind) ? i : 0U));
+            if (!smooth) {
+                ir_.push_back({GpuIrOp::cmp_f32, cmp, value, e0, 5U});
+                ir_.push_back({GpuIrOp::select_f32, dst, one, zero, cmp});
+                continue;
+            }
+            const auto e1 = static_cast<std::uint8_t>(hi + (is_fvec_kind(args[1].kind) ? i : 0U));
+            ir_.push_back({GpuIrOp::sub_f32, t, value, e0, 0});
+            ir_.push_back({GpuIrOp::sub_f32, tmp, e1, e0, 0});
+            ir_.push_back({GpuIrOp::div_f32, t, t, tmp, 0});
+            ir_.push_back({GpuIrOp::max_f32, t, t, zero, 0});
+            ir_.push_back({GpuIrOp::min_f32, t, t, one, 0});
+            ir_.push_back({GpuIrOp::add_f32, tmp, t, t, 0});
+            ir_.push_back({GpuIrOp::sub_f32, tmp, three, tmp, 0});
+            ir_.push_back({GpuIrOp::mul_f32, t, t, t, 0});
+            ir_.push_back({GpuIrOp::mul_f32, dst, t, tmp, 0});
+        }
+        return true;
+    }
+
     bool parse_primary(Val& out) {
         if (match("(")) {
             if (!parse_expr(out)) return false;
@@ -1964,10 +2117,16 @@ private:
                 return true;
             }
             if (id == "fma" && args.size() == 3U) {
-                const std::uint8_t prod = alloc_temp_freg(), d = alloc_temp_freg();
-                ir_.push_back({GpuIrOp::mul_f32, prod, to_f32(args[0]), to_f32(args[1]), 0});
-                ir_.push_back({GpuIrOp::add_f32, d, prod, to_f32(args[2]), 0});
-                out = {ValKind::f32, d};
+                const auto n = fvec_len(args[0].kind);
+                if (fvec_len(args[1].kind) != n || fvec_len(args[2].kind) != n) return false;
+                const auto a = to_f32(args[0]), b = to_f32(args[1]), c = to_f32(args[2]);
+                const auto d = alloc_temp_freg(n);
+                for (unsigned i = 0; i < n; ++i) {
+                    const auto dst = static_cast<std::uint8_t>(d + i);
+                    ir_.push_back({GpuIrOp::mov_f32, dst, static_cast<std::uint8_t>(c + i), 0, 0});
+                    ir_.push_back({GpuIrOp::fma_f32, dst, static_cast<std::uint8_t>(a + i), static_cast<std::uint8_t>(b + i), 0});
+                }
+                out = {fvec_kind_for_len(n), d};
                 return true;
             }
             if (id == "clamp" && args.size() == 3U) {
@@ -2040,31 +2199,8 @@ private:
                 }
                 return true;
             }
-            if (id == "step" && args.size() == 2U) {
-                const std::uint8_t cmp = alloc_temp_ureg();
-                ir_.push_back({GpuIrOp::cmp_f32, cmp, to_f32(args[1]), to_f32(args[0]), 5U});
-                const std::uint8_t d = alloc_temp_freg();
-                ir_.push_back({GpuIrOp::select_f32, d, emit_imm_f32(1.0f), emit_imm_f32(0.0f), cmp});
-                out = {ValKind::f32, d};
-                return true;
-            }
-            if (id == "smoothstep" && args.size() == 3U) {
-                const std::uint8_t e0 = to_f32(args[0]), e1 = to_f32(args[1]), x = to_f32(args[2]);
-                const std::uint8_t num = alloc_temp_freg(), den = alloc_temp_freg(), q = alloc_temp_freg();
-                ir_.push_back({GpuIrOp::sub_f32, num, x, e0, 0});
-                ir_.push_back({GpuIrOp::sub_f32, den, e1, e0, 0});
-                ir_.push_back({GpuIrOp::div_f32, q, num, den, 0});
-                const std::uint8_t t0 = alloc_temp_freg(), t = alloc_temp_freg();
-                ir_.push_back({GpuIrOp::max_f32, t0, q, emit_imm_f32(0.0f), 0});
-                ir_.push_back({GpuIrOp::min_f32, t, t0, emit_imm_f32(1.0f), 0});
-                const std::uint8_t t2 = alloc_temp_freg(), two_t = alloc_temp_freg(), m = alloc_temp_freg(), d = alloc_temp_freg();
-                ir_.push_back({GpuIrOp::mul_f32, t2, t, t, 0});
-                ir_.push_back({GpuIrOp::mul_f32, two_t, emit_imm_f32(2.0f), t, 0});
-                ir_.push_back({GpuIrOp::sub_f32, m, emit_imm_f32(3.0f), two_t, 0});
-                ir_.push_back({GpuIrOp::mul_f32, d, t2, m, 0});
-                out = {ValKind::f32, d};
-                return true;
-            }
+            if ((id == "step" && args.size() == 2U) || (id == "smoothstep" && args.size() == 3U)) return emit_step(args, out);
+            if (id == "cross" || id == "reflect" || id == "refract" || id == "faceforward") return emit_geometry(id, args, out);
             if (id == "dot" && args.size() == 2U) {
                 const std::uint8_t n = std::max(fvec_len(args[0].kind), fvec_len(args[1].kind));
                 out = {ValKind::f32, emit_dot_fvec(to_fvec(args[0], n), to_fvec(args[1], n), n)};
@@ -2116,7 +2252,16 @@ private:
             Val idx_v{};
             if (!parse_expr(idx_v) || !match("]")) return false;
             const std::uint8_t idx = to_u32(idx_v);
-            if (bit->second.scalar_type == ScalarType::f32) {
+            const auto& buffer = bit->second;
+            if (buffer.lanes > 1) {
+                const auto word = vector_word_index(buffer, idx), one = emit_imm_u32(1);
+                const auto first = alloc_temp_freg(buffer.lanes);
+                for (unsigned i = 0; i < buffer.lanes; ++i) {
+                    if (i) ir_.push_back({GpuIrOp::add_u32, word, word, one, 0});
+                    ir_.push_back({GpuIrOp::load_f32, static_cast<std::uint8_t>(first + i), buffer.slot, word, 0});
+                }
+                out = {fvec_kind_for_len(buffer.lanes), first};
+            } else if (buffer.scalar_type == ScalarType::f32) {
                 const std::uint8_t f = alloc_temp_freg();
                 ir_.push_back({GpuIrOp::load_f32, f, bit->second.slot, idx, 0});
                 out = {ValKind::f32, f};
@@ -2225,11 +2370,19 @@ std::optional<MslTranslatedShader> translate_msl_shader(
         hlsl << "cbuffer _MslUniforms : register(b0) { float4 _u[4]; uint4 _grid; };\n";
         std::string tid_decl;
         std::string grid_decl;
+        GraphicsHlslContext compute{};
 
         for (const auto& p : params) {
             if (p.is_device_ptr && p.buffer_index < 8U) {
                 res.bound_buffer_mask |= (1U << p.buffer_index);
-                hlsl << "RWStructuredBuffer<" << p.base_type << "> " << p.name
+                res.buffer_strides[p.buffer_index] = static_cast<std::uint8_t>(4 * p.stride_words);
+                auto element = p.base_type;
+                if (p.lanes == 3 && p.stride_words == 4) {
+                    if (compute.padded_float3_buffers.empty()) hlsl << "struct _MslFloat3 { float3 value; float pad; };\n";
+                    compute.padded_float3_buffers.insert(p.name);
+                    element = "_MslFloat3";
+                } else if (element == "packed_float3") element = "float3";
+                hlsl << "RWStructuredBuffer<" << element << "> " << p.name
                      << " : register(u" << p.buffer_index << ");\n";
             } else if (p.is_tex_read && p.texture_index < 4U) {
                 res.read_texture_mask |= (1U << p.texture_index);
@@ -2253,7 +2406,7 @@ std::optional<MslTranslatedShader> translate_msl_shader(
         }
 
         const std::string body_hlsl = lower_msl_tokens_to_hlsl(
-            body_toks, 0U, body_toks.size(), uniforms, read_texs, write_texs);
+            body_toks, 0U, body_toks.size(), uniforms, read_texs, write_texs, compute);
 
         hlsl << "[numthreads(1, 1, 1)]\n"
              << "void CSMain(uint3 _dtid : SV_DispatchThreadID) {\n";

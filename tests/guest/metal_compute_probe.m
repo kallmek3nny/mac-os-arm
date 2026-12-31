@@ -2,7 +2,8 @@
 // exercises runtime MSL compilation (`newLibraryWithSource:`) for:
 //   1. 2D GEMM matrix multiply with uniform struct, early-exit bounds check, and `for` loop
 //   2. 2D compute texture read/write filter (`texture2d<float, access::read/write>`)
-//   3. Integer bitwise/while/if-else/break/ternary kernel + transcendental ML activation kernel
+//   3. Integer bitwise/while/if-else/break/ternary kernel
+//   4. Geometry, refraction and vector interpolation
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -108,6 +109,7 @@ int main(void) {
     if (!queue) return fail("newCommandQueue failed");
 
     id msl = [NSString stringWithUTF8String:
+#include "metal_geometry.inc"
         "struct GemmParams { uint M; uint N; uint K; float alpha; float beta; };\n"
         "kernel void gemm_f32(device const float* A [[buffer(0)]], device const float* B [[buffer(1)]],"
         " device float* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {\n"
@@ -135,10 +137,14 @@ int main(void) {
     id fnGemm = [lib newFunctionWithName:[NSString stringWithUTF8String:"gemm_f32"]];
     id fnTex = [lib newFunctionWithName:[NSString stringWithUTF8String:"tex_filter"]];
     id fnBit = [lib newFunctionWithName:[NSString stringWithUTF8String:"bit_collatz"]];
+    id fnSurface = [lib newFunctionWithName:[NSString stringWithUTF8String:"surface_vectors"]];
+    id fnVectors = [lib newFunctionWithName:[NSString stringWithUTF8String:"vector_buffers"]];
     id psoGemm = [dev newComputePipelineStateWithFunction:fnGemm error:&err];
     id psoTex = [dev newComputePipelineStateWithFunction:fnTex error:&err];
     id psoBit = [dev newComputePipelineStateWithFunction:fnBit error:&err];
-    if (!psoGemm || !psoTex || !psoBit) return fail("newComputePipelineStateWithFunction failed");
+    id psoSurface = [dev newComputePipelineStateWithFunction:fnSurface error:&err];
+    id psoVectors = [dev newComputePipelineStateWithFunction:fnVectors error:&err];
+    if (!psoGemm || !psoTex || !psoBit || !psoSurface || !psoVectors) return fail("newComputePipelineStateWithFunction failed");
 
     // 1. 2x3 * 3x2 GEMM: alpha=2.0, beta=0.5
     float A[6] = {1.0f, 2.0f, 3.0f,  4.0f, 5.0f, 6.0f};
@@ -176,7 +182,24 @@ int main(void) {
     id<GuestMTLBuffer> bUIn = [dev newBufferWithBytes:uIn length:sizeof(uIn) options:0];
     id<GuestMTLBuffer> bUOut = [dev newBufferWithLength:sizeof(uIn) options:0];
 
-    // Encode all 3 structured compute dispatches in a single MTLCommandBuffer!
+    const float rays[] = {-0.8f, 0.5f, 0.8f, 2.0f};
+    const float surfaceWant[] = {
+        0.6f, 0.8f, 0.3f, -0.9539392f, 3, 2, 1, 1, 0, 1.3125f, 2.5f, 4,
+        0.6f, -0.8f, 0, 0, -3, -2, -1, 1, 0, 1.3125f, 2.5f, 4};
+    id<GuestMTLBuffer> bRays = [dev newBufferWithBytes:rays length:sizeof(rays) options:0];
+    id<GuestMTLBuffer> bSurface = [dev newBufferWithLength:sizeof(surfaceWant) options:0];
+    if (!bRays || !bSurface) return fail("surface buffer allocation failed");
+
+    const float xy[] = {1, 2, 3, 4}, rgb[] = {5, 6, 7, 8, 9, 10};
+    const float initial[] = {0, 0, 0, -17, 0, 0, 0, -23};
+    const float padWant[] = {8, 8, 6, -17, 13, 13, 9, -23}, rgbaWant[] = {8, 16, 18, 1, 13, 26, 27, 1};
+    id<GuestMTLBuffer> bXY = [dev newBufferWithBytes:xy length:sizeof(xy) options:0];
+    id<GuestMTLBuffer> bRGB = [dev newBufferWithBytes:rgb length:sizeof(rgb) options:0];
+    id<GuestMTLBuffer> bPad = [dev newBufferWithBytes:initial length:sizeof(initial) options:0];
+    id<GuestMTLBuffer> bRGBA = [dev newBufferWithLength:sizeof(rgbaWant) options:0];
+    if (!bXY || !bRGB || !bPad || !bRGBA) return fail("vector buffer allocation failed");
+
+    // Encode all five dispatches in one command buffer.
     id<GuestMTLCommandBuffer> cb = [queue commandBuffer];
     id<GuestMTLComputeEncoder> enc = [cb computeCommandEncoder];
 
@@ -200,6 +223,19 @@ int main(void) {
     [enc setBuffer:bUOut offset:0 atIndex:1];
     MTLSize bitGrid = {4, 1, 1};
     [enc dispatchThreads:bitGrid threadsPerThreadgroup:tg1];
+
+    [enc setComputePipelineState:psoSurface];
+    [enc setBuffer:bRays offset:0 atIndex:0];
+    [enc setBuffer:bSurface offset:0 atIndex:1];
+    MTLSize surfaceGrid = {2, 1, 1};
+    [enc dispatchThreads:surfaceGrid threadsPerThreadgroup:tg1];
+
+    [enc setComputePipelineState:psoVectors];
+    [enc setBuffer:bXY offset:0 atIndex:0];
+    [enc setBuffer:bRGB offset:0 atIndex:1];
+    [enc setBuffer:bPad offset:0 atIndex:2];
+    [enc setBuffer:bRGBA offset:0 atIndex:3];
+    [enc dispatchThreads:surfaceGrid threadsPerThreadgroup:tg1];
 
     [enc endEncoding];
     [cb commit];
@@ -232,6 +268,15 @@ int main(void) {
         if (gotU[i] != uWant[i]) return fail("stock Metal bitwise Collatz mismatch");
     }
 
+    const float *surface = (const float *)[bSurface contents];
+    for (size_t i = 0; i < sizeof(surfaceWant) / sizeof(surfaceWant[0]); ++i) {
+        if (!surface || !(my_fabs(surface[i] - surfaceWant[i]) < 1e-4f)) return fail("stock Metal surface vectors mismatch");
+    }
+
+    const float *padded = (const float *)[bPad contents], *rgba = (const float *)[bRGBA contents];
+    for (int i = 0; i < 8; ++i) {
+        if (!padded || !rgba || padded[i] != padWant[i] || rgba[i] != rgbaWant[i]) return fail("stock Metal vector stride mismatch");
+    }
     objc_autoreleasePoolPop(pool);
     puts("stock metal compute ok");
     return 43;

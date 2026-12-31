@@ -2,6 +2,7 @@
 
 #include "macosarm/host_gpu.hpp"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -27,6 +28,7 @@ struct MslTranslatedShader {
     std::uint32_t read_texture_mask{};
     std::uint32_t write_texture_mask{};
     bool uses_uniform_scalar{};
+    std::array<std::uint8_t, 8> buffer_strides{}; // bytes per MSL element; zero selects the scalar default
 };
 
 // Parse and translate Apple Metal Shading Language (MSL) source for a named

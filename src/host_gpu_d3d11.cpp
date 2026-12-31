@@ -204,6 +204,7 @@ public:
     bool dispatch_compute(
         std::uint32_t kernel_id,
         std::array<std::vector<std::byte>*, 8> buffers,
+        std::span<const std::uint8_t, 8> buffer_strides,
         std::array<GpuComputeTextureBinding, 4> textures,
         std::span<const float, 16> uniforms,
         std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z) override {
@@ -212,6 +213,7 @@ public:
         if (grid_x == 0U || grid_y == 0U || grid_z == 0U) return true;
 
         std::array<ID3D11Buffer*, 8> gpu_bufs{};
+        std::array<UINT, 8> byte_lengths{};
         std::array<ID3D11UnorderedAccessView*, 8> uavs{};
         std::array<ID3D11Texture2D*, 4> gpu_texs{};
         std::array<ID3D11ShaderResourceView*, 4> tex_srvs{};
@@ -221,13 +223,16 @@ public:
         for (std::size_t i = 0U; i < 8U; ++i) {
             auto* host_vec = buffers[i];
             if (!host_vec || host_vec->size() < 4U) continue;
-            const UINT byte_len = static_cast<UINT>(host_vec->size() & ~std::size_t{3U});
+            const UINT stride = buffer_strides[i] ? buffer_strides[i] : 4U;
+            const UINT byte_len = static_cast<UINT>(host_vec->size() / stride * stride);
+            if (!byte_len) continue;
+            byte_lengths[i] = byte_len;
             D3D11_BUFFER_DESC bd{};
             bd.ByteWidth = byte_len;
             bd.Usage = D3D11_USAGE_DEFAULT;
             bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
             bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-            bd.StructureByteStride = 4U;
+            bd.StructureByteStride = stride;
             D3D11_SUBRESOURCE_DATA init{};
             init.pSysMem = host_vec->data();
             if (FAILED(device_->CreateBuffer(&bd, &init, &gpu_bufs[i]))) { ok = false; break; }
@@ -236,7 +241,7 @@ public:
             ud.Format = DXGI_FORMAT_UNKNOWN;
             ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
             ud.Buffer.FirstElement = 0U;
-            ud.Buffer.NumElements = byte_len / 4U;
+            ud.Buffer.NumElements = byte_len / stride;
             if (FAILED(device_->CreateUnorderedAccessView(gpu_bufs[i], &ud, &uavs[i]))) { ok = false; break; }
         }
 
@@ -333,7 +338,7 @@ public:
             // Read back all bound buffers to host vectors via staging buffers.
             for (std::size_t i = 0U; i < 8U && ok; ++i) {
                 if (!gpu_bufs[i] || !buffers[i]) continue;
-                const UINT byte_len = static_cast<UINT>(buffers[i]->size() & ~std::size_t{3U});
+                const UINT byte_len = byte_lengths[i];
                 D3D11_BUFFER_DESC sd{};
                 sd.ByteWidth = byte_len;
                 sd.Usage = D3D11_USAGE_STAGING;

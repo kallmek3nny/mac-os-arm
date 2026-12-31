@@ -172,7 +172,7 @@ void run_portable_float_ir(
         case GpuIrOp::sub_f32: f[d] = f[s1] - f[s2]; break;
         case GpuIrOp::mul_f32: f[d] = f[s1] * f[s2]; break;
         case GpuIrOp::div_f32: f[d] = f[s2] != 0.0f ? (f[s1] / f[s2]) : 0.0f; break;
-        case GpuIrOp::fma_f32: f[d] = f[s1] * f[s2] + f[d]; break;
+        case GpuIrOp::fma_f32: f[d] = std::fma(f[s1], f[s2], f[d]); break;
         case GpuIrOp::sqrt_f32: f[d] = f[s1] >= 0.0f ? std::sqrt(f[s1]) : 0.0f; break;
         case GpuIrOp::min_f32: f[d] = std::min(f[s1], f[s2]); break;
         case GpuIrOp::max_f32: f[d] = std::max(f[s1], f[s2]); break;
@@ -416,7 +416,7 @@ std::uint32_t HostGpuDevice::compile_msl_shader(
     }
     kernels_[id] = GpuComputeKernel{
         id, translated->portable_compute_ir, hw_ok, stage, translated->hlsl_source, translated->hlsl_entry,
-        translated->read_texture_mask, translated->write_texture_mask};
+        translated->read_texture_mask, translated->write_texture_mask, translated->buffer_strides};
     return id;
 }
 
@@ -519,7 +519,7 @@ std::uint32_t HostGpuDevice::execute_compute(
             tex_binds[i].format = bound_texs[i]->format;
             tex_binds[i].writable = ((kernel.write_texture_mask & (1U << i)) != 0U);
         }
-        if (hw_backend_->dispatch_compute(kernel.id, ptrs, tex_binds, uniforms, grid_x, grid_y, grid_z)) {
+        if (hw_backend_->dispatch_compute(kernel.id, ptrs, kernel.buffer_strides, tex_binds, uniforms, grid_x, grid_y, grid_z)) {
             for (std::size_t i = 0U; i < 8U; ++i) {
                 if (bound[i] && !memory.write(bound[i]->guest_address, host_bufs[i])) return kGpuErrBadArg;
             }
@@ -594,7 +594,7 @@ std::uint32_t HostGpuDevice::execute_compute(
                     case GpuIrOp::sub_f32: f[d] = f[s1] - f[s2]; break;
                     case GpuIrOp::mul_f32: f[d] = f[s1] * f[s2]; break;
                     case GpuIrOp::div_f32: f[d] = f[s2] != 0.0f ? (f[s1] / f[s2]) : 0.0f; break;
-                    case GpuIrOp::fma_f32: f[d] = f[s1] * f[s2] + f[d]; break;
+                    case GpuIrOp::fma_f32: f[d] = std::fma(f[s1], f[s2], f[d]); break;
                     case GpuIrOp::sqrt_f32: f[d] = f[s1] >= 0.0f ? std::sqrt(f[s1]) : 0.0f; break;
                     case GpuIrOp::min_f32: f[d] = std::min(f[s1], f[s2]); break;
                     case GpuIrOp::max_f32: f[d] = std::max(f[s1], f[s2]); break;

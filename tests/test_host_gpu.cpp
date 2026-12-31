@@ -4,6 +4,7 @@
 #include "macosarm/darwin_syscall.hpp"
 #include "macosarm/execution.hpp"
 #include "macosarm/host_gpu.hpp"
+#include "macosarm/host_gpu_d3d11.hpp"
 #include "macosarm/mach_trap.hpp"
 #include "macosarm/msl_translator.hpp"
 
@@ -1293,6 +1294,83 @@ kernel void ml_activate(
     chk(math_ok, "structured MSL exp/mix/smoothstep/sin/cos exact (" + tag + ")");
 }
 
+void test_msl_geometry(bool enable_hw) {
+    constexpr const char* shader =
+#include "guest/metal_geometry.inc"
+    ;
+    const auto translated = translate_msl_shader(shader, "surface_vectors", GpuShaderStage::compute);
+    expect(translated && !translated->portable_compute_ir.empty() && translated->bound_buffer_mask == 3 &&
+           translated->hlsl_source.find("refract(") != std::string::npos &&
+           translated->hlsl_source.find("mad(") != std::string::npos, "MSL vector geometry emits IR and HLSL");
+    GuestAddressSpace vm;
+    HostGpuDevice gpu({}, enable_hw);
+    const auto kernel = gpu.compile_msl_shader(shader, "surface_vectors", 0);
+    if (!kernel) { expect(false, "compile MSL surface vectors"); return; }
+    const std::array rays{-0.8f, 0.5f, 0.8f, 2.0f};
+    const std::array<float, 24> expected{
+        0.6f, 0.8f, 0.3f, -std::sqrt(0.91f), 3, 2, 1, 1, 0, 1.3125f, 2.5f, 4,
+        0.6f, -0.8f, 0, 0, -3, -2, -1, 1, 0, 1.3125f, 2.5f, 4};
+    std::uint64_t src = 0, dst = 0;
+    const auto input = gpu.create_buffer(vm, sizeof(rays), src);
+    const auto output = gpu.create_buffer(vm, sizeof(expected), dst);
+    expect(input && output && vm.write(src, std::as_bytes(std::span{rays})), "upload surface ray parameters");
+    std::vector<std::byte> cmd;
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+    append_u32(cmd, 8 + 48 + 64);
+    append_u32(cmd, kernel);
+    append_u32(cmd, 2); append_u32(cmd, 1); append_u32(cmd, 1);
+    append_u32(cmd, input); append_u32(cmd, output);
+    cmd.resize(8 + 48 + 64);
+    std::array<float, 24> actual{};
+    expect(gpu.submit_command_stream(vm, cmd) == 0 && vm.read(dst, std::as_writable_bytes(std::span{actual})),
+           "dispatch surface ray kernel");
+    expect(std::equal(actual.begin(), actual.end(), expected.begin(), [](float a, float b) { return std::fabs(a - b) < 0.0001f; }),
+           "reflection, refraction, total internal reflection, facing and four independent interpolation lanes");
+
+    const auto vectors = translate_msl_shader(shader, "vector_buffers", GpuShaderStage::compute);
+    const std::array<std::uint8_t, 8> strides{8, 12, 16, 16};
+    expect(vectors && !vectors->portable_compute_ir.empty() && vectors->buffer_strides == strides &&
+           vectors->hlsl_source.find("padded[tid].value") != std::string::npos, "Metal packed and padded element strides");
+    if (enable_hw && translated && vectors) {
+        if (const auto backend = create_d3d11_gpu_backend()) {
+            expect(backend->compile_compute_hlsl(1, translated->hlsl_source, translated->hlsl_entry) &&
+                   backend->compile_compute_hlsl(2, vectors->hlsl_source, vectors->hlsl_entry),
+                   "D3D11 compiles geometry and typed vector kernels without fallback");
+        }
+    }
+    const auto vector_kernel = gpu.compile_msl_shader(shader, "vector_buffers", 0);
+    const std::array<float, 4> xy{1, 2, 3, 4};
+    const std::array<float, 6> rgb{5, 6, 7, 8, 9, 10};
+    std::array<float, 9> padded{0, 0, 0, -17, 0, 0, 0, -23, -37};
+    std::array<float, 8> rgba{};
+    std::uint64_t xy_va{}, rgb_va{}, padded_va{}, rgba_va{};
+    const auto bxy = gpu.create_buffer(vm, sizeof(xy), xy_va), brgb = gpu.create_buffer(vm, sizeof(rgb), rgb_va);
+    const auto bpad = gpu.create_buffer(vm, sizeof(padded), padded_va), bout = gpu.create_buffer(vm, sizeof(rgba), rgba_va);
+    expect(bxy && brgb && bpad && bout && vector_kernel && vm.write(xy_va, std::as_bytes(std::span{xy})) &&
+           vm.write(rgb_va, std::as_bytes(std::span{rgb})) && vm.write(padded_va, std::as_bytes(std::span{padded})),
+           "initialize vector device buffers");
+    cmd.clear();
+    append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+    append_u32(cmd, 8 + 48 + 64);
+    append_u32(cmd, vector_kernel);
+    append_u32(cmd, 2); append_u32(cmd, 1); append_u32(cmd, 1);
+    for (const auto id : {bxy, brgb, bpad, bout}) append_u32(cmd, id);
+    cmd.resize(8 + 48 + 64);
+    expect(gpu.submit_command_stream(vm, cmd) == 0 && vm.read(padded_va, std::as_writable_bytes(std::span{padded})) &&
+           vm.read(rgba_va, std::as_writable_bytes(std::span{rgba})) &&
+           padded == std::array<float, 9>{8, 8, 6, -17, 13, 13, 9, -23, -37} &&
+           rgba == std::array<float, 8>{8, 16, 18, 1, 13, 26, 27, 1},
+           "vector element loads and compound stores preserve padding and incomplete tail");
+
+    if (enable_hw) return;
+    for (const char* expression : {"cross(float2(0.0f),float2(1.0f))", "reflect(float3(1.0f),float2(0.0f))",
+             "faceforward(float3(0.0f),float3(0.0f),float2(0.0f))", "refract(float2(0.0f),float2(1.0f),float2(1.0f))",
+             "smoothstep(float2(0.0f),float2(1.0f),float4(1.0f))", "fma(float4(0.0f),float3(1.0f),float4(1.0f))"}) {
+        const auto bad = std::string("kernel void bad(device float* data [[buffer(0)]]) { data[0] = ") + expression + ".x; }";
+        expect(!gpu.compile_msl_shader(bad, "bad", 0), "reject incompatible vector builtin arguments");
+    }
+}
+
 void test_msl_custom_vertex_fragment(bool enable_hw) {
     GuestAddressSpace vm;
     HostGpuDevice gpu({}, enable_hw);
@@ -1478,6 +1556,8 @@ int main() {
     test_host_gpu_blit_compute_and_render(true);  // Hardware D3D11 + MSL->HLSL->DXBC (when available)
     test_msl_structured_compute(false);           // Structured MSL (GEMM/loops/textures/bitwise/math) -> Portable IR
     test_msl_structured_compute(true);            // Structured MSL (GEMM/loops/textures/bitwise/math) -> D3D11 HLSL DXBC
+    test_msl_geometry(false);
+    test_msl_geometry(true);
     test_msl_custom_vertex_fragment(false);       // Custom MSL VS + procedural/textured FS -> Portable IR
     test_msl_custom_vertex_fragment(true);        // Custom MSL VS + procedural/textured FS -> D3D11 HLSL DXBC
     test_metallib_and_air_bitcode(false);         // Portable software reference + MTLB/AIR->IR

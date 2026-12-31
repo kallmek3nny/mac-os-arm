@@ -173,6 +173,7 @@ struct GpuComputeKernel {
     std::string hlsl_entry;
     std::uint32_t read_texture_mask{0U};
     std::uint32_t write_texture_mask{0U};
+    std::array<std::uint8_t, 8> buffer_strides{};
 };
 
 struct GpuRenderPipeline {
