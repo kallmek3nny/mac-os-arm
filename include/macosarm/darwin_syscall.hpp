@@ -3125,6 +3125,9 @@ struct SyscallDispatchResult {
     SyscallAction action{SyscallAction::resume};
     std::uint64_t syscall_number{};
     std::int32_t exit_status{};
+    // A replacement image may have died by signal. Retain this separately
+    // from the shell status so wait4 and waitid can represent its cause.
+    std::uint32_t terminating_signal{};
 
     [[nodiscard]] explicit operator bool() const noexcept {
         return error == SyscallDispatchError::none;

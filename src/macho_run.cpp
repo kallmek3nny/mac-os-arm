@@ -36,6 +36,7 @@
 #include <deque>
 #include <fstream>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -1306,7 +1307,8 @@ struct SpawnEnvironment {
     macosarm::ProcessTraceSink* trace_sink{};
     std::uint32_t spawn_depth{};
     const macosarm::PointerAuthenticator* parent_auth{};
-    std::uint32_t parent_pid{1U};
+    // The running image owns this context throughout the synchronous call.
+    std::reference_wrapper<const macosarm::MachContext> process;
     std::function<void(macosarm::MachContext&, ConsoleHost&)> install_child_daemons{};
 };
 
@@ -5879,6 +5881,29 @@ macosarm::dyld::ImageLookupResult read_image(const std::filesystem::path& path) 
     return {macosarm::dyld::ImageLookupStatus::found, std::move(bytes)};
 }
 
+// A new child and an exec replacement have different identities. Both apply
+// the same spawn attributes before entering the dynamic linker.
+void apply_spawn_attributes(macosarm::MachContext& image,
+                            const macosarm::DarwinHostServices::HostSpawnRequest& request) {
+    constexpr unsigned set_group = 0x0002, reset_signals = 0x0004, set_mask = 0x0008, set_session = 0x0400;
+    if (request.flags & set_session) {
+        image.set_session_id(image.process_id());
+        image.set_process_group_id(image.process_id());
+    } else {
+        if (request.parent_sid) image.set_session_id(request.parent_sid);
+        if (request.flags & set_group) image.set_process_group_id(request.pgroup ? request.pgroup : image.process_id());
+        else if (request.parent_pgroup) image.set_process_group_id(request.parent_pgroup);
+    }
+    constexpr auto unmaskable = (1U << (macosarm::kDarwinSigkill - 1)) | (1U << (macosarm::kDarwinSigstop - 1));
+    const auto mask = (request.flags & set_mask) ? request.sigmask : request.parent_sigmask;
+    image.thread_signals(image.main_thread_identity().thread_id).mask = mask & ~unmaskable;
+    const auto reset = (request.flags & reset_signals) ? request.sigdefault : 0U;
+    const auto ignored = request.parent_ignored_signals & ~reset & ~unmaskable;
+    for (std::uint32_t sig = 1; sig < 32; ++sig) {
+        if (ignored & (1U << (sig - 1))) image.signals().actions[sig].handler = macosarm::kDarwinSigIgn;
+    }
+}
+
 std::uint32_t ConsoleHost::prepare_spawn_files(const ConsoleHost& parent, const HostSpawnRequest& request) {
     // XNU exec_handle_file_actions runs on the complete descriptor table.
     // fdt_exec applies FP_CLOEXEC and POSIX_SPAWN_CLOEXEC_DEFAULT afterwards.
@@ -5904,7 +5929,8 @@ std::uint32_t ConsoleHost::prepare_spawn_files(const ConsoleHost& parent, const 
         switch (act.type) {
         case 0: { // PSFA_OPEN: XNU opens first, then dup2s only if necessary.
             if (act.fd < 0) return kGuestErrnoEbadf;
-            const auto opened = open_file(act.path, act.open_flags & ~0x08020000U, act.open_mode);
+            const auto mode = act.open_mode & ~parent.spawn_env_->process.get().umask() & 0777U;
+            const auto opened = open_file(act.path, act.open_flags & ~0x08020000U, mode);
             if (!opened) return opened.error;
             if (opened.descriptor != act.fd) {
                 if (const auto error = install(act.fd, descriptors_.at(opened.descriptor))) return error;
@@ -5991,7 +6017,6 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     child_host.controlling_tty_ = controlling_tty_;
     SpawnEnvironment child_env = *spawn_env_;
     ++child_env.spawn_depth;
-    child_host.set_spawn_environment(child_env);
 
     if (const auto error = child_host.prepare_spawn_files(*this, request)) return {0, error};
 
@@ -6004,32 +6029,11 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
 
     macosarm::MachContext child_mach;
     child_mach.set_parent_process_id(process_id_);
+    (void)child_mach.set_umask(spawn_env_->process.get().umask());
+    child_mach.set_process_priority(spawn_env_->process.get().process_priority());
+    child_env.process = std::cref(child_mach);
     const std::uint32_t child_pid = child_mach.process_id();
-    if ((request.flags & 0x0400U) != 0U) { // POSIX_SPAWN_SETSID
-        child_mach.set_session_id(child_pid);
-        child_mach.set_process_group_id(child_pid);
-    } else if ((request.flags & 0x0002U) != 0U) { // POSIX_SPAWN_SETPGROUP
-        if (request.parent_sid != 0U) child_mach.set_session_id(request.parent_sid);
-        child_mach.set_process_group_id(request.pgroup == 0U ? child_pid : request.pgroup);
-    } else {
-        if (request.parent_sid != 0U) child_mach.set_session_id(request.parent_sid);
-        if (request.parent_pgroup != 0U) child_mach.set_process_group_id(request.parent_pgroup);
-    }
-    {
-        constexpr std::uint32_t kCantMask = (1U << 8U) | (1U << 16U); // SIGKILL=9, SIGSTOP=17
-        const std::uint32_t eff_mask = ((request.flags & 0x0008U) != 0U)
-            ? (request.sigmask & ~kCantMask)
-            : (request.parent_sigmask & ~kCantMask);
-        child_mach.thread_signals(child_mach.main_thread_identity().thread_id).mask = eff_mask;
-        for (std::uint32_t sig = 1U; sig < 32U; ++sig) {
-            const std::uint32_t bit = 1U << (sig - 1U);
-            const bool parent_ignored = (request.parent_ignored_signals & bit) != 0U;
-            const bool reset_default = ((request.flags & 0x0004U) != 0U) && ((request.sigdefault & bit) != 0U);
-            if (parent_ignored && !reset_default) {
-                child_mach.signals().actions[sig].handler = 1U; // SIG_IGN
-            }
-        }
-    }
+    apply_spawn_attributes(child_mach, request);
     child_host.set_process_id(child_pid);
     if (spawn_env_->install_child_daemons) {
         spawn_env_->install_child_daemons(child_mach, child_host);
@@ -6121,11 +6125,10 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
     child_host.next_sem_handle_ = next_sem_handle_;
     SpawnEnvironment child_env = *spawn_env_;
     ++child_env.spawn_depth;
-    child_env.parent_pid = parent_mach.process_id();
-    child_host.set_spawn_environment(child_env);
-
     macosarm::MachContext child_mach;
     child_mach.copy_fork_state_from(parent_mach);
+    child_env.process = std::cref(child_mach);
+    child_host.set_spawn_environment(child_env);
     for (const auto& [addr, att] : child_mach.sysv_shm_attachments()) {
         static_cast<void>(addr);
         sysv_ipc_registry_->shmat_note_inherited(att.shmid);
@@ -6208,33 +6211,8 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     env_views.reserve(request.environment.size());
     for (const auto& e : request.environment) env_views.emplace_back(e);
 
-    macosarm::MachContext exec_mach;
-    exec_mach.set_parent_process_id(spawn_env_->parent_pid);
-    if ((request.flags & 0x0400U) != 0U) {
-        exec_mach.set_session_id(exec_mach.process_id());
-        exec_mach.set_process_group_id(exec_mach.process_id());
-    } else if ((request.flags & 0x0002U) != 0U) {
-        if (request.parent_sid != 0U) exec_mach.set_session_id(request.parent_sid);
-        exec_mach.set_process_group_id(request.pgroup == 0U ? exec_mach.process_id() : request.pgroup);
-    } else {
-        if (request.parent_sid != 0U) exec_mach.set_session_id(request.parent_sid);
-        if (request.parent_pgroup != 0U) exec_mach.set_process_group_id(request.parent_pgroup);
-    }
-    {
-        constexpr std::uint32_t kCantMask = (1U << 8U) | (1U << 16U);
-        const std::uint32_t eff_mask = ((request.flags & 0x0008U) != 0U)
-            ? (request.sigmask & ~kCantMask)
-            : (request.parent_sigmask & ~kCantMask);
-        exec_mach.thread_signals(exec_mach.main_thread_identity().thread_id).mask = eff_mask;
-        for (std::uint32_t sig = 1U; sig < 32U; ++sig) {
-            const std::uint32_t bit = 1U << (sig - 1U);
-            const bool parent_ignored = (request.parent_ignored_signals & bit) != 0U;
-            const bool reset_default = ((request.flags & 0x0004U) != 0U) && ((request.sigdefault & bit) != 0U);
-            if (parent_ignored && !reset_default) {
-                exec_mach.signals().actions[sig].handler = 1U;
-            }
-        }
-    }
+    macosarm::MachContext exec_mach{macosarm::MachContext::ExecImage{spawn_env_->process.get()}};
+    apply_spawn_attributes(exec_mach, request);
     exec_host.set_process_id(exec_mach.process_id());
     if (spawn_env_->install_child_daemons) {
         spawn_env_->install_child_daemons(exec_mach, exec_host);
@@ -6289,8 +6267,12 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     SpawnEnvironment next_env = *spawn_env_;
     ++next_env.spawn_depth;
     next_env.parent_auth = exec_auth ? &*exec_auth : nullptr;
+    next_env.process = std::cref(exec_mach);
     exec_host.set_spawn_environment(next_env);
 
+    // Like XNU p_reparentallchildren, carry unreaped children into the new
+    // image. All recoverable failures above leave the original table intact.
+    exec_host.children_ = std::move(children_);
     const auto exec_res = macosarm::run_macho_session(image.bytes, *exec_backend, exec_host, exec_cfg);
     if (!exec_res) return {0, true, 1, 0};
     return {0, true, exec_res.process.exit_status, exec_res.process.terminating_signal};
@@ -6863,7 +6845,7 @@ int run_cli(int argc, char** argv) {
 
     host.set_spawn_environment(SpawnEnvironment{
         native_dyld, arm64e_cache, budget, &cache_views, config.trace_sink, 0,
-        authenticator ? &*authenticator : nullptr, 1U, attach_system_daemons});
+        authenticator ? &*authenticator : nullptr, std::cref(*host_mach_context), attach_system_daemons});
 
     const auto result = macosarm::run_macho_session(input.bytes, *backend, host, config);
     if (!result) {

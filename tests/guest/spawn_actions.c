@@ -4,6 +4,15 @@ extern long darwin_open(const char *, int, int);
 extern long darwin_fcntl(int, int, int);
 extern long darwin_spawn(int *, const char *, const void *, const char *const *, const char *const *);
 extern long darwin_wait4(int, int *, int, void *);
+extern long darwin_waitid(unsigned, unsigned, void *, int);
+extern long darwin_execve(const char *, const char *const *, const char *const *);
+extern long darwin_kill(int, int);
+extern long darwin_getpid(void);
+extern long darwin_getppid(void);
+extern long darwin_getpgrp(void);
+extern long darwin_umask(unsigned);
+extern long darwin_setpriority(int, int, int);
+extern long darwin_getpriority(int, int);
 extern long darwin_read(int, void *, unsigned long);
 extern long darwin_write(int, const void *, unsigned long);
 
@@ -44,8 +53,64 @@ static long launch(int *pid, unsigned flags, const char *role) {
 
 static long fdflags(int fd) { return darwin_fcntl(fd, 1, 0); }
 
+// Pass the previous image's PID and parent through argv without libc.
+// The first letter selects execve (r) or SETEXEC (s); the second selects
+// a normal return (n) or SIGTERM (k) in the replacement image.
+static void put_id(char *dst, unsigned value) {
+    for (unsigned i = 0; i < 8; ++i) {
+        dst[7 - i] = "0123456789abcdef"[value & 15];
+        value >>= 4;
+    }
+}
+
+static int relay(const char *role) {
+    char identity[18];
+    put_id(identity + 1, (unsigned)darwin_getpid());
+    put_id(identity + 9, (unsigned)darwin_getppid());
+    identity[17] = 0;
+    if (role[0] == 'r' || role[0] == 's') {
+        identity[0] = role[1];
+        if (role[0] == 's') {
+            (void)launch(0, SETEXEC, identity);
+            return 32;
+        }
+        const char *args[] = {"/spawn", identity, 0};
+        const char *env[] = {0};
+        (void)darwin_execve(args[0], args, env);
+        return 29;
+    }
+    for (unsigned i = 1; i < sizeof(identity); ++i) if (role[i] != identity[i]) return 30;
+    if (role[0] == 'k') {
+        (void)darwin_kill((int)darwin_getpid(), 15);
+        return 31;
+    }
+    return 143;
+}
+
+static int check_relay(const char *role, unsigned code, unsigned value, int packed) {
+    int pid = -1, status = -1;
+    unsigned info[26]; // Darwin LP64 siginfo_t
+    if (launch(&pid, 0, role) || pid <= 0 ||
+        darwin_waitid(1, (unsigned)pid, info, 0x24 /* WEXITED | WNOWAIT */)) return 0;
+    return info[0] == 20 && info[2] == code && info[3] == (unsigned)pid && info[5] == value &&
+           darwin_wait4(pid, &status, 0, 0) == pid && status == packed;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
+        const char mode = argv[1][0];
+        if (mode == 'r' || mode == 's' || mode == 'k' || mode == 'n') return relay(argv[1]);
+        if (darwin_umask(0022) != 0077 || darwin_getpriority(0, 0) != 7) return 25;
+        if (argv[1][0] == 'e') {
+            // SETEXEC replaces the original process-group leader. The old
+            // image left one completed child for the new image to reap.
+            int status = -1;
+            if (darwin_getpid() != darwin_getpgrp() || darwin_getppid() != 1) return 26;
+            if (darwin_wait4(-1, &status, 0, 0) <= 0 || status != 0x2b00 ||
+                darwin_wait4(-1, &status, 1, 0) != -10 /* ECHILD */) return 27;
+        } else if (darwin_getpid() == darwin_getppid() || darwin_getppid() != darwin_getpgrp()) {
+            return 28;
+        }
         if (argv[1][0] == 'd') {
             if (fdflags(10) != BAD_FD || fdflags(11) || fdflags(12) || fdflags(1)) return 20;
             return darwin_write(12, "dup\n", 4) == 4 ? 43 : 21;
@@ -60,9 +125,16 @@ int main(int argc, char **argv) {
         return 43;
     }
 
+    if (darwin_umask(0077) != 0022 || darwin_setpriority(0, 0, 7) || darwin_getpgrp() != darwin_getpid()) return 11;
     if (darwin_open("/payload", 0x100000, 0) != 3 || darwin_fcntl(1, 67, 10) != 10 ||
         darwin_fcntl(1, 0, 11) != 11 || fdflags(10) != 1) return 1;
     actions.allocated = 8;
+    // A normal exit(143) and death by SIGTERM have the same shell code.
+    // waitid and wait4 must still distinguish them through an exec boundary.
+    if (!check_relay("rn", 1, 143, 143 << 8)) return 12;
+    if (!check_relay("rk", 2, 15, 15)) return 13;
+    if (!check_relay("sn", 1, 143, 143 << 8)) return 14;
+    if (!check_relay("sk", 2, 15, 15)) return 15;
     int pid = -1, status = -1;
     add(CLOSE, 10, 0);
     add(DUP2, 10, 1);
@@ -93,9 +165,13 @@ int main(int argc, char **argv) {
     add(OPEN, 17, 0x01000000); // O_CLOEXEC cleared by the move to 17
     char *path = actions.entries[actions.count - 1].path;
     path[0] = 'i'; path[1] = 'n'; path[2] = 0;
-    if (launch(&pid, CLOEXEC_DEFAULT, "filtered") ||
-        darwin_wait4(pid, &status, 0, 0) != pid || status != 0x2b00) return 8;
+    if (launch(&pid, CLOEXEC_DEFAULT, "filtered") || pid <= 0) return 8;
     if (fdflags(10) != 1 || fdflags(11) || fdflags(13) != BAD_FD || fdflags(17) != BAD_FD) return 9;
+    // A failed replacement must preserve the pending wait and descriptors.
+    add(CLOSE, 11, 0);
+    add(INHERIT, 11, 0);
+    if (launch(0, CLOEXEC_DEFAULT | SETEXEC, "bad") != BAD_FD || fdflags(11)) return 16;
+    actions.count -= 2;
     (void)launch(&pid, CLOEXEC_DEFAULT | SETEXEC, "exec");
     return 10; // SETEXEC replaces the current image on success.
 }

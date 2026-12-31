@@ -70,7 +70,33 @@ static int pipeline(void) {
 }
 #endif
 
-int main(void) {
+// Re-enter through the stock dynamic linker in a forked process. Report its
+// actual PID and parent from inside the replacement image over a private pipe.
+static int check_exec_identity(void) {
+    int fds[2];
+    if (pipe(fds)) return 31;
+    const int child = fork();
+    if (child < 0) return 32;
+    if (child == 0) {
+        char *args[] = {"/stock-probe.arm64", "pid", 0};
+        char *env[] = {0};
+        if (close(fds[0]) || dup2(fds[1], 9) != 9 || (fds[1] != 9 && close(fds[1]))) _exit(92);
+        execve(args[0], args, env);
+        _exit(93);
+    }
+    int ids[2] = {0, 0}, status = -1;
+    if (close(fds[1]) || read(fds[0], ids, sizeof(ids)) != (long)sizeof(ids) || close(fds[0])) return 33;
+    if (waitpid(child, &status, 0) != child || status || ids[0] != child || ids[1] != getpid()) return 34;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && argv[1][0] == 'p') {
+        const int ids[2] = {getpid(), getppid()};
+        return write(9, ids, sizeof(ids)) == (long)sizeof(ids) ? 0 : 94;
+    }
+    const int identity = check_exec_identity();
+    if (identity) return identity;
     int parent_pid = getpid();
     for (int i = 0; i < 4; ++i) pages[i * 16384] = (unsigned char)(i + 1);
 

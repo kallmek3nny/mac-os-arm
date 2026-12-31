@@ -48,6 +48,7 @@ public:
     HostSpawnRequest last_exec{};
     bool saw_spawn{false};
     bool saw_exec{false};
+    std::uint32_t exec_signal{};
     std::shared_ptr<MockFpObj> fp_obj{std::make_shared<MockFpObj>(MockFpObj{"pipe_write_end"})};
 
     HostWriteResult write(std::int32_t, std::span<const std::byte>) override { return {0U, kDarwinErrnoEbadf}; }
@@ -66,7 +67,7 @@ public:
     HostExecResult exec_image(const HostSpawnRequest& req) override {
         last_exec = req;
         saw_exec = true;
-        return {0U, true, 42, 0U};
+        return {0U, true, 42, exec_signal};
     }
 };
 
@@ -87,6 +88,26 @@ int main() {
     ctx.thread_signals(main_id.thread_id).mask = (1U << 1U);
     ctx.signals().actions[30].handler = 1U; // SIG_IGN
     ctx.signals().actions[31].handler = 1U; // SIG_IGN
+
+    {
+        ctx.set_parent_process_id(707);
+        (void)ctx.set_umask(0077);
+        ctx.set_process_priority(7);
+        ctx.set_executable_path("/old/image");
+        ctx.set_executable_arguments({"old", "arguments"});
+        const MachContext next{MachContext::ExecImage{ctx}};
+        if (next.process_id() != ctx.process_id() || next.parent_process_id() != 707 ||
+            next.process_group_id() != ctx.process_group_id() || next.session_id() != ctx.session_id() ||
+            next.umask() != 0077 || next.process_priority() != 7 || !next.executable_path().empty() ||
+            !next.executable_arguments().empty() || next.pthread_registered()) {
+            return fail("exec preserves process state and starts with fresh image metadata");
+        }
+        MachContext forked;
+        forked.copy_fork_state_from(next);
+        if (forked.process_id() == next.process_id() || forked.parent_process_id() != next.process_id()) {
+            return fail("fork after exec assigns a fresh child PID");
+        }
+    }
 
     // Create a fileport for fd 7 via fileport_makeport (#430)
     std::uint32_t fport = 0U;
@@ -215,9 +236,14 @@ int main() {
         st.x[4] = envp_addr;
         st.x[16] = kDarwinSysPosixSpawn;
         const auto res = dispatch_darwin_syscall(st, vm, exec, host, ctx, &main_id, false);
-        if (!res || !host.saw_exec || res.action != SyscallAction::exit_process || res.exit_status != 42) {
+        if (!res || !host.saw_exec || res.action != SyscallAction::exit_process || res.exit_status != 42 ||
+            res.terminating_signal) {
             return fail("POSIX_SPAWN_SETEXEC failed");
         }
+        host.exec_signal = kDarwinSigterm;
+        const auto killed = dispatch_darwin_syscall(st, vm, exec, host, ctx, &main_id, false);
+        if (!killed || killed.action != SyscallAction::exit_process || killed.exit_status != 143 ||
+            killed.terminating_signal != kDarwinSigterm) return fail("SETEXEC lost the termination signal");
     }
 
     return 0;

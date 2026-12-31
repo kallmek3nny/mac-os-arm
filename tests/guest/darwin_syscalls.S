@@ -23,6 +23,51 @@ _darwin_wait4:
     mov x16, #7
     b Lsyscall
 
+.globl _darwin_getpid
+_darwin_getpid:
+    mov x16, #20
+    b Lsyscall
+
+.globl _darwin_kill
+_darwin_kill:
+    mov x16, #37
+    b Lsyscall
+
+.globl _darwin_execve
+_darwin_execve:
+    mov x16, #59
+    b Lsyscall
+
+.globl _darwin_waitid
+_darwin_waitid:
+    mov x16, #173
+    b Lsyscall
+
+.globl _darwin_getppid
+_darwin_getppid:
+    mov x16, #39
+    b Lsyscall
+
+.globl _darwin_umask
+_darwin_umask:
+    mov x16, #60
+    b Lsyscall
+
+.globl _darwin_getpgrp
+_darwin_getpgrp:
+    mov x16, #81
+    b Lsyscall
+
+.globl _darwin_setpriority
+_darwin_setpriority:
+    mov x16, #96
+    b Lsyscall
+
+.globl _darwin_getpriority
+_darwin_getpriority:
+    mov x16, #100
+    b Lsyscall
+
 .globl _darwin_fcntl
 _darwin_fcntl:
     mov x16, #92

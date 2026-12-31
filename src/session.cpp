@@ -527,8 +527,10 @@ SessionResult run_macho_session(
     }
 
     CpuState state{};
-    MachContext owned_mach_context;
-    MachContext& mach_context = config.mach_context != nullptr ? *config.mach_context : owned_mach_context;
+    // Constructing a context allocates a process ID. A caller-supplied
+    // context already identifies this process, including across exec.
+    std::optional<MachContext> owned_mach_context;
+    MachContext& mach_context = config.mach_context ? *config.mach_context : owned_mach_context.emplace();
     mach_context.set_executable_uuid(parsed.image.uuid);
     if (config.dyld.has_value() && !config.dyld->executable_path.empty()) {
         mach_context.set_executable_path(std::string(config.dyld->executable_path));

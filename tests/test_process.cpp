@@ -25,6 +25,9 @@ void expect(bool condition, const std::string& label) {
 struct CaptureHost final : macosarm::DarwinHostServices {
     std::vector<std::byte> bytes;
     std::size_t calls{};
+    HostExecResult replacement{macosarm::kDarwinErrnoEnosys, false, 0, 0};
+
+    HostExecResult exec_image(const HostSpawnRequest&) override { return replacement; }
 
     macosarm::HostWriteResult write(
         std::int32_t,
@@ -263,6 +266,30 @@ int main() {
         expect(second.reason == macosarm::ProcessStopReason::instruction_budget &&
                    second_state.x[0] == macosarm::MachContext::kFirstReplyPort + 1U,
                "caller-owned process Mach context persists across process runs");
+    }
+
+    for (const auto signal : {0U, macosarm::kDarwinSigterm, macosarm::kDarwinNsig}) {
+        macosarm::GuestAddressSpace vm;
+        constexpr char path[] = "/bin/replacement";
+        load_message(vm, data_base, std::as_bytes(std::span{path}));
+        CaptureHost host;
+        host.replacement = {0, true, signal ? 0 : 143, signal};
+        CaptureTrace trace;
+        macosarm::MachContext context;
+        macosarm::CpuState state{};
+        state.pc = 0x1004;
+        ScriptedBackend backend({{svc(1), true, data_base, 0, 0, macosarm::kDarwinSysExecve}});
+        const auto result = macosarm::run_process(state, vm, backend, host, context, 1, nullptr, &trace);
+        if (signal == macosarm::kDarwinNsig) {
+            expect(result.reason == macosarm::ProcessStopReason::syscall_error && !result.terminating_signal &&
+                       result.syscall_error == macosarm::SyscallDispatchError::host_contract_violation,
+                   "invalid exec signal fails the host contract");
+        } else {
+            expect(result.reason == macosarm::ProcessStopReason::exited && result.exit_status == 143 &&
+                       result.terminating_signal == signal && trace.events.size() == 1 &&
+                       trace.events[0].arguments[0] == data_base && trace.events[0].result == 143,
+                   "exec retains the termination cause and traces the replacement status");
+        }
     }
 
     {

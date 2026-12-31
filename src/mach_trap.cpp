@@ -4511,6 +4511,14 @@ MachTrapDispatchResult dispatch_mach_receive(CpuState& state, GuestAddressSpace&
 
 MachContext::MachContext() : process_id_(allocate_synthetic_process_id()) {}
 
+// XNU kern_fork.c keeps the existing PID for an exec copy. Only process
+// attributes survive here; the new image installs its own entry points,
+// address space, pthread state and signal dispositions during bootstrap.
+MachContext::MachContext(ExecImage image)
+    : process_id_(image.previous.process_id()), parent_process_id_(image.previous.parent_process_id()),
+      pgid_(image.previous.process_group_id()), sid_(image.previous.session_id()),
+      umask_(image.previous.umask()), process_priority_(image.previous.process_priority()) {}
+
 bool MachContext::enqueue_remap_reply(std::uint32_t port, std::vector<std::byte> reply,
     GuestAddressSpace& memory, GuestAddressSpace&& prepared, std::uint64_t address, std::uint64_t size) {
     if (!is_receive_port(port) || reply.size() != 52) return false;

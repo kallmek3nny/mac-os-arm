@@ -302,9 +302,10 @@ ProcessResult run_process(
                     trace.arguments[index] = state.x[index];
                 }
             }
-            const auto publish_trace = [&]() {
+            const auto publish_trace = [&](std::int32_t exit_status = 0) {
                 if (trace_sink != nullptr) {
-                    trace.result = state.x[0];
+                    trace.result = trace.action == SyscallAction::exit_process
+                        ? static_cast<std::uint32_t>(exit_status) : state.x[0];
                     trace.carry = (state.pstate & kA64PstateCarry) != 0;
                     trace_sink->on_supervisor_call(trace);
                 }
@@ -344,7 +345,7 @@ ProcessResult run_process(
                 if (dispatch && dispatch.action == SyscallAction::block_thread) {
                     return {ProcessStopReason::blocked, total_executed, 0, VmError::none, SyscallDispatchError::none, MachTrapDispatchError::none};
                 }
-                publish_trace();
+                publish_trace(dispatch.exit_status);
                 if (!dispatch) {
                     return {
                         ProcessStopReason::syscall_error,
@@ -373,6 +374,8 @@ ProcessResult run_process(
                         VmError::none,
                         SyscallDispatchError::none,
                         MachTrapDispatchError::none,
+                        std::nullopt,
+                        dispatch.terminating_signal,
                     };
                 }
                 if (auto terminated = check_pending_signals()) return *terminated;

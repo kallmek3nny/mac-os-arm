@@ -4679,6 +4679,20 @@ void deliver_mach_event(MachContext& context, GuestAddressSpace& memory, const M
     }
 }
 
+[[nodiscard]] SyscallDispatchResult finish_exec(CpuState& state, std::uint64_t number,
+                                                DarwinHostServices::HostExecResult result) {
+    if (!result.executed || result.error) {
+        set_error(state, result.error ? result.error : kDarwinErrnoEnoexec);
+        return {SyscallDispatchError::none, SyscallAction::resume, number, 0};
+    }
+    if (result.terminating_signal >= kDarwinNsig) {
+        return {SyscallDispatchError::host_contract_violation, SyscallAction::resume, number, 0};
+    }
+    const auto status = result.terminating_signal
+        ? 128 + static_cast<std::int32_t>(result.terminating_signal) : result.exit_status;
+    return {SyscallDispatchError::none, SyscallAction::exit_process, number, status, result.terminating_signal};
+}
+
 } // namespace
 
 SyscallDispatchResult dispatch_darwin_syscall(
@@ -5731,15 +5745,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
             set_error(state, err);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
-        const auto exec_res = host.exec_image(req);
-        if (!exec_res.executed || exec_res.error != 0U) {
-            set_error(state, exec_res.error ? exec_res.error : kDarwinErrnoEnoexec);
-            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-        }
-        const std::int32_t exit_code = exec_res.terminating_signal != 0U
-            ? static_cast<std::int32_t>(128U + (exec_res.terminating_signal & 0x7fU))
-            : exec_res.exit_status;
-        return {SyscallDispatchError::none, SyscallAction::exit_process, syscall_number, exit_code};
+        return finish_exec(state, syscall_number, host.exec_image(req));
     }
 
     case kDarwinSysPosixSpawn: {
@@ -5884,15 +5890,7 @@ SyscallDispatchResult dispatch_darwin_syscall(
         }
 
         if ((req.flags & 0x0040U) != 0U) { // POSIX_SPAWN_SETEXEC
-            const auto exec_res = host.exec_image(req);
-            if (!exec_res.executed || exec_res.error != 0U) {
-                set_error(state, exec_res.error ? exec_res.error : kDarwinErrnoEnoexec);
-                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-            }
-            const std::int32_t exit_code = exec_res.terminating_signal != 0U
-                ? static_cast<std::int32_t>(128U + (exec_res.terminating_signal & 0x7fU))
-                : exec_res.exit_status;
-            return {SyscallDispatchError::none, SyscallAction::exit_process, syscall_number, exit_code};
+            return finish_exec(state, syscall_number, host.exec_image(req));
         }
 
         const auto spawned = host.spawn_process(req);

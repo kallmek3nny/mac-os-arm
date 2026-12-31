@@ -638,6 +638,9 @@ public:
     static constexpr std::uint64_t kVmAnywhereBase = 0x1000000000ULL;
 
     MachContext();
+    // A replacement image has a fresh Mach context within the same process.
+    struct ExecImage { const MachContext& previous; };
+    explicit MachContext(ExecImage image);
 
     // Only a completed guest copyout publishes the validated entry points.
     void observe_pthread_registration_preflight(
