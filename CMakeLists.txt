@@ -81,6 +81,19 @@ elseif(NOT APPLE)
     if(OpenSSL_FOUND)
         target_compile_definitions(macosarm_macho PRIVATE MACOSARM_USE_OPENSSL)
         target_link_libraries(macosarm_macho PRIVATE OpenSSL::Crypto)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Minimal Linux installations often ship the OpenSSL 3 runtime without
+        # development headers or the unversioned linker symlink. Only the
+        # stable one-shot SHA256 entry point is needed to check Mach-O pages.
+        find_library(MACOSARM_LIBCRYPTO3 NAMES libcrypto.so.3)
+        if(MACOSARM_LIBCRYPTO3)
+            set_property(SOURCE src/macho_signature.cpp APPEND PROPERTY COMPILE_DEFINITIONS MACOSARM_USE_LIBCRYPTO3)
+            target_link_libraries(macosarm_macho PRIVATE "${MACOSARM_LIBCRYPTO3}")
+            message(STATUS "Mach-O integrity checks: ${MACOSARM_LIBCRYPTO3} (runtime ABI)")
+        endif()
+    endif()
+    if(NOT OpenSSL_FOUND AND NOT MACOSARM_LIBCRYPTO3)
+        message(WARNING "No SHA-256 provider found. Signed guest dylib registration will fail closed; install OpenSSL development files to enable it.")
     endif()
 endif()
 macosarm_enable_warnings(macosarm_macho)
@@ -326,7 +339,18 @@ if(BUILD_TESTING)
     add_executable(test_darwin_file_mmap tests/test_darwin_file_mmap.cpp)
     target_link_libraries(test_darwin_file_mmap PRIVATE macosarm_macho)
     macosarm_enable_warnings(test_darwin_file_mmap)
-    add_test(NAME darwin-file-mmap COMMAND test_darwin_file_mmap)
+    if(MINGW)
+        # std::ifstream must use the compiler's runtime even if another copy
+        # of libstdc++ precedes MinGW on the user's PATH.
+        target_link_options(test_darwin_file_mmap PRIVATE -static -static-libstdc++ -static-libgcc)
+    endif()
+    if(MACOSARM_ENABLE_COMPILED_GUEST_TESTS AND (WIN32 OR APPLE OR OpenSSL_FOUND OR MACOSARM_LIBCRYPTO3))
+        add_test(NAME darwin-file-mmap COMMAND test_darwin_file_mmap
+            "${CMAKE_CURRENT_BINARY_DIR}/compiled-guest/libguest.dylib"
+            "${CMAKE_CURRENT_BINARY_DIR}/compiled-guest/libguest-legacy-exports.dylib")
+    else()
+        add_test(NAME darwin-file-mmap COMMAND test_darwin_file_mmap)
+    endif()
 
     add_executable(test_darwin_shared_mmap tests/test_darwin_shared_mmap.cpp)
     target_link_libraries(test_darwin_shared_mmap PRIVATE macosarm_macho)
@@ -902,6 +926,7 @@ if(BUILD_TESTING)
 
         if(MACOSARM_ENABLE_COMPILED_GUEST_TESTS)
             include(tests/compiled_guest.cmake)
+            add_dependencies(test_darwin_file_mmap macosarm_compiled_dependencies)
         endif()
 
         # End-to-end macho-run checks. The fixture tool writes a raw ARM64

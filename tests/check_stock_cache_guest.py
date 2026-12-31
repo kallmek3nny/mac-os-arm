@@ -895,7 +895,7 @@ def main():
         elif args.dlopen:
             test_source = Path(__file__).resolve().parent / "guest" / "dlopen_probe.c"
             sys_stub = write_stub(root, "/usr/lib/libSystem.B.dylib", [
-                "_dlopen", "_dlsym", "_dlclose", "_puts", "_snprintf"])
+                "_dlopen", "_dlsym", "_dlclose", "_dlerror", "_puts", "_snprintf"])
             plugin_c = root / "plugin.c"
             plugin_c.write_text(
                 "extern int snprintf(char *, unsigned long, const char *, ...);\n"
@@ -2394,7 +2394,7 @@ def main():
                 "}\n",
                 encoding="utf-8",
             )
-            subprocess.run([str(args.clang.resolve()), "-target", "arm64-apple-macos15", "-O2",
+            subprocess.run([str(args.clang.resolve()), "-target", "arm64-apple-macos15", "-O2", "-ffreestanding",
                             "-emit-llvm", "-c", str(air_src), "-o", str(air_bc)], check=True, timeout=30)
             bc_bytes = air_bc.read_bytes()
             def mtlb_tag(tag: bytes, payload: bytes) -> bytes:
@@ -3483,7 +3483,7 @@ def main():
         return
     strict_stderr = (
         args.arm_extensions or args.registered_ports or args.port_namespace or args.mach_vm_shmem_remap
-        or args.mach_host_task_stats or args.fork_exec or args.host_migs_callkit_metrickit_pam_menu
+        or args.mach_host_task_stats or args.fork_exec or args.host_migs_callkit_metrickit_pam_menu or args.dlopen
     )
     if result.returncode != 43 or result.stdout != expected_stdout or (strict_stderr and result.stderr):
         raise AssertionError(f"stock guest failed with status {result.returncode} and stdout {result.stdout!r}\n"

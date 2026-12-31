@@ -1,8 +1,11 @@
 #include "macosarm/darwin_syscall.hpp"
+#include "macosarm/macho.hpp"
+#include "macosarm/macho_signature.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <new>
@@ -64,10 +67,61 @@ macosarm::SyscallDispatchResult map_file(macosarm::GuestAddressSpace& vm, Host& 
     return macosarm::dispatch_darwin_syscall(state, vm,
         {macosarm::StopReason::supervisor_call, 1, macosarm::kDarwinSvcImmediate, macosarm::VmError::none}, host);
 }
+
+// Run on both independent Clang/LLD fixtures when compiled guests are enabled.
+// Exercise the same fcntl and MAP_FIXED path used by the stock dyld loader.
+void check_compiled_dylib(const char* path) {
+    using namespace macosarm;
+    constexpr auto page = GuestAddressSpace::kPageSize;
+    constexpr std::uint64_t base = 0x5000000000ULL;
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const auto length = input.tellg();
+    if (length <= 0 || length > 64 * 1024 * 1024) { expect(false, "compiled dylib available"); return; }
+    Host host;
+    host.file.resize(static_cast<std::size_t>(length));
+    input.seekg(0);
+    if (!input.read(reinterpret_cast<char*>(host.file.data()), static_cast<std::streamsize>(length))) {
+        expect(false, "read compiled dylib"); return;
+    }
+    const auto parsed = macho::parse(host.file);
+    const auto& signature = parsed.image.code_signature;
+    if (!parsed || !signature.present || signature.offset < page) { expect(false, "compiled dylib has code signature"); return; }
+    GuestAddressSpace vm;
+    CpuState state{};
+    if (!vm.map(base, 2 * page, Protection::read | Protection::write)) { expect(false, "map dylib scratch"); return; }
+    const auto register_image = [&] {
+        std::array<std::byte, 24> record{};
+        for (unsigned i = 0; i < 8; ++i) {
+            record[8 + i] = std::byte(static_cast<std::uint64_t>(signature.offset) >> (8 * i));
+            record[16 + i] = std::byte(static_cast<std::uint64_t>(signature.size) >> (8 * i));
+        }
+        state = {};
+        state.x[0] = 7;
+        state.x[1] = kDarwinFcntlAddfilesigsReturn;
+        state.x[2] = base;
+        state.x[16] = kDarwinSysFcntl;
+        return vm.write(base, record) && dispatch_darwin_syscall(state, vm,
+            {StopReason::supervisor_call, 1, kDarwinSvcImmediate}, host);
+    };
+    host.read_limit = 997; // short reads across hash-page boundaries
+    if (!register_image() || state.x[0] || (state.pstate & kA64PstateCarry) || !host.image) {
+        expect(false, "register signed Clang/LLD dylib with F_ADDFILESIGS_RETURN"); return;
+    }
+    const auto original = host.image->contents;
+    const auto marker = host.file[page - 1];
+    host.file[page - 1] ^= std::byte{1};
+    expect(register_image() && (state.pstate & kA64PstateCarry) && state.x[0] == kDarwinErrnoEacces &&
+           host.image && host.image->contents == original, "reject changed page without replacing verified snapshot");
+    std::array<std::byte, 1> fetched{};
+    expect(map_file(vm, host, state, page, 0, 5, kDarwinMapPrivate | kDarwinMapFixed, 7, base + page) &&
+           !(state.pstate & kA64PstateCarry) && vm.fetch_code(base + 2 * page - 1, fetched) && fetched[0] == marker &&
+           !vm.probe_write(base + page, page), "only the immutable verified text is executable");
+}
 }
 
-int main() {
+int main(int argc, char** argv) {
     using namespace macosarm;
+    for (int i = 1; i < argc; ++i) check_compiled_dylib(argv[i]);
     constexpr auto page = GuestAddressSpace::kPageSize;
     constexpr auto rw = Protection::read | Protection::write;
     {

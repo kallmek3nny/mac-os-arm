@@ -19,6 +19,10 @@
 #include <CommonCrypto/CommonDigest.h>
 #elif defined(MACOSARM_USE_OPENSSL)
 #include <openssl/sha.h>
+#elif defined(MACOSARM_USE_LIBCRYPTO3)
+// OpenSSL 3 <openssl/sha.h> one-shot C ABI. The link must resolve this
+// symbol; a missing digest provider can never turn into successful validation.
+extern "C" unsigned char* SHA256(const unsigned char*, std::size_t, unsigned char*);
 #endif
 
 namespace macosarm::macho {
@@ -39,7 +43,7 @@ bool matches_sha256(Bytes bytes, Bytes expected) {
                    static_cast<ULONG>(bytes.size()), digest.data(), static_cast<ULONG>(digest.size())) != 0) return false;
 #elif defined(__APPLE__)
     if (!CC_SHA256(input, static_cast<CC_LONG>(bytes.size()), digest.data())) return false;
-#elif defined(MACOSARM_USE_OPENSSL)
+#elif defined(MACOSARM_USE_OPENSSL) || defined(MACOSARM_USE_LIBCRYPTO3)
     if (!SHA256(input, bytes.size(), digest.data())) return false;
 #else
     (void)input;
