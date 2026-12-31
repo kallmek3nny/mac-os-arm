@@ -1522,6 +1522,9 @@ void MachContext::unregister_host_service(std::uint32_t port) noexcept {
             host_service_names_.erase(nit);
         }
     }
+    host_memory_mapped_addresses_.erase(port);
+    host_memory_entries_.erase(port);
+    guest_memory_entries_.erase(port);
     host_services_.erase(it);
 }
 
@@ -1556,6 +1559,27 @@ std::uint32_t MachContext::register_host_memory_entry(std::vector<std::byte> byt
 const std::vector<std::byte>* MachContext::host_memory_entry(std::uint32_t port) const noexcept {
     const auto it = host_memory_entries_.find(port);
     return it != host_memory_entries_.end() ? &it->second : nullptr;
+}
+
+void MachContext::record_host_memory_mapping(std::uint32_t port, std::uint64_t base,
+                                            const GuestAddressSpace& memory) {
+    if (!base || !host_memory_entries_.contains(port)) return;
+    if (const auto id = memory.allocation_id_at(base)) host_memory_mapped_addresses_[port] = {base, *id};
+}
+
+std::uint64_t MachContext::host_memory_mapped_address(std::uint32_t port,
+                                                      const GuestAddressSpace& memory) const noexcept {
+    const auto it = host_memory_mapped_addresses_.find(port);
+    const auto* entry = host_memory_entry(port);
+    if (!entry || entry->empty() || it == host_memory_mapped_addresses_.end()) return 0;
+    const auto [base, id] = it->second;
+    // A service may run long after mach_vm_map. A split keeps the allocation
+    // ID; even a single deallocated and replaced page invalidates the view.
+    if (entry->size() > UINT64_MAX - base) return 0;
+    for (std::size_t off = 0; off < entry->size(); off += GuestAddressSpace::kPageSize) {
+        if (memory.allocation_id_at(base + off) != id) return 0;
+    }
+    return base;
 }
 
 std::uint32_t MachContext::register_guest_memory_entry(

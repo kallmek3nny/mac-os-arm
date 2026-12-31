@@ -2182,7 +2182,7 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                         if (host_mem != nullptr && !host_mem->empty()) {
                             const std::size_t copy_len = std::min<std::size_t>(host_mem->size(), mapped.size);
                             (void)address_space.write(mapped.base, std::span<const std::byte>{*host_mem}.first(copy_len));
-                            context.record_host_memory_mapping(object_port, mapped.base);
+                            context.record_host_memory_mapping(object_port, mapped.base, address_space);
                         } else if (guest_mem && guest_mem->backing != nullptr) {
                             if (map_offset < guest_mem->size) {
                                 const std::size_t copy_len = static_cast<std::size_t>(

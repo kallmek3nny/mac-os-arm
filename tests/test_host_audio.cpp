@@ -303,7 +303,7 @@ int main() {
         if (const auto* init_bytes = mach.host_memory_entry(shmem_port)) {
             expect(static_cast<bool>(vm.write(kShmBase, *init_bytes)), "init shmem");
         }
-        mach.record_host_memory_mapping(shmem_port, kShmBase);
+        mach.record_host_memory_mapping(shmem_port, kShmBase, vm);
 
         // Cycle 0: immediate reply to client_port with msgh_id == 1.
         std::vector<std::byte> io_msg(24U, std::byte{0});
@@ -404,11 +404,50 @@ int main() {
         expect(read_u32(restart, 28) == work_port && contents && read_u32(*contents, 0x4004) == 2048 &&
                vm.write(kShmBase, *contents) && audio.format().sample_rate == 48000 && audio.captured_pcm16().empty(),
                "restart reuses the work port with fresh dimensions and capture");
-        mach.record_host_memory_mapping(new_shmem, kShmBase);
+        expect(!mach.host_memory_entry(shmem_port) && !mach.is_host_service_port(shmem_port),
+               "restart retires the old memory entry and service slot");
+        mach.record_host_memory_mapping(new_shmem, kShmBase, vm);
         expect(send_cycle(30000000) && vm.write(kShmBase + 0x8000, std::as_bytes(std::span{hal_pcm})) &&
                send_cycle(40000000) && audio.submitted_buffers() == 1 && audio.captured_pcm16().size() == 512 &&
                mach.next_timer_deadline() == 45333333ULL, "restarted HAL uses 256 stereo frames at 48 kHz");
         expect(!read_u32(hal_rpc(req_stop, 64), 32) && !mach.next_timer_deadline(), "stop cancels the new cycle deadline");
+
+        // A stopped context can be reused more times than the entire service
+        // table holds. Its work port stays stable while the memory entry rotates.
+        auto previous = new_shmem;
+        for (std::size_t i = 0; i < MachContext::kMaxHostServices + 8; ++i) {
+            while (mach.pop_message(client_port)) {}
+            const auto started = hal_rpc(req_start, 72);
+            const auto memory_port = read_u32(started, 40);
+            if (read_u32(started, 28) != work_port || !memory_port || memory_port == previous ||
+                !mach.host_memory_entry(memory_port) || mach.is_host_service_port(previous) ||
+                mach.host_memory_entry(previous) || read_u32(hal_rpc(req_stop, 64), 32)) {
+                expect(false, "HAL restart cannot consume a service slot per cycle");
+                break;
+            }
+            previous = memory_port;
+        }
+        while (mach.pop_message(client_port)) {}
+        const auto final_start = hal_rpc(req_start, 72);
+        const auto final_mem = read_u32(final_start, 40);
+        mach.record_host_memory_mapping(final_mem, kShmBase, vm);
+        constexpr auto page = GuestAddressSpace::kPageSize;
+        expect(vm.protect_range(kShmBase + page, page, Protection::read) &&
+               mach.host_memory_mapped_address(final_mem, vm) == kShmBase, "protection splits preserve HAL ownership");
+        const std::array marker{std::byte{0x65}, std::byte{0x44}, std::byte{0x12}, std::byte{0x7f}};
+        const auto captured = audio.submitted_buffers();
+        expect(vm.unmap_range(kShmBase + 2 * page, page) &&
+               vm.map(kShmBase + 2 * page, page, Protection::read | Protection::write) &&
+               !mach.host_memory_mapped_address(final_mem, vm) && vm.write(kShmBase + 0x12c, marker) &&
+               send_cycle(50000000) && send_cycle(60000000) && audio.submitted_buffers() == captured,
+               "a replaced output page revokes access to the entire HAL view");
+        auto destroy = req_stop;
+        write_u32(destroy, 20, kHalBase + 4);
+        expect(!read_u32(hal_rpc(destroy, 64), 32) && !mach.next_timer_deadline() &&
+               !mach.host_memory_entry(final_mem) && !mach.is_host_service_port(work_port) &&
+               vm.read(kShmBase + 0x12c, stop_flag) && stop_flag == marker &&
+               read_u32(hal_rpc(req_start, 72), 32) == fourcc('!','o','b','j'),
+               "destroy cancels pending work, releases both ports and cannot write to a stale view");
     }
 
     // 5. Verify thread_policy_set (3617) + thread_policy_get (3618) Mach RPCs and

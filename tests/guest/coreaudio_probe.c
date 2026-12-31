@@ -177,6 +177,14 @@ int main(void) {
     if (AudioDeviceDestroyIOProcID(def_dev, proc_id) != 0) {
         return 19;
     }
+    // A replacement IOProc must get a live work queue and a fresh mapping.
+    proc_id = NULL;
+    g_io_calls = 0;
+    if (AudioDeviceCreateIOProcID(def_dev, sine_io_proc, NULL, &proc_id) || !proc_id) return 26;
+    if (AudioDeviceStart(def_dev, proc_id)) return 27;
+    for (int k = 0; k < 40 && g_io_calls < 3; ++k) usleep(10000U);
+    if (AudioDeviceStop(def_dev, proc_id) || g_io_calls < 3) return 28;
+    if (AudioDeviceDestroyIOProcID(def_dev, proc_id)) return 29;
     if (calls < 4 || bytes != 4096U) {
         return 20;
     }

@@ -1110,13 +1110,10 @@ public:
     };
     [[nodiscard]] std::uint32_t register_host_memory_entry(std::vector<std::byte> bytes);
     [[nodiscard]] const std::vector<std::byte>* host_memory_entry(std::uint32_t port) const noexcept;
-    void record_host_memory_mapping(std::uint32_t port, std::uint64_t guest_address) {
-        if (port != 0U && guest_address != 0U) host_memory_mapped_addresses_[port] = guest_address;
-    }
-    [[nodiscard]] std::uint64_t host_memory_mapped_address(std::uint32_t port) const noexcept {
-        const auto it = host_memory_mapped_addresses_.find(port);
-        return it != host_memory_mapped_addresses_.end() ? it->second : 0U;
-    }
+    void record_host_memory_mapping(std::uint32_t port, std::uint64_t guest_address,
+                                    const GuestAddressSpace& memory);
+    [[nodiscard]] std::uint64_t host_memory_mapped_address(std::uint32_t port,
+                                                           const GuestAddressSpace& memory) const noexcept;
     [[nodiscard]] std::uint32_t register_guest_memory_entry(
         std::uint64_t guest_address, std::uint64_t size, std::shared_ptr<MemoryBacking> backing = {},
         std::uint64_t backing_offset = 0U,
@@ -1294,7 +1291,11 @@ private:
     std::unordered_map<std::string, std::uint32_t> host_service_names_;
     std::unordered_map<std::string, std::uint32_t> guest_bootstrap_services_;
     std::unordered_map<std::uint32_t, std::vector<std::byte>> host_memory_entries_;
-    std::unordered_map<std::uint32_t, std::uint64_t> host_memory_mapped_addresses_;
+    struct HostMemoryMapping {
+        std::uint64_t base{};
+        std::uint64_t allocation_id{};
+    };
+    std::unordered_map<std::uint32_t, HostMemoryMapping> host_memory_mapped_addresses_;
     std::unordered_map<std::uint32_t, GuestMemoryEntry> guest_memory_entries_;
     std::unordered_map<std::uint32_t, GuestIoSurfaceEntry> guest_iosurfaces_;
     std::unordered_map<std::uint32_t, std::uint32_t> guest_iosurface_ports_;
