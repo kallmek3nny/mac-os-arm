@@ -10,6 +10,7 @@ extern int close(int);
 extern long read(int, void *, unsigned long);
 extern long write(int, const void *, unsigned long);
 extern int waitpid(int, int *, int);
+extern int waitid(unsigned, unsigned, void *, int);
 extern int getpid(void);
 extern int getppid(void);
 extern int memcmp(const void *, const void *, unsigned long);
@@ -88,14 +89,19 @@ int main(void) {
         int info[3] = { getpid(), getppid(), g_shared_var };
         (void)write(p1[1], info, sizeof(info));
         close(p1[1]);
-        _exit(27);
+        _exit(0x6712341b);
     }
     close(p1[1]);
     int child_info[3] = {0, 0, 0};
     if (read(p1[0], child_info, sizeof(child_info)) != (long)sizeof(child_info)) return 3;
     close(p1[0]);
+    unsigned info[26]; // Darwin LP64 siginfo_t
+    for (unsigned i = 0; i < 26; ++i) info[i] = 0xabababab;
+    if (waitid(1, (unsigned)pid1, info, 0x09 /* WSTOPPED | WNOHANG */) || info[3] != 0xabababab) return 13;
+    if (waitid(1, (unsigned)pid1, info, 0x24 /* WEXITED | WNOWAIT */) || info[0] != 20 || info[2] != 1 ||
+        info[3] != (unsigned)pid1 || info[4] || info[5] != 0x6712341b) return 14;
     int st1 = 0;
-    if (waitpid(pid1, &st1, 0) != pid1) return 4;
+    if (waitpid(pid1, &st1, 0) != pid1 || st1 != 0x1b00) return 4;
     for (int i = 0; i < 4; ++i) if (pages[i * 16384] != i + 1) return 12;
     if (g_shared_var != 100 || child_info[2] != 999 || child_info[0] != pid1 ||
         child_info[1] != parent_pid || ((st1 >> 8) & 0xff) != 27) {

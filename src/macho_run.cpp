@@ -1331,6 +1331,7 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
         std::uint32_t pgid{};
         std::uint32_t sid{};
         std::int32_t wait_status{};
+        std::optional<std::uint32_t> exit_code{};
     };
 
     // The guest descriptor table, keyed by descriptor and holding only the
@@ -5771,10 +5772,10 @@ public:
         const bool nowait = (options & 0x20U /* WNOWAIT */) != 0U;
         for (auto it = children_.begin(); it != children_.end(); ++it) {
             if (pid == -1 || pid == 0 || (pid > 0 && static_cast<std::uint32_t>(pid) == it->pid) ||
-                (pid < -1 && static_cast<std::uint32_t>(-pid) == it->pgid)) {
+                (pid < -1 && 0U - static_cast<std::uint32_t>(pid) == it->pgid)) {
                 const auto found = *it;
                 if (!nowait) children_.erase(it);
-                return {found.pid, found.wait_status, 0};
+                return {found.pid, found.wait_status, 0, found.exit_code};
             }
         }
         return {0, 0, macosarm::kDarwinErrnoEchild};
@@ -5786,7 +5787,7 @@ public:
             if (it->pgid == pgid) {
                 const auto found = *it;
                 if (!nowait) children_.erase(it);
-                return {found.pid, found.wait_status, 0};
+                return {found.pid, found.wait_status, 0, found.exit_code};
             }
         }
         return {0, 0, macosarm::kDarwinErrnoEchild};
@@ -6080,14 +6081,16 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
 
     const auto child_res = macosarm::run_macho_session(image.bytes, *child_backend, child_host, child_cfg);
     std::int32_t wait_status = (1 << 8);
+    std::optional<std::uint32_t> exit_code;
     if (child_res) {
         if (child_res.process.terminating_signal != 0U) {
             wait_status = static_cast<std::int32_t>(child_res.process.terminating_signal & 0x7fU);
         } else if (child_res.process.reason == macosarm::ProcessStopReason::exited) {
             wait_status = (child_res.process.exit_status & 0xff) << 8;
+            exit_code = static_cast<std::uint32_t>(child_res.process.exit_status);
         }
     }
-    children_.push_back({child_pid, child_mach.process_group_id(), child_mach.session_id(), wait_status});
+    children_.push_back({child_pid, child_mach.process_group_id(), child_mach.session_id(), wait_status, exit_code});
     return {child_pid, 0};
 }
 
@@ -6146,12 +6149,14 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
         child_state, *child_backend, child_host, spawn_env_->trace_sink);
 
     std::int32_t wait_status = (1 << 8);
+    std::optional<std::uint32_t> exit_code;
     if (child_proc.terminating_signal != 0U) {
         wait_status = static_cast<std::int32_t>(child_proc.terminating_signal & 0x7fU);
     } else if (child_proc.reason == macosarm::ProcessStopReason::exited) {
         wait_status = (child_proc.exit_status & 0xff) << 8;
+        exit_code = static_cast<std::uint32_t>(child_proc.exit_status);
     }
-    children_.push_back({child_pid, child_mach.process_group_id(), child_mach.session_id(), wait_status});
+    children_.push_back({child_pid, child_mach.process_group_id(), child_mach.session_id(), wait_status, exit_code});
     return {child_pid, 0};
 }
 

@@ -2794,6 +2794,9 @@ public:
         std::uint32_t child_pid{};
         std::int32_t wait_status{};
         std::uint32_t error{};
+        // wait4 exposes the legacy packed status. waitid can also return
+        // all 32 bits of the argument to exit(2) for a normally exited child.
+        std::optional<std::uint32_t> exit_code{};
         [[nodiscard]] explicit operator bool() const noexcept { return error == 0; }
     };
 

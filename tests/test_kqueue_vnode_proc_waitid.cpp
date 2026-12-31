@@ -151,6 +151,7 @@ public:
         {301U, (42 << 8)},
         {302U, 9}, // killed by SIGKILL
     };
+    std::optional<std::uint32_t> full_exit_code;
 
     HostWriteResult write(std::int32_t, std::span<const std::byte> data) override {
         return {data.size(), 0U};
@@ -169,7 +170,7 @@ public:
             if (pid == -1 || pid == 0 || static_cast<std::uint32_t>(pid) == it->first) {
                 const auto found = *it;
                 if (!nowait) children.erase(it);
-                return {found.first, found.second, 0U};
+                return {found.first, found.second, 0U, full_exit_code};
             }
         }
         return {0U, 0, kDarwinErrnoEchild};
@@ -222,6 +223,23 @@ void test_workq_vnode_and_waitid_syscalls() {
            read_u32_le(ev, 24U) == (kDarwinNoteWrite | kDarwinNoteAttrib),
            "kevent_qos EVFILT_VNODE fflags == NOTE_WRITE|NOTE_ATTRIB");
 
+    const auto wait_for = [&](std::uint32_t pid, std::uint32_t options, std::uint64_t info, std::uint32_t error) {
+        CpuState c{};
+        c.x[0] = 1;
+        c.x[1] = pid;
+        c.x[2] = info;
+        c.x[3] = options;
+        return call(c, kDarwinSysWaitid) && ((c.pstate & kA64PstateCarry) != 0) == (error != 0) && c.x[0] == error;
+    };
+    std::array<std::byte, 104> sentinel{}, unchanged{};
+    sentinel.fill(std::byte{0x73});
+    expect(vm.write(0x100200, sentinel) && wait_for(301, 0x09, 0x100200, 0) && wait_for(301, 0x11, 0x100200, 0) &&
+           wait_for(301, 1, 0, 0) && vm.read(0x100200, unchanged) && unchanged == sentinel && host.children.size() == 2,
+           "waitid WNOHANG without an eligible event leaves siginfo and child untouched");
+    expect(wait_for(301, 0x06, 0x100200, kDarwinErrnoEinval) && wait_for(301, 0, 0, kDarwinErrnoEinval) &&
+           wait_for(0, 4, 0, kDarwinErrnoEchild) && wait_for(UINT32_MAX, 4, 0, kDarwinErrnoEinval) &&
+           wait_for(301, 4, 0x10fffc, kDarwinErrnoEfault) && host.children.size() == 2,
+           "waitid validates flags and IDs and never reaps on failed copyout");
     // waitid(P_PID, 301, &si, WEXITED | WNOWAIT) peeks without reaping.
     st = {};
     st.x[0] = 1U;          // P_PID
@@ -235,7 +253,7 @@ void test_workq_vnode_and_waitid_syscalls() {
            read_u32_le(si, 0U) == 20U &&   // SIGCHLD
            read_u32_le(si, 8U) == 1U &&    // CLD_EXITED
            read_u32_le(si, 12U) == 301U && // si_pid
-           read_u32_le(si, 16U) == kDarwinSyntheticUserId &&
+           read_u32_le(si, 16U) == 0U &&   // XNU zero-initializes the waitid record
            read_u32_le(si, 20U) == 42U,    // si_status = exit code 42
            "waitid siginfo_t matches CLD_EXITED pid=301 status=42");
     expect(host.children.size() == 2U, "WNOWAIT preserved child in table");
@@ -272,6 +290,27 @@ void test_workq_vnode_and_waitid_syscalls() {
     expect(static_cast<bool>(call(st, kDarwinSysWaitid)) &&
            (st.pstate & kA64PstateCarry) != 0U && st.x[0] == kDarwinErrnoEchild,
            "waitid with no children returns ECHILD");
+
+    for (const auto [ws, options, code, status] : std::array<std::array<unsigned, 4>, 3>{{
+             {0x8b, 4, 3, 11}, {(17 << 8) | 0x7f, 8, 5, 17}, {(19 << 8) | 0x7f, 16, 6, 19}}}) {
+        host.children.emplace_back(303, static_cast<std::int32_t>(ws));
+        expect(wait_for(303, options, 0x100200, 0) && vm.read(0x100200, si) && read_u32_le(si, 8) == code &&
+               read_u32_le(si, 20) == status && host.children.empty(), "waitid distinguishes dumped, stopped and continued events");
+    }
+    host.children.emplace_back(304, 0x12341b00);
+    host.full_exit_code = 0x6712341bU;
+    expect(wait_for(304, 0x24, 0x100200, 0) && vm.read(0x100200, si) && read_u32_le(si, 20) == 0x6712341bU,
+           "waitid reports all 32 exit bits");
+    st = {};
+    st.x[0] = 0x80000000U;
+    expect(call(st, kDarwinSysWait4Nocancel) && (st.pstate & kA64PstateCarry) && st.x[0] == kDarwinErrnoEinval,
+           "wait4 rejects INT_MIN without negating it");
+    st = {};
+    st.x[0] = 304;
+    st.x[1] = 0x100200;
+    st.x[2] = 0x20;
+    expect(call(st, kDarwinSysWait4) && !(st.pstate & kA64PstateCarry) && st.x[0] == 304 && vm.read(0x100200, si) &&
+           read_u32_le(si, 0) == 0x1b00 && host.children.empty(), "wait4 returns 16 legacy bits and always consumes an exit");
 }
 
 } // namespace

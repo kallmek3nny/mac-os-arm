@@ -5921,8 +5921,12 @@ SyscallDispatchResult dispatch_darwin_syscall(
     case kDarwinSysWait4Nocancel: {
         const auto pid = static_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[0]));
         const std::uint64_t status_ptr = state.x[1];
-        const auto options = static_cast<std::uint32_t>(state.x[2]);
+        const auto options = static_cast<std::uint32_t>(state.x[2]) & ~0x20U; // WNOWAIT is waitid-only
         const std::uint64_t rusage_ptr = state.x[3];
+        if (pid == INT32_MIN) {
+            set_error(state, kDarwinErrnoEinval);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
         if (status_ptr != 0U && !address_space.probe_write(status_ptr, 4U)) {
             set_error(state, kDarwinErrnoEfault);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
@@ -5940,9 +5944,13 @@ SyscallDispatchResult dispatch_darwin_syscall(
             set_error(state, waited.error);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
+        if (!waited.child_pid) {
+            set_success(state, 0);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
         if (status_ptr != 0U) {
             std::array<std::byte, 4> sbytes{};
-            store_guest_word(sbytes, 0, static_cast<std::uint32_t>(waited.wait_status), 4);
+            store_guest_word(sbytes, 0, static_cast<std::uint32_t>(waited.wait_status) & 0xffffU, 4);
             if (!address_space.write(status_ptr, sbytes)) {
                 set_error(state, kDarwinErrnoEfault);
                 return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
@@ -5965,54 +5973,50 @@ SyscallDispatchResult dispatch_darwin_syscall(
         const auto id = static_cast<std::uint32_t>(state.x[1]);
         const std::uint64_t infop = state.x[2];
         const auto options = static_cast<std::uint32_t>(state.x[3]);
-        constexpr std::uint32_t kWaitidAllowed = 0x3fU; // WNOHANG|WUNTRACED|WEXITED|WSTOPPED|WCONTINUED|WNOWAIT
-        if (idtype > 2U || (options & ~kWaitidAllowed) != 0U || (options & 0x1cU /* WEXITED|WSTOPPED|WCONTINUED */) == 0U) {
+        constexpr std::uint32_t nohang = 1, exited = 4, stopped = 8, continued = 16, nowait = 32;
+        constexpr auto allowed = nohang | exited | stopped | continued | nowait;
+        if (idtype > 2U || !options || (options & ~allowed) || (idtype && id > INT32_MAX)) {
             set_error(state, kDarwinErrnoEinval);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
-        if (infop == 0U || !address_space.probe_write(infop, 104U)) {
-            set_error(state, kDarwinErrnoEfault);
+        if (idtype && !id) {
+            set_error(state, kDarwinErrnoEchild);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
-        DarwinHostServices::HostChildWaitResult waited{};
-        if (idtype == 0U) { // P_ALL
-            waited = host.wait_child(-1, options);
-        } else if (idtype == 1U) { // P_PID
-            if (id == 0U || static_cast<std::int32_t>(id) < 0) {
-                set_error(state, kDarwinErrnoEinval);
-                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-            }
-            waited = host.wait_child(static_cast<std::int32_t>(id), options);
-        } else { // P_PGID
-            if (static_cast<std::int32_t>(id) < 0) {
-                set_error(state, kDarwinErrnoEinval);
-                return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
-            }
-            waited = (id == 0U)
-                ? DarwinHostServices::HostChildWaitResult{0U, 0, kDarwinErrnoEchild}
-                : host.wait_child_pgid(id, options);
-        }
+        // XNU copies siginfo before reaping. The guest scheduler serializes
+        // this lookup, copyout and final consumption of the selected PID.
+        const auto waited = idtype == 2 ? host.wait_child_pgid(id, options | nowait)
+            : host.wait_child(idtype == 0 ? -1 : static_cast<std::int32_t>(id), options | nowait);
         if (!waited) {
             set_error(state, waited.error);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
-        std::array<std::byte, 104> siginfo{};
-        if (waited.child_pid != 0U) {
-            const auto ws = static_cast<std::uint32_t>(waited.wait_status);
-            const std::uint32_t term_sig = ws & 0x7fU;
-            const bool exited = (term_sig == 0U);
-            const std::uint32_t si_code = exited ? 1U /* CLD_EXITED */ : 2U /* CLD_KILLED */;
-            const std::uint32_t si_status = exited ? ((ws >> 8U) & 0xffU) : term_sig;
-            store_guest_word(siginfo, 0U, 20U, 4U);                     // si_signo = SIGCHLD
-            store_guest_word(siginfo, 4U, 0U, 4U);                      // si_errno = 0
-            store_guest_word(siginfo, 8U, si_code, 4U);                 // si_code
-            store_guest_word(siginfo, 12U, waited.child_pid, 4U);       // si_pid
-            store_guest_word(siginfo, 16U, kDarwinSyntheticUserId, 4U); // si_uid
-            store_guest_word(siginfo, 20U, si_status, 4U);              // si_status
+        const auto ws = static_cast<std::uint32_t>(waited.wait_status);
+        const auto signal = ws & 0x7fU;
+        const auto event = signal != 0x7f ? exited : ((ws >> 8) == 19 ? continued : stopped);
+        if (!waited.child_pid || !(options & event)) {
+            // With WNOHANG, XNU leaves the entire output record untouched.
+            // A synchronous host has no future child event to block on.
+            if (options & nohang) set_success(state, 0);
+            else set_error(state, kDarwinErrnoEagain);
+            return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
         }
-        if (!address_space.write(infop, siginfo)) {
+        const auto code = event == stopped ? 5U : event == continued ? 6U : !signal ? 1U : (ws & 0x80U) ? 3U : 2U;
+        const auto status = event != exited ? (ws >> 8) : signal ? signal : waited.exit_code.value_or(ws >> 8);
+        std::array<std::byte, 104> siginfo{}; // kern_exit.c zeroes si_uid and all unused fields
+        store_guest_word(siginfo, 0, 20, 4); // SIGCHLD
+        store_guest_word(siginfo, 8, code, 4);
+        store_guest_word(siginfo, 12, waited.child_pid, 4);
+        store_guest_word(siginfo, 20, status, 4);
+        if (!infop || !address_space.write(infop, siginfo)) {
             set_error(state, kDarwinErrnoEfault);
             return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};
+        }
+        if (!(options & nowait)) {
+            const auto consumed = host.wait_child(static_cast<std::int32_t>(waited.child_pid), options);
+            if (!consumed || consumed.child_pid != waited.child_pid) {
+                return {SyscallDispatchError::host_contract_violation, SyscallAction::resume, syscall_number, 0};
+            }
         }
         set_success(state, 0U);
         return {SyscallDispatchError::none, SyscallAction::resume, syscall_number, 0};

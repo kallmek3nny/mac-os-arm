@@ -2784,7 +2784,7 @@ def main():
                 expected_stdout = b"stock fork execve cut tr sort pipeline\n"
             stubs = [write_stub(root, "/usr/lib/libSystem.B.dylib", [
                 "_fork", "_execve", "_pipe", "_dup2", "_close", "_read", "_write",
-                "_waitpid", "_getpid", "_getppid", "_memcmp", "_puts", "__exit"])]
+                "_waitpid", "_waitid", "_getpid", "_getppid", "_memcmp", "_puts", "_memset", "__exit"])]
         elif args.cpp_eh:
             test_source = Path(__file__).resolve().parent / "guest" / "cpp_eh_probe.cpp"
             compiler.append("-fexceptions")
