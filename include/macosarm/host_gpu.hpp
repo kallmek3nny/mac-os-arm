@@ -268,19 +268,7 @@ private:
         std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z);
 
     [[nodiscard]] std::uint32_t execute_draw_triangles(
-        GuestAddressSpace& memory,
-        GpuRenderPassState& pass,
-        GpuPrimitiveType topology,
-        std::uint32_t vertex_buffer_id,
-        std::uint32_t vertex_stride,
-        std::uint32_t vertex_offset,
-        std::uint32_t vertex_count,
-        std::uint32_t index_buffer_id,
-        std::uint32_t index_type, // 0=none, 1=uint16, 2=uint32
-        std::uint32_t index_offset,
-        std::uint32_t index_count,
-        std::uint32_t uniform_buffer_id,
-        std::uint32_t flags);
+        GuestAddressSpace& memory, GpuRenderPassState& pass, GpuDrawCall& draw);
 
     HostFramebufferCallback on_present_;
     DrawablePresentCallback on_present_drawable_;

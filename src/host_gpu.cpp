@@ -44,6 +44,14 @@ constexpr std::uint32_t kMaxComputeSteps = 262144U;
     return std::bit_cast<float>(read_u32(b, off));
 }
 
+[[nodiscard]] std::uint32_t draw_index(const GpuDrawCall& draw, std::uint32_t index) noexcept {
+    if (!draw.index_type) return index;
+    if (draw.index_type == 2) return read_u32(draw.index_bytes, 4ULL * index);
+    const std::size_t off = 2ULL * index;
+    return std::to_integer<std::uint32_t>(draw.index_bytes[off]) |
+           (std::to_integer<std::uint32_t>(draw.index_bytes[off + 1]) << 8);
+}
+
 void write_u32(std::span<std::byte> b, std::size_t off, std::uint32_t v) noexcept {
     if (off + 4U > b.size()) return;
     b[off] = static_cast<std::byte>(v & 0xffU);
@@ -823,40 +831,11 @@ std::uint32_t HostGpuDevice::execute_compute(
 }
 
 std::uint32_t HostGpuDevice::execute_draw_triangles(
-    GuestAddressSpace& memory,
-    GpuRenderPassState& pass,
-    GpuPrimitiveType topology,
-    std::uint32_t vertex_buffer_id,
-    std::uint32_t vertex_stride,
-    std::uint32_t vertex_offset,
-    std::uint32_t vertex_count,
-    std::uint32_t index_buffer_id,
-    std::uint32_t index_type,
-    std::uint32_t index_offset,
-    std::uint32_t index_count,
-    std::uint32_t uniform_buffer_id,
-    std::uint32_t flags) {
-    if (!pass.active) return kGpuErrBadArg;
+    GuestAddressSpace& memory, GpuRenderPassState& pass, GpuDrawCall& draw) {
     const auto* color_tex = find_texture(pass.color_texture_id);
-    const auto* vbuf = find_buffer(vertex_buffer_id);
-    if (!color_tex || !vbuf) return kGpuErrNotFound;
-    if (vertex_stride < 32U) vertex_stride = 32U; // pos4 (16B) + color4 (16B)
-
-    // Load optional 4x4 MVP matrix from uniform buffer (defaults to identity).
-    std::array<float, 16> mvp{
-        1, 0, 0, 0,
-        0, 1, 0, 0,
-        0, 0, 1, 0,
-        0, 0, 0, 1,
-    };
-    if (uniform_buffer_id != 0U) {
-        if (const auto* ubuf = find_buffer(uniform_buffer_id); ubuf && ubuf->length >= 64U) {
-            std::array<std::byte, 64> raw{};
-            if (memory.read(ubuf->guest_address, raw)) {
-                for (std::size_t i = 0U; i < 16U; ++i) mvp[i] = read_f32(raw, i * 4U);
-            }
-        }
-    }
+    if (!color_tex) return kGpuErrNotFound;
+    auto& mvp = draw.mvp;
+    const auto vertex_stride = draw.vertex_stride;
 
     // Resolve optional portable AIR vertex / fragment IR from active render pipeline.
     const std::vector<GpuIrInstruction>* vs_ir = nullptr;
@@ -874,12 +853,9 @@ std::uint32_t HostGpuDevice::execute_draw_triangles(
         }
     }
 
-    // Read vertex buffer.
-    std::vector<std::byte> vb_bytes(static_cast<std::size_t>(vbuf->length));
-    if (!memory.read(vbuf->guest_address, vb_bytes)) return kGpuErrBadArg;
-
-    const auto fetch_vertex = [&](std::uint32_t idx) -> ClipVertex {
-        const std::size_t off = static_cast<std::size_t>(vertex_offset) + static_cast<std::size_t>(idx) * vertex_stride;
+    const auto& vb_bytes = draw.vertex_bytes;
+    const auto fetch_vertex = [&](std::uint32_t i) -> ClipVertex {
+        const std::size_t off = static_cast<std::size_t>(draw_index(draw, i)) * vertex_stride;
         ClipVertex v{};
         if (off + 32U <= vb_bytes.size()) {
             v.x = read_f32(vb_bytes, off + 0U);
@@ -915,55 +891,21 @@ std::uint32_t HostGpuDevice::execute_draw_triangles(
         return transform_vertex(v, mvp);
     };
 
-    // Resolve triangle index list.
-    std::vector<std::uint32_t> indices;
-    if (index_type != 0U && index_buffer_id != 0U) {
-        const auto* ibuf = find_buffer(index_buffer_id);
-        if (!ibuf) return kGpuErrNotFound;
-        std::vector<std::byte> ib_bytes(static_cast<std::size_t>(ibuf->length));
-        if (!memory.read(ibuf->guest_address, ib_bytes)) return kGpuErrBadArg;
-        indices.reserve(index_count);
-        for (std::uint32_t i = 0U; i < index_count; ++i) {
-            if (index_type == 1U) {
-                const std::size_t off = index_offset + static_cast<std::size_t>(i) * 2U;
-                if (off + 2U > ib_bytes.size()) break;
-                const std::uint32_t idx =
-                    static_cast<std::uint32_t>(std::to_integer<unsigned char>(ib_bytes[off])) |
-                    (static_cast<std::uint32_t>(std::to_integer<unsigned char>(ib_bytes[off + 1U])) << 8U);
-                indices.push_back(idx);
-            } else {
-                const std::size_t off = index_offset + static_cast<std::size_t>(i) * 4U;
-                if (off + 4U > ib_bytes.size()) break;
-                indices.push_back(read_u32(ib_bytes, off));
-            }
-        }
-    } else {
-        indices.reserve(vertex_count);
-        for (std::uint32_t i = 0U; i < vertex_count; ++i) indices.push_back(i);
-    }
-
     // Read target color texture into host buffer for fast scanline rasterization.
     const std::size_t tex_bytes_len = static_cast<std::size_t>(color_tex->bytes_per_row) * color_tex->height;
     std::vector<std::byte> fb(tex_bytes_len);
     if (!memory.read(color_tex->guest_address, fb)) return kGpuErrBadArg;
 
-    const bool depth_test = (flags & 1U) != 0U;
-    const bool alpha_blend = (flags & 2U) != 0U;
+    const bool depth_test = draw.depth_test;
+    const bool alpha_blend = draw.alpha_blend;
     const float fw = static_cast<float>(color_tex->width);
     const float fh = static_cast<float>(color_tex->height);
 
     // Optional bound fragment texture for perspective-correct 2D sampling!
     const GpuTexture* frag_tex = pass.frag_texture_id != 0U ? find_texture(pass.frag_texture_id) : nullptr;
-    std::vector<std::byte> frag_tex_bytes;
-    if (frag_tex != nullptr) {
-        frag_tex_bytes.resize(static_cast<std::size_t>(frag_tex->bytes_per_row) * frag_tex->height);
-        if (!memory.read(frag_tex->guest_address, frag_tex_bytes)) {
-            frag_tex = nullptr;
-            frag_tex_bytes.clear();
-        }
-    }
-    const bool samp_linear = (pass.frag_sampler_flags & 1U) != 0U;
-    const bool samp_repeat = (pass.frag_sampler_flags & 2U) != 0U;
+    const auto& frag_tex_bytes = draw.frag_tex_pixels;
+    const bool samp_linear = draw.sampler_linear;
+    const bool samp_repeat = draw.sampler_repeat;
     const auto fetch_texel = [&](int tx, int ty, float& tr, float& tg, float& tb, float& ta) {
         const int tw = static_cast<int>(frag_tex->width);
         const int th = static_cast<int>(frag_tex->height);
@@ -1137,20 +1079,11 @@ std::uint32_t HostGpuDevice::execute_draw_triangles(
         }
     };
 
-    if (topology == GpuPrimitiveType::triangle) {
-        for (std::size_t i = 0U; i + 2U < indices.size(); i += 3U) {
-            raster_triangle(fetch_vertex(indices[i]), fetch_vertex(indices[i + 1U]), fetch_vertex(indices[i + 2U]));
-        }
-    } else if (topology == GpuPrimitiveType::triangle_strip) {
-        for (std::size_t i = 0U; i + 2U < indices.size(); ++i) {
-            if ((i & 1U) == 0U) {
-                raster_triangle(fetch_vertex(indices[i]), fetch_vertex(indices[i + 1U]), fetch_vertex(indices[i + 2U]));
-            } else {
-                raster_triangle(fetch_vertex(indices[i + 1U]), fetch_vertex(indices[i]), fetch_vertex(indices[i + 2U]));
-            }
-        }
-    } else {
-        return kGpuErrBadArg;
+    const auto count = draw.index_type ? draw.index_count : draw.vertex_count;
+    const bool strip = draw.topology == GpuPrimitiveType::triangle_strip;
+    for (std::uint32_t i = 0; i + 2 < count; i += strip ? 1U : 3U) {
+        const bool flip = strip && (i & 1U);
+        raster_triangle(fetch_vertex(i + flip), fetch_vertex(i + !flip), fetch_vertex(i + 2));
     }
 
     if (!memory.write(color_tex->guest_address, fb)) return kGpuErrBadArg;
@@ -1319,114 +1252,77 @@ std::uint32_t HostGpuDevice::submit_command_stream(
             pass.frag_tint[3] = read_f32(payload, 24U);
             break;
         }
-        case GpuCommandOp::render_draw_primitives: {
-            if (payload.size() < 28U) return kGpuErrBadArg;
-            const auto topo = static_cast<GpuPrimitiveType>(read_u32(payload, 0U));
-            const auto vb_id = read_u32(payload, 4U);
-            const auto vstride = read_u32(payload, 8U);
-            const auto voff = read_u32(payload, 12U);
-            const auto vcnt = read_u32(payload, 16U);
-            const auto ub_id = read_u32(payload, 20U);
-            const auto flags = read_u32(payload, 24U);
-            if (hw_backend_) {
-                const auto* vbuf = find_buffer(vb_id);
-                if (!vbuf) return kGpuErrNotFound;
-                GpuDrawCall call{};
-                call.topology = topo;
-                call.vertex_stride = vstride >= 32U ? vstride : 32U;
-                call.vertex_count = vcnt;
-                call.depth_test = (flags & 1U) != 0U;
-                call.alpha_blend = (flags & 2U) != 0U;
-                call.pipeline_id = pass.frag_pipeline_id;
-                call.sampler_linear = (pass.frag_sampler_flags & 1U) != 0U;
-                call.sampler_repeat = (pass.frag_sampler_flags & 2U) != 0U;
-                call.frag_tint = pass.frag_tint;
-                if (pass.frag_texture_id != 0U) {
-                    if (const auto* ftex = find_texture(pass.frag_texture_id)) {
-                        call.frag_tex_width = ftex->width;
-                        call.frag_tex_height = ftex->height;
-                        call.frag_tex_bpr = ftex->bytes_per_row;
-                        call.frag_tex_format = ftex->format;
-                        call.frag_tex_pixels.resize(static_cast<std::size_t>(ftex->bytes_per_row) * ftex->height);
-                        if (!memory.read(ftex->guest_address, call.frag_tex_pixels)) return kGpuErrBadArg;
-                    }
-                }
-                const std::size_t vbytes = static_cast<std::size_t>(vcnt) * call.vertex_stride;
-                if (voff > vbuf->length || vbytes > vbuf->length - voff) return kGpuErrBadArg;
-                call.vertex_bytes.resize(vbytes);
-                if (!memory.read(vbuf->guest_address + voff, call.vertex_bytes)) return kGpuErrBadArg;
-                if (ub_id != 0U) {
-                    if (const auto* ubuf = find_buffer(ub_id); ubuf && ubuf->length >= 64U) {
-                        std::array<std::byte, 64> raw{};
-                        if (memory.read(ubuf->guest_address, raw)) {
-                            for (std::size_t i = 0U; i < 16U; ++i) call.mvp[i] = read_f32(raw, i * 4U);
-                        }
-                    }
-                }
-                pass.pending_hw_draws.push_back(std::move(call));
-            } else {
-                const auto status = execute_draw_triangles(
-                    memory, pass, topo, vb_id, vstride, voff, vcnt, 0U, 0U, 0U, 0U, ub_id, flags);
-                if (status != kGpuOk) return status;
-            }
-            break;
-        }
+        case GpuCommandOp::render_draw_primitives:
         case GpuCommandOp::render_draw_indexed: {
-            if (payload.size() < 40U) return kGpuErrBadArg;
-            const auto topo = static_cast<GpuPrimitiveType>(read_u32(payload, 0U));
-            const auto vb_id = read_u32(payload, 4U);
-            const auto vstride = read_u32(payload, 8U);
-            const auto voff = read_u32(payload, 12U);
-            const auto ib_id = read_u32(payload, 16U);
-            const auto itype = read_u32(payload, 20U);
-            const auto ioff = read_u32(payload, 24U);
-            const auto icnt = read_u32(payload, 28U);
-            const auto ub_id = read_u32(payload, 32U);
-            const auto flags = read_u32(payload, 36U);
-            if (hw_backend_) {
-                const auto* vbuf = find_buffer(vb_id);
-                const auto* ibuf = find_buffer(ib_id);
-                if (!vbuf || !ibuf) return kGpuErrNotFound;
-                GpuDrawCall call{};
-                call.topology = topo;
-                call.vertex_stride = vstride >= 32U ? vstride : 32U;
-                call.index_type = itype;
-                call.index_count = icnt;
-                call.depth_test = (flags & 1U) != 0U;
-                call.alpha_blend = (flags & 2U) != 0U;
-                call.pipeline_id = pass.frag_pipeline_id;
-                call.sampler_linear = (pass.frag_sampler_flags & 1U) != 0U;
-                call.sampler_repeat = (pass.frag_sampler_flags & 2U) != 0U;
-                call.frag_tint = pass.frag_tint;
-                if (pass.frag_texture_id != 0U) {
-                    if (const auto* ftex = find_texture(pass.frag_texture_id)) {
-                        call.frag_tex_width = ftex->width;
-                        call.frag_tex_height = ftex->height;
-                        call.frag_tex_bpr = ftex->bytes_per_row;
-                        call.frag_tex_format = ftex->format;
-                        call.frag_tex_pixels.resize(static_cast<std::size_t>(ftex->bytes_per_row) * ftex->height);
-                        if (!memory.read(ftex->guest_address, call.frag_tex_pixels)) return kGpuErrBadArg;
-                    }
-                }
-                if (voff > vbuf->length) return kGpuErrBadArg;
-                call.vertex_bytes.resize(static_cast<std::size_t>(vbuf->length - voff));
-                if (!memory.read(vbuf->guest_address + voff, call.vertex_bytes)) return kGpuErrBadArg;
-                const std::size_t ibytes = static_cast<std::size_t>(icnt) * (itype == 1U ? 2U : 4U);
-                if (ioff > ibuf->length || ibytes > ibuf->length - ioff) return kGpuErrBadArg;
-                call.index_bytes.resize(ibytes);
+            // Both backends consume the same validated slices. Older commands
+            // omit the last word and bind the matrix at offset zero.
+            const bool indexed = op == GpuCommandOp::render_draw_indexed;
+            const auto size = indexed ? 40U : 28U;
+            if (!pass.active || (payload.size() != size && payload.size() != size + 4)) return kGpuErrBadArg;
+            GpuDrawCall call{};
+            call.topology = static_cast<GpuPrimitiveType>(read_u32(payload, 0));
+            if (call.topology != GpuPrimitiveType::triangle && call.topology != GpuPrimitiveType::triangle_strip) {
+                return kGpuErrBadArg;
+            }
+            const auto count = read_u32(payload, size - 12);
+            if (!count) break;
+            const auto* vbuf = find_buffer(read_u32(payload, 4));
+            if (!vbuf) return kGpuErrNotFound;
+            call.vertex_stride = std::max(32U, read_u32(payload, 8));
+            const auto voff = read_u32(payload, 12);
+            if (voff > vbuf->length || voff % 4 || (call.vertex_stride > 32 && call.vertex_stride < 40)) return kGpuErrBadArg;
+            const auto available = (vbuf->length - voff) / call.vertex_stride;
+            if (indexed) {
+                const auto* ibuf = find_buffer(read_u32(payload, 16));
+                if (!ibuf) return kGpuErrNotFound;
+                call.index_type = read_u32(payload, 20);
+                if (call.index_type != 1 && call.index_type != 2) return kGpuErrBadArg;
+                const auto ioff = read_u32(payload, 24), width = call.index_type == 1 ? 2U : 4U;
+                if (ioff % width || ioff > ibuf->length || count > (ibuf->length - ioff) / width) return kGpuErrBadArg;
+                call.index_count = count;
+                call.index_bytes.resize(static_cast<std::size_t>(count) * width);
                 if (!memory.read(ibuf->guest_address + ioff, call.index_bytes)) return kGpuErrBadArg;
-                if (ub_id != 0U) {
-                    if (const auto* ubuf = find_buffer(ub_id); ubuf && ubuf->length >= 64U) {
-                        std::array<std::byte, 64> raw{};
-                        if (memory.read(ubuf->guest_address, raw)) {
-                            for (std::size_t i = 0U; i < 16U; ++i) call.mvp[i] = read_f32(raw, i * 4U);
-                        }
-                    }
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    const auto index = draw_index(call, i);
+                    if (index >= available) return kGpuErrBadArg;
+                    call.vertex_count = std::max(call.vertex_count, index + 1);
                 }
+            } else {
+                if (count > available) return kGpuErrBadArg;
+                call.vertex_count = count;
+            }
+            const auto ub_id = read_u32(payload, size - 8), flags = read_u32(payload, size - 4);
+            const auto uoff = payload.size() == size ? 0U : read_u32(payload, size);
+            if (ub_id) {
+                const auto* ubuf = find_buffer(ub_id);
+                if (!ubuf) return kGpuErrNotFound;
+                std::array<std::byte, 64> raw{};
+                if (uoff % 4 || uoff > ubuf->length || raw.size() > ubuf->length - uoff ||
+                    !memory.read(ubuf->guest_address + uoff, raw)) return kGpuErrBadArg;
+                for (std::size_t i = 0; i < call.mvp.size(); ++i) call.mvp[i] = read_f32(raw, 4 * i);
+            } else if (uoff) return kGpuErrBadArg;
+            call.depth_test = (flags & 1U) != 0U;
+            call.alpha_blend = (flags & 2U) != 0U;
+            call.pipeline_id = pass.frag_pipeline_id;
+            call.sampler_linear = (pass.frag_sampler_flags & 1U) != 0U;
+            call.sampler_repeat = (pass.frag_sampler_flags & 2U) != 0U;
+            call.frag_tint = pass.frag_tint;
+            if (pass.frag_texture_id) {
+                const auto* ftex = find_texture(pass.frag_texture_id);
+                if (!ftex) return kGpuErrNotFound;
+                call.frag_tex_width = ftex->width;
+                call.frag_tex_height = ftex->height;
+                call.frag_tex_bpr = ftex->bytes_per_row;
+                call.frag_tex_format = ftex->format;
+                call.frag_tex_pixels.resize(static_cast<std::size_t>(ftex->bytes_per_row) * ftex->height);
+                if (!memory.read(ftex->guest_address, call.frag_tex_pixels)) return kGpuErrBadArg;
+            }
+            call.vertex_bytes.resize(static_cast<std::size_t>(call.vertex_count) * call.vertex_stride);
+            if (!memory.read(vbuf->guest_address + voff, call.vertex_bytes)) return kGpuErrBadArg;
+            if (hw_backend_) {
                 pass.pending_hw_draws.push_back(std::move(call));
             } else {
-                const auto status = execute_draw_triangles(
-                    memory, pass, topo, vb_id, vstride, voff, 0U, ib_id, itype, ioff, icnt, ub_id, flags);
+                const auto status = execute_draw_triangles(memory, pass, call);
                 if (status != kGpuOk) return status;
             }
             break;

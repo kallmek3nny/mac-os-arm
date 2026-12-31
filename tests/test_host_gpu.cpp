@@ -431,11 +431,15 @@ void test_textured_indexed_blended_render(bool enable_hw) {
     }};
     const std::array<std::uint16_t, 6> qi{0U, 1U, 2U, 0U, 2U, 3U};
     std::uint64_t vb_va = 0U, ib_va = 0U;
-    const auto vb = gpu.create_buffer(vm, sizeof(qv), vb_va);
-    const auto ib = gpu.create_buffer(vm, sizeof(qi), ib_va);
+    const auto vb = gpu.create_buffer(vm, sizeof(qv) + 16, vb_va);
+    const auto ib = gpu.create_buffer(vm, sizeof(qi) + 4, ib_va);
+    std::uint64_t matrix_va{};
+    const auto matrix = gpu.create_buffer(vm, 128, matrix_va);
+    const std::array<float, 16> identity{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    expect(matrix && vm.write(matrix_va + 64, std::as_bytes(std::span{identity})), "prepare offset matrix");
     expect(vb && ib, "create quad vertex and index buffers");
-    expect(static_cast<bool>(vm.write(vb_va, std::as_bytes(std::span{qv}))), "write quad vertices");
-    expect(static_cast<bool>(vm.write(ib_va, std::as_bytes(std::span{qi}))), "write quad indices");
+    expect(static_cast<bool>(vm.write(vb_va + 16, std::as_bytes(std::span{qv}))), "write quad vertices");
+    expect(static_cast<bool>(vm.write(ib_va + 4, std::as_bytes(std::span{qi}))), "write quad indices");
 
     std::vector<std::byte> cmd;
     // Clear target to solid black (0,0,0,1), draw checkerboard with alpha=0.5 blend -> values halved!
@@ -454,18 +458,20 @@ void test_textured_indexed_blended_render(bool enable_hw) {
     append_u32(cmd, 0U); // nearest + clamp
     append_f32(cmd, 1.0f); append_f32(cmd, 1.0f); append_f32(cmd, 1.0f); append_f32(cmd, 0.5f);
 
+    const auto draw_start = cmd.size();
     append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_draw_indexed));
-    append_u32(cmd, 8U + 40U);
+    append_u32(cmd, 8U + 44U);
     append_u32(cmd, static_cast<std::uint32_t>(GpuPrimitiveType::triangle));
     append_u32(cmd, vb);
     append_u32(cmd, 40U);
-    append_u32(cmd, 0U);
+    append_u32(cmd, 16U);
     append_u32(cmd, ib);
     append_u32(cmd, 1U); // uint16
-    append_u32(cmd, 0U);
+    append_u32(cmd, 4U);
     append_u32(cmd, 6U);
-    append_u32(cmd, 0U); // identity MVP
+    append_u32(cmd, matrix);
     append_u32(cmd, 3U); // depth_test + alpha_blend
+    append_u32(cmd, 64U);
 
     append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_end_pass));
     append_u32(cmd, 8U);
@@ -493,6 +499,15 @@ void test_textured_indexed_blended_render(bool enable_hw) {
     expect(tr[0] >= 105U && tr[0] <= 135U && tr[1] <= 25U && tr[2] >= 95U && tr[2] <= 125U,
            enable_hw ? "hardware D3D11 sampled & alpha-blended magenta checkerboard cell"
                      : "software reference sampled & alpha-blended magenta checkerboard cell");
+    for (const auto [field, value] : std::array<std::array<unsigned, 2>, 5>{{
+             {12, 20}, {20, 3}, {24, 1}, {28, 7}, {40, 68}}}) {
+        auto bad = cmd;
+        bad[draw_start + 8 + field] = static_cast<std::byte>(value);
+        expect(gpu.submit_command_stream(vm, bad) == 0xe00002c2U, "invalid indexed draw slice is rejected on both backends");
+    }
+    const std::array<std::byte, 2> invalid_index{std::byte{4}, std::byte{0}};
+    expect(vm.write(ib_va + 4, invalid_index) && gpu.submit_command_stream(vm, cmd) == 0xe00002c2U,
+           "index cannot address a vertex beyond the logical buffer");
 }
 
 void test_metallib_vertex_fragment_pipeline(bool enable_hw) {
@@ -539,10 +554,10 @@ void test_metallib_vertex_fragment_pipeline(bool enable_hw) {
     };
     std::uint64_t vb_va = 0U, ub_va = 0U;
     const auto vb = gpu.create_buffer(vm, sizeof(qv), vb_va);
-    const auto ub = gpu.create_buffer(vm, sizeof(mvp), ub_va);
+    const auto ub = gpu.create_buffer(vm, sizeof(mvp) + 64, ub_va);
     expect(vb && ub, "create vertex & MVP buffers for AIR graphics test");
     expect(static_cast<bool>(vm.write(vb_va, std::as_bytes(std::span{qv}))), "write AIR quad vertices");
-    expect(static_cast<bool>(vm.write(ub_va, std::as_bytes(std::span{mvp}))), "write AIR MVP matrix");
+    expect(static_cast<bool>(vm.write(ub_va + 64, std::as_bytes(std::span{mvp}))), "write AIR MVP matrix");
 
     std::vector<std::byte> cmd;
     append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_begin_pass));
@@ -565,7 +580,7 @@ void test_metallib_vertex_fragment_pipeline(bool enable_hw) {
     append_f32(cmd, 0.5f); append_f32(cmd, 1.0f); append_f32(cmd, 1.0f); append_f32(cmd, 1.0f);
 
     append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_draw_primitives));
-    append_u32(cmd, 8U + 28U);
+    append_u32(cmd, 8U + 32U);
     append_u32(cmd, static_cast<std::uint32_t>(GpuPrimitiveType::triangle));
     append_u32(cmd, vb);
     append_u32(cmd, 40U);
@@ -573,6 +588,7 @@ void test_metallib_vertex_fragment_pipeline(bool enable_hw) {
     append_u32(cmd, 6U);
     append_u32(cmd, ub);
     append_u32(cmd, 1U);
+    append_u32(cmd, 64U);
 
     append_u32(cmd, static_cast<std::uint32_t>(GpuCommandOp::render_end_pass));
     append_u32(cmd, 8U);

@@ -112,6 +112,7 @@ extern int strncmp(const char *, const char *, size_t);
 @protocol GuestMTLRenderEncoder
 - (void)setRenderPipelineState:(id)state;
 - (void)setVertexBuffer:(id)buf offset:(size_t)off atIndex:(size_t)idx;
+- (void)setVertexBufferOffset:(size_t)off atIndex:(size_t)idx;
 - (void)setFragmentTexture:(id)tex atIndex:(size_t)idx;
 - (void)setFragmentSamplerState:(id)samp atIndex:(size_t)idx;
 - (void)setFragmentBytes:(const void *)bytes length:(size_t)len atIndex:(size_t)idx;
@@ -245,7 +246,8 @@ int main(void) {
         {-0.95f, -0.95f, 0.80f, 1.0f,  1.0f, 0.90f, 0.10f, 1.0f},
         { 0.95f,  0.95f, 0.80f, 1.0f,  1.0f, 0.90f, 0.10f, 1.0f},
     };
-    float mvp[16] = {
+    float mvp[32] = {
+        [16] =
         0.95f, 0.0f,  0.0f, 0.0f,
         0.0f,  0.95f, 0.0f, 0.0f,
         0.0f,  0.0f,  1.0f, 0.0f,
@@ -306,8 +308,8 @@ int main(void) {
         { 0.90f, -0.90f, 0.10f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  1.0f, 1.0f},
         { 0.25f, -0.90f, 0.10f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  0.0f, 1.0f},
     };
-    uint16_t quadIdx[6] = {0, 1, 2, 0, 2, 3};
-    float identMvp[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    uint16_t quadIdx[8] = {0xffff, 0xffff, 0, 1, 2, 0, 2, 3};
+    float identMvp[32] = {[16] = 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     id<GuestMTLBuffer> qvb = [dev newBufferWithBytes:quadVerts length:sizeof(quadVerts) options:0];
     id<GuestMTLBuffer> qib = [dev newBufferWithBytes:quadIdx length:sizeof(quadIdx) options:0];
     id<GuestMTLBuffer> qub = [dev newBufferWithBytes:identMvp length:sizeof(identMvp) options:0];
@@ -373,17 +375,18 @@ int main(void) {
     [ren setRenderPipelineState:rps];
     [ren setVertexBuffer:vb offset:0 atIndex:0];
     [ren setVertexBuffer:ub offset:0 atIndex:1];
+    [ren setVertexBufferOffset:64 atIndex:1];
     [ren drawPrimitives:3UL /* MTLPrimitiveTypeTriangle */ vertexStart:0 vertexCount:6];
 
     // Draw alpha-blended indexed textured checkerboard quad over bottom-right corner!
     float quadTint[4] = {1.0f, 1.0f, 1.0f, 0.85f};
     [ren setRenderPipelineState:texRps];
     [ren setVertexBuffer:qvb offset:0 atIndex:0];
-    [ren setVertexBuffer:qub offset:0 atIndex:1];
+    [ren setVertexBuffer:qub offset:64 atIndex:1];
     [ren setFragmentTexture:checkerTex atIndex:0];
     [ren setFragmentSamplerState:samp atIndex:0];
     [ren setFragmentBytes:quadTint length:sizeof(quadTint) atIndex:0];
-    [ren drawIndexedPrimitives:3UL indexCount:6 indexType:0UL /* UInt16 */ indexBuffer:qib indexBufferOffset:0];
+    [ren drawIndexedPrimitives:3UL indexCount:6 indexType:0UL /* UInt16 */ indexBuffer:qib indexBufferOffset:4];
     [ren endEncoding];
 
     [cmd presentTexture:tex];

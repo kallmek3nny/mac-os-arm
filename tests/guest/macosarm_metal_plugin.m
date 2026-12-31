@@ -743,6 +743,7 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
     uint32_t _vertexOffset;
     uint32_t _vertexStride;
     uint32_t _uniformBufID;
+    uint32_t _uniformOffset;
     uint32_t _pipelineID;
     uint32_t _fragTexID;
     uint32_t _samplerFlags;
@@ -752,6 +753,7 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
 - (id)initWithCommandBuffer:(MacOSArmMTLCommandBuffer *)cb descriptor:(id)desc;
 - (void)setRenderPipelineState:(id)state;
 - (void)setVertexBuffer:(id)buf offset:(size_t)off atIndex:(size_t)idx;
+- (void)setVertexBufferOffset:(size_t)off atIndex:(size_t)idx;
 - (void)setFragmentTexture:(id)tex atIndex:(size_t)idx;
 - (void)setFragmentSamplerState:(id)samp atIndex:(size_t)idx;
 - (void)setFragmentBytes:(const void *)bytes length:(size_t)len atIndex:(size_t)idx;
@@ -845,10 +847,15 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
     if (idx <= 1) [_cb holdResource:buf];
     if (idx == 0) {
         _vertexBufID = buf ? [(MacOSArmMTLBuffer *)buf gpuBufferID] : 0;
-        _vertexOffset = (uint32_t)off;
     } else if (idx == 1) {
         _uniformBufID = buf ? [(MacOSArmMTLBuffer *)buf gpuBufferID] : 0;
     }
+    [self setVertexBufferOffset:buf ? off : 0 atIndex:idx];
+}
+- (void)setVertexBufferOffset:(size_t)off atIndex:(size_t)idx {
+    if (off > UINT32_MAX) { [_cb cmdStream]->invalid = YES; return; }
+    if (idx == 0) _vertexOffset = (uint32_t)off;
+    if (idx == 1) _uniformOffset = (uint32_t)off;
 }
 - (void)setFragmentTexture:(id)tex atIndex:(size_t)idx {
     if (idx == 0) {
@@ -869,8 +876,12 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
     [self emitFragmentState];
     uint32_t stride = _vertexStride ? _vertexStride : 32;
     CmdBuf *c = [_cb cmdStream];
+    if (start > (UINT32_MAX - _vertexOffset) / stride || count > UINT32_MAX || type > UINT32_MAX) {
+        c->invalid = YES;
+        return;
+    }
     cmd_u32(c, kGpuCmdRenderDrawPrimitives);
-    cmd_u32(c, 8 + 28);
+    cmd_u32(c, 8 + 32);
     cmd_u32(c, (uint32_t)type);
     cmd_u32(c, _vertexBufID);
     cmd_u32(c, stride);
@@ -878,6 +889,7 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
     cmd_u32(c, (uint32_t)count);
     cmd_u32(c, _uniformBufID);
     cmd_u32(c, _flags);
+    cmd_u32(c, _uniformOffset);
 }
 - (void)drawIndexedPrimitives:(unsigned long)type indexCount:(size_t)indexCount
                     indexType:(unsigned long)indexType indexBuffer:(id)indexBuffer
@@ -887,8 +899,12 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
     uint32_t stride = _vertexStride ? _vertexStride : 32;
     uint32_t itype = (indexType == 0UL /* MTLIndexTypeUInt16 */) ? 1U : 2U;
     CmdBuf *c = [_cb cmdStream];
+    if (indexType > 1 || indexCount > UINT32_MAX || indexBufferOffset > UINT32_MAX || type > UINT32_MAX) {
+        c->invalid = YES;
+        return;
+    }
     cmd_u32(c, kGpuCmdRenderDrawIndexed);
-    cmd_u32(c, 8 + 40);
+    cmd_u32(c, 8 + 44);
     cmd_u32(c, (uint32_t)type);
     cmd_u32(c, _vertexBufID);
     cmd_u32(c, stride);
@@ -899,6 +915,7 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
     cmd_u32(c, (uint32_t)indexCount);
     cmd_u32(c, _uniformBufID);
     cmd_u32(c, _flags);
+    cmd_u32(c, _uniformOffset);
 }
 - (void)endEncoding {
     CmdBuf *c = [_cb cmdStream];
