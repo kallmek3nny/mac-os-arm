@@ -6,7 +6,7 @@ Experimental ARM64/ARM64e macOS 27 userspace rehosting and translation runtime (
 
 [![Capability checklist and full test-suite status](docs/assets/status.svg)](docs/PROGRESS.md)
 
-The graphic tracks explicitly defined capability checks and a dated full test run (**50/50 verified** on the project checklist; **58/58** core suites, **132/132** CI JIT suites, and **171/171** local JIT + stock macOS 27 suites passing). Its checklist percentage measures the [listed runtime capability milestones](docs/PROGRESS.md), not complete compatibility with every commercial macOS app.
+The graphic tracks explicitly defined capability checks and a dated full test run. Its checklist percentage measures the [listed runtime capability milestones](docs/PROGRESS.md), not complete compatibility with every commercial macOS app.
 
 ## current state
 

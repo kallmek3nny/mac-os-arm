@@ -1,6 +1,6 @@
 {
   "verified_date": "2026-12-31",
-  "source_revision": "b1e214d69e61ce150d78cf1f12b916674e29c3b3",
+  "source_revision": "d3ba0f577b81373c3bfdb33ce3d3cad81847e5ed",
   "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 Dynarmic JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
@@ -581,7 +581,7 @@
           "id": "B5",
           "label": "Report synthetic identity, limits and scoped machine discovery",
           "status": "verified",
-          "note": "The guest process list contains the caller and its unreaped children. It supports group, parent and user filters. Local stock libproc checks that a child is visible with zombie lookup enabled until waitpid reaps it. Compiled tests check final image priority, identity and exit cause. Host and task statistics count materialized pages, copy-on-write faults, volatile pages and purges. Guest compression and swap remain unmodeled.",
+          "note": "Stock libproc and kern.proc.all report the caller and its unreaped guest children. KERN_PROC_PID includes zombies until waitpid consumes them. The compiled fixture checks the PID, parent, group, nice value, exit status and replacement arguments across execve and SETEXEC. Stock sysctl checks both process argument layouts, including short reads and the legacy path trailer. VM statistics track materialized pages, copy-on-write faults and purges. Compression and swap remain unmodeled.",
           "tests": [
             "mach-host-task-stats",
             "posix-sem-and-proc-info",
@@ -594,7 +594,9 @@
             "macho-run-compiled-sysctl",
             "procinfo-extended",
             "accessx-procinfo-traps",
-            "macho-run-compiled-spawn-actions"
+            "macho-run-compiled-spawn-actions",
+            "sysctl-kinfo-boottime",
+            "procargs-cpu-fdinfo"
           ],
           "source": "src/darwin_syscall.cpp"
         },
@@ -680,7 +682,7 @@
           "id": "B9",
           "label": "Deliver guest signals with Darwin process semantics",
           "status": "verified",
-          "note": "Signal probes cover masks, pending signals, alternate stacks and recovery from SIGSEGV, SIGBUS and SIGTRAP. Across execve and SETEXEC the compiled ARM64 fixture distinguishes exit(143) from SIGTERM through waitid and wait4. It also checks a pending child wait across failed and successful image replacement. The stock fork probe verifies the PID and parent inside the replacement image and checks a 32-bit waitid status before legacy waitpid reaping.",
+          "note": "Signal probes cover masks, pending signals, alternate stacks and recovery from SIGSEGV, SIGBUS and SIGTRAP. Across execve and SETEXEC the compiled ARM64 fixture distinguishes exit(143) from SIGTERM through waitid and wait4. It also checks a pending child wait across failed and successful image replacement. The stock fork probe verifies the PID and parent inside the replacement image and checks a 32-bit waitid status before legacy waitpid reaping. Spawn and execve share the 1 MiB argument budget, including LP64 pointers. A translated child checks 4,098 arguments and 257 environment entries. The stock fork probe verifies a 5,000-byte argument after execve.",
           "tests": [
             "darwin-signals",
             "kqueue-vnode-proc-waitid",
@@ -814,7 +816,7 @@
           "id": "A1",
           "label": "Run a self-contained, independently compiled ARM64 CLI unchanged",
           "status": "verified",
-          "note": "Compiled-guest builds also cross-link 17 ARM64 probes, the POSIX semaphore helper and the Metal driver using Clang, LLD and generated stubs without Apple binaries. These link checks are separate from the CTest execution totals.",
+          "note": "Compiled-guest builds cross-link 18 ARM64 probes, the POSIX semaphore helper and the Metal driver with Clang, LLD and generated stubs without Apple binaries. These link checks are separate from the CTest execution totals.",
           "tests": [
             "macho-run-compiled-args",
             "macho-run-compiled-echo",
