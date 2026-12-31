@@ -13,6 +13,26 @@ _darwin_write:
     mov x16, #4
     b Lsyscall
 
+.globl _darwin_open
+_darwin_open:
+    mov x16, #5
+    b Lsyscall
+
+.globl _darwin_wait4
+_darwin_wait4:
+    mov x16, #7
+    b Lsyscall
+
+.globl _darwin_fcntl
+_darwin_fcntl:
+    mov x16, #92
+    b Lsyscall
+
+.globl _darwin_spawn
+_darwin_spawn:
+    mov x16, #244
+    b Lsyscall
+
 .globl _darwin_unknown
 _darwin_unknown:
     mov x16, #65535

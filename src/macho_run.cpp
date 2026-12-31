@@ -1347,6 +1347,7 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     std::shared_ptr<macosarm::HostFSEventsBus> fsevents_bus_;
     std::uint32_t process_id_{1U};
     std::map<std::int32_t, GuestDescriptor> descriptors_;
+    [[nodiscard]] std::uint32_t prepare_spawn_files(const ConsoleHost& parent, const HostSpawnRequest& request);
     struct OpenPosixSem {
         std::shared_ptr<macosarm::PosixSemState> state;
         std::uint32_t open_refs{1U};
@@ -5878,6 +5879,81 @@ macosarm::dyld::ImageLookupResult read_image(const std::filesystem::path& path) 
     return {macosarm::dyld::ImageLookupStatus::found, std::move(bytes)};
 }
 
+std::uint32_t ConsoleHost::prepare_spawn_files(const ConsoleHost& parent, const HostSpawnRequest& request) {
+    // XNU exec_handle_file_actions runs on the complete descriptor table.
+    // fdt_exec applies FP_CLOEXEC and POSIX_SPAWN_CLOEXEC_DEFAULT afterwards.
+    // Never consult the parent again: CLOSE and replacement affect later actions.
+    descriptors_ = parent.descriptors_;
+    const bool cloexec_default = (request.flags & 0x4000U) != 0;
+    std::unordered_set<std::int32_t> inherit;
+    const auto guarded_close = [&](std::int32_t fd) {
+        const auto dst = descriptors_.find(fd);
+        return dst != descriptors_.end() && (dst->second.guard_flags & macosarm::kDarwinGuardClose) != 0;
+    };
+    const auto install = [&](std::int32_t fd, GuestDescriptor copy) -> std::uint32_t {
+        if (fd < 0) return kGuestErrnoEbadf;
+        if (guarded_close(fd) || (copy.guard_flags & macosarm::kDarwinGuardDup)) return macosarm::kDarwinErrnoEperm;
+        copy.close_on_exec = false;
+        copy.guard.reset();
+        copy.guard_flags = 0;
+        descriptors_.insert_or_assign(fd, std::move(copy));
+        return 0;
+    };
+    for (const auto& act : request.file_actions) {
+        auto target = act.fd;
+        switch (act.type) {
+        case 0: { // PSFA_OPEN: XNU opens first, then dup2s only if necessary.
+            if (act.fd < 0) return kGuestErrnoEbadf;
+            const auto opened = open_file(act.path, act.open_flags & ~0x08020000U, act.open_mode);
+            if (!opened) return opened.error;
+            if (opened.descriptor != act.fd) {
+                if (const auto error = install(act.fd, descriptors_.at(opened.descriptor))) return error;
+                descriptors_.erase(opened.descriptor);
+            }
+            break;
+        }
+        case 1: // PSFA_CLOSE
+            if (guarded_close(act.fd)) return macosarm::kDarwinErrnoEperm;
+            if (!descriptors_.erase(act.fd)) return kGuestErrnoEbadf;
+            continue;
+        case 2: { // PSFA_DUP2: dup2(fd, fd) preserves the descriptor flags.
+            const auto src = descriptors_.find(act.fd);
+            if (src == descriptors_.end()) return kGuestErrnoEbadf;
+            target = act.new_fd;
+            if (target != act.fd) {
+                if (const auto error = install(target, src->second)) return error;
+            }
+            break;
+        }
+        case 3: { // PSFA_INHERIT
+            const auto src = descriptors_.find(act.fd);
+            if (src == descriptors_.end()) return kGuestErrnoEbadf;
+            if (src->second.guard_flags) return macosarm::kDarwinErrnoEperm;
+            src->second.close_on_exec = false;
+            break;
+        }
+        case 4: // PSFA_FILEPORT_DUP2
+            if (!act.fileport_object) return kGuestErrnoEbadf;
+            target = act.new_fd;
+            if (const auto error = install(target, *std::static_pointer_cast<GuestDescriptor>(act.fileport_object))) return error;
+            break;
+        case 5: // PSFA_CHDIR
+            if (const auto changed = change_directory(act.path); !changed) return changed.error;
+            continue;
+        case 6: // PSFA_FCHDIR uses the descriptor without marking it for inheritance.
+            if (const auto changed = change_directory_fd(act.fd); !changed) return changed.error;
+            continue;
+        default:
+            return macosarm::kDarwinErrnoEinval;
+        }
+        if (cloexec_default) inherit.insert(target);
+    }
+    std::erase_if(descriptors_, [&](const auto& entry) {
+        return entry.second.close_on_exec || (cloexec_default && !inherit.contains(entry.first));
+    });
+    return 0;
+}
+
 macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const HostSpawnRequest& request) {
     if (!spawn_env_ || !file_root_) return {0, macosarm::kDarwinErrnoEnosys};
     if (spawn_env_->spawn_depth >= 8U) return {0, macosarm::kDarwinErrnoEagain};
@@ -5917,79 +5993,7 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     ++child_env.spawn_depth;
     child_host.set_spawn_environment(child_env);
 
-    // Snapshot parent descriptors and apply POSIX_SPAWN_CLOEXEC_DEFAULT (0x4000).
-    const bool cloexec_default = (request.flags & 0x4000U) != 0U;
-    child_host.descriptors_.clear();
-    if (!cloexec_default) {
-        for (const auto& [fd, desc] : descriptors_) {
-            if (!desc.close_on_exec) {
-                GuestDescriptor copy = desc;
-                copy.close_on_exec = false;
-                copy.guard.reset();
-                copy.guard_flags = 0;
-                child_host.descriptors_.emplace(fd, std::move(copy));
-            }
-        }
-    }
-
-    const auto lookup_source = [&](std::int32_t fd) -> const GuestDescriptor* {
-        if (const auto it = child_host.descriptors_.find(fd); it != child_host.descriptors_.end()) {
-            return &it->second;
-        }
-        if (cloexec_default) {
-            if (const auto it = descriptors_.find(fd); it != descriptors_.end()) {
-                return &it->second;
-            }
-        }
-        return nullptr;
-    };
-
-    for (const auto& act : request.file_actions) {
-        if (act.type == 1U) { // PSFA_CLOSE
-            child_host.descriptors_.erase(act.fd);
-        } else if (act.type == 2U) { // PSFA_DUP2
-            if (act.fd < 0 || act.new_fd < 0) return {0, kGuestErrnoEbadf};
-            const auto* src = lookup_source(act.fd);
-            if (!src) return {0, kGuestErrnoEbadf};
-            GuestDescriptor copy = *src;
-            copy.close_on_exec = false;
-            copy.guard.reset();
-            copy.guard_flags = 0;
-            child_host.descriptors_.insert_or_assign(act.new_fd, std::move(copy));
-        } else if (act.type == 3U) { // PSFA_INHERIT
-            const auto* src = lookup_source(act.fd);
-            if (!src) return {0, kGuestErrnoEbadf};
-            GuestDescriptor copy = *src;
-            copy.close_on_exec = false;
-            copy.guard.reset();
-            copy.guard_flags = 0;
-            child_host.descriptors_.insert_or_assign(act.fd, std::move(copy));
-        } else if (act.type == 0U) { // PSFA_OPEN
-            if (act.fd < 0) return {0, kGuestErrnoEbadf};
-            const auto opened = child_host.open_file(act.path, act.open_flags & ~0x08020000U, act.open_mode);
-            if (!opened) return {0, opened.error};
-            if (opened.descriptor != act.fd) {
-                auto moved = std::move(child_host.descriptors_.at(opened.descriptor));
-                moved.close_on_exec = false;
-                child_host.descriptors_.erase(opened.descriptor);
-                child_host.descriptors_.insert_or_assign(act.fd, std::move(moved));
-            }
-        } else if (act.type == 4U) { // PSFA_FILEPORT_DUP2
-            if (act.new_fd < 0 || !act.fileport_object) return {0, kGuestErrnoEbadf};
-            const auto desc = std::static_pointer_cast<GuestDescriptor>(act.fileport_object);
-            GuestDescriptor installed = *desc;
-            installed.close_on_exec = false;
-            installed.guard.reset();
-            installed.guard_flags = 0;
-            child_host.descriptors_.insert_or_assign(act.new_fd, std::move(installed));
-        } else if (act.type == 5U) { // PSFA_CHDIR
-            const auto ch = child_host.change_directory(act.path);
-            if (!ch) return {0, ch.error};
-        } else if (act.type == 6U) { // PSFA_FCHDIR
-            const auto ch = child_host.change_directory_fd(act.fd);
-            if (!ch) return {0, ch.error};
-        }
-    }
+    if (const auto error = child_host.prepare_spawn_files(*this, request)) return {0, error};
 
     std::vector<std::string_view> arg_views;
     arg_views.reserve(request.arguments.size());
@@ -6184,7 +6188,7 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     const auto parsed = macosarm::macho::parse(slice.bytes);
     if (!parsed) return {macosarm::kDarwinErrnoEnoexec, false, 0, 0};
 
-    // Close all FD_CLOEXEC descriptors and transfer surviving descriptors into the new image.
+    // Prepare a new image without changing the caller's descriptor table on failure.
     ConsoleHost exec_host(
         stack_size_, file_root_, writable_files_, wait_budget_remaining_,
         io_engine_->allow_external_network(), io_engine_, shm_registry_, file_meta_store_, sysv_ipc_registry_);
@@ -6195,71 +6199,7 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     exec_host.host_font_bridge_ = host_font_bridge_;
     exec_host.virtual_cache_images_ = virtual_cache_images_;
     exec_host.controlling_tty_ = controlling_tty_;
-    exec_host.descriptors_.clear();
-    const bool exec_cloexec_default = (request.flags & 0x4000U) != 0U;
-    if (!exec_cloexec_default) {
-        for (const auto& [fd, desc] : descriptors_) {
-            if (!desc.close_on_exec) {
-                GuestDescriptor copy = desc;
-                copy.close_on_exec = false;
-                copy.guard.reset();
-                copy.guard_flags = 0;
-                exec_host.descriptors_.emplace(fd, std::move(copy));
-            }
-        }
-    }
-    const auto lookup_exec_src = [&](std::int32_t fd) -> const GuestDescriptor* {
-        if (const auto it = exec_host.descriptors_.find(fd); it != exec_host.descriptors_.end()) return &it->second;
-        if (exec_cloexec_default) {
-            if (const auto it = descriptors_.find(fd); it != descriptors_.end()) return &it->second;
-        }
-        return nullptr;
-    };
-    for (const auto& act : request.file_actions) {
-        if (act.type == 1U) {
-            exec_host.descriptors_.erase(act.fd);
-        } else if (act.type == 2U) {
-            const auto* src = lookup_exec_src(act.fd);
-            if (!src || act.new_fd < 0) return {kGuestErrnoEbadf, false, 0, 0};
-            GuestDescriptor copy = *src;
-            copy.close_on_exec = false;
-            copy.guard.reset();
-            copy.guard_flags = 0;
-            exec_host.descriptors_.insert_or_assign(act.new_fd, std::move(copy));
-        } else if (act.type == 3U) {
-            const auto* src = lookup_exec_src(act.fd);
-            if (!src) return {kGuestErrnoEbadf, false, 0, 0};
-            GuestDescriptor copy = *src;
-            copy.close_on_exec = false;
-            copy.guard.reset();
-            copy.guard_flags = 0;
-            exec_host.descriptors_.insert_or_assign(act.fd, std::move(copy));
-        } else if (act.type == 0U) {
-            if (act.fd < 0) return {kGuestErrnoEbadf, false, 0, 0};
-            const auto opened = exec_host.open_file(act.path, act.open_flags & ~0x08020000U, act.open_mode);
-            if (!opened) return {opened.error, false, 0, 0};
-            if (opened.descriptor != act.fd) {
-                auto moved = std::move(exec_host.descriptors_.at(opened.descriptor));
-                moved.close_on_exec = false;
-                exec_host.descriptors_.erase(opened.descriptor);
-                exec_host.descriptors_.insert_or_assign(act.fd, std::move(moved));
-            }
-        } else if (act.type == 4U) {
-            if (act.new_fd < 0 || !act.fileport_object) return {kGuestErrnoEbadf, false, 0, 0};
-            const auto desc = std::static_pointer_cast<GuestDescriptor>(act.fileport_object);
-            GuestDescriptor installed = *desc;
-            installed.close_on_exec = false;
-            installed.guard.reset();
-            installed.guard_flags = 0;
-            exec_host.descriptors_.insert_or_assign(act.new_fd, std::move(installed));
-        } else if (act.type == 5U) {
-            const auto ch = exec_host.change_directory(act.path);
-            if (!ch) return {ch.error, false, 0, 0};
-        } else if (act.type == 6U) {
-            const auto ch = exec_host.change_directory_fd(act.fd);
-            if (!ch) return {ch.error, false, 0, 0};
-        }
-    }
+    if (const auto error = exec_host.prepare_spawn_files(*this, request)) return {error, false, 0, 0};
 
     std::vector<std::string_view> arg_views;
     arg_views.reserve(request.arguments.size());

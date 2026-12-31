@@ -56,10 +56,22 @@ def main():
     parser.add_argument("--runner", required=True, type=Path)
     parser.add_argument("--image", required=True, type=Path)
     parser.add_argument("--inspector", required=True, type=Path)
-    parser.add_argument("--case", required=True, choices=("args", "env", "echo", "enosys", "budget", "universal"))
+    parser.add_argument("--case", required=True, choices=("args", "env", "echo", "enosys", "budget", "universal", "spawn-actions"))
     args = parser.parse_args()
     if args.case == "universal":
         check_universal(args)
+        return
+    if args.case == "spawn-actions":
+        with tempfile.TemporaryDirectory(prefix="spawn-") as directory:
+            root = Path(directory)
+            (root / "spawn").write_bytes(args.image.read_bytes())
+            (root / "payload").mkdir()
+            (root / "payload/in").write_bytes(b"ok")
+            run = subprocess.run([str(args.runner.resolve()), "--budget", "200000", "--sysroot", str(root), "/spawn"],
+                                 input=b"", capture_output=True, timeout=20, check=False)
+            if run.returncode != 43 or run.stdout != b"dup\nok\nok\n" or run.stderr:
+                raise AssertionError(f"compiled spawn actions failed: {run}")
+        print("compiled guest spawn actions: passed")
         return
     options = ["--budget", "200000"]
     stdin = b""

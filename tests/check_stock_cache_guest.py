@@ -170,7 +170,7 @@ def check_bitmap(data):
 # framework resources. Keep link checks separate from translated execution.
 LINK_PROBES = (
     "arm-extensions", "registered-ports", "port-namespace", "mach-host-task-stats", "mach-vm-shmem-remap",
-    "fork-exec", "dlopen", "jsc-jit", "coreaudio", "audio-security", "coremidi", "metal-compute", "metal-shaders",
+    "fork-exec", "spawn", "dlopen", "jsc-jit", "coreaudio", "audio-security", "coremidi", "metal-compute", "metal-shaders",
     "metal", "appkit-metal",
 )
 
@@ -293,7 +293,7 @@ def main(argv=None, *, link_only=False):
             parser.error("--check-links takes --clang and --linker without runtime inputs")
         for probe in LINK_PROBES:
             command = ["--clang", str(args.clang), "--linker", str(args.linker), "--" + probe]
-            if probe in ("appkit-metal", "fork-exec"):
+            if probe in ("appkit-metal", "fork-exec", "spawn"):
                 command.append(".")  # required positional sysroot is never accessed in this mode
             main(command, link_only=True)
         print(f"Linked {len(LINK_PROBES)} ARM64 probes and the Metal driver without Apple binaries")
@@ -885,15 +885,18 @@ def main(argv=None, *, link_only=False):
             ]
         elif args.spawn:
             test_source = Path(__file__).resolve().parent / "guest" / "spawn_probe.m"
-            for tool in ("usr/bin/sort", "usr/bin/uname"):
-                dst = root / tool
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(args.spawn / tool, dst)
+            if not link_only:
+                # NSTask checks X_OK before calling posix_spawn. Keep the
+                # executable mode of each tool in the temporary guest root.
+                for tool in ("usr/bin/sort", "usr/bin/uname"):
+                    dst = root / tool
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(args.spawn / tool, dst)
             stubs = [
                 write_stub(root, "/usr/lib/libSystem.B.dylib", [
                     "_posix_spawn_file_actions_init", "_posix_spawn_file_actions_destroy",
                     "_posix_spawn_file_actions_adddup2", "_posix_spawn_file_actions_addclose",
-                    "_posix_spawn", "_waitpid", "_pipe", "_read", "_write", "_close", "_memcmp", "_puts"]),
+                    "_posix_spawn", "_waitpid", "_pipe", "_read", "_write", "_close", "_fcntl", "_memcmp", "_puts"]),
                 write_stub(root, "/usr/lib/libobjc.A.dylib", [
                     "_objc_msgSend", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
                 write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
@@ -2798,14 +2801,14 @@ def main(argv=None, *, link_only=False):
             dst = root / "usr" / "bin" / "sort"
             dst.parent.mkdir(parents=True, exist_ok=True)
             if not link_only:
-                shutil.copyfile(args.fork_exec / "usr" / "bin" / "sort", dst)
+                shutil.copy(args.fork_exec / "usr" / "bin" / "sort", dst)
             # Keep sort-only sysroots usable. When both additional stock
             # tools exist, run a bounded three-process pipeline as well.
             pipeline = [args.fork_exec / "usr/bin" / name for name in ("cut", "tr")]
             if link_only or all(path.is_file() for path in pipeline):
                 if not link_only:
                     for path in pipeline:
-                        shutil.copyfile(path, dst.parent / path.name)
+                        shutil.copy(path, dst.parent / path.name)
                 compiler.append("-DPROBE_STOCK_PIPELINE=1")
                 expected_stdout = b"stock fork execve cut tr sort pipeline\n"
             stubs = [write_stub(root, "/usr/lib/libSystem.B.dylib", [
@@ -3055,14 +3058,6 @@ def main(argv=None, *, link_only=False):
                  "-fixup_chains", "-e", "_main", "-o", str(helper_bin), str(helper_obj), *stubs],
                 check=True, timeout=30,
             )
-        if args.arm64e_proc_ioctl and args.dylinker:
-            src_usr_bin = args.dylinker.resolve().parent.parent / "bin"
-            dst_usr_bin = root / "usr" / "bin"
-            dst_usr_bin.mkdir(parents=True, exist_ok=True)
-            for tool in ("true", "uname", "id"):
-                src_tool = src_usr_bin / tool
-                if src_tool.is_file():
-                    shutil.copyfile(src_tool, dst_usr_bin / tool)
         if args.posix_spawn_nstask:
             helper_src = Path(__file__).resolve().parent / "guest" / "posix_spawn_attrs_helper.c"
             helper_obj = root / "spawn_attrs_helper.o"
@@ -3076,22 +3071,14 @@ def main(argv=None, *, link_only=False):
                  "-fixup_chains", "-e", "_main", "-o", str(helper_bin), str(helper_obj), stubs[0]],
                 check=True, timeout=30,
             )
-            if args.dylinker:
-                src_usr_bin = args.dylinker.resolve().parent.parent / "bin"
-                dst_usr_bin = root / "usr" / "bin"
-                dst_usr_bin.mkdir(parents=True, exist_ok=True)
-                for tool in ("true", "uname", "id"):
-                    src_tool = src_usr_bin / tool
-                    if src_tool.is_file():
-                        shutil.copyfile(src_tool, dst_usr_bin / tool)
-        if args.jobcontrol_frameworks and args.dylinker:
+        if args.dylinker and (args.arm64e_proc_ioctl or args.posix_spawn_nstask or args.jobcontrol_frameworks):
             src_usr_bin = args.dylinker.resolve().parent.parent / "bin"
             dst_usr_bin = root / "usr" / "bin"
             dst_usr_bin.mkdir(parents=True, exist_ok=True)
-            for tool in ("true",):
+            for tool in (("true",) if args.jobcontrol_frameworks else ("true", "uname", "id")):
                 src_tool = src_usr_bin / tool
                 if src_tool.is_file():
-                    shutil.copyfile(src_tool, dst_usr_bin / tool)
+                    shutil.copy(src_tool, dst_usr_bin / tool)
         runner = [str(args.runner.resolve()), "--shared-cache", str(args.cache.resolve())]
         if kernel_probe:  # Only the kernel export check below consumes the syscall trace.
             runner.append("--trace-syscalls")
@@ -3540,6 +3527,7 @@ def main(argv=None, *, link_only=False):
         return
     strict_stderr = (
         args.arm_extensions or args.registered_ports or args.port_namespace or args.mach_vm_shmem_remap
+        or args.spawn or args.posix_spawn_nstask
         or args.mach_host_task_stats or args.fork_exec or args.host_migs_callkit_metrickit_pam_menu or args.dlopen
     )
     if result.returncode != 43 or result.stdout != expected_stdout or (strict_stderr and result.stderr):

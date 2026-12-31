@@ -159,7 +159,7 @@ add_custom_command(
     DEPENDS tests/check_stock_cache_guest.py
         tests/guest/arm_extensions_probe.m tests/guest/registered_ports_probe.c tests/guest/port_namespace_probe.c
         tests/guest/mach_host_task_stats_probe.c tests/guest/mach_vm_shmem_remap_probe.c
-        tests/guest/fork_exec_probe.c tests/guest/dlopen_probe.c tests/guest/jsc_jit_probe.c
+        tests/guest/fork_exec_probe.c tests/guest/spawn_probe.m tests/guest/dlopen_probe.c tests/guest/jsc_jit_probe.c
         tests/guest/coreaudio_probe.c tests/guest/audio_security_probe.m tests/guest/coremidi_probe.m
         tests/guest/macosarm_metal_plugin.m tests/guest/metal_geometry.inc tests/guest/metal_compute_probe.m
         tests/guest/metal_shaders_probe.m tests/guest/metal_probe.m tests/guest/appkit_metal_probe.m
@@ -196,6 +196,23 @@ foreach(guest_case IN ITEMS args env echo enosys budget universal)
             --runner "$<TARGET_FILE:macho-run>" --image "${guest_image}"
             --inspector "$<TARGET_FILE:macho-inspect>" --case "${guest_case}")
 endforeach()
+
+add_custom_command(
+    OUTPUT "${guest_directory}/spawn-actions.arm64"
+    BYPRODUCTS "${guest_directory}/spawn-actions.o"
+    COMMAND "${MACOSARM_GUEST_CLANG}" --target=arm64-apple-macos11
+        -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -Wpedantic -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest/spawn_actions.c" -o "${guest_directory}/spawn-actions.o"
+    COMMAND "${MACOSARM_GUEST_LINKER}" -flavor darwin -arch arm64
+        -platform_version macos 11.0 11.0 -e _main -o "${guest_directory}/spawn-actions.arm64"
+        "${guest_directory}/spawn-actions.o" "${guest_directory}/darwin_syscalls.o"
+    DEPENDS tests/guest/spawn_actions.c "${guest_directory}/darwin_syscalls.o"
+    VERBATIM)
+add_custom_target(macosarm_compiled_spawn ALL DEPENDS "${guest_directory}/spawn-actions.arm64")
+add_test(NAME macho-run-compiled-spawn-actions
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_compiled_guest.py"
+        --runner "$<TARGET_FILE:macho-run>" --image "${guest_directory}/spawn-actions.arm64"
+        --inspector "$<TARGET_FILE:macho-inspect>" --case spawn-actions)
 
 add_custom_command(
     OUTPUT "${guest_directory}/library.o" "${guest_directory}/dependent.o" "${guest_directory}/library_syscall.o"

@@ -9,6 +9,7 @@ extern int pipe(int[2]);
 extern long read(int, void *, unsigned long);
 extern long write(int, const void *, unsigned long);
 extern int close(int);
+extern int fcntl(int, int, ...);
 extern int memcmp(const void *, const void *, unsigned long);
 extern int puts(const char *);
 
@@ -47,6 +48,8 @@ int main(void) {
     if (pipe(in_p) != 0 || pipe(out_p) != 0) return 1;
     if (write(in_p[1], "pear\napple\nbanana\n", 18) != 18) return 2;
     close(in_p[1]);
+    // Both sources must still be available to the ordered dup2 actions.
+    if (fcntl(in_p[0], 2 /* F_SETFD */, 1) || fcntl(out_p[1], 2, 1)) return 10;
 
     posix_spawn_file_actions_t fa = 0;
     if (posix_spawn_file_actions_init(&fa) != 0) return 3;
@@ -61,6 +64,7 @@ int main(void) {
     int pid = -1;
     int rc = posix_spawn(&pid, "/usr/bin/sort", &fa, 0, argv, envp);
     posix_spawn_file_actions_destroy(&fa);
+    if (fcntl(in_p[0], 1 /* F_GETFD */) != 1 || fcntl(out_p[1], 1) != 1) return 11;
     close(in_p[0]);
     close(out_p[1]);
     if (rc != 0 || pid <= 0) return 4;
