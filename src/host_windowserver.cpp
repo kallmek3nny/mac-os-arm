@@ -279,10 +279,12 @@ void send_simple_reply(
 // Encode a macOS 27 SkyLight TokenizedCoding v2 SLSEventRecord (byte-for-byte
 // verified against stock CoreGraphics CGEventCreateData / SkyLight _CGSDecodeEventRecord).
 [[nodiscard]] std::vector<std::byte> encode_sls_mouse_event(
-    std::uint32_t event_type, // 1=LeftMouseDown, 2=LeftMouseUp, 5=MouseMoved
+    std::uint32_t event_type, // IOLLEvent.h: down/up (1-4), moved (5), left/right drag (6-7)
     float screen_x, float screen_y,
     float win_x, float win_y,
     std::uint32_t window_id,
+    std::uint32_t under_pointer,
+    std::uint32_t buttons,
     std::uint64_t timestamp_ns,
     std::uint32_t modifiers) {
     std::vector<std::byte> out;
@@ -311,16 +313,18 @@ void send_simple_reply(
     tok_u32(0x00014007U, 0U);
     tok_u32(0x00014000U, 0U);
     tok_u32(0x00014001U, 1U); // clickState = 1
-    tok_u32(0x00014002U, (event_type == 1U || event_type == 3U || event_type == 6U) ? 0xffU : 0U); // pressure
-    tok_u32(0x00014003U, (event_type == 3U || event_type == 4U) ? 1U : 0U); // buttonNumber
+    const bool pressed = event_type == 1 || event_type == 3 || event_type == 6 || event_type == 7;
+    const bool right = event_type == 3 || event_type == 4 || event_type == 7;
+    tok_u32(0x00014002U, pressed ? 0xffU : 0U); // pressure
+    tok_u32(0x00014003U, right ? 1U : 0U); // buttonNumber
     tok_u32(0x00014004U, 0U);
     tok_u32(0x00014005U, 0U);
     tok_u32(0x00014006U, 0U);
     tok_u32(0x00014059U, 0U);
     tok_u32(0x0001405aU, 0U);
-    tok_u32(0x0001405bU, window_id);  // windowUnderMousePointer
-    tok_u32(0x0001405cU, window_id);  // windowUnderMousePointerThatCanHandleThisEvent
-    tok_u32(0x0001406cU, (event_type == 1U || event_type == 6U) ? 1U : ((event_type == 3U) ? 2U : 0U)); // buttonMask
+    tok_u32(0x0001405bU, under_pointer); // windowUnderMousePointer
+    tok_u32(0x0001405cU, under_pointer); // windowUnderMousePointerThatCanHandleThisEvent
+    tok_u32(0x0001406cU, buttons);
     tok_u32(0x0001403cU, 0U);
     append_u32_be(out, 0x0001003dU);
     append_u64_be(out, 0U);
@@ -715,7 +719,10 @@ struct WindowServerState {
     std::unordered_map<std::uint32_t, std::uint32_t> ca_port_to_ctx_id;
     std::unordered_map<std::uint32_t, std::uint32_t> ca_ctx_to_wid;
     std::uint32_t primary_wid{0U};
-    bool left_button_down{false};
+    // Keep captures across independent snarf requests. Each button owns its
+    // original target until its own mouse-up, even over a different window.
+    std::array<std::uint32_t, 2> mouse_capture{};
+    unsigned drag_button{};
     bool app_activated{false};
     std::deque<std::vector<std::byte>> pending_datagrams;
     HostFramebufferCallback on_present;
@@ -782,41 +789,42 @@ struct WindowServerState {
         if (!on_poll_event) return;
         const bool multi = is_multiwindow();
 
-        const auto resolve_mouse_target = [&](std::int32_t ex, std::int32_t ey, bool raise_on_hit,
-                                              std::uint32_t& out_wid, float& sx, float& sy,
-                                              float& lx, float& ly) {
+        struct Pointer {
+            std::uint32_t target, hit;
+            float sx, sy, lx, ly;
+        };
+        const auto resolve_pointer = [&](std::int32_t ex, std::int32_t ey, std::uint32_t capture) -> Pointer {
+            const auto key = key_wid();
             if (!multi) {
-                out_wid = key_wid();
-                const auto win_it = windows.find(out_wid);
+                const auto win_it = windows.find(key);
                 const float wx0 = win_it != windows.end() ? static_cast<float>(win_it->second.screen_x) : 100.0f;
                 const float wy0 = win_it != windows.end() ? static_cast<float>(win_it->second.screen_y) : 412.0f;
-                lx = static_cast<float>(ex);
-                ly = static_cast<float>(ey);
-                sx = wx0 + lx;
-                sy = wy0 + ly;
-                return;
+                const float lx = static_cast<float>(ex), ly = static_cast<float>(ey);
+                return {key, key, wx0 + lx, wy0 + ly, lx, ly};
             }
             // Multi-window desktop mode: (ex, ey) are desktop screen coordinates; hit-test top-to-bottom.
-            sx = static_cast<float>(ex);
-            sy = static_cast<float>(ey);
-            out_wid = key_wid();
+            std::uint32_t hit = 0;
             for (auto it = z_order.rbegin(); it != z_order.rend(); ++it) {
                 const auto wit = windows.find(*it);
-                if (wit == windows.end()) continue;
+                if (wit == windows.end() || !is_user_window(wit->second)) continue;
                 const auto& w = wit->second;
                 const auto dx = static_cast<std::int64_t>(ex) - w.screen_x;
                 const auto dy = static_cast<std::int64_t>(ey) - w.screen_y;
                 if (dx >= 0 && dx < w.width && dy >= 0 && dy < w.height) {
-                    out_wid = w.wid;
-                    if (raise_on_hit) raise_window(out_wid);
-                    lx = static_cast<float>(dx);
-                    ly = static_cast<float>(dy);
-                    return;
+                    hit = w.wid;
+                    break;
                 }
             }
-            const auto wit = windows.find(out_wid);
-            lx = wit != windows.end() ? static_cast<float>(static_cast<std::int64_t>(ex) - wit->second.screen_x) : sx;
-            ly = wit != windows.end() ? static_cast<float>(static_cast<std::int64_t>(ey) - wit->second.screen_y) : sy;
+            auto target = capture ? windows.find(capture) : windows.end();
+            if (target == windows.end()) target = windows.find(hit ? hit : key);
+            if (target == windows.end()) {
+                const auto x = static_cast<float>(ex), y = static_cast<float>(ey);
+                return {key, hit, x, y, x, y};
+            }
+            const auto& w = target->second;
+            return {w.wid, hit, static_cast<float>(ex), static_cast<float>(ey),
+                    static_cast<float>(static_cast<std::int64_t>(ex) - w.screen_x),
+                    static_cast<float>(static_cast<std::int64_t>(ey) - w.screen_y)};
         };
 
         bool queued_any = false;
@@ -832,31 +840,35 @@ struct WindowServerState {
             const std::uint64_t ts = (++event_seq) * 1000000ULL;
             if (ev.kind == HostInputEvent::kMouseDown || ev.kind == HostInputEvent::kMouseUp ||
                 ev.kind == HostInputEvent::kMouseMove) {
-                std::uint32_t et = 5U; // MouseMoved
-                if (ev.kind == HostInputEvent::kMouseDown) {
-                    const bool right = ev.button_or_key == 1U;
-                    et = right ? 3U : 1U;
-                    if (!right) left_button_down = true;
+                const bool down = ev.kind == HostInputEvent::kMouseDown;
+                const bool move = ev.kind == HostInputEvent::kMouseMove;
+                const auto button = move ? drag_button : (ev.button_or_key == 1U ? 1U : 0U);
+                const auto capture = down ? 0U : mouse_capture[button];
+                const auto pointer = resolve_pointer(ev.x, ev.y, capture);
+                std::uint32_t et = 5; // NX_MOUSEMOVED
+                if (down) {
+                    et = button ? 3 : 1;
+                    if (multi && pointer.hit) raise_window(pointer.hit);
+                    mouse_capture[button] = pointer.target;
+                    drag_button = button;
                 } else if (ev.kind == HostInputEvent::kMouseUp) {
-                    const bool right = ev.button_or_key == 1U;
-                    et = right ? 4U : 2U;
-                    if (!right) left_button_down = false;
-                } else if (left_button_down) {
-                    et = 6U; // LeftMouseDragged
+                    et = button ? 4 : 2;
+                    mouse_capture[button] = 0;
+                    drag_button = mouse_capture[1] ? 1U : 0U;
+                } else if (capture) {
+                    et = button ? 7 : 6;
                 }
-                std::uint32_t target_wid = 0U;
-                float sx = 0.0f, sy = 0.0f, lx = 0.0f, ly = 0.0f;
-                resolve_mouse_target(ev.x, ev.y, ev.kind == HostInputEvent::kMouseDown, target_wid, sx, sy, lx, ly);
+                const auto buttons = (mouse_capture[0] ? 1U : 0U) | (mouse_capture[1] ? 2U : 0U);
                 // SLSEventRecord.windowLocation (token 0x39) uses top-left window coordinates;
                 // NSEvent flips it to Cocoa bottom-left via (windowHeight - windowLocation.y).
-                pending_datagrams.push_back(encode_sls_mouse_event(et, sx, sy, lx, ly, target_wid, ts, ev.modifiers));
+                pending_datagrams.push_back(encode_sls_mouse_event(et, pointer.sx, pointer.sy, pointer.lx, pointer.ly,
+                                                                    pointer.target, pointer.hit, buttons, ts, ev.modifiers));
                 queued_any = true;
             } else if (ev.kind == HostInputEvent::kScroll) {
-                std::uint32_t target_wid = 0U;
-                float sx = 0.0f, sy = 0.0f, lx = 0.0f, ly = 0.0f;
-                resolve_mouse_target(ev.x, ev.y, false, target_wid, sx, sy, lx, ly);
+                const auto pointer = resolve_pointer(ev.x, ev.y, 0);
                 const auto dy = static_cast<std::int32_t>(ev.button_or_key);
-                pending_datagrams.push_back(encode_sls_scroll_event(sx, sy, lx, ly, dy, target_wid, ts, ev.modifiers));
+                pending_datagrams.push_back(encode_sls_scroll_event(pointer.sx, pointer.sy, pointer.lx, pointer.ly,
+                                                                     dy, pointer.target, ts, ev.modifiers));
                 queued_any = true;
             } else if (ev.kind == HostInputEvent::kKeyDown || ev.kind == HostInputEvent::kKeyUp) {
                 const std::uint32_t et = ev.kind == HostInputEvent::kKeyDown ? 10U : 11U;

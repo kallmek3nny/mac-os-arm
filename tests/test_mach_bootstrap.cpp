@@ -520,18 +520,14 @@ void test_skylight_carenderserver_and_workloop_sync() {
 
     // 3. Install SkyLight WindowServer + CARenderServer with live present + input callbacks.
     std::vector<HostFramebuffer> presented;
-    bool injected_click = false;
-    std::vector<HostInputEvent> scrolls;
-    std::size_t next_scroll = 0;
+    std::vector<HostInputEvent> inputs{{HostInputEvent::kMouseDown, 210, 170},
+                                       {HostInputEvent::kMouseUp, 210, 170}};
+    std::size_t next_input = 0;
     const auto ws_port = install_host_windowserver(
         f.ctx,
         [&](HostFramebuffer fb) { presented.push_back(std::move(fb)); },
         [&](std::uint32_t) -> HostInputEvent {
-            if (!injected_click) {
-                injected_click = true;
-                return HostInputEvent{HostInputEvent::kMouseDown, 210, 170, 0U, 0U, 0U};
-            }
-            if (next_scroll < scrolls.size()) return scrolls[next_scroll++];
+            if (next_input < inputs.size()) return inputs[next_input++];
             return HostInputEvent{};
         });
     const auto ca_port = f.ctx.lookup_host_service("com.apple.CARenderServer");
@@ -793,51 +789,90 @@ void test_skylight_carenderserver_and_workloop_sync() {
     expect(presented.size() == 2U && presented[1].width >= 800U && presented[1].height >= 480U,
            "multi-window CARenderServer composites desktop canvas with both windows");
 
-    // Read the actual big-endian SkyLight event tokens from the out-of-line
-    // reply. Derived fields saturate independently; line deltas stay intact.
+    // Each call crosses a separate SkyLight snarf boundary. The out-of-line
+    // buffer contains a little-endian datagram header and big-endian tokens.
+    std::array<std::byte, 4096> datagrams{};
+    const auto snarf = [&]() -> std::span<const std::byte> {
+        put_u32(simple_req, 8, conn_port);
+        put_u32(simple_req, 20, 0x75a5U);
+        if (!f.vm.write(kBufBase, simple_req) ||
+            f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 64U, reply, 0, 0}) != 0 ||
+            !f.vm.read(kBufBase, rep64) || get_u32(rep64, 20) != 0x7609U) {
+            expect(false, "receive SkyLight event datagram");
+            return {};
+        }
+        const auto size = get_u32(rep64, 52);
+        if (size < 12 || size > datagrams.size() || get_u32(rep64, 40) != size ||
+            !f.vm.read(get_u64(rep64, 28), std::span{datagrams}.first(size))) {
+            expect(false, "read out-of-line event data");
+            return {};
+        }
+        return std::span{datagrams}.first(size);
+    };
+    const auto next_event = [&](HostInputEvent input) {
+        inputs.push_back(input);
+        const auto data = snarf();
+        expect(data.size() >= 8 && get_u32(data, 0) == 0 && get_u32(data, 4) == data.size() - 8,
+               "one complete SkyLight event");
+        return data;
+    };
+    const auto be32 = [](std::span<const std::byte> data, std::size_t off) {
+        if (data.size() < 12 + off) return 0U;
+        std::uint32_t word = 0;
+        for (auto byte : data.subspan(8 + off, 4)) word = (word << 8) | std::to_integer<unsigned>(byte);
+        return word;
+    };
+    const auto matches = [&](std::span<const std::byte> data, std::size_t off, std::uint32_t token, std::int32_t value) {
+        return off + 16 <= data.size() && be32(data, off) == token && be32(data, off + 4) == static_cast<std::uint32_t>(value);
+    };
+
+    // Derived fields saturate independently; line deltas stay intact.
     struct ScrollCase { std::int32_t lines, fixed, pixels; };
     constexpr ScrollCase cases[] = {{-5, -327680, -50}, {32767, 2147418112, 327670},
                                     {32768, INT32_MAX, 327680}, {-32768, INT32_MIN, -327680},
                                     {-32769, INT32_MIN, -327690}, {INT32_MAX, INT32_MAX, INT32_MAX},
                                     {INT32_MIN, INT32_MIN, INT32_MIN}};
     for (const auto& entry : cases) {
-        scrolls.push_back({HostInputEvent::kScroll, INT32_MIN, INT32_MIN, static_cast<std::uint32_t>(entry.lines)});
+        inputs.push_back({HostInputEvent::kScroll, INT32_MIN, INT32_MIN, static_cast<std::uint32_t>(entry.lines)});
     }
-    put_u32(simple_req, 8, conn_port);
-    put_u32(simple_req, 20, 0x75a5U);
-    expect(f.vm.write(kBufBase, simple_req) &&
-               f.mach_trap(kMachTrapMessageOverwrite, {kBufBase, kMachSendMsg | kMachRcvMsg, 24U, 64U, reply, 0, 0}) == 0 &&
-               f.vm.read(kBufBase, rep64), "receive scroll datagrams");
-    const auto size = get_u32(rep64, 52);
-    if (!size || size > 4096) {
-        expect(false, "bounded SkyLight scroll datagrams");
-        return;
-    }
-    std::vector<std::byte> datagrams(size);
-    expect(static_cast<bool>(f.vm.read(get_u64(rep64, 28), datagrams)), "read out-of-line scroll data");
-    auto pending = std::span<const std::byte>{datagrams};
+    auto pending = snarf();
     for (const auto& entry : cases) {
         if (pending.size() < 8 || get_u32(pending, 0) != 0 || get_u32(pending, 4) > pending.size() - 8) {
             expect(false, "complete SkyLight event header");
             return;
         }
-        const auto event = pending.subspan(8, get_u32(pending, 4));
-        pending = pending.subspan(8 + event.size());
-        const auto be32 = [&](std::size_t off) {
-            std::uint32_t word = 0;
-            for (auto byte : event.subspan(off, 4)) word = (word << 8) | std::to_integer<unsigned>(byte);
-            return word;
-        };
-        const auto matches = [&](std::size_t off, std::uint32_t token, std::int32_t value) {
-            return off + 8 <= event.size() && be32(off) == token && be32(off + 4) == static_cast<std::uint32_t>(value);
-        };
-        expect(matches(20, 0x00014037U, 22) && matches(88, 0x0001400bU, entry.lines) &&
-                   matches(120, 0x0001405dU, entry.fixed) && matches(136, 0x00014060U, entry.pixels),
+        const auto data = pending.first(8 + get_u32(pending, 4));
+        pending = pending.subspan(data.size());
+        expect(matches(data, 20, 0x00014037U, 22) && matches(data, 88, 0x0001400bU, entry.lines) &&
+                   matches(data, 120, 0x0001405dU, entry.fixed) && matches(data, 136, 0x00014060U, entry.pixels),
                "scroll event line, signed 16.16 and pixel deltas");
-        expect(event.size() >= 52 && be32(40) == 0x0002c039U && std::bit_cast<float>(be32(44)) < 0 &&
-                   std::bit_cast<float>(be32(48)) < 0, "negative desktop coordinates remain negative relative to the window");
+        expect(be32(data, 40) == 0x0002c039U && std::bit_cast<float>(be32(data, 44)) < 0 &&
+                   std::bit_cast<float>(be32(data, 48)) < 0, "negative desktop coordinates remain negative relative to the window");
     }
+
     expect(pending.empty(), "one scroll datagram per input event");
+
+    // Left starts in window 100; right starts in 101 while left is held.
+    // Releases stay with their original responders even after crossing the desktop.
+    const auto mouse = [&](HostInputEvent input, int type, int target, int hit, int mask, int button, float x) {
+        const auto data = next_event(input);
+        return matches(data, 20, 0x00014037U, type) && matches(data, 72, 0x00014033U, target) &&
+               matches(data, 128, 0x00014002U, type == 1 || type == 3 || type == 6 || type == 7 ? 255 : 0) &&
+               matches(data, 136, 0x00014003U, button) && matches(data, 184, 0x0001405bU, hit) &&
+               matches(data, 192, 0x0001405cU, hit) && matches(data, 200, 0x0001406cU, mask) &&
+               std::bit_cast<float>(be32(data, 44)) == x && std::bit_cast<float>(be32(data, 48)) == 48.0f;
+    };
+    using Input = HostInputEvent;
+    expect(mouse({Input::kMouseDown, 160, 220}, 1, 100, 100, 1, 0, 100), "left press in window A");
+    expect(mouse({Input::kMouseMove, 600, 220}, 6, 100, 101, 1, 0, 540), "left drag over B still belongs to A");
+    const auto wheel = next_event({Input::kScroll, 600, 220, 1});
+    expect(matches(wheel, 72, 0x00014033U, 101), "wheel hit testing stays independent of drag capture");
+    expect(mouse({Input::kMouseDown, 600, 220, 1}, 3, 101, 101, 3, 1, 160), "right press captures B separately");
+    expect(mouse({Input::kMouseMove, 160, 220}, 7, 101, 100, 3, 1, -280), "right drag over A still belongs to B");
+    expect(mouse({Input::kMouseUp, 160, 220, 1}, 4, 101, 100, 1, 1, -280), "right release preserves left capture");
+    expect(mouse({Input::kMouseMove, -10, 220}, 6, 100, 0, 1, 0, -70), "left drag continues outside all windows");
+    expect(mouse({Input::kMouseUp, 600, 220}, 2, 100, 101, 0, 0, 540), "left release stays with A");
+    expect(mouse({Input::kMouseMove, 600, 220}, 5, 101, 101, 0, 0, 160), "free movement returns to B");
 
     // 8. Verify EVFILT_WORKLOOP NOTE_WL_SYNC_WAIT / NOTE_WL_SYNC_WAKE (pre-wake + live block/wake).
     f.ctx.workqueue().open = true;
