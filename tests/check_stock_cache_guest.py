@@ -71,11 +71,11 @@ def write_stub(root, install_name, symbols):
     return str(stub)
 
 
-def run_utility(runner, cache, sysroot, command, budget=20000000, stdin_bytes=None):
+def run_utility(runner, cache, sysroot, command, budget=20000000, stdin_bytes=None, *, timeout=120):
     result = subprocess.run(
         [str(runner.resolve()), "--shared-cache", str(cache.resolve()), "--native-dyld",
          "--sysroot", str(sysroot.resolve()), "--budget", str(budget), *command],
-        input=stdin_bytes, capture_output=True, timeout=120, check=False,
+        input=stdin_bytes, capture_output=True, timeout=timeout, check=False,
     )
     if result.returncode or result.stderr:
         raise AssertionError(f"{command} exited with {result.returncode}, stdout {result.stdout[:1024]!r}\n"
@@ -83,7 +83,7 @@ def run_utility(runner, cache, sysroot, command, budget=20000000, stdin_bytes=No
     return result.stdout
 
 
-def check_utilities(runner, cache, sysroot):
+def check_utilities(runner, cache, sysroot, timeout=120):
     required = [
         (["/usr/bin/true"], b"", None, 20000000),
         (["/usr/bin/id", "-u"], b"501\n", None, 20000000),
@@ -106,21 +106,16 @@ def check_utilities(runner, cache, sysroot):
         (["/usr/bin/wc", "-l"], b"       2\n", b"one\ntwo\n", 25000000),
         (["/usr/bin/sort"], b"apple\nbanana\npear\n", b"pear\napple\nbanana\n", 40000000),
     ]
-    for command, expected, stdin_bytes, budget in required:
-        output = run_utility(runner, cache, sysroot, command, budget=budget, stdin_bytes=stdin_bytes)
+    selected = required + [case for case in optional if (sysroot / case[0][0].lstrip("/")).is_file()]
+    for command, expected, stdin_bytes, budget in selected:
+        output = run_utility(runner, cache, sysroot, command, budget=budget, stdin_bytes=stdin_bytes, timeout=timeout)
         if output != expected:
             raise AssertionError(f"{command} returned {output!r}, expected {expected!r}")
-        print(f"Passed {' '.join(command)}")
-    for command, expected, stdin_bytes, budget in optional:
-        if not (sysroot / command[0].lstrip("/")).is_file():
-            continue
-        output = run_utility(runner, cache, sysroot, command, budget=budget, stdin_bytes=stdin_bytes)
-        if output != expected:
-            raise AssertionError(f"{command} returned {output!r}, expected {expected!r}")
-        print(f"Passed {' '.join(command)}")
+        print(f"Passed {' '.join(command)}", flush=True)
+    print(f"Passed {len(selected)} invocations across {len({case[0][0] for case in selected})} stock utilities")
 
 
-def check_files(runner, cache, sysroot):
+def check_files(runner, cache, sysroot, timeout=120):
     # Give stock ls a known directory even if the source sysroot has thousands of files.
     version = 'System/Library/CoreServices/SystemVersion.plist'
     with tempfile.TemporaryDirectory(prefix='macosarm-utilities-') as directory:
@@ -131,14 +126,14 @@ def check_files(runner, cache, sysroot):
         (root / 'items/dir').mkdir(parents=True)
         (root / 'items/alpha').write_bytes(b'test')
         (root / 'items/zulu').write_bytes(b'')
-        listing = run_utility(runner, cache, root, ['/bin/ls', '-1F', '/items'], 45000000)
+        listing = run_utility(runner, cache, root, ['/bin/ls', '-1F', '/items'], 45000000, timeout=timeout)
         if listing != b'alpha\ndir/\nzulu\n':
             raise AssertionError(f'Unexpected ls output {listing!r}')
         original = plistlib.loads((root / version).read_bytes())
-        converted = run_utility(runner, cache, root, ['/usr/bin/plutil', '-convert', 'json', '-o', '-', '/' + version], 75000000)
+        converted = run_utility(runner, cache, root, ['/usr/bin/plutil', '-convert', 'json', '-o', '-', '/' + version], 75000000, timeout=timeout)
         if json.loads(converted) != original:
             raise AssertionError('plutil did not preserve the system version dictionary')
-        report = run_utility(runner, cache, root, ['/usr/bin/sw_vers'], 75000000).decode()
+        report = run_utility(runner, cache, root, ['/usr/bin/sw_vers'], 75000000, timeout=timeout).decode()
         values = dict(re.findall(r'^(\w+):\s*(.+)$', report, re.MULTILINE))
         for field, key in [('ProductName', 'ProductName'), ('ProductVersion', 'ProductVersion'),
                            ('BuildVersion', 'ProductBuildVersion')]:
@@ -285,13 +280,13 @@ def main(argv=None, *, link_only=False):
     modes.add_argument("--graphics", choices=("coregraphics", "appkit", "dispatch", "png"), help="Render an offscreen bitmap")
     modes.add_argument("--view", type=Path, metavar="SYSROOT", help="Display an NSView with stock appearance resources")
     parser.add_argument("--save-png", type=Path, help="Save the verified guest PNG to a new file")
-    modes.add_argument("--utilities", type=Path, metavar="SYSROOT", help="Run stock true, id and uname")
+    modes.add_argument("--utilities", type=Path, metavar="SYSROOT", help="Run stock true, id, uname and available text and path utilities")
     modes.add_argument("--files", type=Path, metavar="SYSROOT", help="Check stock ls, plutil and sw_vers")
     parser.add_argument("--dylinker", type=Path, help="Use a stock /usr/lib/dyld for guest startup")
     parser.add_argument("--icu-resources", type=Path, metavar="DIR",
                         help="Local directory containing ICU timezone .res files for --jsc-jit")
-    parser.add_argument("--runner-timeout", type=int, default=180, metavar="SECONDS",
-                        help="Wall-clock limit for the translated stock probe (default: 180; instruction budgets are unchanged)")
+    parser.add_argument("--runner-timeout", type=int, metavar="SECONDS",
+                        help="Wall limit per invocation (default: 120 for utilities/files, 180 for compiled probes)")
     args = parser.parse_args(argv)
     if args.check_links:
         if not (args.clang and args.linker) or any((args.runner, args.cache, args.dylinker, args.save_png, args.icu_resources)):
@@ -305,6 +300,8 @@ def main(argv=None, *, link_only=False):
         return
     if not link_only and not (args.runner and args.cache):
         parser.error("translated execution requires --runner and --cache")
+    if args.runner_timeout is None:
+        args.runner_timeout = 120 if args.utilities or args.files else 180
     if args.runner_timeout <= 0:
         parser.error("--runner-timeout must be positive")
     if args.icu_resources and not args.jsc_jit:
@@ -409,9 +406,9 @@ def main(argv=None, *, link_only=False):
     if args.dylinker and kernel_probe:
         parser.error("--dylinker requires a stock runtime mode")
     if args.utilities:
-        return check_utilities(args.runner, args.cache, args.utilities)
+        return check_utilities(args.runner, args.cache, args.utilities, args.runner_timeout)
     if args.files:
-        return check_files(args.runner, args.cache, args.files)
+        return check_files(args.runner, args.cache, args.files, args.runner_timeout)
     if not link_only and not (args.inspector and args.clang and args.linker):
         parser.error("compiled probes require --inspector, --clang and --linker")
     if not link_only and requires_dyld and not args.dylinker:
