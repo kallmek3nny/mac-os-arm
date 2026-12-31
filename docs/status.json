@@ -1,6 +1,6 @@
 {
   "verified_date": "2026-12-31",
-  "source_revision": "d3ba0f577b81373c3bfdb33ce3d3cad81847e5ed",
+  "source_revision": "fe886f51f42f6a76847573fc5a3d2ff5b6056855",
   "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 Dynarmic JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
@@ -816,7 +816,7 @@
           "id": "A1",
           "label": "Run a self-contained, independently compiled ARM64 CLI unchanged",
           "status": "verified",
-          "note": "Compiled-guest builds cross-link 18 ARM64 probes, the POSIX semaphore helper and the Metal driver with Clang, LLD and generated stubs without Apple binaries. These link checks are separate from the CTest execution totals.",
+          "note": "Compiled-guest builds cross-link 19 ARM64 probes, the POSIX semaphore helper and the Metal driver with Clang, LLD and generated stubs without Apple binaries. These link checks are separate from the CTest execution totals.",
           "tests": [
             "macho-run-compiled-args",
             "macho-run-compiled-echo",
@@ -877,7 +877,7 @@
           "id": "A4",
           "label": "Launch an unmodified AppKit application",
           "status": "verified",
-          "note": "Unmodified stock macOS 27 AppKit application ([NSApplication sharedApplication], NSWindow, custom NSView drawRect:, stock NSButton, [CATransaction flush], real [NSApp run] event loop) launches and executes end to end via stock SkyLight, CoreAnimation (com.apple.CARenderServer), CoreAutoLayout (ARMv8.2-A scalar FEAT_FP16), CoreText, CoreUI, IOSurface (shared_rw bulk attachments), CoreImage, libdispatch workloop sync (NOTE_WL_SYNC_WAIT/NOTE_WL_SYNC_WAKE), and HIToolbox, passing macho-run-stock-unmodified-appkit alongside macho-run-stock-nswindow, appkit, png, view, and frameworks.",
+          "note": "The local stock macOS 27 AppKit probe runs the NSApplication event loop through SkyLight and HIToolbox. It checks the text field contents, virtual key codes and Shift state for Hi!+_?7, then verifies scroll and click delivery and the redrawn banner in the composited image. The native keyboard test exercises all 95 printable US ASCII characters and Command shortcuts. Scripted input uses the virtual US layout.",
           "tests": [
             "dynarmic-arm64-jit",
             "darwin-bsd-extra",
