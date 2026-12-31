@@ -130,6 +130,7 @@ enum class GpuCommandOp : std::uint32_t {
     present_texture = 10U,
     render_set_fragment_state = 11U,
     present_drawable = 12U,
+    blit_copy_texture = 13U,
 };
 
 // External method selectors for MacOSArmGPUAccelerator user client.

@@ -1371,6 +1371,55 @@ void test_msl_geometry(bool enable_hw) {
     }
 }
 
+void test_texture_blits() {
+    GuestAddressSpace vm;
+    HostGpuDevice gpu({}, false);
+    constexpr auto page = GuestAddressSpace::kPageSize;
+    constexpr auto fmt = GpuPixelFormat::rgba8_unorm;
+    constexpr auto bad = 0xe00002c2U;
+    std::uint64_t buf_va{}, tex_va{}, other_va{};
+    std::uint32_t pitch{}, other_pitch{};
+    const auto buf = gpu.create_buffer(vm, page + 16, buf_va);
+    const auto tex = gpu.create_texture(vm, 5, 4, fmt, 0, 0, 0, 0, tex_va, pitch);
+    const auto other = gpu.create_texture(vm, 5, 4, GpuPixelFormat::bgra8_unorm, 0, 0, 0, 0, other_va, other_pitch);
+    expect(tex && other && buf && pitch == 32, "allocate padded texture rows");
+    const auto blit = [&](GpuCommandOp op, std::array<std::uint32_t, 8> args) {
+        std::vector<std::byte> bytes;
+        append_u32(bytes, static_cast<std::uint32_t>(op));
+        append_u32(bytes, 40);
+        for (auto value : args) append_u32(bytes, value);
+        return gpu.submit_command_stream(vm, bytes);
+    };
+    constexpr auto upload = GpuCommandOp::blit_copy_buffer_to_texture;
+    constexpr auto download = GpuCommandOp::blit_copy_texture_to_buffer;
+    constexpr auto copy = GpuCommandOp::blit_copy_texture;
+    std::array<std::byte, 64> input{}, output{};
+    for (unsigned i = 0; i < input.size(); ++i) input[i] = static_cast<std::byte>(i + 1);
+    expect(vm.write(buf_va, input) && !blit(upload, {buf, tex, 4, 16, 2, 0, 3, 3}) &&
+           !blit(copy, {tex, tex, 2, 0, 2, 1, 3, 3}) && !blit(download, {buf, tex, 80, 20, 2, 1, 3, 3}) &&
+           vm.read(buf_va + 80, output), "blit three rows with overlapping texture regions");
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        const auto expected = i / 20 < 3 && i % 20 < 12 ? input[4 + 16 * (i / 20) + i % 20] : std::byte{};
+        expect(output[i] == expected, "overlap uses source snapshot and preserves row gaps");
+    }
+    expect(blit(upload, {buf, tex, 0, 8, 1, 0, 3, 2}) == bad &&
+           blit(upload, {buf, tex, 0, 16, UINT32_MAX, 1, 2, 2}) == bad &&
+           blit(download, {buf, tex, 0, 16, 1, UINT32_MAX, 2, 2}) == bad &&
+           blit(download, {buf, tex, 0, UINT32_MAX, 0, 0, 1, 2}) == bad &&
+           blit(download, {buf, tex, page + 8, 16, 0, 0, 3, 1}) == bad &&
+           blit(copy, {tex, other, 0, 0, 0, 0, 1, 1}) == bad && blit(copy, {tex, tex, 0, 0, 4, 3, 2, 1}) == bad,
+           "reject short pitch, overflowing extents, padded allocation tail and incompatible destination");
+    std::array<std::byte, 16> sentinel{};
+    sentinel.fill(std::byte{0xa7});
+    std::array<std::byte, 16> after{};
+    expect(vm.write(buf_va + page - 16, sentinel) && vm.protect_range(buf_va + page, page, Protection::read) &&
+           blit(download, {buf, tex, page - 16, 16, 2, 1, 3, 2}) == bad &&
+           vm.read(buf_va + page - 16, after) && after == sentinel, "a fault on the last row prevents earlier writes");
+    expect(!gpu.create_texture(vm, 5, 4, fmt, 1, tex_va, 16, 128, other_va, other_pitch) &&
+           !gpu.create_texture(vm, 5, 4, fmt, 1, tex_va, pitch, 127, other_va, other_pitch),
+           "IOSurface pitch and allocation must cover the declared texture");
+}
+
 void test_compute_buffer_offsets(bool enable_hw) {
     GuestAddressSpace vm;
     HostGpuDevice gpu({}, enable_hw);
@@ -1620,6 +1669,7 @@ int main() {
     test_msl_geometry(true);
     test_compute_buffer_offsets(false);
     test_compute_buffer_offsets(true);
+    test_texture_blits();
     test_msl_custom_vertex_fragment(false);       // Custom MSL VS + procedural/textured FS -> Portable IR
     test_msl_custom_vertex_fragment(true);        // Custom MSL VS + procedural/textured FS -> D3D11 HLSL DXBC
     test_metallib_and_air_bitcode(false);         // Portable software reference + MTLB/AIR->IR

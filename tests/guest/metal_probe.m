@@ -90,6 +90,15 @@ extern int strncmp(const char *, const char *, size_t);
 @protocol GuestMTLBlitEncoder
 - (void)fillBuffer:(id)buf range:(NSRange)range value:(uint8_t)val;
 - (void)copyFromBuffer:(id)src sourceOffset:(size_t)so toBuffer:(id)dst destinationOffset:(size_t)doff size:(size_t)sz;
+- (void)copyFromBuffer:(id)src sourceOffset:(size_t)so sourceBytesPerRow:(size_t)bpr sourceBytesPerImage:(size_t)bpi
+            sourceSize:(MTLSize)sz toTexture:(id)dst destinationSlice:(size_t)slice destinationLevel:(size_t)level
+     destinationOrigin:(MTLOrigin)origin;
+- (void)copyFromTexture:(id)src sourceSlice:(size_t)slice sourceLevel:(size_t)level sourceOrigin:(MTLOrigin)origin
+             sourceSize:(MTLSize)sz toBuffer:(id)dst destinationOffset:(size_t)off destinationBytesPerRow:(size_t)bpr
+ destinationBytesPerImage:(size_t)bpi;
+- (void)copyFromTexture:(id)src sourceSlice:(size_t)ss sourceLevel:(size_t)sl sourceOrigin:(MTLOrigin)so
+             sourceSize:(MTLSize)sz toTexture:(id)dst destinationSlice:(size_t)ds destinationLevel:(size_t)dl
+      destinationOrigin:(MTLOrigin)dest;
 - (void)endEncoding;
 @end
 @protocol GuestMTLComputeEncoder
@@ -329,6 +338,25 @@ int main(void) {
     id<GuestMTLBlitEncoder> blit = [cmd blitCommandEncoder];
     [blit fillBuffer:bcopy range:(NSRange){0, sizeof(x_data)} value:0x55];
     [blit copyFromBuffer:bout sourceOffset:0 toBuffer:bcopy destinationOffset:0 size:sizeof(x_data)];
+    // Upload with a padded pitch, move a rectangle between two textures,
+    // then read into a nonzero buffer offset with a different row pitch.
+    id tileA = [dev newTextureWithDescriptor:checkerDesc];
+    id tileB = [dev newTextureWithDescriptor:checkerDesc];
+    id<GuestMTLBuffer> upload = [dev newBufferWithLength:1024 options:0];
+    id<GuestMTLBuffer> download = [dev newBufferWithLength:1024 options:0];
+    if (!tileA || !tileB || !upload || !download) return 23;
+    uint8_t *source = (uint8_t *)[upload contents];
+    for (int i = 0; i < 1024; ++i) source[i] = (uint8_t)(i * 7 + i / 256);
+    [blit fillBuffer:download range:(NSRange){0, 1024} value:0xa5];
+    [blit copyFromBuffer:upload sourceOffset:256 sourceBytesPerRow:256 sourceBytesPerImage:0
+              sourceSize:(MTLSize){3, 3, 1} toTexture:tileA destinationSlice:0 destinationLevel:0
+       destinationOrigin:(MTLOrigin){2, 4, 0}];
+    [blit copyFromTexture:tileA sourceSlice:0 sourceLevel:0 sourceOrigin:(MTLOrigin){3, 5, 0}
+               sourceSize:(MTLSize){2, 2, 1} toTexture:tileB destinationSlice:0 destinationLevel:0
+        destinationOrigin:(MTLOrigin){62, 62, 0}];
+    [blit copyFromTexture:tileB sourceSlice:0 sourceLevel:0 sourceOrigin:(MTLOrigin){62, 62, 0}
+               sourceSize:(MTLSize){2, 2, 1} toBuffer:download destinationOffset:256 destinationBytesPerRow:512
+  destinationBytesPerImage:0];
     [blit endEncoding];
 
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -359,6 +387,12 @@ int main(void) {
     [cmd commit];
     [cmd waitUntilCompleted];
     if ([cmd status] != 4UL) return 10;
+    const uint8_t *readback = (const uint8_t *)[download contents];
+    for (int i = 0; i < 1024; ++i) {
+        const uint8_t expected = (i >= 256 && i < 264) ? source[516 + i - 256] :
+            ((i >= 768 && i < 776) ? source[772 + i - 768] : 0xa5);
+        if (readback[i] != expected) return 24;
+    }
 
     // Verify exact SAXPY + hypot_vec (MSL) + air_blend (precompiled MTLB/AIR bitcode) results!
     const float *res1 = (const float *)[bcopy contents];

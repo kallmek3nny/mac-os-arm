@@ -77,6 +77,7 @@ enum {
     kGpuCmdPresentTexture = 10,
     kGpuCmdRenderSetFragmentState = 11,
     kGpuCmdPresentDrawable = 12,
+    kGpuCmdBlitCopyTexture = 13,
 };
 
 enum {
@@ -100,18 +101,27 @@ typedef struct {
     uint8_t *data;
     size_t size;
     size_t cap;
+    BOOL invalid;
 } CmdBuf;
 
 static void cmd_reserve(CmdBuf *c, size_t extra) {
+    if (c->invalid) return;
+    if (extra > SIZE_MAX - c->size) { c->invalid = YES; return; }
     if (c->size + extra <= c->cap) return;
-    size_t ncap = c->cap ? c->cap * 2 : 512;
-    while (ncap < c->size + extra) ncap *= 2;
-    c->data = (uint8_t *)realloc(c->data, ncap);
+    size_t ncap = c->cap ? c->cap : 512;
+    while (ncap < c->size + extra) {
+        if (ncap > SIZE_MAX / 2) { c->invalid = YES; return; }
+        ncap *= 2;
+    }
+    uint8_t *data = (uint8_t *)realloc(c->data, ncap);
+    if (!data) { c->invalid = YES; return; }
+    c->data = data;
     c->cap = ncap;
 }
 
 static void cmd_u32(CmdBuf *c, uint32_t v) {
     cmd_reserve(c, 4);
+    if (c->invalid) return;
     c->data[c->size + 0] = (uint8_t)(v & 0xffU);
     c->data[c->size + 1] = (uint8_t)((v >> 8) & 0xffU);
     c->data[c->size + 2] = (uint8_t)((v >> 16) & 0xffU);
@@ -513,8 +523,35 @@ static void cmd_f32(CmdBuf *c, float v) {
 - (id)initWithCommandBuffer:(MacOSArmMTLCommandBuffer *)cb;
 - (void)fillBuffer:(id)buf range:(NSRange)range value:(uint8_t)val;
 - (void)copyFromBuffer:(id)src sourceOffset:(size_t)so toBuffer:(id)dst destinationOffset:(size_t)doff size:(size_t)sz;
+- (void)copyFromBuffer:(id)src sourceOffset:(size_t)so sourceBytesPerRow:(size_t)bpr sourceBytesPerImage:(size_t)bpi
+            sourceSize:(MTLSize)sz toTexture:(id)dst destinationSlice:(size_t)slice destinationLevel:(size_t)level
+     destinationOrigin:(MTLOrigin)origin;
+- (void)copyFromTexture:(id)src sourceSlice:(size_t)slice sourceLevel:(size_t)level sourceOrigin:(MTLOrigin)origin
+             sourceSize:(MTLSize)sz toBuffer:(id)dst destinationOffset:(size_t)off destinationBytesPerRow:(size_t)bpr
+ destinationBytesPerImage:(size_t)bpi;
+- (void)copyFromTexture:(id)src sourceSlice:(size_t)ss sourceLevel:(size_t)sl sourceOrigin:(MTLOrigin)so
+             sourceSize:(MTLSize)sz toTexture:(id)dst destinationSlice:(size_t)ds destinationLevel:(size_t)dl
+      destinationOrigin:(MTLOrigin)dest;
+- (void)copyFromTexture:(id)src toTexture:(id)dst;
 - (void)endEncoding;
 @end
+
+// The current device exposes single-level, single-slice 2D textures. Reject
+// unsupported regions on commit before narrowing the LP64 API to the wire.
+static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, size_t a, size_t b,
+                        MTLOrigin origin, MTLSize size, size_t slice, size_t level) {
+    if (slice || level || origin.z || size.depth != 1 || a > UINT32_MAX || b > UINT32_MAX ||
+        origin.x > UINT32_MAX || origin.y > UINT32_MAX || size.width > UINT32_MAX || size.height > UINT32_MAX) {
+        cmd->invalid = YES;
+        return;
+    }
+    cmd_u32(cmd, op);
+    cmd_u32(cmd, 40);
+    cmd_u32(cmd, src); cmd_u32(cmd, dst);
+    cmd_u32(cmd, (uint32_t)a); cmd_u32(cmd, (uint32_t)b);
+    cmd_u32(cmd, (uint32_t)origin.x); cmd_u32(cmd, (uint32_t)origin.y);
+    cmd_u32(cmd, (uint32_t)size.width); cmd_u32(cmd, (uint32_t)size.height);
+}
 
 @implementation MacOSArmMTLBlitEncoder
 - (id)initWithCommandBuffer:(MacOSArmMTLCommandBuffer *)cb {
@@ -540,6 +577,31 @@ static void cmd_f32(CmdBuf *c, float v) {
     cmd_u64(c, (uint64_t)so);
     cmd_u64(c, (uint64_t)doff);
     cmd_u64(c, (uint64_t)sz);
+}
+- (void)copyFromBuffer:(id)src sourceOffset:(size_t)so sourceBytesPerRow:(size_t)bpr sourceBytesPerImage:(size_t)bpi
+            sourceSize:(MTLSize)sz toTexture:(id)dst destinationSlice:(size_t)slice destinationLevel:(size_t)level
+     destinationOrigin:(MTLOrigin)origin {
+    (void)bpi;
+    blit_region([_cb cmdStream], kGpuCmdBlitCopyBufferToTexture, [(MacOSArmMTLBuffer *)src gpuBufferID],
+                [(MacOSArmMTLTexture *)dst gpuTextureID], so, bpr, origin, sz, slice, level);
+}
+- (void)copyFromTexture:(id)src sourceSlice:(size_t)slice sourceLevel:(size_t)level sourceOrigin:(MTLOrigin)origin
+             sourceSize:(MTLSize)sz toBuffer:(id)dst destinationOffset:(size_t)off destinationBytesPerRow:(size_t)bpr
+ destinationBytesPerImage:(size_t)bpi {
+    (void)bpi;
+    blit_region([_cb cmdStream], kGpuCmdBlitCopyTextureToBuffer, [(MacOSArmMTLBuffer *)dst gpuBufferID],
+                [(MacOSArmMTLTexture *)src gpuTextureID], off, bpr, origin, sz, slice, level);
+}
+- (void)copyFromTexture:(id)src sourceSlice:(size_t)ss sourceLevel:(size_t)sl sourceOrigin:(MTLOrigin)so
+             sourceSize:(MTLSize)sz toTexture:(id)dst destinationSlice:(size_t)ds destinationLevel:(size_t)dl
+      destinationOrigin:(MTLOrigin)dest {
+    blit_region([_cb cmdStream], kGpuCmdBlitCopyTexture, [(MacOSArmMTLTexture *)src gpuTextureID],
+                [(MacOSArmMTLTexture *)dst gpuTextureID], so.x, so.y, dest, sz, ss | ds | so.z, sl | dl);
+}
+- (void)copyFromTexture:(id)src toTexture:(id)dst {
+    MTLSize size = {[(MacOSArmMTLTexture *)src width], [(MacOSArmMTLTexture *)src height], 1};
+    [self copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:(MTLOrigin){0, 0, 0} sourceSize:size
+                toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:(MTLOrigin){0, 0, 0}];
 }
 - (void)endEncoding {}
 @end
@@ -799,6 +861,7 @@ static void cmd_f32(CmdBuf *c, float v) {
         _cmds.data = 0;
         _cmds.size = 0;
         _cmds.cap = 0;
+        _cmds.invalid = NO;
         _status = 0; // MTLCommandBufferStatusNotEnqueued
         _presentDrawable = 0;
         _device = dev;
@@ -842,6 +905,7 @@ static void cmd_f32(CmdBuf *c, float v) {
     if (_status == 0UL) _status = 1UL;
 }
 - (void)commit {
+    if (_cmds.invalid) { _status = 5UL; return; }
     uint64_t out_s[1] = {0};
     uint32_t out_cnt = 1;
     int kr = IOConnectCallMethod(

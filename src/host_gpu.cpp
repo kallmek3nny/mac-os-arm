@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <vector>
 
 namespace macosarm {
@@ -65,6 +66,44 @@ void write_u32(std::span<std::byte> b, std::size_t off, std::uint32_t v) noexcep
         return 4U;
     }
     return 4U;
+}
+
+struct BlitRows {
+    std::uint64_t address;
+    std::uint32_t pitch;
+};
+
+[[nodiscard]] bool texture_rows(const GpuTexture& tex, std::uint32_t x, std::uint32_t y,
+    std::uint32_t width, std::uint32_t height, BlitRows& rows) noexcept {
+    if (!width || !height || x >= tex.width || y >= tex.height || width > tex.width - x || height > tex.height - y) {
+        return false;
+    }
+    rows = {tex.guest_address + static_cast<std::uint64_t>(y) * tex.bytes_per_row + x * bytes_per_pixel(tex.format),
+            tex.bytes_per_row};
+    return true;
+}
+
+// Validate every destination row and snapshot the source before the first
+// store. This also defines overlapping views of one IOSurface or texture.
+[[nodiscard]] std::uint32_t blit_rows(GuestAddressSpace& memory, BlitRows src, BlitRows dst,
+    std::size_t row_bytes, std::uint32_t height) {
+    try {
+        std::vector<std::byte> pixels(row_bytes * height);
+        for (std::uint64_t y = 0; y < height; ++y) {
+            if (!memory.probe_write(dst.address + y * dst.pitch, row_bytes) ||
+                !memory.read(src.address + y * src.pitch, std::span{pixels}.subspan(y * row_bytes, row_bytes))) {
+                return kGpuErrBadArg;
+            }
+        }
+        for (std::uint64_t y = 0; y < height; ++y) {
+            if (!memory.write(dst.address + y * dst.pitch, std::span{pixels}.subspan(y * row_bytes, row_bytes))) {
+                return kGpuErrBadArg;
+            }
+        }
+        return kGpuOk;
+    } catch (const std::bad_alloc&) {
+        return kGpuErrNoMem;
+    }
 }
 
 [[nodiscard]] std::uint8_t float_to_u8(float v) noexcept {
@@ -355,7 +394,10 @@ std::uint32_t HostGpuDevice::create_texture(
     tex.format = format;
     tex.iosurface_id = iosurface_id;
 
-    if (existing_guest_va != 0U && existing_bpr != 0U && existing_alloc_size != 0U) {
+    if (existing_guest_va || existing_bpr || existing_alloc_size || iosurface_id) {
+        const auto extent = static_cast<std::uint64_t>(existing_bpr) * height;
+        if (!existing_guest_va || existing_bpr < width * bytes_per_pixel(format) || extent > existing_alloc_size ||
+            extent > kMaxGpuAllocBytes || !memory.probe_mapped(existing_guest_va, extent)) return 0;
         tex.guest_address = existing_guest_va;
         tex.bytes_per_row = existing_bpr;
         tex.alloc_size = existing_alloc_size;
@@ -1165,7 +1207,7 @@ std::uint32_t HostGpuDevice::submit_command_stream(
         }
         case GpuCommandOp::blit_copy_buffer_to_texture:
         case GpuCommandOp::blit_copy_texture_to_buffer: {
-            if (payload.size() < 32U) return kGpuErrBadArg;
+            if (payload.size() != 32U) return kGpuErrBadArg;
             const auto buf_id = read_u32(payload, 0U);
             const auto tex_id = read_u32(payload, 4U);
             const auto buf_off = read_u32(payload, 8U);
@@ -1177,20 +1219,28 @@ std::uint32_t HostGpuDevice::submit_command_stream(
             const auto* buf = find_buffer(buf_id);
             const auto* tex = find_texture(tex_id);
             if (!buf || !tex) return kGpuErrNotFound;
-            if (tx + w > tex->width || ty + h > tex->height) return kGpuErrBadArg;
+            BlitRows texture{};
+            if (!texture_rows(*tex, tx, ty, w, h, texture)) return kGpuErrBadArg;
             const std::size_t row_bytes = static_cast<std::size_t>(w) * bytes_per_pixel(tex->format);
-            std::vector<std::byte> row(row_bytes);
-            for (std::uint32_t y = 0U; y < h; ++y) {
-                const std::uint64_t baddr = buf->guest_address + buf_off + static_cast<std::uint64_t>(y) * buf_bpr;
-                const std::uint64_t taddr = tex->guest_address +
-                    static_cast<std::uint64_t>(ty + y) * tex->bytes_per_row +
-                    static_cast<std::uint64_t>(tx) * bytes_per_pixel(tex->format);
-                if (op == GpuCommandOp::blit_copy_buffer_to_texture) {
-                    if (!memory.read(baddr, row) || !memory.write(taddr, row)) return kGpuErrBadArg;
-                } else {
-                    if (!memory.read(taddr, row) || !memory.write(baddr, row)) return kGpuErrBadArg;
-                }
-            }
+            const auto extent = static_cast<std::uint64_t>(h - 1) * buf_bpr + row_bytes;
+            if (buf_bpr < row_bytes || buf_off > buf->length || extent > buf->length - buf_off) return kGpuErrBadArg;
+            const BlitRows buffer{buf->guest_address + buf_off, buf_bpr};
+            const auto status = op == GpuCommandOp::blit_copy_buffer_to_texture
+                ? blit_rows(memory, buffer, texture, row_bytes, h) : blit_rows(memory, texture, buffer, row_bytes, h);
+            if (status) return status;
+            break;
+        }
+        case GpuCommandOp::blit_copy_texture: {
+            if (payload.size() != 32U) return kGpuErrBadArg;
+            const auto* src = find_texture(read_u32(payload, 0));
+            const auto* dst = find_texture(read_u32(payload, 4));
+            if (!src || !dst) return kGpuErrNotFound;
+            const auto w = read_u32(payload, 24), h = read_u32(payload, 28);
+            BlitRows input{}, output{};
+            if (src->format != dst->format || !texture_rows(*src, read_u32(payload, 8), read_u32(payload, 12), w, h, input) ||
+                !texture_rows(*dst, read_u32(payload, 16), read_u32(payload, 20), w, h, output)) return kGpuErrBadArg;
+            const auto status = blit_rows(memory, input, output, w * bytes_per_pixel(src->format), h);
+            if (status) return status;
             break;
         }
         case GpuCommandOp::compute_dispatch: {
@@ -1452,8 +1502,10 @@ std::uint32_t HostGpuDevice::submit_command_stream(
             }
             break;
         }
+        default: return kGpuErrBadArg;
         }
     }
+    if (off != stream.size()) return kGpuErrBadArg;
     ++submitted_count_;
     return kGpuOk;
 }
