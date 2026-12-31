@@ -1,3 +1,5 @@
+#include <stddef.h>
+
 // Exercises real stock macOS 27 fork() with private memory isolation, getpid/getppid,
 // pipe IPC, waitpid, and classic Unix fork() + dup2() + execve("/usr/bin/sort").
 extern int fork(void);
@@ -16,6 +18,56 @@ extern void _exit(int);
 
 static volatile int g_shared_var = 100;
 static volatile unsigned char pages[4 * 16384] __attribute__((aligned(16384)));
+
+#ifdef PROBE_STOCK_PIPELINE
+static int pipeline(void) {
+    // The rehost runs forked children cooperatively. Keep the entire fixture
+    // below pipe capacity and close the parent's writer before each reader.
+    static const char records[] = "7:pear:0\n4:pear:1\n1:apple:2\n9:Banana:3\n6:banana:4\n";
+    static const char expected[] = "APPLE\nBANANA\nPEAR\n";
+    char *commands[][5] = {
+        {"/usr/bin/cut", "-d:", "-f2", 0},
+        {"/usr/bin/tr", "a-z", "A-Z", 0},
+        {"/usr/bin/sort", "-u", 0},
+    };
+    char *environment[] = {"LC_ALL=C", 0};
+    int input[2], children[3];
+    if (pipe(input) || write(input[1], records, sizeof(records) - 1) != (long)sizeof(records) - 1 ||
+        close(input[1])) return 20;
+    int source = input[0];
+    for (int i = 0; i < 3; ++i) {
+        int output[2];
+        if (pipe(output)) return 21;
+        const int pid = fork();
+        if (pid < 0) return 22;
+        if (!pid) {
+            if (dup2(source, 0) != 0 || dup2(output[1], 1) != 1 || close(source) ||
+                close(output[0]) || close(output[1])) _exit(80 + i);
+            execve(commands[i][0], commands[i], environment);
+            _exit(90 + i);
+        }
+        children[i] = pid;
+        if (close(source) || close(output[1])) return 23;
+        source = output[0];
+    }
+    char result[sizeof(expected)];
+    size_t used = 0;
+    while (used < sizeof(result)) {
+        const long n = read(source, result + used, 1);
+        if (n < 0) return 24;
+        if (!n) break;
+        ++used;
+    }
+    if (close(source)) return 25;
+    for (int i = 2; i >= 0; --i) {
+        int status = -1;
+        if (waitpid(children[i], &status, 0) != children[i] || status) return 26 + i;
+        if (waitpid(children[i], &status, 1 /* WNOHANG */) != -1) return 29;
+    }
+    if (used != sizeof(expected) - 1 || memcmp(result, expected, used)) return 30;
+    return 0;
+}
+#endif
 
 int main(void) {
     int parent_pid = getpid();
@@ -80,5 +132,11 @@ int main(void) {
     const char *expected = "apple\nbanana\norange\npear\n";
     if (got != 25 || memcmp(sorted, expected, 25) != 0 || ((st2 >> 8) & 0xff) != 0) return 10;
 
+#ifdef PROBE_STOCK_PIPELINE
+    const int error = pipeline();
+    if (error) return error;
+    return puts("stock fork execve cut tr sort pipeline") < 0 ? 11 : 43;
+#else
     return puts("stock fork execve") < 0 ? 11 : 43;
+#endif
 }

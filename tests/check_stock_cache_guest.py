@@ -2774,6 +2774,14 @@ def main():
             dst = root / "usr" / "bin" / "sort"
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(args.fork_exec / "usr" / "bin" / "sort", dst)
+            # Keep sort-only sysroots usable. When both additional stock
+            # tools exist, run a bounded three-process pipeline as well.
+            pipeline = [args.fork_exec / "usr/bin" / name for name in ("cut", "tr")]
+            if all(path.is_file() for path in pipeline):
+                for path in pipeline:
+                    shutil.copyfile(path, dst.parent / path.name)
+                compiler.append("-DPROBE_STOCK_PIPELINE=1")
+                expected_stdout = b"stock fork execve cut tr sort pipeline\n"
             stubs = [write_stub(root, "/usr/lib/libSystem.B.dylib", [
                 "_fork", "_execve", "_pipe", "_dup2", "_close", "_read", "_write",
                 "_waitpid", "_getpid", "_getppid", "_memcmp", "_puts", "__exit"])]
