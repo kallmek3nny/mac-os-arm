@@ -135,6 +135,9 @@ struct SharedCacheSlideConfig {
     std::size_t max_fixups{1U << 20};
     const PointerAuthenticator* pointer_auth{};
     std::size_t max_fixup_pages{16384};
+    // Still validate every chain and charge the full budgets at load time.
+    // Only retained, non-executable file views can defer page population.
+    bool defer_fixup_pages{};
 };
 
 // Decode ARM64 v2, v3 and v5 chains without mutating the input. Both the slot address and the

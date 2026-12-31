@@ -32,6 +32,7 @@ enum class Protection : std::uint8_t {
 }
 
 class MemoryBacking;
+class PrivatePageFixups;
 
 enum class MappingSource { anonymous, file_snapshot };
 enum class AccessPattern { normal, random, sequential };
@@ -89,6 +90,9 @@ struct Mapping {
     // Splits preserve the allocation ID. Updates cover all surviving fragments
     // of that allocation; removing the last mapping removes the state too.
     std::optional<PurgeableObject> purgeable{};
+    // Immutable, prevalidated transforms for private data pages. A split
+    // keeps the original guest addresses, as does an inherited fork mapping.
+    std::shared_ptr<const PrivatePageFixups> private_fixups{};
 };
 
 enum class VmError {
@@ -111,6 +115,15 @@ struct VmResult {
     [[nodiscard]] explicit operator bool() const noexcept {
         return error == VmError::none;
     }
+};
+
+// The loader validates the whole input before publishing any mappings. On
+// first access only pages with fixups need a local, fully transformed copy.
+class PrivatePageFixups {
+public:
+    virtual ~PrivatePageFixups() = default;
+    [[nodiscard]] virtual bool contains(std::uint64_t page_base) const noexcept = 0;
+    [[nodiscard]] virtual VmResult apply(std::uint64_t page_base, std::span<std::byte> page) const noexcept = 0;
 };
 
 // Live data backing retained by mappings independently of guest descriptors.
@@ -148,7 +161,8 @@ public:
                                       std::shared_ptr<MemoryBacking> backing, std::uint64_t backing_offset);
     // The owner must keep at least size immutable bytes alive from contents.get().
     [[nodiscard]] VmResult map_private_file(std::uint64_t base, std::uint64_t size,
-        Protection protection, Protection maximum_protection, std::shared_ptr<const std::byte> contents);
+        Protection protection, Protection maximum_protection, std::shared_ptr<const std::byte> contents,
+        std::shared_ptr<const PrivatePageFixups> fixups = {});
     // Atomically install a fully prepared, contiguous range. Replacement
     // preserves outside fragments and gives each new allocation a fresh ID.
     // On failure this address space and the prepared data remain unchanged.
@@ -258,7 +272,7 @@ private:
     [[nodiscard]] Mapping* find_exact_mapping(std::uint64_t base, std::uint64_t size);
     [[nodiscard]] VmResult copy_out(std::uint64_t address, std::span<std::byte> out) const;
     [[nodiscard]] VmResult copy_into(std::uint64_t address, std::span<const std::byte> bytes, bool guest_write);
-    [[nodiscard]] Page& page_for_write(std::uint64_t page_base, const Mapping& mapping, bool full_page);
+    [[nodiscard]] VmResult populate_page(std::uint64_t base, const Mapping& mapping, bool full_page, Page*& page) const;
     void discard_purgeable_pages(std::optional<std::uint64_t> allocation_id) noexcept;
 
     std::map<std::uint64_t, Mapping> mappings_;
@@ -266,9 +280,11 @@ private:
     std::uint64_t shared_cache_address_{};
     std::optional<std::uint64_t> shared_cache_allocation_{};
     std::uint64_t code_generation_{0};
-    std::unordered_map<std::uint64_t, Page> pages_;
-    std::size_t peak_pages_{};
-    VmPageEvents page_events_{};
+    // Reading a private file can fault in a clean, relocated page without
+    // changing the logical contents or permissions of the address space.
+    mutable std::unordered_map<std::uint64_t, Page> pages_;
+    mutable std::size_t peak_pages_{};
+    mutable VmPageEvents page_events_{};
 };
 
 [[nodiscard]] std::string_view vm_error_name(VmError error) noexcept;

@@ -228,6 +228,7 @@ void encode_main_thread_u64(
     const auto& graph = config.bootstrap.dependency_graph;
     auto fixups = graph.shared_cache_fixups;
     fixups.pointer_auth = config.bootstrap.fixups.pointer_auth;
+    fixups.defer_fixup_pages = true;
     const auto mapped = dyld::map_shared_cache_set(graph.shared_cache, vm, fixups,
                                                  graph.max_shared_cache_bytes, false);
     if (!mapped) {

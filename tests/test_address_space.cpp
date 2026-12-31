@@ -15,6 +15,14 @@ namespace {
 
 int failures = 0;
 
+struct FailingFixups final : macosarm::PrivatePageFixups {
+    bool contains(std::uint64_t) const noexcept override { return true; }
+    macosarm::VmResult apply(std::uint64_t, std::span<std::byte> page) const noexcept override {
+        page[0] = std::byte{0xff};
+        return {macosarm::VmError::backing_unavailable};
+    }
+};
+
 void expect(bool condition, const std::string& label) {
     if (!condition) {
         std::cerr << "FAIL: " << label << '\n';
@@ -28,6 +36,30 @@ int main() {
     using macosarm::GuestAddressSpace;
     using macosarm::Protection;
     using macosarm::VmError;
+
+    {
+        GuestAddressSpace vm;
+        constexpr auto page = GuestAddressSpace::kPageSize;
+        constexpr auto rw = Protection::read | Protection::write;
+        auto file = std::make_shared<std::array<std::byte, page>>();
+        auto fixups = std::make_shared<FailingFixups>();
+        const std::shared_ptr<const std::byte> contents{file, file->data()};
+        expect(vm.map_private_file(page, page, rw, rw | Protection::execute, contents, fixups).error ==
+                   VmError::protection && vm.map_private_file(page, page, rw, rw, contents, fixups),
+               "private data transforms cannot alias executable text");
+        std::array marker{std::byte{0x5a}};
+        expect(vm.probe_write(page, 1) && vm.read(page, marker).error == VmError::backing_unavailable &&
+                   marker[0] == std::byte{0x5a} && vm.write(page + 1, marker).error == VmError::backing_unavailable &&
+                   vm.load_bytes(page + 2, marker).error == VmError::backing_unavailable &&
+                   !vm.resident_page_count() && !vm.peak_resident_bytes() && !vm.page_events().faults() &&
+                   vm.page_status(page).external && (*file)[0] == std::byte{},
+               "failed transforms publish neither a raw nor a partially patched page");
+        std::array<std::byte, page> replacement{};
+        replacement[0] = std::byte{0x42};
+        expect(vm.write(page, replacement) && vm.read(page, marker) && marker[0] == std::byte{0x42} &&
+                   vm.page_events().cow_faults == 1 && vm.page_status(page).modified && (*file)[0] == std::byte{},
+               "full-page replacement needs no original contents or fixups");
+    }
 
     {
         GuestAddressSpace vm;

@@ -487,9 +487,10 @@ struct SlideProgress {
 
 template <class Emit>
 [[nodiscard]] SharedCacheSlideError decode_slide_mapping(
-    std::span<const std::byte> bytes, const SharedCacheIndex& index, const SharedCacheMapping& mapping,
+    std::span<const std::byte> bytes, Range region, const SharedCacheMapping& mapping,
     const SharedCacheSlideConfig& config, SlideProgress& progress,
-    std::vector<AuthenticatedFixupSlot>* authenticated_slots, Emit&& emit) {
+    std::vector<AuthenticatedFixupSlot>* authenticated_slots, Emit&& emit,
+    std::optional<std::uint64_t> only_page = {}) {
     using Error = SharedCacheSlideError;
     if (!bounded(mapping.slide_info_offset, mapping.slide_info_size, bytes.size()) ||
         !bounded(mapping.file_offset, mapping.size, bytes.size()) || mapping.slide_info_size < 4) {
@@ -581,8 +582,7 @@ template <class Emit>
                 return Error::address_overflow;
             }
             if (!legacy || target != 0 || tag != 0) {
-                if (index.shared_region_size != 0 && (target < index.shared_region_start ||
-                        target - index.shared_region_start >= index.shared_region_size)) {
+                if (region.size != 0 && (target < region.start || target - region.start >= region.size)) {
                     return Error::target_outside_cache;
                 }
                 if (!checked_end(target, config.slide, target) || target > untagged_mask) {
@@ -619,7 +619,17 @@ template <class Emit>
         }
     };
 
-    for (std::size_t page = 0; page < page_count; ++page) {
+    std::size_t first = 0, last = page_count;
+    if (only_page) {
+        constexpr auto guest_size = GuestAddressSpace::kPageSize;
+        if (*only_page % guest_size || *only_page < base || *only_page >= end || end - *only_page < guest_size) {
+            return Error::malformed_info;
+        }
+        // Four 4 KiB slide chains can occupy the same 16 KiB guest frame.
+        first = static_cast<std::size_t>((*only_page - base) / page_size);
+        last = first + guest_size / page_size;
+    }
+    for (std::size_t page = first; page < last; ++page) {
         const auto entry = slide_start(info, starts_offset + 2 * page);
         if (entry == (legacy ? 0x4000 : 0xffff)) continue;
         const auto page_delta = std::uint64_t{page_size} * page;
@@ -653,7 +663,8 @@ SharedCacheSlideResult decode_shared_cache_slide(
         if (mapping.slide_info_size == 0) {
             continue;
         }
-        const auto error = decode_slide_mapping(bytes, index, mapping, config, progress, &result.authenticated_slots,
+        const auto error = decode_slide_mapping(bytes, {index.shared_region_start, index.shared_region_size},
+            mapping, config, progress, &result.authenticated_slots,
             [&](std::uint64_t slot, std::uint64_t target) { result.fixups.push_back({slot, target}); });
         if (error != SharedCacheSlideError::none) {
             return {{}, error, mapping_index};
@@ -664,6 +675,58 @@ SharedCacheSlideResult decode_shared_cache_slide(
 }
 
 namespace {
+
+void put_slide_pointer(std::span<std::byte> page, std::uint64_t slot, std::uint64_t target) noexcept {
+    const auto offset = slot & (GuestAddressSpace::kPageSize - 1);
+    for (std::size_t i = 0; i < sizeof(target); ++i) {
+        page[offset + i] = static_cast<std::byte>((target >> (8 * i)) & 0xffU);
+    }
+}
+
+// Retain only the file, the mapping's bounds, this process's signer and a
+// bit per guest page. The caller's index and authenticator can go away as
+// soon as the cache is mapped. No signed bytes are shared across exec.
+class DeferredSlidePages final : public PrivatePageFixups {
+public:
+    DeferredSlidePages(std::span<const std::byte> bytes, const std::shared_ptr<const void>& owner,
+                       Range region, const SharedCacheMapping& mapping, const SharedCacheSlideConfig& config)
+        : file_(owner, bytes.data()), size_(bytes.size()), region_(region), mapping_(mapping), slide_(config.slide),
+          present_(static_cast<std::size_t>(mapping.size / GuestAddressSpace::kPageSize)) {
+        if (config.pointer_auth) signer_ = *config.pointer_auth;
+    }
+
+    void mark(std::uint64_t slot) noexcept {
+        present_[(slot - mapping_.address - slide_) / GuestAddressSpace::kPageSize] = true;
+    }
+
+    [[nodiscard]] bool contains(std::uint64_t base) const noexcept override {
+        const auto offset = base - (mapping_.address + slide_);
+        return offset < mapping_.size && present_[offset / GuestAddressSpace::kPageSize];
+    }
+
+    [[nodiscard]] VmResult apply(std::uint64_t base, std::span<std::byte> page) const noexcept override {
+        if (page.size() != GuestAddressSpace::kPageSize || !contains(base)) return {VmError::backing_unavailable};
+        SharedCacheSlideConfig config;
+        config.slide = slide_;
+        config.pointer_auth = signer_ ? &*signer_ : nullptr;
+        config.max_fixup_pages = 1;
+        config.max_fixups = page.size() / sizeof(std::uint64_t);
+        SlideProgress progress;
+        const auto error = decode_slide_mapping({file_.get(), size_}, region_, mapping_, config, progress, nullptr,
+            [&](std::uint64_t slot, std::uint64_t target) { put_slide_pointer(page, slot, target); }, base);
+        if (error != SharedCacheSlideError::none || !progress.pages) return {VmError::backing_unavailable};
+        return {};
+    }
+
+private:
+    std::shared_ptr<const std::byte> file_;
+    std::size_t size_;
+    Range region_;
+    SharedCacheMapping mapping_;
+    std::uint64_t slide_;
+    std::optional<PointerAuthenticator> signer_;
+    std::vector<bool> present_;
+};
 
 // Chains advance in slide-page order. Several 4 KiB chains (including v2
 // extras) can share one 16 KiB guest page. Keep that page until all of its
@@ -688,9 +751,7 @@ struct SlidePageWriter {
             current = address;
             std::copy_n(source.data() + (address - base), page.size(), page.data());
         }
-        for (std::size_t i = 0; i < sizeof(target); ++i) {
-            page[(slot & mask) + i] = static_cast<std::byte>((target >> (8 * i)) & 0xffU);
-        }
+        put_slide_pointer(page, slot, target);
     }
 };
 
@@ -725,14 +786,16 @@ SharedCacheMapResult map_cache_member(
     try {
         SharedCacheMapResult result;
         SlideProgress progress;
+        const Range region{index.shared_region_start, index.shared_region_size};
         const auto map_source = [&](GuestAddressSpace& vm, const SharedCacheMapping& mapping,
-                                    std::span<const std::byte> contents) -> VmResult {
+                                    std::span<const std::byte> contents,
+                                    std::shared_ptr<const PrivatePageFixups> fixups = {}) -> VmResult {
             const auto address = mapping.address + config.slide;
             const auto protection = static_cast<Protection>(mapping.initial_protection);
             const auto maximum = static_cast<Protection>(mapping.max_protection);
             if (bytes_owner) {
                 return vm.map_private_file(address, mapping.size, protection, maximum,
-                    std::shared_ptr<const std::byte>(bytes_owner, contents.data()));
+                    std::shared_ptr<const std::byte>(bytes_owner, contents.data()), std::move(fixups));
             }
             return vm.map(address, mapping.size, protection, maximum, true, MappingSource::file_snapshot);
         };
@@ -754,9 +817,22 @@ SharedCacheMapResult map_cache_member(
             const auto contents = bytes.subspan(static_cast<std::size_t>(mapping.file_offset),
                 static_cast<std::size_t>(mapping.size));
             auto& staging = prepared[mapping_index];
-            const auto mapped = map_source(staging, mapping, contents);
+            std::shared_ptr<DeferredSlidePages> deferred;
+            if (config.defer_fixup_pages && bytes_owner &&
+                !has_protection(static_cast<Protection>(mapping.max_protection), Protection::execute)) {
+                deferred = std::make_shared<DeferredSlidePages>(bytes, bytes_owner, region, mapping, config);
+            }
+            const auto mapped = map_source(staging, mapping, contents, deferred);
             if (!mapped) {
                 return {SharedCacheSlideError::none, mapped.error, mapping_index};
+            }
+            auto* slots = retain_authenticated_slots ? &result.authenticated_slots : nullptr;
+            if (deferred) {
+                const auto error = decode_slide_mapping(bytes, region, mapping, config, progress, slots,
+                    [&](std::uint64_t slot, std::uint64_t) { deferred->mark(slot); });
+                if (error != SharedCacheSlideError::none) return {error, VmError::none, mapping_index};
+                ++mapping_index;
+                continue;
             }
             if (!bytes_owner) {
                 const auto loaded = staging.load_bytes(address, contents);
@@ -765,8 +841,7 @@ SharedCacheMapResult map_cache_member(
                 }
             }
             SlidePageWriter writer{staging, contents, address};
-            const auto error = decode_slide_mapping(bytes, index, mapping, config, progress,
-                retain_authenticated_slots ? &result.authenticated_slots : nullptr, writer);
+            const auto error = decode_slide_mapping(bytes, region, mapping, config, progress, slots, writer);
             if (error != SharedCacheSlideError::none) return {error, VmError::none, mapping_index};
             writer.flush();
             if (!writer.status) return {SharedCacheSlideError::none, writer.status.error, mapping_index};

@@ -186,6 +186,40 @@ void check_slide_and_mapping() {
 
     auto input = std::make_shared<const std::vector<std::byte>>(bytes);
     {
+        GuestAddressSpace native, another;
+        auto deferred = config;
+        deferred.slide = 0x4000;
+        deferred.defer_fixup_pages = true;
+        deferred.pointer_auth = nullptr;
+        expect(map_shared_cache_member(*input, parsed.index, native, deferred, input->size(), input).slide_error ==
+                   SharedCacheSlideError::pointer_auth_required && !native.region_count(),
+               "deferral still rejects missing authentication at mapping time");
+        auto other_keys = keys;
+        other_keys.values[2] = {11, 22};
+        const auto other_pointer = PointerAuthenticator(other_keys).sign(kCacheBase + deferred.slide + 0x240,
+            PointerAuthKey::data_a, discriminator);
+        {
+            auto local_index = parsed.index;
+            const std::array members{SharedCacheFileView{*input, &local_index, input}};
+            PointerAuthenticator local_signer(keys);
+            deferred.pointer_auth = &local_signer;
+            const auto result = map_shared_cache_set(members, native, deferred, input->size(), false);
+            expect(result && result.mapping.fixup_count == 2 && result.mapping.fixup_page_count == 1 &&
+                       result.mapping.authenticated_slots.empty() && !native.resident_page_count() &&
+                       !native.page_events().faults() && native.page_status(auth_slot).external,
+                   "native validation charges both pointers while leaving the data page cold");
+            local_signer = PointerAuthenticator(other_keys);
+            const auto other = map_shared_cache_set(members, another, deferred, input->size(), true);
+            expect(other && other.mapping.authenticated_slots == slide.authenticated_slots && !another.resident_bytes(),
+                   "slot metadata can be retained without allocating a page");
+        }
+        expect(read_pointer(native, auth_slot) == signed_pointer.pointer && read_pointer(native, auth_slot - 8) == tagged &&
+                   read_pointer(another, auth_slot) == other_pointer.pointer && native.resident_page_count() == 1 &&
+                   native.page_status(auth_slot).referenced && !native.page_status(auth_slot).modified &&
+                   native.page_events().cow_faults == 1 && native.peak_resident_bytes() == GuestAddressSpace::kPageSize &&
+                   *input == original, "faults retain the process signer, region and slide after the caller releases them");
+    }
+    {
         const std::array members{SharedCacheFileView{*input, &parsed.index, input}};
         GuestAddressSpace native;
         const auto result = map_shared_cache_set(members, native, config, input->size(), false);
@@ -281,6 +315,16 @@ void check_older_slide_formats() {
                read_pointer(vm, data_vm + config.slide + 4) == (tag | (kCacheBase + config.slide + 0x100)) &&
                read_pointer(vm, data_vm + config.slide + 32) == kCacheBase + config.slide + 0x200,
            "v2 extra chains share the same output page");
+    {
+        auto file = std::make_shared<const std::vector<std::byte>>(bytes);
+        GuestAddressSpace lazy;
+        config.defer_fixup_pages = true;
+        expect(map_shared_cache_member(*file, parsed.index, lazy, config, file->size(), file) && !lazy.resident_bytes() &&
+                   read_pointer(lazy, data_vm + config.slide + 4) == (tag | (kCacheBase + config.slide + 0x100)) &&
+                   read_pointer(lazy, data_vm + config.slide + 12) == 0 &&
+                   read_pointer(lazy, data_vm + config.slide + 32) == kCacheBase + config.slide + 0x200,
+               "a deferred v2 page includes unaligned slots, nulls and extra chains");
+    }
     put(bytes, info + 44, 0x8002, 2);
     const auto overlap = decode_shared_cache_slide(bytes, parsed.index, config);
     expect(overlap.error == SharedCacheSlideError::malformed_chain && overlap.fixups.empty(),
@@ -305,7 +349,12 @@ void check_older_slide_formats() {
     expect(v3 && v3.fixups.size() == 2 && v3.fixups[0].value == (tag | (kCacheBase + config.slide + 0x100)) &&
                expected && v3.fixups[1].value == expected.pointer &&
                v3.authenticated_slots == std::vector<AuthenticatedFixupSlot>{{slot, PointerAuthKey::data_b, diversity, true}},
-           "v3 decodes tagged addresses and authenticates using all encoded key bits");
+            "v3 decodes tagged addresses and authenticates using all encoded key bits");
+    auto file = std::make_shared<const std::vector<std::byte>>(bytes);
+    GuestAddressSpace lazy;
+    expect(map_shared_cache_member(*file, parsed.index, lazy, config, file->size(), file) && !lazy.resident_bytes() &&
+               read_pointer(lazy, slot) == expected.pointer && read_pointer(lazy, slot - 8) == (tag | (kCacheBase + config.slide + 0x100)),
+           "deferred v3 pointers preserve tags and the selected signing key");
 }
 
 void check_streamed_pages() {
@@ -367,7 +416,39 @@ void check_streamed_pages() {
     ++config.max_fixup_pages;
     put(*bytes, info - 8, 1ULL << 52, 8);
     expect(fails(SharedCacheSlideError::malformed_chain), "late malformed link discards already staged pages");
+    config.defer_fixup_pages = true;
+    expect(fails(SharedCacheSlideError::malformed_chain), "cold pages are validated even if never accessed");
     put(*bytes, info - 8, 0, 8);
+
+    {
+        GuestAddressSpace lazy;
+        auto retained = std::make_shared<const std::vector<std::byte>>(*bytes);
+        const std::weak_ptr<const std::vector<std::byte>> lifetime = retained;
+        const auto mapped = map_shared_cache_member(*retained, index, lazy, config, info, retained);
+        retained.reset();
+        constexpr auto rw = Protection::read | Protection::write;
+        expect(mapped && !lifetime.expired() && mapped.fixup_page_count == 2 && !lazy.resident_page_count() &&
+                   lazy.protect_range(base + 2 * page, page, rw, true) && lazy.probe_write(base + 2 * page, 8) &&
+                   read_pointer(lazy, base + page) == 0x5a5a5a5a5a5a5a5aULL && !lazy.resident_bytes(),
+               "protection splits, probes and reads of untouched file pages do not fault in chains");
+        auto forked = lazy.clone();
+        const std::array marker{std::byte{0xb3}};
+        expect(forked.write(base + 2 * page, marker) && read_pointer(forked, base + 2 * page) == base + 2 * page + 0xb3 &&
+                   read_pointer(forked, base + info - 16) == base + info - 16 && forked.resident_page_count() == 1 &&
+                   forked.page_status(base + 2 * page).modified && !lazy.resident_page_count(),
+               "partial first write faults in all four chains privately after fork");
+        expect(lazy.load_bytes(base + 8, marker) && read_pointer(lazy, base) == base + 0x88 &&
+                   read_pointer(lazy, base + page - 8) == base + 0x100 && !lazy.page_status(base).modified &&
+                   read_pointer(lazy, base + 2 * page) == base + 2 * page && lazy.resident_page_count() == 2 &&
+                   lazy.page_events().cow_faults == 2 && !lazy.page_events().zero_fills,
+               "partial loader population preserves neighboring fixups and clean state");
+        auto child = lazy.clone();
+        expect(child.shared_resident_page_count() == 2 && child.write(base + 2 * page, marker) &&
+                   child.shared_resident_page_count() == 1 && read_pointer(lazy, base + 2 * page) == base + 2 * page &&
+                   child.page_events().cow_faults == 1, "fork detaches an already relocated page exactly once");
+        expect(lazy.unmap_range(base, info) && forked.unmap_range(base, info) && child.unmap_range(base, info) &&
+                   lifetime.expired(), "last unmap releases file and deferred chain data across forks");
+    }
 
     SharedCacheIndex second = index;
     second.mappings[0].address += 4 * page;
@@ -380,6 +461,7 @@ void check_streamed_pages() {
     expect(limited.mapping.slide_error == SharedCacheSlideError::fixup_page_limit && !limited.mapping.fixup_count &&
                vm.mappings().empty() && !vm.resident_page_count(), "cross-member budget failure rolls back the first member");
     config.max_fixup_pages = 4;
+    config.defer_fixup_pages = false;
     const auto combined = map_shared_cache_set(members, vm, config, 2 * info, false);
     expect(combined && combined.mapping.fixup_count == 4100 && combined.mapping.fixup_page_count == 4 &&
                vm.resident_page_count() == 4, "set returns cumulative fixup counts");

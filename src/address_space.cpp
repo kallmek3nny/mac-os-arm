@@ -126,10 +126,17 @@ VmResult GuestAddressSpace::map_backed(
 }
 
 VmResult GuestAddressSpace::map_private_file(std::uint64_t base, std::uint64_t size,
-    Protection protection, Protection maximum_protection, std::shared_ptr<const std::byte> contents) {
+    Protection protection, Protection maximum_protection, std::shared_ptr<const std::byte> contents,
+    std::shared_ptr<const PrivatePageFixups> fixups) {
     if (!contents || size > std::numeric_limits<std::size_t>::max()) return {VmError::backing_unavailable};
+    // Executable views may be aliased directly by Mach text remapping.
+    if (fixups && has_protection(maximum_protection, Protection::execute)) return {VmError::protection};
     const auto result = map(base, size, protection, maximum_protection, true, MappingSource::file_snapshot);
-    if (result) mappings_.at(base).private_file = std::move(contents);
+    if (result) {
+        auto& mapping = mappings_.at(base);
+        mapping.private_file = std::move(contents);
+        mapping.private_fixups = std::move(fixups);
+    }
     return result;
 }
 
@@ -953,10 +960,15 @@ VmResult GuestAddressSpace::copy_out(std::uint64_t address, std::span<std::byte>
                 mapped->second.backing_offset + current - mapped->second.base, out.subspan(copied, chunk));
             if (!result) return result;
         } else {
-            const auto page = pages_.find(current_page);
-            if (page != pages_.end()) {
-                std::copy_n(page->second.bytes->data() + page_offset, chunk, out.data() + copied);
-                page->second.referenced = true;
+            const auto found = pages_.find(current_page);
+            auto* page = found == pages_.end() ? nullptr : &found->second;
+            if (!page && mapped->second.private_fixups && mapped->second.private_fixups->contains(current_page)) {
+                const auto result = populate_page(current_page, mapped->second, false, page);
+                if (!result) return result;
+            }
+            if (page) {
+                std::copy_n(page->bytes->data() + page_offset, chunk, out.data() + copied);
+                page->referenced = true;
             } else if (mapped->second.private_file) {
                 const auto offset = current - mapped->second.base;
                 std::copy_n(mapped->second.private_file.get() + offset, chunk, out.data() + copied);
@@ -985,40 +997,46 @@ VmResult GuestAddressSpace::copy_into(std::uint64_t address, std::span<const std
                 mapped->second.backing_offset + current - mapped->second.base, bytes.subspan(copied, chunk));
             if (!result) return result;
         } else {
-            Page& page = page_for_write(current_page, mapped->second, chunk == kPageSize);
-            std::copy_n(bytes.data() + copied, chunk, page.bytes->data() + page_offset);
-            if (guest_write) page.referenced = page.modified = true;
+            const auto found = pages_.find(current_page);
+            auto* page = found == pages_.end() ? nullptr : &found->second;
+            if (!page) {
+                const auto result = populate_page(current_page, mapped->second, chunk == kPageSize, page);
+                if (!result) return result;
+            } else if (page->bytes.use_count() > 1) {
+                // Fork shares a materialized page until either side writes.
+                page->bytes = chunk == kPageSize ? std::make_shared_for_overwrite<PageBytes>()
+                                                 : std::make_shared<PageBytes>(*page->bytes);
+                ++page_events_.cow_faults;
+            }
+            std::copy_n(bytes.data() + copied, chunk, page->bytes->data() + page_offset);
+            if (guest_write) page->referenced = page->modified = true;
         }
         copied += chunk;
     }
     return {};
 }
 
-GuestAddressSpace::Page& GuestAddressSpace::page_for_write(std::uint64_t base, const Mapping& mapping, bool full_page) {
-    const auto found = pages_.find(base);
-    if (found != pages_.end()) {
-        auto& page = found->second;
-        if (page.bytes.use_count() > 1) {
-            // Both guest stores and loader fixups go through this path. A
-            // complete replacement needs none of the previous contents.
-            page.bytes = full_page ? std::make_shared_for_overwrite<PageBytes>()
-                                   : std::make_shared<PageBytes>(*page.bytes);
-            ++page_events_.cow_faults;
+VmResult GuestAddressSpace::populate_page(std::uint64_t base, const Mapping& mapping, bool full_page, Page*& page) const {
+    // Publish only after the private copy and every fixup have succeeded. A
+    // full replacement needs no data from the immutable file or its chains.
+    try {
+        auto bytes = full_page || mapping.private_file ? std::make_shared_for_overwrite<PageBytes>()
+                                                        : std::make_shared<PageBytes>();
+        if (!full_page && mapping.private_file) {
+            std::copy_n(mapping.private_file.get() + (base - mapping.base), kPageSize, bytes->data());
+            if (mapping.private_fixups && mapping.private_fixups->contains(base)) {
+                const auto result = mapping.private_fixups->apply(base, *bytes);
+                if (!result) return result;
+            }
         }
-        return page;
+        page = &pages_.emplace(base, Page{std::move(bytes)}).first->second;
+    } catch (const std::bad_alloc&) {
+        return {VmError::resource_exhausted};
     }
-    // Allocate before publishing: an allocation failure must not leave a null
-    // resident-page entry that a later write or residency query could observe.
-    auto bytes = full_page || mapping.private_file ? std::make_shared_for_overwrite<PageBytes>()
-                                                   : std::make_shared<PageBytes>();
-    if (!full_page && mapping.private_file) {
-        std::copy_n(mapping.private_file.get() + (base - mapping.base), kPageSize, bytes->data());
-    }
-    const auto entry = pages_.emplace(base, Page{std::move(bytes)}).first;
     if (mapping.private_file) ++page_events_.cow_faults;
     else ++page_events_.zero_fills;
     peak_pages_ = std::max(peak_pages_, pages_.size());
-    return entry->second;
+    return {};
 }
 
 std::string_view vm_error_name(VmError error) noexcept {
