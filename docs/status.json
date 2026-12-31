@@ -1,6 +1,6 @@
 {
   "verified_date": "2026-12-31",
-  "source_revision": "41de7916337e8f6d7e2b81544896fb3a96003651",
+  "source_revision": "3233ba6abc09259c333b62a5b66c5c079a586ef5",
   "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 Dynarmic JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
@@ -919,7 +919,7 @@
           "id": "G3",
           "label": "Present guest windows through the required display services",
           "status": "verified",
-          "note": "SkyLight delivers mouse, keyboard and scroll events over Mach IPC. The native test reads signed scroll values from the out-of-line datagrams, including 16.16 and pixel saturation at both extremes. A translated CLI fixture rejects malformed input and accepts full-range drag coordinates. The stock AppKit window and controls probes cover text entry, scroll, click, slider tracking and resize through the event loop and CARenderServer.",
+          "note": "SkyLight delivers mouse, keyboard and scroll events over Mach IPC. Native tests decode the out-of-line event data to check signed scrolling, drag and release across windows, independent button masks, local positions and the window under the pointer. The translated CLI fixture checks malformed input and full-range coordinates. Separate stock AppKit probes exercise window focus, copy and paste, menu shortcuts, slider tracking, scroll and resize.",
           "tests": [
             "mach-bootstrap-services",
             "darwin-iokit",
