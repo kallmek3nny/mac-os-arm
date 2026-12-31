@@ -6331,6 +6331,22 @@ private:
     std::size_t events_{};
 };
 
+// Accept exactly N signed decimal integers, including negative desktop
+// positions. from_chars alone also accepts a valid prefix followed by junk.
+template <std::size_t N>
+bool parse_event_fields(std::string_view text, std::array<std::int32_t, N>& values) noexcept {
+    const auto end = text.data() + text.size();
+    auto current = text.data();
+    for (std::size_t i = 0; i < N; ++i) {
+        const auto [next, error] = std::from_chars(current, end, values[i]);
+        if (error != std::errc{}) return false;
+        if (i + 1 == N) return next == end;
+        if (next == end || *next != ',') return false;
+        current = next + 1;
+    }
+    return false;
+}
+
 int usage() {
     std::cerr << "usage: macho-run [--budget <instructions>] [--wait-budget-ms <milliseconds>] [--trace-syscalls] [--trace-oslog] "
                  "[--sysroot <directory>] [--shared-cache <cache-file>] [--native-dyld] [--writable-files] "
@@ -6428,41 +6444,35 @@ int run_cli(int argc, char** argv) {
             play_audio = true;
             host_bootstrap = true;
             index += 1;
-        } else if (option == "--inject-click") {
+        } else if (option == "--inject-click" || option == "--inject-drag") {
             if (index + 1 >= argc) return usage();
-            const std::string_view text(argv[index + 1]);
-            const auto comma = text.find(',');
-            std::int32_t cx = 0, cy = 0;
-            if (comma == std::string_view::npos ||
-                std::from_chars(text.data(), text.data() + comma, cx).ec != std::errc{} ||
-                std::from_chars(text.data() + comma + 1U, text.data() + text.size(), cy).ec != std::errc{}) {
-                std::cerr << "error: --inject-click requires X,Y\n";
-                return 2;
+            const bool drag = option == "--inject-drag";
+            std::array<std::int32_t, 4> points{};
+            if (drag) {
+                if (!parse_event_fields(argv[index + 1], points)) {
+                    std::cerr << "error: --inject-drag requires X1,Y1,X2,Y2\n";
+                    return 2;
+                }
+            } else {
+                std::array<std::int32_t, 2> point{};
+                if (!parse_event_fields(argv[index + 1], point)) {
+                    std::cerr << "error: --inject-click requires X,Y\n";
+                    return 2;
+                }
+                points = {point[0], point[1], point[0], point[1]};
             }
-            injected_events.push_back({macosarm::HostInputEvent::kMouseDown, cx, cy, 0U, 0U, 0U});
-            injected_events.push_back({macosarm::HostInputEvent::kMouseUp, cx, cy, 0U, 0U, 0U});
-            host_bootstrap = true;
-            index += 2;
-        } else if (option == "--inject-drag") {
-            if (index + 1 >= argc) return usage();
-            const std::string_view text(argv[index + 1]);
-            const auto c1 = text.find(',');
-            const auto c2 = c1 == std::string_view::npos ? std::string_view::npos : text.find(',', c1 + 1U);
-            const auto c3 = c2 == std::string_view::npos ? std::string_view::npos : text.find(',', c2 + 1U);
-            std::int32_t x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-            if (c1 == std::string_view::npos || c2 == std::string_view::npos || c3 == std::string_view::npos ||
-                std::from_chars(text.data(), text.data() + c1, x1).ec != std::errc{} ||
-                std::from_chars(text.data() + c1 + 1U, text.data() + c2, y1).ec != std::errc{} ||
-                std::from_chars(text.data() + c2 + 1U, text.data() + c3, x2).ec != std::errc{} ||
-                std::from_chars(text.data() + c3 + 1U, text.data() + text.size(), y2).ec != std::errc{}) {
-                std::cerr << "error: --inject-drag requires X1,Y1,X2,Y2\n";
-                return 2;
-            }
+            const auto [x1, y1, x2, y2] = points;
             injected_events.push_back({macosarm::HostInputEvent::kMouseDown, x1, y1, 0U, 0U, 0U});
-            for (int step = 1; step <= 4; ++step) {
-                const std::int32_t mx = x1 + ((x2 - x1) * step) / 4;
-                const std::int32_t my = y1 + ((y2 - y1) * step) / 4;
-                injected_events.push_back({macosarm::HostInputEvent::kMouseMove, mx, my, 0U, 0U, 0U});
+            if (drag) {
+                // Widen before subtracting so opposite int32 endpoints work.
+                for (int step = 1; step <= 4; ++step) {
+                    const auto interpolate = [step](std::int32_t from, std::int32_t to) {
+                        const auto distance = static_cast<std::int64_t>(to) - from;
+                        return static_cast<std::int32_t>(from + distance * step / 4);
+                    };
+                    injected_events.push_back({macosarm::HostInputEvent::kMouseMove,
+                                               interpolate(x1, x2), interpolate(y1, y2), 0U, 0U, 0U});
+                }
             }
             injected_events.push_back({macosarm::HostInputEvent::kMouseUp, x2, y2, 0U, 0U, 0U});
             host_bootstrap = true;
@@ -6482,17 +6492,12 @@ int run_cli(int argc, char** argv) {
             index += 2;
         } else if (option == "--inject-scroll") {
             if (index + 1 >= argc) return usage();
-            const std::string_view text(argv[index + 1]);
-            const auto c1 = text.find(',');
-            const auto c2 = c1 == std::string_view::npos ? std::string_view::npos : text.find(',', c1 + 1U);
-            std::int32_t sx = 0, sy = 0, dy = 0;
-            if (c1 == std::string_view::npos || c2 == std::string_view::npos ||
-                std::from_chars(text.data(), text.data() + c1, sx).ec != std::errc{} ||
-                std::from_chars(text.data() + c1 + 1U, text.data() + c2, sy).ec != std::errc{} ||
-                std::from_chars(text.data() + c2 + 1U, text.data() + text.size(), dy).ec != std::errc{}) {
+            std::array<std::int32_t, 3> values{};
+            if (!parse_event_fields(argv[index + 1], values)) {
                 std::cerr << "error: --inject-scroll requires X,Y,DY\n";
                 return 2;
             }
+            const auto [sx, sy, dy] = values;
             injected_events.push_back({
                 macosarm::HostInputEvent::kScroll, sx, sy, static_cast<std::uint32_t>(dy), 0U, 0U});
             host_bootstrap = true;

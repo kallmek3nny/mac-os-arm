@@ -77,6 +77,19 @@ def main():
     stdin = b""
     expected_stdout = b""
     if args.case == "args":
+        # A partial numeric conversion must never enqueue a different event
+        # or start the guest. These cases also cover malformed key options.
+        invalid = (("--inject-click", "1px,2"), ("--inject-click", "1,2,3"),
+                   ("--inject-drag", "0,0,1,2x"), ("--inject-drag", "0,,1,2"),
+                   ("--inject-scroll", "0,1,2147483648"), ("--inject-scroll", "0,1,-3.5"),
+                   ("--inject-text", "A\u00e9"), ("--inject-cmd-key", "ab"))
+        for flag, value in invalid:
+            rejected = subprocess.run([str(args.runner.resolve()), flag, value, str(args.image.resolve()), "args", "ran"],
+                                      input=b"", capture_output=True, timeout=20, check=False)
+            if rejected.returncode != 2 or rejected.stdout or flag.encode() not in rejected.stderr:
+                raise AssertionError(f"malformed input option accepted: {rejected}")
+        options.extend(["--inject-click", "-2,3", "--inject-drag", "-2147483648,2147483647,2147483647,-2147483648",
+                        "--inject-scroll", "1,2,-2147483648", "--inject-text", "Hi!+_?7", "--inject-cmd-key", ","])
         guest_args = ["args", "first", "", "two words", "arm64", "caf\u00e9 \u96ea \U0001f680"]
         expected_stdout = "first\n\ntwo words\narm64\ncaf\u00e9 \u96ea \U0001f680\n".encode("utf-8")
         expected_exit = 5

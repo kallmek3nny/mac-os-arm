@@ -450,9 +450,15 @@ void send_simple_reply(
     tok_u32(0x0001400cU, 0U);                                           // DeltaAxis2
     tok_u32(0x0001400dU, 0U);                                           // DeltaAxis3
     tok_u32(0x00014058U, 1U);                                           // IsContinuous
-    tok_u32(0x0001405dU, static_cast<std::uint32_t>(delta_y * 65536));  // FixedPtDeltaAxis1 (16.16)
-    tok_u32(0x0001405eU, 0U);                                           // FixedPtDeltaAxis2
-    tok_u32(0x00014060U, static_cast<std::uint32_t>(delta_y * 10));     // PointDeltaAxis1 (px)
+    // The line, 16.16 and point deltas have independent signed wire ranges.
+    // Saturate derived values without changing the original line count.
+    const auto scaled = [delta_y](std::int64_t factor) {
+        const auto value = std::clamp<std::int64_t>(delta_y * factor, INT32_MIN, INT32_MAX);
+        return static_cast<std::uint32_t>(value);
+    };
+    tok_u32(0x0001405dU, scaled(65536)); // FixedPtDeltaAxis1 (16.16)
+    tok_u32(0x0001405eU, 0U);
+    tok_u32(0x00014060U, scaled(10));    // PointDeltaAxis1 (px)
     tok_u32(0x00014061U, 0U);                                           // PointDeltaAxis2
     tok_u32(0x0001405bU, window_id);
     tok_u32(0x0001405cU, window_id);
@@ -798,18 +804,19 @@ struct WindowServerState {
                 const auto wit = windows.find(*it);
                 if (wit == windows.end()) continue;
                 const auto& w = wit->second;
-                if (ex >= w.screen_x && ex < w.screen_x + static_cast<std::int32_t>(w.width) &&
-                    ey >= w.screen_y && ey < w.screen_y + static_cast<std::int32_t>(w.height)) {
+                const auto dx = static_cast<std::int64_t>(ex) - w.screen_x;
+                const auto dy = static_cast<std::int64_t>(ey) - w.screen_y;
+                if (dx >= 0 && dx < w.width && dy >= 0 && dy < w.height) {
                     out_wid = w.wid;
                     if (raise_on_hit) raise_window(out_wid);
-                    lx = static_cast<float>(ex - w.screen_x);
-                    ly = static_cast<float>(ey - w.screen_y);
+                    lx = static_cast<float>(dx);
+                    ly = static_cast<float>(dy);
                     return;
                 }
             }
             const auto wit = windows.find(out_wid);
-            lx = wit != windows.end() ? static_cast<float>(ex - wit->second.screen_x) : sx;
-            ly = wit != windows.end() ? static_cast<float>(ey - wit->second.screen_y) : sy;
+            lx = wit != windows.end() ? static_cast<float>(static_cast<std::int64_t>(ex) - wit->second.screen_x) : sx;
+            ly = wit != windows.end() ? static_cast<float>(static_cast<std::int64_t>(ey) - wit->second.screen_y) : sy;
         };
 
         bool queued_any = false;
