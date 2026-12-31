@@ -277,7 +277,15 @@ def main():
     modes.add_argument("--utilities", type=Path, metavar="SYSROOT", help="Run stock true, id and uname")
     modes.add_argument("--files", type=Path, metavar="SYSROOT", help="Check stock ls, plutil and sw_vers")
     parser.add_argument("--dylinker", type=Path, help="Use a stock /usr/lib/dyld for guest startup")
+    parser.add_argument("--icu-resources", type=Path, metavar="DIR",
+                        help="Local directory containing ICU timezone .res files for --jsc-jit")
+    parser.add_argument("--runner-timeout", type=int, default=180, metavar="SECONDS",
+                        help="Wall-clock limit for the translated stock probe (default: 180; instruction budgets are unchanged)")
     args = parser.parse_args()
+    if args.runner_timeout <= 0:
+        parser.error("--runner-timeout must be positive")
+    if args.icu_resources and not args.jsc_jit:
+        parser.error("--icu-resources requires --jsc-jit")
     if args.save_png and args.graphics != "png" and not args.appkit_metal and not args.unmodified_appkit and not args.multiwindow_appkit and not args.appkit_controls and not args.webkit and not args.pdfkit:
         parser.error("--save-png requires --graphics png, --unmodified-appkit, --multiwindow-appkit, --appkit-controls, --appkit-metal, --webkit, or --pdfkit")
     if args.view:
@@ -341,11 +349,15 @@ def main():
             raise SystemExit(77)
     icu_res_dir = None
     if args.jsc_jit:
-        for candidate in (Path(r"C:\Windows\Globalization\ICU"), Path("/usr/share/icu/icudt78l")):
+        candidates = (args.icu_resources,) if args.icu_resources else (
+            Path(r"C:\Windows\Globalization\ICU"), Path("/usr/share/icu/icudt78l"), Path("/mnt/c/Windows/Globalization/ICU"))
+        for candidate in candidates:
             if candidate.is_dir() and any(candidate.glob("*.res")):
                 icu_res_dir = candidate
                 break
         if icu_res_dir is None:
+            if args.icu_resources:
+                parser.error("--icu-resources must name a directory containing .res files")
             print("The optional JSC JIT verification requires host ICU timezone .res files")
             raise SystemExit(77)
     coretext_font = None
@@ -3247,7 +3259,7 @@ def main():
                 ])
             guest_image = "/" + image.name
         result = subprocess.run(
-            [*runner, guest_image], capture_output=True, timeout=180, check=False,
+            [*runner, guest_image], capture_output=True, timeout=args.runner_timeout, check=False,
         )
         if args.jsc_jit and result.returncode == 43:
             stderr_text = result.stderr.decode(errors="replace")

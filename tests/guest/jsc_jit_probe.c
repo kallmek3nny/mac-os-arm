@@ -40,6 +40,26 @@ int main(void) {
     if (exc || !wasm_val) return 4;
     if ((int)JSValueToNumber(ctx, wasm_val, &exc) != 43 || exc) return 5;
 
+    // Grow a Wasm memory, check the old buffer was detached, and verify
+    // zero-fill, retained bytes and little-endian typed views at the boundary.
+    void *memory_src = JSStringCreateWithUTF8CString(
+        "(() => {\n"
+        "  const mem = new WebAssembly.Memory({initial:1, maximum:2});\n"
+        "  const old = new Uint8Array(mem.buffer); old[65535] = 19;\n"
+        "  if (mem.grow(1) !== 1 || old.byteLength !== 0 || mem.buffer.byteLength !== 131072) return -1;\n"
+        "  const data = new DataView(mem.buffer);\n"
+        "  if (data.getUint8(65535) !== 19 || data.getUint32(65536, true) !== 0) return -2;\n"
+        "  data.setUint16(65536, 24, true);\n"
+        "  try { mem.grow(1); return -3; } catch (e) { if (!(e instanceof RangeError)) return -4; }\n"
+        "  const words = new Uint16Array(mem.buffer, 65536, 1);\n"
+        "  return inst.exports.add(data.getUint8(65535), words[0]);\n"
+        "})()");
+    if (!memory_src) return 7;
+    void *memory_val = JSEvaluateScript(ctx, memory_src, 0, 0, 1, &exc);
+    JSStringRelease(memory_src);
+    if (exc || !memory_val) return 8;
+    if (JSValueToNumber(ctx, memory_val, &exc) != 43.0 || exc) return 9;
+
     JSGlobalContextRelease(ctx);
     return puts("stock JavaScriptCore ARM64 JIT + Wasm") < 0 ? 6 : 43;
 }
