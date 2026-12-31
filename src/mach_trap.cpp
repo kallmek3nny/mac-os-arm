@@ -18,6 +18,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -141,6 +142,8 @@ void write_u32_le(
 // XNU VM_FLAGS_ALIAS_MASK is an accounting tag, including VM_MEMORY_DYLD.
 // It does not affect placement or access permissions.
 constexpr std::uint32_t kMachVmAliasMask = 0xff000000U;
+// XNU ANON_MAX_PAGES: a purgeable allocation has to fit in a single object.
+constexpr std::uint64_t kMaxPurgeableBytes = UINT32_MAX * GuestAddressSpace::kPageSize;
 
 [[nodiscard]] MachTrapDispatchResult dispatch_vm_allocate(
     CpuState& state,
@@ -159,7 +162,8 @@ constexpr std::uint32_t kMachVmAliasMask = 0xff000000U;
     }
 
     const auto flags = static_cast<std::uint32_t>(state.x[3]);
-    if ((flags & ~(kMachVmAliasMask | kMachVmFlagsAnywhere | kMachVmFlagsPurgable)) != 0) {
+    if ((flags & ~(kMachVmAliasMask | kMachVmFlagsAnywhere | kMachVmFlagsPurgable)) != 0 ||
+        ((flags & kMachVmFlagsPurgable) && *rounded_size > kMaxPurgeableBytes)) {
         return guest_mach_return(state, trap_number, kMachKernInvalidArgument);
     }
 
@@ -195,11 +199,7 @@ constexpr std::uint32_t kMachVmAliasMask = 0xff000000U;
         (void)address_space.unmap(base, *rounded_size);
         return guest_mach_return(state, trap_number, kMachKernInvalidAddress);
     }
-    if ((flags & kMachVmFlagsPurgable) != 0) {
-        if (const auto alloc_id = address_space.allocation_id_at(base)) {
-            context.register_purgable_allocation(*alloc_id);
-        }
-    }
+    if (flags & kMachVmFlagsPurgable) (void)address_space.mark_purgeable(base);
 
     return guest_mach_return(state, trap_number, kMachKernSuccess);
 }
@@ -281,7 +281,9 @@ private:
     for (const auto& m : all_maps) {
         const std::uint64_t m_end = m.base + m.size;
         if (m_end <= base || m.base >= end) continue;
-        if (m.private_file != nullptr || has_protection(m.protection, Protection::execute)) {
+        // Promotion would detach a purgeable object from its queue and turn
+        // its pages into permanently retained shared bytes.
+        if (m.purgeable || m.private_file != nullptr || has_protection(m.protection, Protection::execute)) {
             return kMachKernInvalidArgument;
         }
         found_any = true;
@@ -327,31 +329,32 @@ private:
 }
 
 [[nodiscard]] std::uint32_t apply_purgable_control(
-    const GuestAddressSpace& address_space,
-    MachContext& context,
+    GuestAddressSpace& address_space,
     std::uint64_t address,
     std::uint32_t control,
     std::uint32_t& state_in_out) noexcept {
     if (control == 2U) { // VM_PURGABLE_PURGE_ALL
+        address_space.purge_volatile_memory();
         return kMachKernSuccess;
     }
-    if (control != 0U && control != 1U && control != 3U) {
-        return kMachKernInvalidArgument;
+    if (control > 1U) return kMachKernInvalidArgument; // SET_STATE_FROM_KERNEL is not a user control.
+    std::optional<PurgeableObject> requested;
+    if (control == 0U) {
+        // mach/vm_purgable.h: queue selection and debug/aging bits are input only.
+        constexpr std::uint32_t allowed = 0x3U | 0x70U | 0x700U | 0x3000U | 0x10000U;
+        const auto state = state_in_out & 3U;
+        if ((state_in_out & ~allowed) || state == 3U) return kMachKernInvalidArgument;
+        const auto group = (state_in_out >> 8) & 7U;
+        const auto queue = (state_in_out & 0x20U) ? 8U : ((state_in_out & 0x40U) ? 9U : 0U) + group;
+        requested = PurgeableObject{static_cast<PurgeableState>(state), static_cast<std::uint8_t>(queue),
+                                    (state_in_out & 0x1000U) != 0, (state_in_out & 0x2000U) != 0};
     }
-    const auto alloc_id = address_space.allocation_id_at(address);
-    if (!alloc_id) return kMachKernInvalidAddress;
-    const auto current = context.purgable_state(*alloc_id);
-    if (!current) return kMachKernInvalidArgument;
-    const std::uint32_t old_state = *current;
-    if (control == 0U || control == 3U) { // VM_PURGABLE_SET_STATE / FROM_KERNEL
-        const std::uint32_t base_state = state_in_out & 3U;
-        if (base_state == 3U) { // VM_PURGABLE_DENY
-            context.erase_purgable_allocation(*alloc_id);
-        } else {
-            context.set_purgable_state(*alloc_id, base_state);
-        }
-    }
-    state_in_out = old_state;
+    PurgeableState previous{};
+    const auto result = address_space.purgeable_control(address, requested, previous);
+    if (result.error == VmError::unmapped) return kMachKernInvalidAddress;
+    if (result.error == VmError::protection) return kMachKernProtectionFailure;
+    if (!result) return kMachKernInvalidArgument;
+    state_in_out = static_cast<std::uint32_t>(previous);
     return kMachKernSuccess;
 }
 
@@ -365,7 +368,7 @@ private:
     const bool overwrite = (flags & kMachVmFlagsOverwrite) != 0;
     const bool anywhere = (flags & kMachVmFlagsAnywhere) != 0;
     constexpr std::uint32_t kAllowedMapFlags =
-        kMachVmAliasMask | kMachVmFlagsAnywhere | kMachVmFlagsPurgable | kMachVmFlagsPermanent | kMachVmFlagsOverwrite;
+        kMachVmAliasMask | kMachVmFlagsAnywhere | kMachVmFlagsPermanent | kMachVmFlagsOverwrite;
     if (!size || !backing || (backing_offset & page_mask) != 0 ||
         mask == UINT64_MAX || (mask & (mask + 1)) != 0 ||
         (flags & ~kAllowedMapFlags) != 0 || (overwrite && anywhere) ||
@@ -413,6 +416,7 @@ private:
     constexpr std::uint32_t kAllowedMapFlags =
         kMachVmAliasMask | kMachVmFlagsAnywhere | kMachVmFlagsPurgable | kMachVmFlagsPermanent | kMachVmFlagsOverwrite;
     if (!size || mask == UINT64_MAX || (mask & (mask + 1)) != 0 ||
+        ((flags & kMachVmFlagsPurgable) && *size > kMaxPurgeableBytes) ||
         (flags & ~kAllowedMapFlags) != 0 || (overwrite && anywhere) ||
         (maximum & ~kMachVmProtMask) != 0 || (raw_protection & ~maximum) != 0) {
         return {0, 0, kMachKernInvalidArgument};
@@ -476,6 +480,7 @@ private:
         (void)address_space.unmap(mapped.base, mapped.size);
         return guest_mach_return(state, trap, kMachKernInvalidAddress);
     }
+    if (flags & kMachVmFlagsPurgable) (void)address_space.mark_purgeable(mapped.base);
     return guest_mach_return(state, trap, kMachKernSuccess);
 }
 
@@ -1287,10 +1292,10 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
     wide(6, peak);
     wide(12, current); // internal: materialized guest pages
     wide(14, peak);
-    if (include_purgeable && !context.purgable_states().empty()) {
+    if (include_purgeable) {
         std::uint64_t resident = 0, allocated = 0;
         for (const auto& mapping : vm.mappings()) {
-            if (context.purgable_state(mapping.allocation_id) != 1U) continue;
+            if (!mapping.purgeable || mapping.purgeable->state != PurgeableState::volatile_memory) continue;
             allocated += mapping.size;
             resident += vm.resident_bytes_in(mapping);
         }
@@ -1357,7 +1362,8 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 const std::uint64_t req_sz = read_u32_le(bytes, 40) | (std::uint64_t{read_u32_le(bytes, 44)} << 32);
                 const std::uint32_t flags = read_u32_le(bytes, 48);
                 const auto rounded = round_up_guest_page(req_sz);
-                if (!rounded || (flags & ~(kMachVmAliasMask | kMachVmFlagsAnywhere | kMachVmFlagsPurgable)) != 0U) {
+                if (!rounded || (flags & ~(kMachVmAliasMask | kMachVmFlagsAnywhere | kMachVmFlagsPurgable)) != 0U ||
+                    ((flags & kMachVmFlagsPurgable) && *rounded > kMaxPurgeableBytes)) {
                     ret = kMachKernInvalidArgument;
                 } else {
                     std::uint64_t base = req_addr;
@@ -1374,11 +1380,7 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                         const auto mr = address_space.map(base, *rounded, Protection::read | Protection::write);
                         if (!mr) ret = mr.error == VmError::overlap ? kMachKernNoSpace : kMachKernInvalidArgument;
                         else {
-                            if ((flags & kMachVmFlagsPurgable) != 0U) {
-                                if (const auto alloc_id = address_space.allocation_id_at(base)) {
-                                    context.register_purgable_allocation(*alloc_id);
-                                }
-                            }
+                            if (flags & kMachVmFlagsPurgable) (void)address_space.mark_purgeable(base);
                             allocated_addr = base;
                         }
                     }
@@ -1995,7 +1997,7 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                      (req_max_raw & ~kMachVmProtAllowedBits) == 0U);
                 constexpr auto page_mask = GuestAddressSpace::kPageSize - 1U;
                 const auto rounded = round_up_guest_page(raw_size);
-                if (src_task != context.task_self_port() || !rounded || !prot_valid ||
+                if (src_task != context.task_self_port() || !rounded || !prot_valid || (flags & kMachVmFlagsPurgable) ||
                     (src_addr & page_mask) != 0U || inh > 2U ||
                     *rounded > UINT64_MAX - src_addr || *rounded > 256ULL * 1024ULL * 1024ULL) {
                     status = kMachKernInvalidArgument;
@@ -2143,7 +2145,8 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                     if ((raw_cur & kMachVmProtIsMask) != 0U) cur_prot &= guest_mem->max_permission;
                     if ((raw_max & kMachVmProtIsMask) != 0U) max_prot &= guest_mem->max_permission;
                 }
-                if ((object_port != 0U && host_mem == nullptr && !guest_mem) || word(32) != 0 ||
+                if ((object_port != 0U && (word(72) & kMachVmFlagsPurgable)) ||
+                    (object_port != 0U && host_mem == nullptr && !guest_mem) || word(32) != 0 ||
                     (word(36) & 0xff00ffffU) != 0 || (!has_guest_backing && map_offset != 0U) ||
                     (object_port == 0U && copy_req) || !prot_bits_valid ||
                     (cur_prot & ~max_prot) != 0U || word(96) > 2U) {
@@ -2155,11 +2158,6 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                         mapped = map_backed_mach_range(
                             address_space, wide(48), wide(56), wide(64), word(72), cur_prot, max_prot,
                             guest_mem->backing, guest_mem->backing_offset + map_offset);
-                        if (mapped.status == kMachKernSuccess && (word(72) & kMachVmFlagsPurgable) != 0) {
-                            if (const auto alloc_id = address_space.allocation_id_at(mapped.base)) {
-                                context.register_purgable_allocation(*alloc_id);
-                            }
-                        }
                     }
                 } else {
                     const bool has_backing = (host_mem != nullptr && !host_mem->empty()) ||
@@ -2195,9 +2193,7 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                         }
                     }
                     if (mapped.status == kMachKernSuccess && (word(72) & kMachVmFlagsPurgable) != 0) {
-                        if (const auto alloc_id = address_space.allocation_id_at(mapped.base)) {
-                            context.register_purgable_allocation(*alloc_id);
-                        }
+                        (void)address_space.mark_purgeable(mapped.base);
                     }
                 }
             }
@@ -2325,7 +2321,7 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 const std::uint64_t addr = read_u32_le(bytes, 32) | (std::uint64_t{read_u32_le(bytes, 36)} << 32);
                 const std::uint32_t control = read_u32_le(bytes, 40);
                 pstate = read_u32_le(bytes, 44);
-                ret = apply_purgable_control(address_space, context, addr, control, pstate);
+                ret = apply_purgable_control(address_space, addr, control, pstate);
             }
             std::vector<std::byte> reply(ret == kMachKernSuccess ? 40U : 36U, std::byte{0});
             write_service_reply_header(reply, reply_port, id);
@@ -3243,24 +3239,18 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 write_service_reply_header(reply, reply_port, id);
                 std::copy(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), reply.begin() + 24);
                 write_u32_le(reply, 32U, kMachKernSuccess);
-                std::uint64_t volatile_count = 0U;
-                std::uint64_t obsolete_count = 0U;
-                for (const auto& [addr, state_val] : context.purgable_states()) {
-                    static_cast<void>(addr);
-                    const std::uint32_t st = state_val & 0x3U;
-                    if (st == 1U /* VM_PURGABLE_VOLATILE */) ++volatile_count;
-                    else if (st == 2U /* VM_PURGABLE_EMPTY */) ++obsolete_count;
+                std::array<std::uint64_t, 34> totals{};
+                std::unordered_set<std::uint64_t> seen;
+                for (const auto& mapping : address_space.mappings()) {
+                    if (!mapping.purgeable || mapping.purgeable->state != PurgeableState::volatile_memory) continue;
+                    const auto slot = 2U * mapping.purgeable->queue;
+                    if (seen.insert(mapping.allocation_id).second) ++totals[slot];
+                    totals[slot + 1] += address_space.resident_bytes_in(mapping);
                 }
-                const std::uint64_t volatile_bytes = volatile_count * GuestAddressSpace::kPageSize;
-                const std::uint64_t obsolete_bytes = obsolete_count * GuestAddressSpace::kPageSize;
-                write_u32_le(reply, 36U + 0U, static_cast<std::uint32_t>(volatile_count));
-                write_u32_le(reply, 36U + 4U, static_cast<std::uint32_t>(volatile_count >> 32U));
-                write_u32_le(reply, 36U + 8U, static_cast<std::uint32_t>(volatile_bytes));
-                write_u32_le(reply, 36U + 12U, static_cast<std::uint32_t>(volatile_bytes >> 32U));
-                write_u32_le(reply, 36U + 128U + 0U, static_cast<std::uint32_t>(obsolete_count));
-                write_u32_le(reply, 36U + 128U + 4U, static_cast<std::uint32_t>(obsolete_count >> 32U));
-                write_u32_le(reply, 36U + 128U + 8U, static_cast<std::uint32_t>(obsolete_bytes));
-                write_u32_le(reply, 36U + 128U + 12U, static_cast<std::uint32_t>(obsolete_bytes >> 32U));
+                for (std::size_t i = 0; i < totals.size(); ++i) {
+                    write_u32_le(reply, 36 + 8 * i, static_cast<std::uint32_t>(totals[i]));
+                    write_u32_le(reply, 40 + 8 * i, static_cast<std::uint32_t>(totals[i] >> 32));
+                }
                 if (!context.enqueue_message(reply_port, std::move(reply))) return {kMachSendNoBuffer};
                 return {};
             }
@@ -4814,27 +4804,23 @@ MachTrapDispatchResult dispatch_mach_trap(
         return dispatch_vm_allocate(state, address_space, context, trap_number);
     case kMachTrapVmPurgableControl: {
         if (!valid_task_target(state, context)) {
-            return guest_mach_return(state, trap_number, kMachKernInvalidArgument);
+            return guest_mach_return(state, trap_number, kMachSendInvalidDest);
         }
         const std::uint64_t address = state.x[1];
         const auto control = static_cast<std::uint32_t>(state.x[2]);
         const std::uint64_t state_ptr = state.x[3];
-        if (control == 2U) { // VM_PURGABLE_PURGE_ALL
-            return guest_mach_return(state, trap_number, kMachKernSuccess);
-        }
-        if (control != 0U && control != 1U && control != 3U) {
-            return guest_mach_return(state, trap_number, kMachKernInvalidArgument);
-        }
+        // mach_kernelrpc.c copies the state in even for PURGE_ALL. A failed
+        // copyout after the operation does not undo the object's transition.
         std::array<std::byte, 4> sbytes{};
         if (!address_space.read(state_ptr, sbytes)) {
-            return guest_mach_return(state, trap_number, kMachKernInvalidAddress);
+            return guest_mach_return(state, trap_number, kMachKernMemoryError);
         }
         std::uint32_t pstate = read_u32_le(sbytes, 0);
-        const auto status = apply_purgable_control(address_space, context, address, control, pstate);
+        const auto status = apply_purgable_control(address_space, address, control, pstate);
         if (status != kMachKernSuccess) return guest_mach_return(state, trap_number, status);
         for (std::size_t i = 0; i < 4; ++i) sbytes[i] = static_cast<std::byte>((pstate >> (i * 8U)) & 0xffU);
         if (!address_space.write(state_ptr, sbytes)) {
-            return guest_mach_return(state, trap_number, kMachKernInvalidAddress);
+            return guest_mach_return(state, trap_number, kMachKernMemoryError);
         }
         return guest_mach_return(state, trap_number, kMachKernSuccess);
     }

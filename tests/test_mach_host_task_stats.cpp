@@ -197,7 +197,10 @@ int main() {
         constexpr auto addr = 0x800000ULL;
         if (!vm.map(addr, 3 * page, Protection::read | Protection::write) || !vm.write(addr, body) ||
             !vm.write(addr + 2 * page, body) || !vm.protect_range(addr + page, page, Protection::read)) return fail("volatile setup");
-        mach.set_purgable_state(vm.allocation_id_at(addr).value(), 1);
+        PurgeableState previous{};
+        if (!vm.mark_purgeable(addr) || !vm.purgeable_control(addr, PurgeableObject{PurgeableState::volatile_memory}, previous)) {
+            return fail("set volatile allocation");
+        }
         (void)mach.set_task_phys_footprint_limit_mb(1);
         const auto purgeable = query(23, 93);
         const auto ordinary = query(22, 93);

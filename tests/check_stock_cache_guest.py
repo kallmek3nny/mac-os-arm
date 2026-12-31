@@ -1523,7 +1523,7 @@ def main():
                     "_mach_task_self_", "_mach_port_deallocate",
                     "_mach_vm_allocate", "_mach_vm_deallocate",
                     "_mach_make_memory_entry_64", "_mach_vm_map", "_mach_vm_remap",
-                    "_mach_vm_purgable_control",
+                    "_mach_vm_purgable_control", "_task_purgable_info",
                     "_xpc_shmem_create", "_xpc_shmem_map",
                     "_xpc_dictionary_create", "_xpc_dictionary_set_value",
                     "_xpc_dictionary_get_value", "_xpc_release"]),

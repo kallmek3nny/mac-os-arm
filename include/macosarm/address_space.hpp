@@ -39,6 +39,18 @@ enum class MemoryAdvice {
     normal, random, sequential, will_need, dont_need, free, reusable, reuse, can_reuse, zero,
 };
 
+enum class PurgeableState : std::uint8_t { nonvolatile, volatile_memory, empty };
+struct PurgeableObject {
+    PurgeableState state{};
+    std::uint8_t queue{}; // fifo[0..7], obsolete, lifo[0..7]
+    bool debug_empty{};
+    bool debug_fault{};
+
+    [[nodiscard]] bool faults_on_access() const noexcept {
+        return debug_fault && state != PurgeableState::nonvolatile;
+    }
+};
+
 struct PageStatus {
     bool resident{};
     bool referenced{};
@@ -65,6 +77,9 @@ struct Mapping {
     // Immutable file bytes retained for private mappings. An ordinary guest
     // page shadows the source on its first write.
     std::shared_ptr<const std::byte> private_file{};
+    // Splits preserve the allocation ID. Updates cover all surviving fragments
+    // of that allocation; removing the last mapping removes the state too.
+    std::optional<PurgeableObject> purgeable{};
 };
 
 enum class VmError {
@@ -176,6 +191,10 @@ public:
     // Advice preserves mappings and ownership. Destructive operations preflight
     // the full range; only anonymous local pages can be reclaimed or zeroed.
     [[nodiscard]] VmResult advise_range(std::uint64_t base, std::uint64_t size, MemoryAdvice advice);
+    [[nodiscard]] VmResult mark_purgeable(std::uint64_t base) noexcept;
+    [[nodiscard]] VmResult purgeable_control(std::uint64_t address, std::optional<PurgeableObject> requested,
+                                              PurgeableState& previous) noexcept;
+    void purge_volatile_memory() noexcept;
     // Observes modeled residency without faulting pages in or reading backing.
     [[nodiscard]] PageStatus page_status(std::uint64_t address) const noexcept;
 
@@ -229,6 +248,7 @@ private:
     [[nodiscard]] VmResult copy_out(std::uint64_t address, std::span<std::byte> out) const;
     [[nodiscard]] VmResult copy_into(std::uint64_t address, std::span<const std::byte> bytes, bool guest_write);
     [[nodiscard]] Page& page_for_write(std::uint64_t page_base, const Mapping& mapping, bool full_page);
+    void discard_purgeable_pages(std::optional<std::uint64_t> allocation_id) noexcept;
 
     std::map<std::uint64_t, Mapping> mappings_;
     std::uint64_t next_allocation_id_{1};

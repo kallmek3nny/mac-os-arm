@@ -33,6 +33,11 @@ extern kern_return_t mach_vm_remap(
     vm_prot_t* cur_protection, vm_prot_t* max_protection, vm_inherit_t inheritance);
 extern kern_return_t mach_vm_purgable_control(
     mach_port_t target_task, mach_vm_address_t address, int control, int* state);
+struct vm_purgeable_stat { uint64_t count, size; };
+struct vm_purgeable_info {
+    struct vm_purgeable_stat fifo[8], obsolete, lifo[8];
+};
+extern kern_return_t task_purgable_info(mach_port_t task, struct vm_purgeable_info* info);
 
 typedef void* xpc_object_t;
 extern xpc_object_t xpc_shmem_create(void* region, size_t length);
@@ -53,8 +58,12 @@ extern void xpc_release(xpc_object_t object);
 #define VM_INHERIT_COPY 1
 #define VM_PURGABLE_SET_STATE 0
 #define VM_PURGABLE_GET_STATE 1
+#define VM_PURGABLE_PURGE_ALL 2
 #define VM_PURGABLE_NONVOLATILE 0
 #define VM_PURGABLE_VOLATILE 1
+#define VM_PURGABLE_EMPTY 2
+#define VM_PURGABLE_BEHAVIOR_LIFO 0x40
+#define VM_VOLATILE_GROUP_7 0x700
 
 int main(void) {
     const mach_vm_size_t kPage = 16384ULL;
@@ -143,12 +152,29 @@ int main(void) {
 
     // 4. Stock mach_vm_purgable_control
     mach_vm_address_t purg = 0;
-    if (mach_vm_allocate(self, &purg, kPage, VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE) != 0) return 40;
-    int st = VM_PURGABLE_VOLATILE;
+    if (mach_vm_allocate(self, &purg, 3 * kPage, VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE) != 0) return 40;
+    volatile unsigned char* data = (volatile unsigned char*)purg;
+    data[0] = 0x57;
+    data[2 * kPage] = 0x39;
+    struct vm_purgeable_info before, info;
+    if (task_purgable_info(self, &before)) return 44;
+    int st = VM_PURGABLE_VOLATILE | VM_PURGABLE_BEHAVIOR_LIFO | VM_VOLATILE_GROUP_7;
     if (mach_vm_purgable_control(self, purg, VM_PURGABLE_SET_STATE, &st) != 0 || st != VM_PURGABLE_NONVOLATILE) return 41;
     st = 0;
     if (mach_vm_purgable_control(self, purg, VM_PURGABLE_GET_STATE, &st) != 0 || st != VM_PURGABLE_VOLATILE) return 42;
-    mach_vm_deallocate(self, purg, kPage);
+    if (task_purgable_info(self, &info) || info.lifo[7].count != before.lifo[7].count + 1 ||
+        info.lifo[7].size != before.lifo[7].size + 2 * kPage || data[0] != 0x57 || data[2 * kPage] != 0x39) return 45;
+    if (mach_vm_purgable_control(self, 0, VM_PURGABLE_PURGE_ALL, &st) ||
+        mach_vm_purgable_control(self, purg + kPage, VM_PURGABLE_GET_STATE, &st) || st != VM_PURGABLE_EMPTY) return 46;
+    if (task_purgable_info(self, &info) || info.lifo[7].count || info.lifo[7].size) return 47;
+    st = VM_PURGABLE_VOLATILE;
+    if (mach_vm_purgable_control(self, purg, VM_PURGABLE_SET_STATE, &st) || st != VM_PURGABLE_EMPTY) return 48;
+    st = VM_PURGABLE_NONVOLATILE;
+    if (mach_vm_purgable_control(self, purg, VM_PURGABLE_SET_STATE, &st) || st != VM_PURGABLE_EMPTY ||
+        data[0] || data[kPage] || data[2 * kPage]) return 49;
+    data[kPage] = 0xba;
+    if (mach_vm_purgable_control(self, 0, VM_PURGABLE_PURGE_ALL, &st) || data[kPage] != 0xba) return 50;
+    if (mach_vm_deallocate(self, purg, 3 * kPage)) return 51;
 
     puts("stock mach vm shmem remap ok");
     return 43;

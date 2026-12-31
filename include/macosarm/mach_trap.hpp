@@ -104,6 +104,7 @@ constexpr std::uint32_t kMachKernInvalidArgument = 4;
 constexpr std::uint32_t kMachKernFailure = 5;
 constexpr std::uint32_t kMachKernResourceShortage = 6;
 constexpr std::uint32_t kMachKernNoAccess = 8;
+constexpr std::uint32_t kMachKernMemoryError = 10;
 constexpr std::uint32_t kMachKernAlreadyInSet = 11;
 constexpr std::uint32_t kMachKernNotInSet = 12;
 constexpr std::uint32_t kMachKernNameExists = 13;
@@ -686,7 +687,6 @@ public:
         umask_ = parent.umask_;
         process_priority_ = parent.process_priority_;
         sysv_shm_attachments_ = parent.sysv_shm_attachments_;
-        purgable_states_ = parent.purgable_states_;
         pthread_registration_ = parent.pthread_registration_;
         pthread_registration_preflight_ = parent.pthread_registration_preflight_;
         signals_.actions = parent.signals_.actions;
@@ -796,14 +796,6 @@ public:
     [[nodiscard]] bool retire_worker_thread_identity(MachThreadIdentity identity) noexcept;
     [[nodiscard]] bool is_active_worker_thread_identity(
         MachThreadIdentity identity) const noexcept;
-    void register_purgable_allocation(std::uint64_t allocation_id) { purgable_states_[allocation_id] = 0U; }
-    [[nodiscard]] std::optional<std::uint32_t> purgable_state(std::uint64_t allocation_id) const noexcept {
-        const auto it = purgable_states_.find(allocation_id);
-        return it == purgable_states_.end() ? std::nullopt : std::optional<std::uint32_t>{it->second};
-    }
-    void set_purgable_state(std::uint64_t allocation_id, std::uint32_t state) { purgable_states_[allocation_id] = state; }
-    void erase_purgable_allocation(std::uint64_t allocation_id) noexcept { purgable_states_.erase(allocation_id); }
-
     [[nodiscard]] bool has_thread_port(std::uint32_t port) const noexcept;
     [[nodiscard]] std::optional<MachThreadIdentity> find_thread_by_port(std::uint32_t port) const noexcept;
     void set_thread_inspector(GuestThreadInspector* inspector) noexcept { thread_inspector_ = inspector; }
@@ -1064,9 +1056,6 @@ public:
     [[nodiscard]] bool release_task_identity_token(std::uint32_t port) noexcept {
         return task_identity_tokens_.erase(port) > 0U;
     }
-    [[nodiscard]] const std::unordered_map<std::uint64_t, std::uint32_t>& purgable_states() const noexcept {
-        return purgable_states_;
-    }
     [[nodiscard]] bool deny_attach() const noexcept { return deny_attach_; }
     void set_deny_attach(bool v) noexcept { deny_attach_ = v; }
     [[nodiscard]] bool privexec() const noexcept { return privexec_; }
@@ -1269,7 +1258,6 @@ private:
     std::unordered_map<std::uint64_t, ThreadCancelState> thread_cancel_;
     std::unordered_map<std::uint64_t, std::int32_t> process_iopolicies_;
     std::unordered_map<std::uint64_t, std::unordered_map<std::int32_t, std::int32_t>> thread_iopolicies_;
-    std::unordered_map<std::uint64_t, std::uint32_t> purgable_states_{};
     std::uint32_t task_self_port_{kDefaultTaskSelfPort};
     std::uint32_t thread_self_port_{kDefaultThreadSelfPort};
     std::uint64_t thread_id_{kSyntheticMainThreadId};

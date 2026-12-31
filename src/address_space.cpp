@@ -697,6 +697,90 @@ VmResult GuestAddressSpace::advise_range(std::uint64_t base, std::uint64_t size,
     return {};
 }
 
+VmResult GuestAddressSpace::mark_purgeable(std::uint64_t base) noexcept {
+    const auto it = mappings_.find(base);
+    if (it == mappings_.end()) return {VmError::unmapped};
+    const auto& allocation = it->second;
+    if (!allocation.backing_available || allocation.backing || allocation.source != MappingSource::anonymous ||
+        allocation.purgeable) {
+        return {VmError::not_supported};
+    }
+    for (auto& entry : mappings_) {
+        if (entry.second.allocation_id == allocation.allocation_id) entry.second.purgeable.emplace();
+    }
+    return {};
+}
+
+void GuestAddressSpace::discard_purgeable_pages(std::optional<std::uint64_t> allocation_id) noexcept {
+    // Clearing a small object should not scan all the cache's resident pages.
+    // For large sparse objects and purge-all, walk just the resident pages.
+    bool changed_code = false;
+    if (allocation_id) {
+        std::uint64_t page_count = 0;
+        for (const auto& [base, mapping] : mappings_) {
+            if (mapping.allocation_id == *allocation_id) page_count += mapping.size / kPageSize;
+        }
+        if (page_count < pages_.size()) {
+            for (const auto& [base, mapping] : mappings_) {
+                if (mapping.allocation_id != *allocation_id) continue;
+                for (auto address = base; address < base + mapping.size; address += kPageSize) {
+                    if (pages_.erase(address)) changed_code |= has_protection(mapping.protection, Protection::execute);
+                }
+            }
+            if (changed_code) advance_code_generation();
+            return;
+        }
+    }
+    for (auto it = pages_.begin(); it != pages_.end();) {
+        const auto& mapping = std::prev(mappings_.upper_bound(it->first))->second;
+        const bool discard = allocation_id ? mapping.allocation_id == *allocation_id :
+            mapping.purgeable && mapping.purgeable->state == PurgeableState::volatile_memory;
+        if (!discard) {
+            ++it;
+            continue;
+        }
+        changed_code |= has_protection(mapping.protection, Protection::execute);
+        it = pages_.erase(it);
+    }
+    if (changed_code) advance_code_generation();
+}
+
+void GuestAddressSpace::purge_volatile_memory() noexcept {
+    discard_purgeable_pages(std::nullopt);
+    for (auto& entry : mappings_) {
+        auto& object = entry.second.purgeable;
+        if (object && object->state == PurgeableState::volatile_memory) object->state = PurgeableState::empty;
+    }
+}
+
+VmResult GuestAddressSpace::purgeable_control(std::uint64_t address, std::optional<PurgeableObject> requested,
+                                               PurgeableState& previous) noexcept {
+    auto it = mappings_.upper_bound(address);
+    if (it == mappings_.begin()) return {VmError::unmapped};
+    const auto& mapping = std::prev(it)->second;
+    if (address - mapping.base >= mapping.size) return {VmError::unmapped};
+    if (requested && !has_protection(mapping.protection, Protection::write)) return {VmError::protection};
+    if (!mapping.purgeable) return {VmError::not_supported};
+    previous = mapping.purgeable->state;
+    if (!requested) return {};
+    if (requested->queue >= 17 || requested->state > PurgeableState::empty) return {VmError::not_supported};
+    requested->debug_empty |= mapping.purgeable->debug_empty;
+    requested->debug_fault |= mapping.purgeable->debug_fault;
+    if (requested->state == PurgeableState::volatile_memory &&
+        (previous == PurgeableState::empty || requested->debug_empty)) requested->state = PurgeableState::empty;
+    const bool fault_changed = mapping.purgeable->faults_on_access() != requested->faults_on_access();
+    const auto generation = code_generation_;
+    if (requested->state == PurgeableState::empty) discard_purgeable_pages(mapping.allocation_id);
+    for (auto& entry : mappings_) {
+        if (entry.second.allocation_id != mapping.allocation_id) continue;
+        entry.second.purgeable = requested;
+        if (fault_changed && code_generation_ == generation && has_protection(entry.second.protection, Protection::execute)) {
+            advance_code_generation();
+        }
+    }
+    return {};
+}
+
 PageStatus GuestAddressSpace::page_status(std::uint64_t address) const noexcept {
     auto mapped = mappings_.upper_bound(address);
     if (mapped == mappings_.begin()) return {};
@@ -785,7 +869,9 @@ VmResult GuestAddressSpace::validate_range(
         if (!has_protection(it->second.protection, required)) {
             return {VmError::protection};
         }
-        if (!it->second.backing_available) return {VmError::backing_unavailable};
+        if (!it->second.backing_available || (it->second.purgeable && it->second.purgeable->faults_on_access())) {
+            return {VmError::backing_unavailable};
+        }
         const auto last = std::min(end, it->second.base + it->second.size);
         if (it->second.backing) {
             const auto result = it->second.backing->probe(

@@ -56,7 +56,8 @@ std::uint32_t send_mig(
     st.x[0] = msg_addr;
     st.x[1] = 3U; // MACH_SEND_MSG | MACH_RCV_MSG
     st.x[2] = req.size();
-    st.x[3] = 256U;
+    constexpr std::size_t capacity = 512; // task_purgable_info alone is 308 bytes, before the trailer.
+    st.x[3] = capacity;
     st.x[4] = reply_port;
     st.x[5] = 0U;
     st.x[6] = 0U;
@@ -65,7 +66,7 @@ std::uint32_t send_mig(
     const auto r = dispatch_mach_trap(st, vm, exec, ctx);
     if (!r || st.x[0] != 0U) return static_cast<std::uint32_t>(st.x[0] ? st.x[0] : 997U);
 
-    reply_out.assign(256U, std::byte{0});
+    reply_out.assign(capacity, std::byte{0});
     if (!vm.read(msg_addr, reply_out)) return 996U;
     const std::uint32_t rsize = read_u32(reply_out, 4U);
     if (rsize > reply_out.size()) return 995U;
@@ -134,6 +135,11 @@ int main() {
         write_u32(req, 92U, 0x43U);     // RW | VM_PROT_IS_MASK
         write_u32(req, 96U, 2U);        // VM_INHERIT_NONE
         std::vector<std::byte> rep;
+        write_u32(req, 72, kMachVmFlagsAnywhere | kMachVmFlagsPurgable);
+        if (send_mig(vm, ctx, kMsgBuf, req, rep) || rep.size() != 36 || read_u32(rep, 32) != kMachKernInvalidArgument) {
+            return fail("shared entry cannot become purgeable");
+        }
+        write_u32(req, 72, kMachVmFlagsAnywhere);
         if (send_mig(vm, ctx, kMsgBuf, std::move(req), rep) != 0U || rep.size() != 44U || read_u32(rep, 32U) != 0U) {
             return fail("mach_vm_map shared VM_PROT_IS_MASK failed");
         }
@@ -257,7 +263,7 @@ int main() {
         write_u32(req, 28U, 0U);
         req[38U] = std::byte{kMachMsgTypeCopySend};
         fill_ndr(req, 40U);
-        write_u64(req, 56U, kPage);
+        write_u64(req, 56U, 4 * kPage);
         write_u32(req, 72U, 3U); // ANYWHERE | PURGABLE
         write_u32(req, 88U, 3U);
         write_u32(req, 92U, 3U);
@@ -268,31 +274,120 @@ int main() {
         }
         const std::uint64_t purg_addr = read_u64(rep, 36U);
 
-        // Set state to VOLATILE (1) via MIG 4818
-        std::vector<std::byte> preq(48U, std::byte{0});
-        write_u32(preq, 0U, 0x00001513U); // simple
-        write_u32(preq, 20U, 4818U);
-        fill_ndr(preq, 24U);
-        write_u64(preq, 32U, purg_addr);
-        write_u32(preq, 40U, 0U); // VM_PURGABLE_SET_STATE
-        write_u32(preq, 44U, 1U); // VM_PURGABLE_VOLATILE
-        if (send_mig(vm, ctx, kMsgBuf, std::move(preq), rep) != 0U || rep.size() != 40U ||
-            read_u32(rep, 32U) != 0U || read_u32(rep, 36U) != 0U) {
-            return fail("MIG purgable SET_STATE volatile failed");
-        }
+        const auto mig = [&](std::uint64_t address, std::uint32_t control, std::uint32_t input,
+                             std::uint32_t output, std::uint32_t status = kMachKernSuccess) {
+            std::vector<std::byte> msg(48);
+            write_u32(msg, 0, 0x1513);
+            write_u32(msg, 20, 4818);
+            fill_ndr(msg, 24);
+            write_u64(msg, 32, address);
+            write_u32(msg, 40, control);
+            write_u32(msg, 44, input);
+            return !send_mig(vm, ctx, kMsgBuf, std::move(msg), rep) && rep.size() == (status ? 36U : 40U) &&
+                read_u32(rep, 20) == 4918 && read_u32(rep, 32) == status && (status || read_u32(rep, 36) == output);
+        };
+        const auto queue = [&](std::size_t slot, std::uint64_t count, std::uint64_t bytes) {
+            std::vector<std::byte> msg(24);
+            write_u32(msg, 0, 0x1513);
+            write_u32(msg, 20, 3438);
+            if (send_mig(vm, ctx, kMsgBuf, std::move(msg), rep) || rep.size() != 308 ||
+                read_u32(rep, 20) != 3538 || read_u32(rep, 32)) return false;
+            for (std::size_t i = 0; i < 17; ++i) {
+                if (read_u64(rep, 36 + 16 * i) != (i == slot ? count : 0) ||
+                    read_u64(rep, 44 + 16 * i) != (i == slot ? bytes : 0)) return false;
+            }
+            return true;
+        };
+        const auto trap = [&](std::uint64_t address, std::uint32_t control, std::uint64_t ptr, std::uint32_t task) {
+            CpuState st{};
+            st.x[0] = task;
+            st.x[1] = address;
+            st.x[2] = control;
+            st.x[3] = ptr;
+            st.x[16] = static_cast<std::uint64_t>(kMachTrapVmPurgableControl);
+            const ExecutionResult exec{StopReason::supervisor_call, 1U, kDarwinSvcImmediate, VmError::none};
+            return dispatch_mach_trap(st, vm, exec, ctx) ? st.x[0] : UINT64_MAX;
+        };
+        const auto fast = [&](std::uint64_t address, std::uint32_t control, std::uint32_t input,
+                              std::uint32_t output, std::uint32_t status = kMachKernSuccess) {
+            std::array<std::byte, 4> bytes{};
+            write_u32(bytes, 0, input);
+            constexpr auto ptr = kMsgBuf + 1024;
+            return vm.write(ptr, bytes) && trap(address, control, ptr, ctx.task_self_port()) == status &&
+                vm.read(ptr, bytes) && read_u32(bytes, 0) == (status ? input : output);
+        };
 
-        // Get state via MIG 4818 -> should report VOLATILE (1)
-        preq.assign(48U, std::byte{0});
-        write_u32(preq, 0U, 0x00001513U);
-        write_u32(preq, 20U, 4818U);
-        fill_ndr(preq, 24U);
-        write_u64(preq, 32U, purg_addr);
-        write_u32(preq, 40U, 1U); // VM_PURGABLE_GET_STATE
-        write_u32(preq, 44U, 0U);
-        if (send_mig(vm, ctx, kMsgBuf, std::move(preq), rep) != 0U || rep.size() != 40U ||
-            read_u32(rep, 32U) != 0U || read_u32(rep, 36U) != 1U) {
-            return fail("MIG purgable GET_STATE != VOLATILE");
+        const auto last = purg_addr + 3 * kPage;
+        constexpr auto rw = Protection::read | Protection::write;
+        if (!vm.write(purg_addr, seed0) || !vm.write(last, seed1) ||
+            !vm.protect_range(purg_addr + kPage, kPage, Protection::read) ||
+            !mig(purg_addr + 11, 0, 0x10311, 0) || !fast(last, 1, UINT32_MAX, 1) || !queue(3, 1, 2 * kPage)) {
+            return fail("FIFO group counts one split object, only resident bytes; GET strips input flags");
         }
+        if (!mig(purg_addr + kPage, 1, 0, 1) || !fast(purg_addr + kPage, 0, 2, 0, kMachKernProtectionFailure) ||
+            !mig(last, 0, 3, 0, kMachKernInvalidArgument) || !fast(last, 0, 4, 0, kMachKernInvalidArgument) ||
+            !mig(last, 0, 0x800, 0, kMachKernInvalidArgument) || !fast(last, 3, 1, 0, kMachKernInvalidArgument) ||
+            !mig(last, 4, 1, 0, kMachKernInvalidArgument) || !fast(0, 1, 0, 0, kMachKernInvalidAddress) ||
+            !mig(shared_view, 1, 0, 0, kMachKernInvalidArgument) || !queue(3, 1, 2 * kPage)) {
+            return fail("invalid controls, reserved bits, DENY and unwritable target leave queue intact");
+        }
+        if (!fast(last, 0, 0x741, 1) || !queue(16, 1, 2 * kPage) || !mig(last, 0, 0x761, 1) ||
+            !queue(8, 1, 2 * kPage)) return fail("LIFO group 7 and obsolete queue migration");
+
+        auto child = vm.clone();
+        child.purge_volatile_memory();
+        PurgeableState previous{};
+        std::array<std::byte, 4> rd{}, zeros{};
+        if (!child.purgeable_control(last, std::nullopt, previous) || previous != PurgeableState::empty ||
+            !child.read(last, rd) || rd != zeros || child.resident_bytes() + 2 * kPage != vm.resident_bytes() ||
+            !vm.read(last, rd) || rd != seed1 || !queue(8, 1, 2 * kPage)) return fail("fork purge isolation");
+
+        if (!vm.unmap_range(purg_addr + 2 * kPage, kPage) || !vm.map(purg_addr + 2 * kPage, kPage, rw) ||
+            !vm.write(purg_addr + 2 * kPage, seed0) || !queue(8, 1, 2 * kPage)) return fail("replace middle page");
+        if (trap(0, 2, 0, ctx.task_self_port()) != kMachKernMemoryError ||
+            trap(last, 0, kMsgBuf, 0) != kMachSendInvalidDest || !queue(8, 1, 2 * kPage)) return fail("trap copyin");
+        const auto peak = vm.peak_resident_bytes();
+        if (!fast(0, 2, 0xabcdef, 0xabcdef) || !queue(0, 0, 0) || !mig(last, 1, 0, 2) ||
+            vm.page_status(last).resident || vm.peak_resident_bytes() != peak ||
+            !vm.read(purg_addr, rd) || rd != zeros || !vm.read(last, rd) || rd != zeros ||
+            !vm.read(purg_addr + 2 * kPage, rd) || rd != seed0) return fail("purge-all preserves replacement and peak");
+        if (!mig(last, 0, 1, 2) || !fast(purg_addr, 1, 0, 2) || !queue(0, 0, 0) || !fast(last, 0, 0, 2) ||
+            !vm.write(last, seed1) || !mig(0, 2, 17, 17) || !vm.read(last, rd) || rd != seed1) {
+            return fail("EMPTY remains until NONVOLATILE, which survives purge-all");
+        }
+        // Read-only state pointer: XNU performs SET after copyin and before the failed copyout.
+        std::array<std::byte, 4> state{};
+        write_u32(state, 0, 1);
+        if (!vm.load_bytes(purg_addr + kPage, state) || trap(last, 0, purg_addr + kPage, ctx.task_self_port()) != kMachKernMemoryError ||
+            !queue(0, 1, 2 * kPage) || !mig(purg_addr, 0, 2, 1) || vm.page_status(last).resident ||
+            !fast(last, 0, 0x1000, 2) || !vm.write(last, seed1) || !fast(last, 0, 1, 0) ||
+            !mig(last, 1, 0, 2) || vm.page_status(last).resident) return fail("copyout order, explicit EMPTY, sticky DEBUG_EMPTY");
+        if (!vm.unmap_range(purg_addr, 4 * kPage) || !vm.map(purg_addr, kPage, rw) ||
+            !mig(purg_addr, 1, 0, 0, kMachKernInvalidArgument)) return fail("replacement does not inherit purgeability");
+
+        // A sparse executable object allocated by the fast mach_vm_map path.
+        CpuState st{};
+        st.x[0] = ctx.task_self_port();
+        st.x[1] = kMsgBuf + 2048;
+        st.x[2] = 1ULL << 36;
+        st.x[4] = kMachVmFlagsAnywhere | kMachVmFlagsPurgable;
+        st.x[5] = 7;
+        st.x[16] = static_cast<std::uint64_t>(kMachTrapVmMap);
+        const ExecutionResult exec{StopReason::supervisor_call, 1U, kDarwinSvcImmediate, VmError::none};
+        std::array<std::byte, 8> mapped{};
+        if (!dispatch_mach_trap(st, vm, exec, ctx) || st.x[0] || !vm.read(kMsgBuf + 2048, mapped)) return fail("fast VM map");
+        const auto base = read_u64(mapped, 0);
+        const auto end = base + (1ULL << 36) - kPage;
+        if (!vm.write(end, seed0) || !mig(base, 0, 1, 0) || !queue(0, 1, kPage)) return fail("sparse executable setup");
+        const auto gen = vm.code_generation();
+        if (!fast(end, 0, 2, 1) || vm.code_generation() == gen || !vm.fetch_code(end, rd) || rd != zeros ||
+            !fast(end, 0, 0, 2) || !vm.write(end, seed1)) return fail("discard executable bytes invalidates translations");
+        const auto live = vm.code_generation();
+        if (!mig(base, 0, 0x2001, 0) || vm.code_generation() == live || vm.read(end, rd) || vm.write(end, seed0) ||
+            vm.fetch_code(end, rd) || !vm.probe_mapped(end, kPage) || !fast(end, 0, 0, 1) ||
+            !vm.fetch_code(end, rd) || rd != seed1 || !fast(end, 0, 1, 0) || !mig(0, 2, 0, 0) ||
+            vm.read(end, rd) || !fast(end, 0, 0, 2) || !vm.read(end, rd) || rd != zeros) return fail("sticky DEBUG_FAULT");
+        if (!mig(end, 0, 1, 0) || !vm.unmap_range(base, 1ULL << 36) || !queue(0, 0, 0)) return fail("unmap retires queue entry");
     }
 
     return 0;
