@@ -2349,7 +2349,7 @@ def main():
                 "appkit_metal_probe.m" if args.appkit_metal else
                 ("metal_compute_probe.m" if args.metal_compute else
                  ("metal_shaders_probe.m" if args.metal_shaders else "metal_probe.m")))
-            compiler.extend(["-fno-objc-exceptions"])
+            compiler.extend(["-fno-objc-exceptions", "-fblocks"])
             # Compile the MacOSArmMetal.bundle ARM64 Metal driver plugin into /System/Library/Extensions!
             bundle_dir = root / "System" / "Library" / "Extensions" / "MacOSArmMetal.bundle" / "Contents"
             (bundle_dir / "MacOS").mkdir(parents=True, exist_ok=True)
@@ -2370,9 +2370,10 @@ def main():
             plugin_stubs = [
                 write_stub(root, "/usr/lib/libSystem.B.dylib", [
                     "_mach_task_self_", "_malloc", "_realloc", "_free", "_memcpy", "_strlen", "_strstr",
-                    "_open", "_read", "_close", "_dispatch_data_create_map", "_dispatch_release"]),
+                    "_open", "_read", "_close", "_dispatch_data_create_map", "_dispatch_release", "__Block_copy", "__Block_release"]),
                 write_stub(root, "/usr/lib/libobjc.A.dylib", [
-                    "_objc_alloc", "_objc_alloc_init", "_objc_release", "_objc_msgSend", "_objc_msgSendSuper2", "__objc_empty_cache",
+                    "_objc_alloc", "_objc_alloc_init", "_objc_release", "_objc_retain", "_objc_autorelease",
+                    "_objc_msgSend", "_objc_msgSendSuper2", "__objc_empty_cache",
                     "_OBJC_CLASS_$_NSObject", "_OBJC_METACLASS_$_NSObject"]),
                 write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
                     "_OBJC_CLASS_$_NSString"]),
@@ -2509,9 +2510,9 @@ def main():
                 ]
             else:
                 stubs = [
-                    write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_strncmp"]),
+                    write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_strncmp", "__NSConcreteStackBlock", "__NSConcreteGlobalBlock"]),
                     write_stub(root, "/usr/lib/libobjc.A.dylib", [
-                        "_objc_alloc_init", "_objc_msgSend", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
+                        "_objc_alloc_init", "_objc_msgSend", "_objc_release", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
                     write_stub(root, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", [
                         "_CFDictionaryCreateMutable", "_CFDictionarySetValue", "_CFNumberCreate", "_CFRelease",
                         "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks"]),

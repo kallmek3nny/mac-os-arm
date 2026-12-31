@@ -80,6 +80,7 @@ extern int strncmp(const char *, const char *, size_t);
 @end
 
 @protocol GuestMTLTexture
+- (void)release;
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(size_t)level withBytes:(const void *)bytes bytesPerRow:(size_t)bpr;
 @end
 
@@ -340,8 +341,8 @@ int main(void) {
     [blit copyFromBuffer:bout sourceOffset:0 toBuffer:bcopy destinationOffset:0 size:sizeof(x_data)];
     // Upload with a padded pitch, move a rectangle between two textures,
     // then read into a nonzero buffer offset with a different row pitch.
-    id tileA = [dev newTextureWithDescriptor:checkerDesc];
-    id tileB = [dev newTextureWithDescriptor:checkerDesc];
+    id<GuestMTLTexture> tileA = [dev newTextureWithDescriptor:checkerDesc];
+    id<GuestMTLTexture> tileB = [dev newTextureWithDescriptor:checkerDesc];
     id<GuestMTLBuffer> upload = [dev newBufferWithLength:1024 options:0];
     id<GuestMTLBuffer> download = [dev newBufferWithLength:1024 options:0];
     if (!tileA || !tileB || !upload || !download) return 23;
@@ -358,6 +359,8 @@ int main(void) {
                sourceSize:(MTLSize){2, 2, 1} toBuffer:download destinationOffset:256 destinationBytesPerRow:512
   destinationBytesPerImage:0];
     [blit endEncoding];
+    [tileA release];
+    [tileB release];
 
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     MTLRenderPassColorAttachmentDescriptor *att0 = [[rpd colorAttachments] objectAtIndexedSubscript:0];

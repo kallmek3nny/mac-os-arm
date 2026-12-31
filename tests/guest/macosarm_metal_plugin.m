@@ -17,6 +17,8 @@ extern uint32_t IOSurfaceGetID(void *surface);
 extern void *malloc(size_t n);
 extern void *realloc(void *p, size_t n);
 extern void free(void *p);
+extern void *_Block_copy(const void *block);
+extern void _Block_release(const void *block);
 extern void *memcpy(void *dst, const void *src, size_t n);
 extern size_t strlen(const char *s);
 extern const char *strstr(const char *hay, const char *needle);
@@ -38,6 +40,9 @@ typedef struct { size_t location, length; } NSRange;
 }
 + (id)alloc;
 - (id)init;
+- (id)retain;
+- (id)autorelease;
+- (void)release;
 - (void)dealloc;
 @end
 
@@ -491,6 +496,36 @@ static void cmd_f32(CmdBuf *c, float v) {
 @end
 
 // ---------- Encoders ----------
+typedef void (^CommandHandler)(id);
+typedef struct HandlerNode {
+    CommandHandler callback;
+    struct HandlerNode *next;
+} HandlerNode;
+
+static BOOL append_handler(HandlerNode **list, CommandHandler callback) {
+    if (!callback) return NO;
+    HandlerNode *node = (HandlerNode *)malloc(sizeof(*node));
+    if (!node) return NO;
+    node->callback = (CommandHandler)_Block_copy(callback);
+    if (!node->callback) { free(node); return NO; }
+    node->next = 0;
+    while (*list) list = &(*list)->next;
+    *list = node;
+    return YES;
+}
+
+static void drain_handlers(HandlerNode **list, id command) {
+    HandlerNode *node = *list;
+    *list = 0;
+    while (node) {
+        HandlerNode *next = node->next;
+        if (command) node->callback(command);
+        _Block_release(node->callback);
+        free(node);
+        node = next;
+    }
+}
+
 @interface MacOSArmMTLCommandBuffer : NSObject {
     uint32_t _connect;
     CmdBuf _cmds;
@@ -498,8 +533,16 @@ static void cmd_f32(CmdBuf *c, float v) {
     id _presentDrawable;
     id _device;
     id _queue;
+    BOOL _retainResources;
+    id *_resources;
+    size_t _resourceCount, _resourceCapacity;
+    HandlerNode *_scheduled, *_completed;
 }
-- (id)initWithConnect:(uint32_t)conn device:(id)dev queue:(id)q;
+- (id)initWithConnect:(uint32_t)conn device:(id)dev queue:(id)q retained:(BOOL)retained;
+- (BOOL)retainedReferences;
+- (void)holdResource:(id)resource;
+- (void)addScheduledHandler:(CommandHandler)callback;
+- (void)addCompletedHandler:(CommandHandler)callback;
 - (CmdBuf *)cmdStream;
 - (id)device;
 - (id)commandQueue;
@@ -556,10 +599,12 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
 @implementation MacOSArmMTLBlitEncoder
 - (id)initWithCommandBuffer:(MacOSArmMTLCommandBuffer *)cb {
     self = [super init];
-    if (self) _cb = cb;
+    if (self) _cb = [cb retain];
     return self;
 }
+- (void)dealloc { [_cb release]; [super dealloc]; }
 - (void)fillBuffer:(id)buf range:(NSRange)range value:(uint8_t)val {
+    [_cb holdResource:buf];
     CmdBuf *c = [_cb cmdStream];
     cmd_u32(c, kGpuCmdBlitFillBuffer);
     cmd_u32(c, 8 + 24);
@@ -569,6 +614,7 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
     cmd_u64(c, (uint64_t)range.length);
 }
 - (void)copyFromBuffer:(id)src sourceOffset:(size_t)so toBuffer:(id)dst destinationOffset:(size_t)doff size:(size_t)sz {
+    [_cb holdResource:src]; [_cb holdResource:dst];
     CmdBuf *c = [_cb cmdStream];
     cmd_u32(c, kGpuCmdBlitCopyBuffer);
     cmd_u32(c, 8 + 32);
@@ -582,6 +628,7 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
             sourceSize:(MTLSize)sz toTexture:(id)dst destinationSlice:(size_t)slice destinationLevel:(size_t)level
      destinationOrigin:(MTLOrigin)origin {
     (void)bpi;
+    [_cb holdResource:src]; [_cb holdResource:dst];
     blit_region([_cb cmdStream], kGpuCmdBlitCopyBufferToTexture, [(MacOSArmMTLBuffer *)src gpuBufferID],
                 [(MacOSArmMTLTexture *)dst gpuTextureID], so, bpr, origin, sz, slice, level);
 }
@@ -589,12 +636,14 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
              sourceSize:(MTLSize)sz toBuffer:(id)dst destinationOffset:(size_t)off destinationBytesPerRow:(size_t)bpr
  destinationBytesPerImage:(size_t)bpi {
     (void)bpi;
+    [_cb holdResource:src]; [_cb holdResource:dst];
     blit_region([_cb cmdStream], kGpuCmdBlitCopyTextureToBuffer, [(MacOSArmMTLBuffer *)dst gpuBufferID],
                 [(MacOSArmMTLTexture *)src gpuTextureID], off, bpr, origin, sz, slice, level);
 }
 - (void)copyFromTexture:(id)src sourceSlice:(size_t)ss sourceLevel:(size_t)sl sourceOrigin:(MTLOrigin)so
              sourceSize:(MTLSize)sz toTexture:(id)dst destinationSlice:(size_t)ds destinationLevel:(size_t)dl
       destinationOrigin:(MTLOrigin)dest {
+    [_cb holdResource:src]; [_cb holdResource:dst];
     blit_region([_cb cmdStream], kGpuCmdBlitCopyTexture, [(MacOSArmMTLTexture *)src gpuTextureID],
                 [(MacOSArmMTLTexture *)dst gpuTextureID], so.x, so.y, dest, sz, ss | ds | so.z, sl | dl);
 }
@@ -629,7 +678,7 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
 - (id)initWithCommandBuffer:(MacOSArmMTLCommandBuffer *)cb {
     self = [super init];
     if (self) {
-        _cb = cb;
+        _cb = [cb retain];
         _kernelID = 0;
         for (int i = 0; i < 8; ++i) { _buffers[i] = 0; _bufferOffsets[i] = 0; }
         for (int i = 0; i < 4; ++i) _textures[i] = 0;
@@ -637,11 +686,14 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
     }
     return self;
 }
+- (void)dealloc { [_cb release]; [super dealloc]; }
 - (void)setComputePipelineState:(id)state {
+    [_cb holdResource:state];
     _kernelID = [(MacOSArmMTLComputePipelineState *)state gpuKernelID];
 }
 - (void)setBuffer:(id)buf offset:(size_t)off atIndex:(size_t)idx {
     if (idx >= 8) return;
+    [_cb holdResource:buf];
     _buffers[idx] = buf ? [(MacOSArmMTLBuffer *)buf gpuBufferID] : 0;
     _bufferOffsets[idx] = buf ? off : 0;
 }
@@ -649,7 +701,9 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
     if (idx < 8 && _buffers[idx]) _bufferOffsets[idx] = off;
 }
 - (void)setTexture:(id)tex atIndex:(size_t)idx {
-    if (idx < 4) _textures[idx] = tex ? [(MacOSArmMTLTexture *)tex gpuTextureID] : 0;
+    if (idx >= 4) return;
+    [_cb holdResource:tex];
+    _textures[idx] = tex ? [(MacOSArmMTLTexture *)tex gpuTextureID] : 0;
 }
 - (void)setBytes:(const void *)bytes length:(size_t)len atIndex:(size_t)idx {
     if (!bytes || len == 0) return;
@@ -738,7 +792,7 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
 - (id)initWithCommandBuffer:(MacOSArmMTLCommandBuffer *)cb descriptor:(id)desc {
     self = [super init];
     if (self) {
-        _cb = cb;
+        _cb = [cb retain];
         _vertexBufID = 0;
         _vertexOffset = 0;
         _vertexStride = 32;
@@ -751,6 +805,7 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
         id attachments = [(MTLRenderPassDescriptorLike *)desc colorAttachments];
         id att0 = [(MTLRenderPassAttachmentsLike *)attachments objectAtIndexedSubscript:0];
         id tex = [(MTLRenderPassAttachmentLike *)att0 texture];
+        [_cb holdResource:tex];
         unsigned long load = [(MTLRenderPassAttachmentLike *)att0 loadAction];
         MTLClearColor cc = [(MTLRenderPassAttachmentLike *)att0 clearColor];
         CmdBuf *c = [_cb cmdStream];
@@ -767,6 +822,7 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
     }
     return self;
 }
+- (void)dealloc { [_cb release]; [super dealloc]; }
 - (void)emitFragmentState {
     CmdBuf *c = [_cb cmdStream];
     cmd_u32(c, kGpuCmdRenderSetFragmentState);
@@ -780,11 +836,13 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
     cmd_f32(c, _fragTint[3]);
 }
 - (void)setRenderPipelineState:(id)state {
+    [_cb holdResource:state];
     _pipelineID = state ? [(MacOSArmMTLRenderPipelineState *)state gpuPipelineID] : 0;
     _flags = state ? [(MacOSArmMTLRenderPipelineState *)state gpuFlags] : 1;
     _vertexStride = state ? [(MacOSArmMTLRenderPipelineState *)state gpuVertexStride] : 32;
 }
 - (void)setVertexBuffer:(id)buf offset:(size_t)off atIndex:(size_t)idx {
+    if (idx <= 1) [_cb holdResource:buf];
     if (idx == 0) {
         _vertexBufID = buf ? [(MacOSArmMTLBuffer *)buf gpuBufferID] : 0;
         _vertexOffset = (uint32_t)off;
@@ -794,6 +852,7 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
 }
 - (void)setFragmentTexture:(id)tex atIndex:(size_t)idx {
     if (idx == 0) {
+        [_cb holdResource:tex];
         _fragTexID = tex ? [(MacOSArmMTLTexture *)tex gpuTextureID] : 0;
         if (_fragTexID != 0) _vertexStride = 40;
     }
@@ -823,6 +882,7 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
 - (void)drawIndexedPrimitives:(unsigned long)type indexCount:(size_t)indexCount
                     indexType:(unsigned long)indexType indexBuffer:(id)indexBuffer
             indexBufferOffset:(size_t)indexBufferOffset {
+    [_cb holdResource:indexBuffer];
     [self emitFragmentState];
     uint32_t stride = _vertexStride ? _vertexStride : 32;
     uint32_t itype = (indexType == 0UL /* MTLIndexTypeUInt16 */) ? 1U : 2U;
@@ -854,7 +914,7 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
 @end
 
 @implementation MacOSArmMTLCommandBuffer
-- (id)initWithConnect:(uint32_t)conn device:(id)dev queue:(id)q {
+- (id)initWithConnect:(uint32_t)conn device:(id)dev queue:(id)q retained:(BOOL)retained {
     self = [super init];
     if (self) {
         _connect = conn;
@@ -865,28 +925,59 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
         _status = 0; // MTLCommandBufferStatusNotEnqueued
         _presentDrawable = 0;
         _device = dev;
-        _queue = q;
+        _queue = [q retain];
+        _retainResources = retained;
     }
     return self;
 }
 - (CmdBuf *)cmdStream { return &_cmds; }
 - (id)device { return _device; }
 - (id)commandQueue { return _queue; }
-- (id)blitCommandEncoder { return [[MacOSArmMTLBlitEncoder alloc] initWithCommandBuffer:self]; }
-- (id)computeCommandEncoder { return [[MacOSArmMTLComputeEncoder alloc] initWithCommandBuffer:self]; }
+- (BOOL)retainedReferences { return _retainResources; }
+- (void)holdResource:(id)resource {
+    if (!resource || !_retainResources || _status >= 2 || _cmds.invalid) return;
+    for (size_t i = 0; i < _resourceCount; ++i) if (_resources[i] == resource) return;
+    if (_resourceCount == _resourceCapacity) {
+        if (_resourceCapacity > SIZE_MAX / (2 * sizeof(id))) { _cmds.invalid = YES; return; }
+        size_t capacity = _resourceCapacity ? 2 * _resourceCapacity : 16;
+        id *items = (id *)realloc(_resources, capacity * sizeof(id));
+        if (!items) { _cmds.invalid = YES; return; }
+        _resources = items;
+        _resourceCapacity = capacity;
+    }
+    _resources[_resourceCount++] = [resource retain];
+}
+- (void)releaseResources {
+    _presentDrawable = 0;
+    while (_resourceCount) [_resources[--_resourceCount] release];
+    free(_resources);
+    _resources = 0;
+    _resourceCapacity = 0;
+}
+- (void)addScheduledHandler:(CommandHandler)callback {
+    if (_status < 2 && !append_handler(&_scheduled, callback)) _cmds.invalid = YES;
+}
+- (void)addCompletedHandler:(CommandHandler)callback {
+    if (_status < 2 && !append_handler(&_completed, callback)) _cmds.invalid = YES;
+}
+- (id)blitCommandEncoder { return [[[MacOSArmMTLBlitEncoder alloc] initWithCommandBuffer:self] autorelease]; }
+- (id)computeCommandEncoder { return [[[MacOSArmMTLComputeEncoder alloc] initWithCommandBuffer:self] autorelease]; }
 - (id)renderCommandEncoderWithDescriptor:(id)desc {
-    return [[MacOSArmMTLRenderEncoder alloc] initWithCommandBuffer:self descriptor:desc];
+    return [[[MacOSArmMTLRenderEncoder alloc] initWithCommandBuffer:self descriptor:desc] autorelease];
 }
 - (void)presentTexture:(id)texture {
+    [self holdResource:texture];
     cmd_u32(&_cmds, kGpuCmdPresentTexture);
     cmd_u32(&_cmds, 12);
     cmd_u32(&_cmds, texture ? [(MacOSArmMTLTexture *)texture gpuTextureID] : 0);
 }
 - (void)presentDrawable:(id)drawable {
+    [self holdResource:drawable];
     _presentDrawable = drawable;
     if (drawable) {
         id tex = [(MTLDrawableLike *)drawable texture];
         if (tex) {
+            [self holdResource:tex];
             cmd_u32(&_cmds, kGpuCmdPresentDrawable);
             cmd_u32(&_cmds, 12);
             cmd_u32(&_cmds, [(MacOSArmMTLTexture *)tex gpuTextureID]);
@@ -905,16 +996,27 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
     if (_status == 0UL) _status = 1UL;
 }
 - (void)commit {
-    if (_cmds.invalid) { _status = 5UL; return; }
-    uint64_t out_s[1] = {0};
-    uint32_t out_cnt = 1;
-    int kr = IOConnectCallMethod(
-        _connect, kGpuMethodSubmitCommandBuffer, 0, 0,
-        _cmds.data, _cmds.size, out_s, &out_cnt, 0, 0);
-    _status = (kr == 0) ? 4UL /* MTLCommandBufferStatusCompleted */ : 5UL /* Error */;
-    if (kr == 0 && _presentDrawable) {
-        [(MTLDrawableLike *)_presentDrawable present];
+    if (_status >= 2) return;
+    // Submission is synchronous. Keep the command and resources alive while
+    // client blocks run, including callbacks that release their own references.
+    [self retain];
+    _status = 2; // committed
+    if (_cmds.invalid) {
+        _status = 5;
+        drain_handlers(&_scheduled, 0);
+    } else {
+        _status = 3; // scheduled
+        drain_handlers(&_scheduled, self);
+        uint64_t out_s[1] = {0};
+        uint32_t out_cnt = 1;
+        int kr = _cmds.size ? IOConnectCallMethod(_connect, kGpuMethodSubmitCommandBuffer, 0, 0,
+            _cmds.data, _cmds.size, out_s, &out_cnt, 0, 0) : 0;
+        if (kr == 0 && _presentDrawable) [(MTLDrawableLike *)_presentDrawable present];
+        _status = kr == 0 ? 4UL : 5UL;
     }
+    drain_handlers(&_completed, self);
+    [self releaseResources];
+    [self release];
 }
 - (void)waitUntilScheduled {}
 - (void)waitUntilCompleted {}
@@ -922,6 +1024,10 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
 - (void)setLabel:(id)l { (void)l; }
 - (unsigned long)status { return _status; }
 - (void)dealloc {
+    drain_handlers(&_scheduled, 0);
+    drain_handlers(&_completed, 0);
+    [self releaseResources];
+    [_queue release];
     if (_cmds.data) free(_cmds.data);
     [super dealloc];
 }
@@ -935,16 +1041,21 @@ static void blit_region(CmdBuf *cmd, uint32_t op, uint32_t src, uint32_t dst, si
 - (id)initWithConnect:(uint32_t)conn device:(id)dev;
 - (id)device;
 - (id)commandBuffer;
+- (id)commandBufferWithUnretainedReferences;
 @end
 
 @implementation MacOSArmMTLCommandQueue
 - (id)initWithConnect:(uint32_t)conn device:(id)dev {
     self = [super init];
-    if (self) { _connect = conn; _device = dev; }
+    if (self) { _connect = conn; _device = [dev retain]; }
     return self;
 }
 - (id)device { return _device; }
-- (id)commandBuffer { return [[MacOSArmMTLCommandBuffer alloc] initWithConnect:_connect device:_device queue:self]; }
+- (id)commandBuffer { return [[[MacOSArmMTLCommandBuffer alloc] initWithConnect:_connect device:_device queue:self retained:YES] autorelease]; }
+- (id)commandBufferWithUnretainedReferences {
+    return [[[MacOSArmMTLCommandBuffer alloc] initWithConnect:_connect device:_device queue:self retained:NO] autorelease];
+}
+- (void)dealloc { [_device release]; [super dealloc]; }
 @end
 
 // Stock MTLTextureDescriptor accessors.

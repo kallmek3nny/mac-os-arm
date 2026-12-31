@@ -47,6 +47,7 @@ typedef struct {
 
 @protocol GuestMTLBuffer
 - (void *)contents;
+- (void)release;
 @end
 
 @protocol GuestMTLTexture
@@ -66,12 +67,19 @@ typedef struct {
 
 @protocol GuestMTLCommandBuffer
 - (id<GuestMTLComputeEncoder>)computeCommandEncoder;
+- (signed char)retainedReferences;
+- (void)addScheduledHandler:(void (^)(id<GuestMTLCommandBuffer>))handler;
+- (void)addCompletedHandler:(void (^)(id<GuestMTLCommandBuffer>))handler;
+- (unsigned long)status;
+- (void)enqueue;
 - (void)commit;
+- (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
 @end
 
 @protocol GuestMTLCommandQueue
 - (id<GuestMTLCommandBuffer>)commandBuffer;
+- (id<GuestMTLCommandBuffer>)commandBufferWithUnretainedReferences;
 @end
 
 @protocol GuestMTLLibrary
@@ -101,6 +109,13 @@ static int fail(const char *msg) {
 }
 
 static float my_fabs(float x) { return x < 0.0f ? -x : x; }
+
+// Register stack blocks in a different frame to exercise block copying.
+__attribute__((noinline)) static void observe(id<GuestMTLCommandBuffer> cmd, unsigned long *events) {
+    [cmd addScheduledHandler:^(id<GuestMTLCommandBuffer> el) { *events = *events * 10 + [el status]; }];
+    [cmd addCompletedHandler:^(id<GuestMTLCommandBuffer> el) { *events = *events * 10 + [el status]; }];
+    [cmd addCompletedHandler:^(id<GuestMTLCommandBuffer> el) { *events = *events * 10 + [el status] + 1; }];
+}
 
 int main(void) {
     void *pool = objc_autoreleasePoolPush();
@@ -205,6 +220,11 @@ int main(void) {
 
     // Encode all five dispatches in one command buffer.
     id<GuestMTLCommandBuffer> cb = [queue commandBuffer];
+    unsigned long events = 0;
+    if (![cb retainedReferences] || [cb status]) return fail("command buffer defaults");
+    observe(cb, &events);
+    [cb enqueue];
+    if ([cb status] != 1 || events) return fail("enqueue did not defer work");
     id<GuestMTLComputeEncoder> enc = [cb computeCommandEncoder];
 
     [enc setComputePipelineState:psoGemm];
@@ -243,8 +263,32 @@ int main(void) {
     [enc dispatchThreads:surfaceGrid threadsPerThreadgroup:tg1];
 
     [enc endEncoding];
+    // Earlier bindings must survive both rebinding and caller release.
+    [bA release]; [bB release]; [bUIn release]; [bRays release]; [bXY release]; [bRGB release];
     [cb commit];
+    [cb waitUntilScheduled];
     [cb waitUntilCompleted];
+    if (events != 345 || [cb status] != 4) return fail("scheduled and completed handler order");
+
+    id<GuestMTLCommandBuffer> empty = [queue commandBufferWithUnretainedReferences];
+    if (!empty || [empty retainedReferences]) return fail("unretained command buffer");
+    events = 0;
+    observe(empty, &events);
+    [empty commit];
+    [empty waitUntilCompleted];
+    if (events != 345) return fail("empty submission callbacks");
+
+    id<GuestMTLCommandBuffer> rejected = [queue commandBuffer];
+    id<GuestMTLComputeEncoder> invalid = [rejected computeCommandEncoder];
+    [invalid setComputePipelineState:psoBit];
+    [invalid setBuffer:bUOut offset:sizeof(uIn) atIndex:0];
+    [invalid dispatchThreads:bitGrid threadsPerThreadgroup:tg1];
+    [invalid endEncoding];
+    events = 0;
+    observe(rejected, &events);
+    [rejected commit];
+    [rejected waitUntilCompleted];
+    if (events != 356 || [rejected status] != 5) return fail("failed submission completion status");
 
     const float *gotC = (const float *)[bC contents];
     for (int i = 0; i < 4; ++i) {
