@@ -469,24 +469,53 @@ std::uint32_t HostGpuDevice::execute_compute(
     GuestAddressSpace& memory,
     const GpuComputeKernel& kernel,
     std::span<const std::uint32_t, 8> buffer_ids,
+    std::span<const std::uint64_t, 8> buffer_offsets,
     std::span<const std::uint32_t, 4> texture_ids,
     std::span<const float, 16> uniforms,
     std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z) {
     if (grid_x == 0U || grid_y == 0U || grid_z == 0U) return kGpuOk;
-    const std::uint64_t total_threads =
-        static_cast<std::uint64_t>(grid_x) * grid_y * grid_z;
-    if (total_threads > kMaxComputeThreads) return kGpuErrBadArg;
+    if (grid_x > kMaxComputeThreads / grid_y / grid_z) return kGpuErrBadArg;
 
-    // Cache bound buffers in host memory for fast zero-overhead dispatch, then write back.
+    // Bindings may refer to different offsets within the same MTLBuffer.
+    // Stage each distinct buffer once so overlapping views observe each other.
     std::array<const GpuBuffer*, 8> bound{};
     std::array<std::vector<std::byte>, 8> host_bufs{};
+    std::array<std::span<std::byte>, 8> views{};
+    std::array<std::size_t, 8> owner{};
+    std::array<std::uint64_t, 8> first{};
     std::array<bool, 8> dirty{};
+    bool aliases = false;
     for (std::size_t i = 0U; i < 8U; ++i) {
-        if (buffer_ids[i] == 0U) continue;
+        if (buffer_ids[i] == 0U) {
+            if (buffer_offsets[i]) return kGpuErrBadArg;
+            continue;
+        }
         bound[i] = find_buffer(buffer_ids[i]);
         if (!bound[i]) return kGpuErrNotFound;
-        host_bufs[i].resize(static_cast<std::size_t>(bound[i]->length));
-        if (!memory.read(bound[i]->guest_address, host_bufs[i])) return kGpuErrBadArg;
+        const auto stride = kernel.buffer_strides[i];
+        const auto alignment = stride == 8 || stride == 16 ? stride : 4U;
+        if (buffer_offsets[i] >= bound[i]->length || buffer_offsets[i] % alignment) return kGpuErrBadArg;
+        owner[i] = i;
+        first[i] = buffer_offsets[i];
+        for (std::size_t j = 0; j < i; ++j) {
+            if (bound[i] != bound[j]) continue;
+            owner[i] = j;
+            first[j] = std::min(first[j], buffer_offsets[i]);
+            aliases = true;
+            break;
+        }
+    }
+    for (std::size_t i = 0; i < bound.size(); ++i) {
+        if (!bound[i]) continue;
+        const auto root = owner[i];
+        if (root == i) {
+            host_bufs[i].resize(static_cast<std::size_t>(bound[i]->length - first[i]));
+            if (!memory.read(bound[i]->guest_address + first[i], host_bufs[i])) return kGpuErrBadArg;
+        }
+        auto view = std::span{host_bufs[root]}.subspan(static_cast<std::size_t>(buffer_offsets[i] - first[root]));
+        const auto stride = kernel.buffer_strides[i];
+        if (stride) view = view.first(view.size() / stride * stride);
+        views[i] = view;
     }
 
     // Cache bound 2D compute textures (read-only SRV or writable UAV).
@@ -504,7 +533,9 @@ std::uint32_t HostGpuDevice::execute_compute(
     }
 
     // Prefer real hardware GPU execution (D3D11 compute shader on host GPU) when compiled.
-    if (hw_backend_ && kernel.has_hw_shader) {
+    // D3D11 creates one UAV per slot. Aliases require shared storage, which
+    // the portable path provides even when the two element strides differ.
+    if (hw_backend_ && kernel.has_hw_shader && !aliases) {
         std::array<std::vector<std::byte>*, 8> ptrs{};
         for (std::size_t i = 0U; i < 8U; ++i) {
             if (bound[i]) ptrs[i] = &host_bufs[i];
@@ -521,7 +552,7 @@ std::uint32_t HostGpuDevice::execute_compute(
         }
         if (hw_backend_->dispatch_compute(kernel.id, ptrs, kernel.buffer_strides, tex_binds, uniforms, grid_x, grid_y, grid_z)) {
             for (std::size_t i = 0U; i < 8U; ++i) {
-                if (bound[i] && !memory.write(bound[i]->guest_address, host_bufs[i])) return kGpuErrBadArg;
+                if (bound[i] && !memory.write(bound[i]->guest_address + first[i], host_bufs[i])) return kGpuErrBadArg;
             }
             for (std::size_t i = 0U; i < 4U; ++i) {
                 if (bound_texs[i] && tex_binds[i].writable &&
@@ -531,8 +562,8 @@ std::uint32_t HostGpuDevice::execute_compute(
             }
             return kGpuOk;
         }
-        if (kernel.instructions.empty()) return kGpuErrBadArg;
     }
+    if (kernel.instructions.empty()) return kGpuErrBadArg;
 
     for (std::uint32_t tz = 0U; tz < grid_z; ++tz) {
         for (std::uint32_t ty = 0U; ty < grid_y; ++ty) {
@@ -559,34 +590,30 @@ std::uint32_t HostGpuDevice::execute_compute(
                     case GpuIrOp::load_f32: {
                         const std::size_t slot = s1 & 7U;
                         const std::size_t byte_off = static_cast<std::size_t>(r[s2]) * 4U;
-                        if (bound[slot] && byte_off + 4U <= host_bufs[slot].size()) {
-                            f[d] = read_f32(host_bufs[slot], byte_off);
-                        }
+                        f[d] = read_f32(views[slot], byte_off);
                         break;
                     }
                     case GpuIrOp::store_f32: {
                         const std::size_t slot = d & 7U;
                         const std::size_t byte_off = static_cast<std::size_t>(r[s1]) * 4U;
-                        if (bound[slot] && byte_off + 4U <= host_bufs[slot].size()) {
-                            write_u32(host_bufs[slot], byte_off, std::bit_cast<std::uint32_t>(f[s2]));
-                            dirty[slot] = true;
+                        if (byte_off + 4U <= views[slot].size()) {
+                            write_u32(views[slot], byte_off, std::bit_cast<std::uint32_t>(f[s2]));
+                            dirty[owner[slot]] = true;
                         }
                         break;
                     }
                     case GpuIrOp::load_u32: {
                         const std::size_t slot = s1 & 7U;
                         const std::size_t byte_off = static_cast<std::size_t>(r[s2]) * 4U;
-                        if (bound[slot] && byte_off + 4U <= host_bufs[slot].size()) {
-                            r[d] = read_u32(host_bufs[slot], byte_off);
-                        }
+                        r[d] = read_u32(views[slot], byte_off);
                         break;
                     }
                     case GpuIrOp::store_u32: {
                         const std::size_t slot = d & 7U;
                         const std::size_t byte_off = static_cast<std::size_t>(r[s1]) * 4U;
-                        if (bound[slot] && byte_off + 4U <= host_bufs[slot].size()) {
-                            write_u32(host_bufs[slot], byte_off, r[s2]);
-                            dirty[slot] = true;
+                        if (byte_off + 4U <= views[slot].size()) {
+                            write_u32(views[slot], byte_off, r[s2]);
+                            dirty[owner[slot]] = true;
                         }
                         break;
                     }
@@ -742,7 +769,7 @@ std::uint32_t HostGpuDevice::execute_compute(
 
     for (std::size_t i = 0U; i < 8U; ++i) {
         if (dirty[i] && bound[i]) {
-            if (!memory.write(bound[i]->guest_address, host_bufs[i])) return kGpuErrBadArg;
+            if (!memory.write(bound[i]->guest_address + first[i], host_bufs[i])) return kGpuErrBadArg;
         }
     }
     for (std::size_t i = 0U; i < 4U; ++i) {
@@ -1167,7 +1194,7 @@ std::uint32_t HostGpuDevice::submit_command_stream(
             break;
         }
         case GpuCommandOp::compute_dispatch: {
-            if (payload.size() < 48U + 64U) return kGpuErrBadArg;
+            if (payload.size() != 112U && payload.size() != 128U && payload.size() != 192U) return kGpuErrBadArg;
             const auto kernel_id = read_u32(payload, 0U);
             const auto grid_x = read_u32(payload, 4U);
             const auto grid_y = read_u32(payload, 8U);
@@ -1180,9 +1207,13 @@ std::uint32_t HostGpuDevice::submit_command_stream(
             if (payload.size() >= 128U) {
                 for (std::size_t i = 0U; i < 4U; ++i) tex_ids[i] = read_u32(payload, 112U + i * 4U);
             }
+            std::array<std::uint64_t, 8> offsets{};
+            if (payload.size() == 192U) {
+                for (std::size_t i = 0; i < offsets.size(); ++i) offsets[i] = read_u64(payload, 128 + 8 * i);
+            }
             const auto kit = kernels_.find(kernel_id);
             if (kit == kernels_.end()) return kGpuErrNotFound;
-            const auto status = execute_compute(memory, kit->second, buf_ids, tex_ids, uniforms, grid_x, grid_y, grid_z);
+            const auto status = execute_compute(memory, kit->second, buf_ids, offsets, tex_ids, uniforms, grid_x, grid_y, grid_z);
             if (status != kGpuOk) return status;
             break;
         }

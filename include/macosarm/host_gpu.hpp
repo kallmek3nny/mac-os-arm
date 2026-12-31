@@ -122,7 +122,7 @@ enum class GpuCommandOp : std::uint32_t {
     blit_copy_buffer = 2U,
     blit_copy_buffer_to_texture = 3U,
     blit_copy_texture_to_buffer = 4U,
-    compute_dispatch = 5U,
+    compute_dispatch = 5U, // 112-byte payload; optional 16-byte texture IDs, then eight uint64_t buffer offsets
     render_begin_pass = 6U,
     render_draw_primitives = 7U,
     render_draw_indexed = 8U,
@@ -261,6 +261,7 @@ private:
         GuestAddressSpace& memory,
         const GpuComputeKernel& kernel,
         std::span<const std::uint32_t, 8> buffer_ids,
+        std::span<const std::uint64_t, 8> buffer_offsets,
         std::span<const std::uint32_t, 4> texture_ids,
         std::span<const float, 16> uniforms,
         std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z);

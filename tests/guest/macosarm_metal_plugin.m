@@ -548,12 +548,14 @@ static void cmd_f32(CmdBuf *c, float v) {
     MacOSArmMTLCommandBuffer *_cb;
     uint32_t _kernelID;
     uint32_t _buffers[8];
+    uint64_t _bufferOffsets[8];
     uint32_t _textures[4];
     float _uniforms[16];
 }
 - (id)initWithCommandBuffer:(MacOSArmMTLCommandBuffer *)cb;
 - (void)setComputePipelineState:(id)state;
 - (void)setBuffer:(id)buf offset:(size_t)off atIndex:(size_t)idx;
+- (void)setBufferOffset:(size_t)off atIndex:(size_t)idx;
 - (void)setTexture:(id)tex atIndex:(size_t)idx;
 - (void)setBytes:(const void *)bytes length:(size_t)len atIndex:(size_t)idx;
 - (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg;
@@ -567,7 +569,7 @@ static void cmd_f32(CmdBuf *c, float v) {
     if (self) {
         _cb = cb;
         _kernelID = 0;
-        for (int i = 0; i < 8; ++i) _buffers[i] = 0;
+        for (int i = 0; i < 8; ++i) { _buffers[i] = 0; _bufferOffsets[i] = 0; }
         for (int i = 0; i < 4; ++i) _textures[i] = 0;
         for (int i = 0; i < 16; ++i) _uniforms[i] = 0.0f;
     }
@@ -577,15 +579,19 @@ static void cmd_f32(CmdBuf *c, float v) {
     _kernelID = [(MacOSArmMTLComputePipelineState *)state gpuKernelID];
 }
 - (void)setBuffer:(id)buf offset:(size_t)off atIndex:(size_t)idx {
-    (void)off;
-    if (idx < 8) _buffers[idx] = buf ? [(MacOSArmMTLBuffer *)buf gpuBufferID] : 0;
+    if (idx >= 8) return;
+    _buffers[idx] = buf ? [(MacOSArmMTLBuffer *)buf gpuBufferID] : 0;
+    _bufferOffsets[idx] = buf ? off : 0;
+}
+- (void)setBufferOffset:(size_t)off atIndex:(size_t)idx {
+    if (idx < 8 && _buffers[idx]) _bufferOffsets[idx] = off;
 }
 - (void)setTexture:(id)tex atIndex:(size_t)idx {
     if (idx < 4) _textures[idx] = tex ? [(MacOSArmMTLTexture *)tex gpuTextureID] : 0;
 }
 - (void)setBytes:(const void *)bytes length:(size_t)len atIndex:(size_t)idx {
-    (void)idx;
     if (!bytes || len == 0) return;
+    if (idx < 8) { _buffers[idx] = 0; _bufferOffsets[idx] = 0; }
     size_t count = len / 4;
     if (count > 16) count = 16;
     memcpy(_uniforms, bytes, count * 4);
@@ -594,7 +600,7 @@ static void cmd_f32(CmdBuf *c, float v) {
     (void)tg;
     CmdBuf *c = [_cb cmdStream];
     cmd_u32(c, kGpuCmdComputeDispatch);
-    cmd_u32(c, 8 + 48 + 64 + 16);
+    cmd_u32(c, 8 + 48 + 64 + 16 + 64);
     cmd_u32(c, _kernelID);
     cmd_u32(c, (uint32_t)(grid.width ? grid.width : 1));
     cmd_u32(c, (uint32_t)(grid.height ? grid.height : 1));
@@ -602,6 +608,7 @@ static void cmd_f32(CmdBuf *c, float v) {
     for (int i = 0; i < 8; ++i) cmd_u32(c, _buffers[i]);
     for (int i = 0; i < 16; ++i) cmd_f32(c, _uniforms[i]);
     for (int i = 0; i < 4; ++i) cmd_u32(c, _textures[i]);
+    for (int i = 0; i < 8; ++i) cmd_u64(c, _bufferOffsets[i]);
 }
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)tg {
     MTLSize total = {

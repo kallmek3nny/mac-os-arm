@@ -57,6 +57,7 @@ typedef struct {
 @protocol GuestMTLComputeEncoder
 - (void)setComputePipelineState:(id)state;
 - (void)setBuffer:(id)buf offset:(size_t)off atIndex:(size_t)idx;
+- (void)setBufferOffset:(size_t)off atIndex:(size_t)idx;
 - (void)setTexture:(id)tex atIndex:(size_t)idx;
 - (void)setBytes:(const void *)bytes length:(size_t)len atIndex:(size_t)idx;
 - (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg;
@@ -182,13 +183,16 @@ int main(void) {
     id<GuestMTLBuffer> bUIn = [dev newBufferWithBytes:uIn length:sizeof(uIn) options:0];
     id<GuestMTLBuffer> bUOut = [dev newBufferWithLength:sizeof(uIn) options:0];
 
-    const float rays[] = {-0.8f, 0.5f, 0.8f, 2.0f};
+    const float rays[] = {-9, -9, -0.8f, 0.5f, 0.8f, 2.0f};
     const float surfaceWant[] = {
         0.6f, 0.8f, 0.3f, -0.9539392f, 3, 2, 1, 1, 0, 1.3125f, 2.5f, 4,
         0.6f, -0.8f, 0, 0, -3, -2, -1, 1, 0, 1.3125f, 2.5f, 4};
     id<GuestMTLBuffer> bRays = [dev newBufferWithBytes:rays length:sizeof(rays) options:0];
-    id<GuestMTLBuffer> bSurface = [dev newBufferWithLength:sizeof(surfaceWant) options:0];
+    id<GuestMTLBuffer> bSurface = [dev newBufferWithLength:sizeof(surfaceWant) + 32 options:0];
     if (!bRays || !bSurface) return fail("surface buffer allocation failed");
+    float *surfaceData = (float *)[bSurface contents];
+    if (!surfaceData) return fail("surface contents unavailable");
+    for (unsigned i = 0; i < 32; ++i) surfaceData[i] = -99.0f;
 
     const float xy[] = {1, 2, 3, 4}, rgb[] = {5, 6, 7, 8, 9, 10};
     const float initial[] = {0, 0, 0, -17, 0, 0, 0, -23};
@@ -225,8 +229,9 @@ int main(void) {
     [enc dispatchThreads:bitGrid threadsPerThreadgroup:tg1];
 
     [enc setComputePipelineState:psoSurface];
-    [enc setBuffer:bRays offset:0 atIndex:0];
+    [enc setBuffer:bRays offset:8 atIndex:0];
     [enc setBuffer:bSurface offset:0 atIndex:1];
+    [enc setBufferOffset:16 atIndex:1];
     MTLSize surfaceGrid = {2, 1, 1};
     [enc dispatchThreads:surfaceGrid threadsPerThreadgroup:tg1];
 
@@ -269,8 +274,12 @@ int main(void) {
     }
 
     const float *surface = (const float *)[bSurface contents];
+    if (!surface) return fail("surface readback unavailable");
+    for (unsigned i = 0; i < 4; ++i) {
+        if (surface[i] != -99.0f || surface[28 + i] != -99.0f) return fail("stock Metal buffer sentinel mismatch");
+    }
     for (size_t i = 0; i < sizeof(surfaceWant) / sizeof(surfaceWant[0]); ++i) {
-        if (!surface || !(my_fabs(surface[i] - surfaceWant[i]) < 1e-4f)) return fail("stock Metal surface vectors mismatch");
+        if (!(my_fabs(surface[4 + i] - surfaceWant[i]) < 1e-4f)) return fail("stock Metal surface vectors mismatch");
     }
 
     const float *padded = (const float *)[bPad contents], *rgba = (const float *)[bRGBA contents];

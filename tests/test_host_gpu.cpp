@@ -1371,6 +1371,66 @@ void test_msl_geometry(bool enable_hw) {
     }
 }
 
+void test_compute_buffer_offsets(bool enable_hw) {
+    GuestAddressSpace vm;
+    HostGpuDevice gpu({}, enable_hw);
+    constexpr auto shader = R"(
+        kernel void subranges(device const float2* src [[buffer(0)]], device float2* dst [[buffer(1)]],
+                              uint i [[thread_position_in_grid]]) {
+            dst[i] = src[i].yx + float2(1.0f, 2.0f);
+        }
+        kernel void overlap(device uint* later [[buffer(0)]], device uint* earlier [[buffer(1)]],
+                            device uint* result [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+            later[i] = 37;
+            earlier[i + 2] += 6;
+            result[i] = later[i];
+        }
+    )";
+    const auto subranges = gpu.compile_msl_shader(shader, "subranges", 0);
+    const auto overlap = gpu.compile_msl_shader(shader, "overlap", 0);
+    std::uint64_t va{}, vb{};
+    const auto a = gpu.create_buffer(vm, 40, va), b = gpu.create_buffer(vm, 40, vb);
+    const std::array<float, 10> values{-1, -2, 3, 4, 5, 6, -3, -4, -5, -6};
+    expect(a && b && subranges && overlap && vm.write(va, std::as_bytes(std::span{values})) &&
+           vm.write(vb, std::as_bytes(std::span{values})), "initialize offset dispatch buffers");
+    const auto command = [](std::uint32_t kernel, std::array<std::uint32_t, 3> ids,
+                            std::array<std::uint64_t, 3> offsets, std::array<std::uint32_t, 3> grid) {
+        std::vector<std::byte> bytes;
+        append_u32(bytes, static_cast<std::uint32_t>(GpuCommandOp::compute_dispatch));
+        append_u32(bytes, 200);
+        append_u32(bytes, kernel);
+        for (auto n : grid) append_u32(bytes, n);
+        for (auto id : ids) append_u32(bytes, id);
+        bytes.resize(136);
+        for (auto offset : offsets) append_u64(bytes, offset);
+        bytes.resize(200);
+        return bytes;
+    };
+    std::array<float, 10> result{};
+    const auto valid = command(subranges, {a, b, 0}, {8, 16, 0}, {2, 1, 1});
+    expect(!gpu.submit_command_stream(vm, valid) && vm.read(vb, std::as_writable_bytes(std::span{result})) &&
+           result == std::array<float, 10>{-1, -2, 3, 4, 5, 5, 7, 7, -5, -6},
+           "nonzero float2 source and destination offsets preserve both sentinels");
+    const auto saved = result;
+    for (const auto& offsets : std::array<std::array<std::uint64_t, 3>, 5>{{
+             {4, 8, 0}, {0, 40, 0}, {0, 1ULL << 32, 0}, {0, UINT64_MAX, 0}, {0, 0, 4}}}) {
+        expect(gpu.submit_command_stream(vm, command(subranges, {a, b, 0}, offsets, {2, 1, 1})) == 0xe00002c2U,
+               "reject misaligned, unbound, past-end and oversized offsets");
+    }
+    auto short_cmd = valid;
+    short_cmd.resize(196);
+    short_cmd[4] = std::byte{196};
+    expect(gpu.submit_command_stream(vm, short_cmd) == 0xe00002c2U &&
+           gpu.submit_command_stream(vm, command(subranges, {a, b, 0}, {}, {1U << 30, 1U << 30, 16})) == 0xe00002c2U &&
+           vm.read(vb, std::as_writable_bytes(std::span{result})) && result == saved,
+           "partial offset records and overflowing grids fail before writes");
+    std::array<std::uint32_t, 10> words{};
+    expect(!gpu.submit_command_stream(vm, command(overlap, {a, a, a}, {12, 4, 28}, {1, 1, 1})) &&
+           vm.read(va, std::as_writable_bytes(std::span{words})) && words[3] == 43 && words[7] == 43 &&
+           words[0] == std::bit_cast<std::uint32_t>(values[0]) && words[9] == std::bit_cast<std::uint32_t>(values[9]),
+           "overlapping uint bindings see updated bytes and commit once in any slot order");
+}
+
 void test_msl_custom_vertex_fragment(bool enable_hw) {
     GuestAddressSpace vm;
     HostGpuDevice gpu({}, enable_hw);
@@ -1558,6 +1618,8 @@ int main() {
     test_msl_structured_compute(true);            // Structured MSL (GEMM/loops/textures/bitwise/math) -> D3D11 HLSL DXBC
     test_msl_geometry(false);
     test_msl_geometry(true);
+    test_compute_buffer_offsets(false);
+    test_compute_buffer_offsets(true);
     test_msl_custom_vertex_fragment(false);       // Custom MSL VS + procedural/textured FS -> Portable IR
     test_msl_custom_vertex_fragment(true);        // Custom MSL VS + procedural/textured FS -> D3D11 HLSL DXBC
     test_metallib_and_air_bitcode(false);         // Portable software reference + MTLB/AIR->IR
