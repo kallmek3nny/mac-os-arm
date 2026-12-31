@@ -112,15 +112,32 @@ int main() {
         }
     }
 
-    // 2. host_statistics64 (219): HOST_VM_INFO64 (4, 38 words = 152 bytes)
-    {
+    const auto statistics = [&](std::uint32_t id, std::uint32_t flavor, std::uint32_t capacity) {
         std::array<std::byte, 16> body{};
         body[4] = std::byte{1};
-        write_u32(body, 8U, 4U); write_u32(body, 12U, 38U);
-        const auto r = mig_rpc(vm, host, mach, reply_port, host_port, 219U, body, false, 256U);
-        if (r.size() != 192U || read_u32(r, 32U) != 0U || read_u32(r, 36U) != 38U) return fail("host_statistics64");
-        if (read_u32(r, 40U) == 0U || read_u32(r, 44U) == 0U || read_u32(r, 40U + 35U * 4U) != read_u32(r, 44U)) {
-            return fail("host_statistics64 fields");
+        write_u32(body, 8, flavor);
+        write_u32(body, 12, capacity);
+        return mig_rpc(vm, host, mach, reply_port, host_port, id, body, false, 256);
+    };
+    // 2. host_statistics and host_statistics64 return whole XNU revisions.
+    {
+        for (const auto [id, flavor, capacity, count] : std::array<std::array<unsigned, 4>, 16>{{
+                 {216, 2, 12, 12}, {216, 2, 13, 12}, {219, 2, 14, 14}, {216, 2, 15, 15}, {216, 2, 99, 15},
+                 {219, 4, 24, 24}, {219, 4, 37, 24}, {219, 4, 38, 38}, {219, 4, 39, 38}, {219, 4, 40, 40},
+                 {219, 4, UINT32_MAX, 40}, {219, 5, 12, 12}, {216, 6, 12, 12}, {219, 6, 25, 12},
+                 {216, 6, 26, 26}, {219, 6, 28, 26}}}) {
+            const auto r = statistics(id, flavor, capacity);
+            if (r.size() != 40 + count * 4 || read_u32(r, 32) || read_u32(r, 36) != count || read_u32(r, 20) != id + 100) {
+                return fail("host statistics revision or length");
+            }
+            if (flavor == 4 && (!read_u32(r, 40) || read_u32(r, 44) != 1 || read_u64(r, 56) != 1 ||
+                (count >= 38 && read_u32(r, 180) != 1) || (count >= 40 && read_u64(r, 192)))) return fail("VM64 fields");
+        }
+        for (const auto [id, flavor, capacity, status] : std::array<std::array<unsigned, 4>, 8>{{
+                 {216, 2, 11, 5}, {219, 4, 23, 5}, {219, 5, 11, 5}, {219, 6, 11, 5},
+                 {216, 4, 40, 4}, {216, 5, 12, 4}, {219, 7, 16, 5}, {219, 7, 17, 46}}}) {
+            const auto r = statistics(id, flavor, capacity);
+            if (r.size() != 36 || read_u32(r, 32) != status) return fail("host statistics invalid flavor, short buffer or debug-only queue");
         }
     }
 
@@ -164,6 +181,12 @@ int main() {
             return mig_rpc(vm, host, mach, reply_port, task_port, 3405, body, false, 512);
         };
         constexpr auto page = GuestAddressSpace::kPageSize;
+        for (const auto [capacity, count] : std::array<std::array<unsigned, 2>, 4>{{{22, 22}, {25, 22}, {26, 26}, {64, 26}}}) {
+            const auto power = query(26, capacity);
+            if (power.size() != 40 + count * 4 || read_u32(power, 36) != count || !read_u64(power, 40)) return fail("ARM64 task power v2");
+        }
+        const auto short_power = query(26, 21);
+        if (short_power.size() != 36 || read_u32(short_power, 32) != kMachKernInvalidArgument) return fail("short task power v2");
         for (const auto flavor : {4U, 5U, 6U}) {
             const auto narrow = query(flavor, 10);
             if (narrow.size() != 72 || read_u32(narrow, 36) != 8 || read_u32(narrow, 44) != 0x48000 ||
@@ -208,6 +231,25 @@ int main() {
             read_u64(purgeable, 144) != 2 * page || read_u64(purgeable, 152) != 3 * page ||
             read_u64(purgeable, 376) != (1U << 20) - 3 * page || read_u64(ordinary, 152) != 0) {
             return fail("purgeable VM residency and limit");
+        }
+        const auto sibling = vm.clone();
+        if (!vm.write(addr, body) || !vm.write(addr, body) || sibling.page_events().faults()) return fail("COW counters setup");
+        const auto before = statistics(219, 4, 40); // sending the request also detaches the message page
+        const auto legacy = statistics(216, 2, 14);
+        const auto events = query(2, 8);
+        if (before.size() != 200 || legacy.size() != 96 || events.size() != 72 || read_u32(before, 128) != 2 ||
+            read_u32(legacy, 88) != 2 || read_u32(legacy, 92) || read_u64(before, 120) ||
+            read_u64(before, 96) != 2 || read_u32(legacy, 76) != 2 || read_u32(events, 48) != 2 ||
+            read_u32(events, 40) != read_u64(before, 88) || read_u32(events, 40) != read_u32(legacy, 72) ||
+            read_u64(before, 56) + 2 != read_u64(before, 88)) return fail("Mach task and host page event agreement");
+        vm.purge_volatile_memory();
+        vm.purge_volatile_memory();
+        const auto after = statistics(219, 4, 24);
+        const auto after32 = statistics(216, 2, 15);
+        if (after.size() != 136 || after32.size() != 100 || read_u32(after, 128) || read_u32(after32, 88) ||
+            read_u64(after, 120) != 2 || read_u32(after32, 92) != 2 || read_u32(after, 44) != 1 ||
+            read_u64(after, 88) != read_u64(before, 88) || sibling.volatile_page_count() != 2) {
+            return fail("purges are cumulative, volatile page count and active residency decrease");
         }
     }
 

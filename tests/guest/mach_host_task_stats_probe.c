@@ -17,6 +17,7 @@ typedef int32_t pid_t;
 #define HOST_VM_INFO         2
 #define HOST_CPU_LOAD_INFO   3
 #define HOST_VM_INFO64       4
+#define HOST_EXPIRED_TASK_INFO 6
 
 #define PROCESSOR_BASIC_INFO    1
 #define PROCESSOR_CPU_LOAD_INFO 2
@@ -28,6 +29,7 @@ typedef int32_t pid_t;
 #define MACH_TASK_BASIC_INFO   20
 #define TASK_VM_INFO           22
 #define TASK_VM_INFO_PURGEABLE 23
+#define TASK_POWER_INFO_V2     26
 
 #define TASK_KERNEL_PORT        1
 #define TASK_HOST_PORT          2
@@ -58,6 +60,7 @@ struct vm_statistics64 {
     natural_t external_page_count;
     natural_t internal_page_count;
     uint64_t total_uncompressed_pages_in_compressor;
+    uint64_t swapped_count;
 };
 
 struct mach_task_basic_info {
@@ -75,6 +78,8 @@ extern mach_port_t mach_host_self(void);
 extern kern_return_t mach_port_allocate(mach_port_t task, uint32_t right, mach_port_t* name);
 extern kern_return_t mach_port_insert_right(mach_port_t task, mach_port_t name, mach_port_t poly, uint32_t polyPoly);
 extern kern_return_t mach_port_deallocate(mach_port_t task, mach_port_t name);
+extern kern_return_t mach_vm_allocate(mach_port_t task, mach_vm_address_t* addr, mach_vm_size_t size, int flags);
+extern kern_return_t mach_vm_purgable_control(mach_port_t task, mach_vm_address_t addr, int control, int* state);
 extern kern_return_t mach_vm_deallocate(mach_port_t target, mach_vm_address_t addr, mach_vm_size_t size);
 extern kern_return_t host_statistics(mach_port_t host, int flavor, void* info, mach_msg_type_number_t* cnt);
 extern kern_return_t host_statistics64(mach_port_t host, int flavor, void* info, mach_msg_type_number_t* cnt);
@@ -117,9 +122,47 @@ int main(void) {
     struct vm_statistics64 vm64;
     memset(&vm64, 0, sizeof(vm64));
     cnt = (mach_msg_type_number_t)(sizeof(vm64) / sizeof(uint32_t));
-    if (cnt != 38) return 13;
-    if (host_statistics64(host, HOST_VM_INFO64, &vm64, &cnt) != KERN_SUCCESS || cnt != 38) return 14;
-    if (vm64.free_count == 0 || vm64.active_count == 0 || vm64.internal_page_count != vm64.active_count) return 15;
+    if (cnt != 40) return 13;
+    if (host_statistics64(host, HOST_VM_INFO64, &vm64, &cnt) != KERN_SUCCESS || cnt != 40) return 14;
+    if (vm64.free_count == 0 || vm64.active_count == 0 || vm64.internal_page_count != vm64.active_count ||
+        vm64.swapped_count || vm64.faults < vm64.cow_faults) return 15;
+    vm64.swapped_count = 0x123456789abcdef0ULL;
+    cnt = 39;
+    if (host_statistics64(host, HOST_VM_INFO64, &vm64, &cnt) || cnt != 38 || vm64.swapped_count != 0x123456789abcdef0ULL) return 44;
+    vm64.decompressions = 0x1234;
+    cnt = 37;
+    if (host_statistics64(host, HOST_VM_INFO64, &vm64, &cnt) || cnt != 24 || vm64.decompressions != 0x1234) return 45;
+    vm32[12] = 0xcafe;
+    cnt = 13;
+    if (host_statistics(host, HOST_VM_INFO, vm32, &cnt) || cnt != 12 || vm32[12] != 0xcafe) return 46;
+    uint32_t power[26];
+    cnt = 26;
+    if (host_statistics64(host, HOST_EXPIRED_TASK_INFO, power, &cnt) || cnt != 26) return 47;
+    cnt = 22;
+    if (task_info(task, TASK_POWER_INFO_V2, power, &cnt) || cnt != 22 || !power[0]) return 48;
+    cnt = 26;
+    if (task_info(task, TASK_POWER_INFO_V2, power, &cnt) || cnt != 26 || !power[0]) return 49;
+
+    /* Only the two touched pages belong in the volatile count. */
+    const uint64_t page = 16384;
+    mach_vm_address_t region = 0;
+    if (mach_vm_allocate(task, &region, 3 * page, 3 /* ANYWHERE | PURGABLE */)) return 50;
+    volatile unsigned char* bytes = (volatile unsigned char*)region;
+    bytes[0] = 1;
+    bytes[2 * page] = 2;
+    const uint32_t old_volatile = vm64.purgeable_count;
+    const uint64_t old_purges = vm64.purges;
+    int state = 1;
+    if (mach_vm_purgable_control(task, region, 0, &state) || state) return 51;
+    cnt = 40;
+    if (host_statistics64(host, HOST_VM_INFO64, &vm64, &cnt) || cnt != 40 || vm64.purgeable_count != old_volatile + 2) return 52;
+    cnt = 14;
+    if (host_statistics(host, HOST_VM_INFO, vm32, &cnt) || cnt != 14 || vm32[12] != vm64.purgeable_count) return 53;
+    state = 2;
+    if (mach_vm_purgable_control(task, region, 0, &state) || state != 1) return 54;
+    cnt = 40;
+    if (host_statistics64(host, HOST_VM_INFO64, &vm64, &cnt) || vm64.purgeable_count != old_volatile ||
+        vm64.purges != old_purges + 2 || mach_vm_deallocate(task, region, 3 * page)) return 55;
 
     /* 3. host_processor_info (PROCESSOR_BASIC_INFO + PROCESSOR_CPU_LOAD_INFO) OOL memory */
     natural_t ncpu = 0;

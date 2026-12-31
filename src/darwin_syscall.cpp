@@ -6076,6 +6076,9 @@ SyscallDispatchResult dispatch_darwin_syscall(
             store_guest_word(info, 0, address_space.virtual_bytes(), 8);
             store_guest_word(info, 8, address_space.resident_bytes(), 8);
             store_guest_word(info, 48, 1U, 4); // POLICY_TIMESHARE
+            const auto& events = address_space.page_events();
+            store_guest_word(info, 52, std::min<std::uint64_t>(events.faults(), INT32_MAX), 4);
+            store_guest_word(info, 60, std::min<std::uint64_t>(events.cow_faults, INT32_MAX), 4);
             store_guest_word(info, 84, static_cast<std::uint32_t>(ports.size()), 4);
             store_guest_word(info, 88, std::max<std::uint32_t>(1U, running), 4);
             store_guest_word(info, 92, 31U, 4); // pti_priority
@@ -6808,6 +6811,9 @@ SyscallDispatchResult dispatch_darwin_syscall(
                     store_guest_word(usage, 8U, static_cast<std::uint32_t>(usec == 0U ? 1U : usec), 4U);
                 }
                 store_guest_word(usage, 32U, address_space.peak_resident_bytes(), 8U);
+                // XNU ru_minflt = task faults - pageins. Local materialization
+                // and COW require no guest pager I/O, so ru_majflt stays zero.
+                store_guest_word(usage, 64U, std::min<std::uint64_t>(address_space.page_events().faults(), INT32_MAX), 8U);
             }
             if (address_space.write(state.x[1], usage)) set_success(state, 0U);
             else set_error(state, kDarwinErrnoEfault);

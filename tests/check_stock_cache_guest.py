@@ -1488,7 +1488,7 @@ def main():
                     "_puts", "_strcmp", "_memset",
                     "_mach_task_self_", "_mach_host_self",
                     "_mach_port_allocate", "_mach_port_insert_right", "_mach_port_deallocate",
-                    "_mach_vm_deallocate",
+                    "_mach_vm_allocate", "_mach_vm_deallocate", "_mach_vm_purgable_control",
                     "_host_statistics", "_host_statistics64", "_host_processor_info", "_host_get_boot_info",
                     "_task_info", "_task_get_special_port", "_task_set_special_port",
                     "_pid_for_task", "_task_for_pid", "_getpid"]),
@@ -3481,7 +3481,10 @@ def main():
             check_bitmap(result.stdout)
         print(f"Passed stock {args.graphics} drawing (1024 pixels, exit 43)")
         return
-    strict_stderr = args.arm_extensions or args.registered_ports or args.port_namespace
+    strict_stderr = (
+        args.arm_extensions or args.registered_ports or args.port_namespace or args.mach_vm_shmem_remap
+        or args.mach_host_task_stats or args.fork_exec or args.host_migs_callkit_metrickit_pam_menu
+    )
     if result.returncode != 43 or result.stdout != expected_stdout or (strict_stderr and result.stderr):
         raise AssertionError(f"stock guest failed with status {result.returncode} and stdout {result.stdout!r}\n"
                              f"{result.stderr[-4096:].decode(errors='replace')}")

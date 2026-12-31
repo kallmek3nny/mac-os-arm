@@ -59,6 +59,15 @@ struct PageStatus {
     bool external{};
 };
 
+// Events observable in this guest's page store. Untouched reservations and
+// reads satisfied directly by immutable cache data never allocate a frame.
+struct VmPageEvents {
+    std::uint64_t zero_fills{};
+    std::uint64_t cow_faults{};
+    std::uint64_t purges{};
+    [[nodiscard]] std::uint64_t faults() const noexcept { return zero_fills + cow_faults; }
+};
+
 struct Mapping {
     std::uint64_t base{};
     std::uint64_t size{};
@@ -205,6 +214,8 @@ public:
     [[nodiscard]] std::uint64_t resident_bytes() const noexcept { return pages_.size() * kPageSize; }
     [[nodiscard]] std::uint64_t peak_resident_bytes() const noexcept { return peak_pages_ * kPageSize; }
     [[nodiscard]] std::uint64_t resident_bytes_in(const Mapping& mapping) const noexcept;
+    [[nodiscard]] std::uint64_t volatile_page_count() const noexcept;
+    [[nodiscard]] const VmPageEvents& page_events() const noexcept { return page_events_; }
     [[nodiscard]] std::uint64_t virtual_bytes() const noexcept;
     [[nodiscard]] std::size_t region_count() const noexcept { return mappings_.size(); }
     // Host diagnostic: resident pages whose bytes are shared until the next write.
@@ -257,6 +268,7 @@ private:
     std::uint64_t code_generation_{0};
     std::unordered_map<std::uint64_t, Page> pages_;
     std::size_t peak_pages_{};
+    VmPageEvents page_events_{};
 };
 
 [[nodiscard]] std::string_view vm_error_name(VmError error) noexcept;

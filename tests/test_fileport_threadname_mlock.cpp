@@ -234,8 +234,11 @@ int main() {
             vm.resident_page_count() != 1) return fail("prepare peak RSS after reclaim");
         st = {}; st.x[0] = 0U; st.x[1] = scratch + 0x500U;
         if (!run_sys(st, vm, host, mach, kDarwinSysGetrusage) || (st.pstate & kA64PstateCarry) != 0U) return fail("getrusage");
-        std::array<std::byte, 48> ru{};
-        if (!vm.read(scratch + 0x500U, ru) || read_u64(ru, 32U) != 0x8000ULL) return fail("getrusage ru_maxrss");
+        std::array<std::byte, 80> ru{};
+        if (!vm.read(scratch + 0x500U, ru) || read_u64(ru, 32U) != 0x8000ULL ||
+            read_u64(ru, 64U) != vm.page_events().faults() || read_u64(ru, 64U) < 2 || read_u64(ru, 72U)) {
+            return fail("getrusage preserves peak and minor faults across reclaim");
+        }
     }
 
     return 0;

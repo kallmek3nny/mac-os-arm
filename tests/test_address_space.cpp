@@ -485,6 +485,8 @@ int main() {
                    parent.load_bytes(base + 2 * page, original) && parent.load_bytes(base + 3 * page, original) &&
                    parent.load_bytes(base + 4 * page, original), "populate five pages and leave one sparse");
         auto child = parent.clone();
+        expect(parent.page_events().zero_fills == 5 && !parent.page_events().cow_faults && !child.page_events().faults(),
+               "fork starts fresh event counters with inherited pages");
         expect(parent.shared_resident_page_count() == 5 && child.shared_resident_page_count() == 5 &&
                    child.resident_page_count() == 5 && child.allocation_id_at(base) == parent.allocation_id_at(base),
                "fork shares resident bytes and preserves sparse mappings and allocation IDs");
@@ -501,6 +503,8 @@ int main() {
                    !parent.page_status(base).modified, "cross-page writes detach exactly the touched pages");
         expect(parent.load_bytes(base + 2 * page, changed) && child.read(base + 2 * page, bytes) && bytes == original &&
                    parent.shared_resident_page_count() == 2, "loader writes detach the parent's copy");
+        expect(parent.page_events().cow_faults == 1 && child.page_events().cow_faults == 2 && child.page_events().faults() == 2,
+               "fault accounting counts successful detachments only");
         expect(child.advise_range(base + 3 * page, 3 * page, macosarm::MemoryAdvice::zero) &&
                    child.read(base + 3 * page, bytes) && bytes == decltype(bytes){} &&
                    parent.read(base + 3 * page, bytes) && bytes == original && child.resident_page_count() == 5 &&
@@ -539,6 +543,21 @@ int main() {
                    (*source)[1] == std::byte{0x45}, "whole-page replacement invalidates only the writer's translations");
         expect(child.unmap(base, page) && !child.shared_cache_base() && parent.shared_cache_base() == base,
                "child unmap preserves parent cache identity");
+        expect(parent.page_events().cow_faults == 1 && !parent.page_events().zero_fills && child.page_events().cow_faults == 1,
+               "private file shadow and child whole-page replacement each count once");
+    }
+
+    {
+        constexpr auto page = GuestAddressSpace::kPageSize;
+        constexpr auto rw = Protection::read | Protection::write;
+        GuestAddressSpace vm, staged;
+        const std::array marker{std::byte{1}};
+        expect(vm.map(page, page, rw) && staged.map(page, page, rw) && staged.write(page, marker) &&
+               vm.install_range(page, page, std::move(staged), false).error == VmError::overlap &&
+               !vm.page_events().faults() && staged.page_events().zero_fills == 1, "failed install leaves counters unpublished");
+        expect(vm.install_range(page, page, std::move(staged), true) && vm.page_events().zero_fills == 1 &&
+               !staged.page_events().faults() && vm.unmap(page, page) && vm.page_events().zero_fills == 1 &&
+               !vm.page_events().purges, "successful install accounts once and unmap is not a purge");
     }
 
     if (failures != 0) {

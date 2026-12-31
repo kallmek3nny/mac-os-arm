@@ -200,6 +200,10 @@ VmResult GuestAddressSpace::install_range(
         peak_pages_ = std::max(peak_pages_, pages_.size());
         mappings_.swap(updated);
         next_allocation_id_ = next_id;
+        // Publish staging activity exactly once, only after the mapping commit.
+        page_events_.zero_fills += prepared.page_events_.zero_fills;
+        page_events_.cow_faults += prepared.page_events_.cow_faults;
+        prepared.page_events_ = {};
         prepared.mappings_.clear();
         if (changed_code) advance_code_generation();
         return {};
@@ -724,7 +728,10 @@ void GuestAddressSpace::discard_purgeable_pages(std::optional<std::uint64_t> all
             for (const auto& [base, mapping] : mappings_) {
                 if (mapping.allocation_id != *allocation_id) continue;
                 for (auto address = base; address < base + mapping.size; address += kPageSize) {
-                    if (pages_.erase(address)) changed_code |= has_protection(mapping.protection, Protection::execute);
+                    if (pages_.erase(address)) {
+                        ++page_events_.purges;
+                        changed_code |= has_protection(mapping.protection, Protection::execute);
+                    }
                 }
             }
             if (changed_code) advance_code_generation();
@@ -741,6 +748,7 @@ void GuestAddressSpace::discard_purgeable_pages(std::optional<std::uint64_t> all
         }
         changed_code |= has_protection(mapping.protection, Protection::execute);
         it = pages_.erase(it);
+        ++page_events_.purges;
     }
     if (changed_code) advance_code_generation();
 }
@@ -820,6 +828,17 @@ std::uint64_t GuestAddressSpace::resident_bytes_in(const Mapping& mapping) const
         }
     }
     return count * kPageSize;
+}
+
+std::uint64_t GuestAddressSpace::volatile_page_count() const noexcept {
+    std::uint64_t total = 0;
+    for (const auto& entry : mappings_) {
+        const auto& mapping = entry.second;
+        if (mapping.purgeable && mapping.purgeable->state == PurgeableState::volatile_memory) {
+            total += resident_bytes_in(mapping) / kPageSize;
+        }
+    }
+    return total;
 }
 
 std::size_t GuestAddressSpace::shared_resident_page_count() const noexcept {
@@ -984,6 +1003,7 @@ GuestAddressSpace::Page& GuestAddressSpace::page_for_write(std::uint64_t base, c
             // complete replacement needs none of the previous contents.
             page.bytes = full_page ? std::make_shared_for_overwrite<PageBytes>()
                                    : std::make_shared<PageBytes>(*page.bytes);
+            ++page_events_.cow_faults;
         }
         return page;
     }
@@ -995,6 +1015,8 @@ GuestAddressSpace::Page& GuestAddressSpace::page_for_write(std::uint64_t base, c
         std::copy_n(mapping.private_file.get() + (base - mapping.base), kPageSize, bytes->data());
     }
     const auto entry = pages_.emplace(base, Page{std::move(bytes)}).first;
+    if (mapping.private_file) ++page_events_.cow_faults;
+    else ++page_events_.zero_fills;
     peak_pages_ = std::max(peak_pages_, pages_.size());
     return entry->second;
 }

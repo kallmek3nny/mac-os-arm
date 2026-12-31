@@ -12,6 +12,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <new>
 #include <optional>
@@ -590,6 +591,7 @@ constexpr std::uint32_t kTaskBasicInfo64Flavor = 18U; // ARM64 TASK_BASIC_INFO_6
 constexpr std::uint32_t kTaskExtmodInfoFlavor = 19U;
 constexpr std::uint32_t kMachTaskBasicInfoFlavor = 20U;
 constexpr std::uint32_t kTaskPowerInfoFlavor = 21U;
+constexpr std::uint32_t kTaskPowerInfoV2Flavor = 26U;
 constexpr std::uint32_t kTaskVmInfoFlavor = 22U;
 constexpr std::uint32_t kTaskVmInfoPurgeableFlavor = 23U;
 constexpr std::uint32_t kTaskFlagsInfoFlavor = 28U;
@@ -810,6 +812,49 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
     write_u32_le(reply, array.address_offset + 12, static_cast<std::uint32_t>(array.bytes.size()));
 }
 
+// mach/host_info.h: capacities are in natural_t words. Return only a
+// complete revision; the 32-bit and 64-bit forms order the purge fields differently.
+[[nodiscard]] std::vector<std::uint32_t> host_vm_info(const GuestAddressSpace& vm,
+    DarwinHostServices* host, std::uint32_t capacity, bool wide) {
+    constexpr std::array narrow_counts{12U, 14U, 15U};
+    constexpr std::array wide_counts{24U, 38U, 40U};
+    const auto& counts = wide ? wide_counts : narrow_counts;
+    const auto end = std::upper_bound(counts.begin(), counts.end(), capacity);
+    if (end == counts.begin()) return {};
+    std::vector<std::uint32_t> words(*std::prev(end));
+    const auto narrow = [](std::uint64_t value) {
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(value, UINT32_MAX));
+    };
+    const auto pages = darwin_machine::memory_pages(vm, host);
+    words[0] = narrow(pages.free);
+    words[1] = narrow(pages.active);
+    words[2] = narrow(pages.inactive);
+    words[3] = narrow(pages.wired);
+    const auto& events = vm.page_events();
+    if (wide) {
+        const auto put = [&](std::size_t index, std::uint64_t value) {
+            words[index] = static_cast<std::uint32_t>(value);
+            words[index + 1] = static_cast<std::uint32_t>(value >> 32);
+        };
+        put(4, events.zero_fills);
+        put(12, events.faults());
+        put(14, events.cow_faults);
+        put(20, events.purges);
+        words[22] = narrow(vm.volatile_page_count());
+        if (words.size() >= 38) words[35] = words[1]; // local materialized pages are internal
+        // No guest compressor or swap: rev1 compression and rev2 swapped_count stay zero.
+    } else {
+        words[4] = narrow(events.zero_fills);
+        words[8] = narrow(events.faults());
+        words[9] = narrow(events.cow_faults);
+        if (words.size() >= 14) {
+            words[12] = narrow(vm.volatile_page_count());
+            words[13] = narrow(events.purges);
+        }
+    }
+    return words;
+}
+
 // XNU mach_host.defs (subsystem 200), mach_types.defs and host_info.h.
 // Only simple LP64, little-endian COPY_SEND / MAKE_SEND_ONCE RPCs are modeled.
 // The transport stages replies in the existing bounded receive queue, rather
@@ -939,38 +984,19 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
             }
         } else if (id == kHostStatisticsMessageId || id == kHostStatistics64MessageId) {
             const std::uint32_t max_cap = (id == kHostStatistics64MessageId) ? 256U : 68U;
-            if (request.size() != 40U ||
+            if (complex || request.size() != 40U ||
                 !std::equal(kMachLittleEndianNdr.begin(), kMachLittleEndianNdr.end(), request.begin() + 24)) {
                 result = kMigBadArguments;
             } else {
                 const std::uint32_t flavor = read_u32_le(bytes, 32U);
                 const std::uint32_t capacity = std::min(read_u32_le(bytes, 36U), max_cap);
                 std::vector<std::uint32_t> stat_words;
-                const auto compute_mem_pages = [&](std::uint32_t& free_pg, std::uint32_t& active_pg,
-                                                   std::uint32_t& inactive_pg, std::uint32_t& wire_pg) {
-                    const auto pages = darwin_machine::memory_pages(address_space, host);
-                    free_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(pages.free, UINT32_MAX));
-                    active_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(pages.active, UINT32_MAX));
-                    inactive_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(pages.inactive, UINT32_MAX));
-                    wire_pg = static_cast<std::uint32_t>(std::min<std::uint64_t>(pages.wired, UINT32_MAX));
-                };
                 if (flavor == 1U /* HOST_LOAD_INFO */) {
                     if (capacity < 6U) result = kMachKernFailure;
                     else stat_words = {500U, 400U, 300U, 900U, 900U, 900U};
-                } else if (flavor == 2U /* HOST_VM_INFO */) {
-                    if (capacity < 15U) {
-                        result = kMachKernFailure;
-                    } else {
-                        std::uint32_t free_pg = 0, active_pg = 0, inactive_pg = 0, wire_pg = 0;
-                        compute_mem_pages(free_pg, active_pg, inactive_pg, wire_pg);
-                        stat_words.assign(15U, 0U);
-                        stat_words[0] = free_pg;
-                        stat_words[1] = active_pg;
-                        stat_words[2] = inactive_pg;
-                        stat_words[3] = wire_pg;
-                        stat_words[4] = active_pg; // zero_fill_count
-                        stat_words[8] = active_pg; // faults
-                    }
+                } else if (flavor == 2U || (flavor == 4U && id == kHostStatistics64MessageId)) {
+                    stat_words = host_vm_info(address_space, host, capacity, flavor == 4U);
+                    if (stat_words.empty()) result = kMachKernFailure;
                 } else if (flavor == 3U /* HOST_CPU_LOAD_INFO */) {
                     if (capacity < 4U) {
                         result = kMachKernFailure;
@@ -983,28 +1009,14 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                         }
                         stat_words = {ticks, ticks / 4U, ticks * 8U, 0U}; // USER, SYSTEM, IDLE, NICE
                     }
-                } else if (flavor == 4U /* HOST_VM_INFO64 */ && id == kHostStatistics64MessageId) {
-                    if (capacity < 15U) {
-                        result = kMachKernFailure;
-                    } else {
-                        const std::uint32_t out_cnt = std::min<std::uint32_t>(capacity, 38U);
-                        std::uint32_t free_pg = 0, active_pg = 0, inactive_pg = 0, wire_pg = 0;
-                        compute_mem_pages(free_pg, active_pg, inactive_pg, wire_pg);
-                        stat_words.assign(out_cnt, 0U);
-                        stat_words[0] = free_pg;
-                        stat_words[1] = active_pg;
-                        stat_words[2] = inactive_pg;
-                        stat_words[3] = wire_pg;
-                        stat_words[4] = active_pg; // zero_fill_count lo
-                        if (out_cnt > 12U) stat_words[12] = active_pg; // faults lo
-                        if (out_cnt > 35U) stat_words[35] = active_pg; // internal_page_count (offset 0x8c = word 35)
-                    }
                 } else if (flavor == 5U /* HOST_EXTMOD_INFO64 */ && id == kHostStatistics64MessageId) {
                     if (capacity < 12U) result = kMachKernFailure;
                     else stat_words.assign(12U, 0U);
-                } else if (flavor == 6U /* HOST_EXPIRED_TASK_INFO */ && id == kHostStatistics64MessageId) {
-                    if (capacity < 28U) result = kMachKernFailure;
-                    else stat_words.assign(28U, 0U);
+                } else if (flavor == 6U /* HOST_EXPIRED_TASK_INFO */) {
+                    if (capacity < 12U) result = kMachKernFailure;
+                    else stat_words.assign(capacity >= 26U ? 26U : 12U, 0U);
+                } else if (flavor == 7U /* HOST_VM_COMPRESSOR_Q_LENS */ && id == kHostStatistics64MessageId) {
+                    result = capacity < 17U ? kMachKernFailure : kMachKernNotSupported;
                 } else {
                     result = kMachKernInvalidArgument;
                 }
@@ -2649,9 +2661,10 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                 } else if (flavor == kTaskAffinityTagInfoFlavor) {
                     dynamic_values.assign(4U, 0U); // TASK_AFFINITY_TAG_INFO_COUNT = 4
                     values = dynamic_values;
-                } else if (flavor == kTaskPowerInfoFlavor) {
+                } else if (flavor == kTaskPowerInfoFlavor || flavor == kTaskPowerInfoV2Flavor) {
                     const std::uint64_t user_ticks = std::max<std::uint64_t>(context.slice_instructions(), 100ULL);
-                    dynamic_values.assign(12U, 0U); // TASK_POWER_INFO_COUNT = 12
+                    // ARM64 v2 includes task_energy; the old form ends before ptime and pset switches.
+                    dynamic_values.assign(flavor == kTaskPowerInfoFlavor ? 12U : (requested < 26 ? 22U : 26U), 0U);
                     dynamic_values[0] = static_cast<std::uint32_t>(user_ticks);
                     dynamic_values[1] = static_cast<std::uint32_t>(user_ticks >> 32U);
                     values = dynamic_values;
@@ -2660,7 +2673,9 @@ void write_ool_array_descriptor(std::span<std::byte> reply, const MachMessageOol
                     values = dynamic_values;
                 } else if (flavor == kTaskEventsInfoFlavor) {
                     dynamic_values.assign(8U, 0U); // TASK_EVENTS_INFO_COUNT = 8
-                    dynamic_values[0] = static_cast<std::uint32_t>(address_space.mappings().size());
+                    const auto& events = address_space.page_events();
+                    dynamic_values[0] = static_cast<std::uint32_t>(std::min<std::uint64_t>(events.faults(), INT32_MAX));
+                    dynamic_values[2] = static_cast<std::uint32_t>(std::min<std::uint64_t>(events.cow_faults, INT32_MAX));
                     values = dynamic_values;
                 } else if (flavor == kTaskThreadTimesInfoFlavor) {
                     dynamic_values.assign(4U, 0U); // TASK_THREAD_TIMES_INFO_COUNT = 4 (user_time + system_time)

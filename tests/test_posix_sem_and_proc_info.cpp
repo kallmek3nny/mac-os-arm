@@ -283,6 +283,10 @@ int main() {
         if (!vm.read(out_addr, fds) || read_u32(fds, 16U) != 4U || read_u32(fds, 20U) != 6U) return fail("PIDLISTFDS entry");
 
         // PROC_PIDTASKINFO (flavor=4) & PROC_PIDTASKALLINFO (flavor=2)
+        const auto sibling = vm.clone();
+        if (!vm.write(out_addr, fds) || !vm.page_events().cow_faults || sibling.page_events().faults()) {
+            return fail("prepare COW proc_info counters");
+        }
         st = {};
         st.x[0] = 2U;
         st.x[1] = mach.process_id();
@@ -292,7 +296,9 @@ int main() {
         if (!run_sys(st, vm, host, mach, kDarwinSysProcInfo, main_id) || st.x[0] != 96U) return fail("PIDTASKINFO");
         std::array<std::byte, 96> ti{};
         if (!vm.read(out_addr, ti) || read_u64(ti, 0U) != vm.virtual_bytes() || read_u64(ti, 8U) != vm.resident_bytes() ||
-            read_u64(ti, 8U) >= read_u64(ti, 0U) || read_u32(ti, 84U) != 2U) return fail("PIDTASKINFO fields");
+            read_u64(ti, 8U) >= read_u64(ti, 0U) || read_u32(ti, 52U) != vm.page_events().faults() ||
+            read_u32(ti, 56U) || read_u32(ti, 60U) != vm.page_events().cow_faults ||
+            read_u32(ti, 84U) != 2U) return fail("PIDTASKINFO fields");
 
         st = {};
         st.x[0] = 2U;
@@ -303,7 +309,8 @@ int main() {
         if (!run_sys(st, vm, host, mach, kDarwinSysProcInfo, main_id) || st.x[0] != 232U) return fail("PIDTASKALLINFO");
         std::array<std::byte, 232> tai{};
         if (!vm.read(out_addr, tai) || read_u32(tai, 12U) != mach.process_id() || read_u32(tai, 136U + 84U) != 2U ||
-            read_u64(tai, 136U) != read_u64(ti, 0U) || read_u64(tai, 144U) != read_u64(ti, 8U)) {
+            read_u64(tai, 136U) != read_u64(ti, 0U) || read_u64(tai, 144U) != read_u64(ti, 8U) ||
+            read_u32(tai, 136U + 52U) != read_u32(ti, 52U) || read_u32(tai, 136U + 60U) != read_u32(ti, 60U)) {
             return fail("PIDTASKALLINFO fields");
         }
 
