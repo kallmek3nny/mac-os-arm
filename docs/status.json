@@ -1,6 +1,6 @@
 {
   "verified_date": "2026-12-30",
-  "source_revision": "35614438de8ff87bd4d87f4c22e23549dd44faad",
+  "source_revision": "4c03304b975e16f3158d9bc569ab930ce0d01d04",
   "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 Dynarmic JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
@@ -261,7 +261,7 @@
           "id": "M1",
           "label": "Enforce guest mapping bounds and permissions",
           "status": "verified",
-          "note": "Private pages share storage across fork until a write detaches them. Tests cover nested forks, sparse ranges, independent dirty and reference state, executable invalidation, and peak residency. The separate stock fork/exec probe checked parent and child writes, pipes, waitpid and /usr/bin/sort.",
+          "note": "Private pages share storage across fork until a write detaches them. Tests cover nested forks, sparse ranges, independent dirty and reference state, executable invalidation and peak residency. The stock fork/exec probe pipes cut through tr and sort -u. It verifies exact output, EOF and reverse-order reaping of all three children. The children run serially and the data fits inside the pipes.",
           "tests": [
             "guest-address-space"
           ],
@@ -484,7 +484,7 @@
           "id": "D8",
           "label": "Bootstrap unmodified stock libSystem successfully",
           "status": "verified",
-          "note": "Stock macOS 27.0 (26A428) /usr/lib/dyld and libSystem bootstrap cleanly to main and exit 43 in macho-run-stock-libsystem; all 18 unmodified stock utilities in stock-root also run and exit 0 with zero stderr.",
+          "note": "Stock macOS 27.0 (26A428) dyld and libSystem reach main and exit 43 in macho-run-stock-libsystem. Separate local tests ran 18 unmodified binaries: 17 invocations across 15 CLI utilities, plus ls, plutil and sw_vers. All 20 exited zero with empty stderr. The harness checks exact CLI and directory output, the converted property list and the reported system version. A per-invocation wall limit leaves instruction budgets unchanged.",
           "tests": [
             "dyld-loaded-image-graph",
             "dynarmic-arm64-jit",
@@ -673,9 +673,11 @@
           "id": "B9",
           "label": "Deliver guest signals with Darwin process semantics",
           "status": "verified",
-          "note": "sigaction, sigprocmask, sigpending, sigaltstack, kill, __pthread_kill, __pthread_sigmask, sigsuspend, __sigwait, __disable_threadsignal, sigreturn, ARM64 user_sigframe64/__sigtramp delivery, and synchronous hardware fault delivery (SIGSEGV SEGV_ACCERR/SEGV_MAPERR, SIGBUS, SIGTRAP brk #imm with arm_exception_state64_t __far/__esr and sigaltstack recovery) are verified in darwin-signals, macho-run-stock-signals, macho-run-stock-fault-recovery and stock /usr/bin/sort.",
+          "note": "Signal tests cover process and thread masks, pending and synchronous signals, ARM64 signal frames, alternate stacks and recovery from SIGSEGV, SIGBUS and SIGTRAP. Child waits distinguish exit, stop and continue events. The stock fork probe reads the full 32-bit exit code through waitid(WNOWAIT), then reaps the child through waitpid with the legacy status. Native checks cover failed copyout and untouched WNOHANG output.",
           "tests": [
-            "darwin-signals"
+            "darwin-signals",
+            "kqueue-vnode-proc-waitid",
+            "jobcontrol-sigpipe"
           ],
           "source": "src/darwin_signal.cpp"
         },
@@ -683,7 +685,7 @@
           "id": "B10",
           "label": "Connect guest Mach IPC to required host services",
           "status": "verified",
-          "note": "Local Mach IPC covers exception delivery and recovery, cooperative waits, guarded ports, port sets, mach_msg2 transfers and VM operations. Host services include XPC and MIG bootstrap lookup, cfprefsd, IOKit, IOSurface, SkyLight, display input, audiohald and MIDI loopback. The audio sink captures complete interleaved PCM16, PCM24, PCM32 and Float32 frames. The stock HAL probe stops and restarts an IOProc at a different frame size; the AudioToolbox probe compares mixed-width capture against the stock WAV sample stream.",
+          "note": "Mach IPC covers exceptions, cooperative waits, guarded ports, port sets, mach_msg2, VM operations and host services. AudioToolbox checks interleaved PCM16, PCM24, PCM32 and Float32 capture. Stock CoreAudio restarts and replaces an IOProc. A native check runs 520 restarts and verifies that replacing a guest page invalidates the HAL mapping. CoreMIDI tests cover complete ring records, wraparound, retry and stale ports. Stock MIDI 1.0 and 2.0 loopback also checks unique ID collisions, disposal and reuse.",
           "tests": [
             "host-audio-output",
             "posix-shm-and-midi",
@@ -802,6 +804,7 @@
           "id": "A1",
           "label": "Run a self-contained, independently compiled ARM64 CLI unchanged",
           "status": "verified",
+          "note": "Compiled-guest builds also cross-link 15 ARM64 probes and the Metal driver with Clang, LLD and generated stubs, without an Apple SDK or stock binaries. This build check is separate from the CTest execution totals.",
           "tests": [
             "macho-run-compiled-args",
             "macho-run-compiled-echo",
