@@ -171,13 +171,24 @@ def check_bitmap(data):
         raise AssertionError("no antialiased pixels on the oval boundary")
 
 
-def main():
+# These modes can be compiled and linked without the stock cache, sysroot or
+# framework resources. Keep link checks separate from translated execution.
+LINK_PROBES = (
+    "arm-extensions", "registered-ports", "port-namespace", "mach-host-task-stats", "mach-vm-shmem-remap",
+    "fork-exec", "dlopen", "jsc-jit", "coreaudio", "audio-security", "metal-compute", "metal-shaders",
+    "metal", "appkit-metal",
+)
+
+
+def main(argv=None, *, link_only=False):
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("runner", "cache"):
-        parser.add_argument(f"--{option}", type=Path, required=True)
+        parser.add_argument(f"--{option}", type=Path)
     for option in ("inspector", "clang", "linker"):
         parser.add_argument(f"--{option}", type=Path)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check-links", action="store_true",
+                       help="Cross-compile and link selected ARM64 probes and the Metal plug-in without running them")
     modes.add_argument("--libsystem", action="store_true", help="Require full stock libSystem startup and puts")
     modes.add_argument("--pthread", action="store_true", help="Create and join guest libpthread workers")
     modes.add_argument("--psynch", action="store_true", help="Exercise stock pthread_mutex, pthread_cond, pthread_rwlock and pthread_cancel")
@@ -281,7 +292,19 @@ def main():
                         help="Local directory containing ICU timezone .res files for --jsc-jit")
     parser.add_argument("--runner-timeout", type=int, default=180, metavar="SECONDS",
                         help="Wall-clock limit for the translated stock probe (default: 180; instruction budgets are unchanged)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.check_links:
+        if not (args.clang and args.linker) or any((args.runner, args.cache, args.dylinker, args.save_png, args.icu_resources)):
+            parser.error("--check-links takes --clang and --linker without runtime inputs")
+        for probe in LINK_PROBES:
+            command = ["--clang", str(args.clang), "--linker", str(args.linker), "--" + probe]
+            if probe in ("appkit-metal", "fork-exec"):
+                command.append(".")  # required positional sysroot is never accessed in this mode
+            main(command, link_only=True)
+        print(f"Linked {len(LINK_PROBES)} ARM64 probe executables without Apple binaries; execution was not requested")
+        return
+    if not link_only and not (args.runner and args.cache):
+        parser.error("translated execution requires --runner and --cache")
     if args.runner_timeout <= 0:
         parser.error("--runner-timeout must be positive")
     if args.icu_resources and not args.jsc_jit:
@@ -341,14 +364,14 @@ def main():
         if args.dylinker:
             parser.error("--avfoundation-media uses the dylinker from its sysroot")
         args.dylinker = args.avfoundation_media / "usr/lib/dyld"
-    if args.graphics == "png" or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or args.metal:
+    if not link_only and (args.graphics == "png" or args.nswindow or args.unmodified_appkit or args.multiwindow_appkit or args.appkit_controls or args.appkit_metal or args.webkit or args.pdfkit or args.metal):
         try:
             from PIL import Image
         except ImportError:
             print("The optional PNG verification requires Pillow")
             raise SystemExit(77)
     icu_res_dir = None
-    if args.jsc_jit:
+    if args.jsc_jit and not link_only:
         candidates = (args.icu_resources,) if args.icu_resources else (
             Path(r"C:\Windows\Globalization\ICU"), Path("/usr/share/icu/icudt78l"), Path("/mnt/c/Windows/Globalization/ICU"))
         for candidate in candidates:
@@ -361,7 +384,7 @@ def main():
             print("The optional JSC JIT verification requires host ICU timezone .res files")
             raise SystemExit(77)
     coretext_font = None
-    if args.coretext or args.nswindow or args.unmodified_appkit or args.appkit_controls or args.appkit_metal:
+    if not link_only and (args.coretext or args.nswindow or args.unmodified_appkit or args.appkit_controls or args.appkit_metal):
         for candidate in (
             Path(r"C:\Windows\Fonts\arial.ttf"),
             Path(r"C:\Windows\Fonts\segoeui.ttf"),
@@ -389,9 +412,9 @@ def main():
         return check_utilities(args.runner, args.cache, args.utilities)
     if args.files:
         return check_files(args.runner, args.cache, args.files)
-    if not (args.inspector and args.clang and args.linker):
+    if not link_only and not (args.inspector and args.clang and args.linker):
         parser.error("compiled probes require --inspector, --clang and --linker")
-    if requires_dyld and not args.dylinker:
+    if not link_only and requires_dyld and not args.dylinker:
         parser.error("selected stock runtime mode requires --dylinker")
 
     version = "27.0" if (requires_dyld and not args.objc) else "13.0"
@@ -813,19 +836,21 @@ def main():
         source = OBJC_PROBE if args.objc else LIBSYSTEM_PROBE
         expected_stdout = b"stock Objective-C\n" if args.objc else b"stock libSystem\n"
 
-    inspected = subprocess.run(
-        [str(args.inspector.resolve()), "--shared-cache", str(args.cache.resolve()),
-         inspect_name, symbol],
-        capture_output=True, text=True, check=True, timeout=90,
-    )
-    match = re.fullmatch(rf"export={re.escape(symbol)} vm=0x([0-9a-f]+)\s*", inspected.stdout)
-    if not match:
-        raise AssertionError(f"cache export lookup did not return an address: {inspected.stdout}")
-    export_address = int(match[1], 16)
+    if not link_only:
+        inspected = subprocess.run(
+            [str(args.inspector.resolve()), "--shared-cache", str(args.cache.resolve()), inspect_name, symbol],
+            capture_output=True, text=True, check=True, timeout=90,
+        )
+        match = re.fullmatch(rf"export={re.escape(symbol)} vm=0x([0-9a-f]+)\s*", inspected.stdout)
+        if not match:
+            raise AssertionError(f"cache export lookup did not return an address: {inspected.stdout}")
+        export_address = int(match[1], 16)
 
     with tempfile.TemporaryDirectory(prefix="macosarm-stock-probe-") as directory:
         root = Path(directory)
         compiler = [str(args.clang.resolve()), f"--target=arm64-apple-macos{version}"]
+        if link_only:
+            compiler.extend(["-Wall", "-Wextra", "-Wpedantic", "-Werror"])
         if args.pthread:
             test_source = Path(__file__).resolve().parent / "guest" / "pthread_probe.c"
             stubs = [write_stub(root, install_name, [symbol, "_pthread_join", "_pthread_self",
@@ -889,10 +914,11 @@ def main():
             ]
         elif args.jsc_jit:
             test_source = Path(__file__).resolve().parent / "guest" / "jsc_jit_probe.c"
-            icu_dst = root / "usr" / "share" / "icu" / "icudt78l"
-            icu_dst.mkdir(parents=True, exist_ok=True)
-            for res_file in icu_res_dir.glob("*.res"):
-                shutil.copyfile(res_file, icu_dst / res_file.name)
+            if not link_only:
+                icu_dst = root / "usr" / "share" / "icu" / "icudt78l"
+                icu_dst.mkdir(parents=True, exist_ok=True)
+                for res_file in icu_res_dir.glob("*.res"):
+                    shutil.copyfile(res_file, icu_dst / res_file.name)
             stubs = [
                 write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts"]),
                 write_stub(root, "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore", [
@@ -2773,13 +2799,15 @@ def main():
             test_source = Path(__file__).resolve().parent / "guest" / "fork_exec_probe.c"
             dst = root / "usr" / "bin" / "sort"
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(args.fork_exec / "usr" / "bin" / "sort", dst)
+            if not link_only:
+                shutil.copyfile(args.fork_exec / "usr" / "bin" / "sort", dst)
             # Keep sort-only sysroots usable. When both additional stock
             # tools exist, run a bounded three-process pipeline as well.
             pipeline = [args.fork_exec / "usr/bin" / name for name in ("cut", "tr")]
-            if all(path.is_file() for path in pipeline):
-                for path in pipeline:
-                    shutil.copyfile(path, dst.parent / path.name)
+            if link_only or all(path.is_file() for path in pipeline):
+                if not link_only:
+                    for path in pipeline:
+                        shutil.copyfile(path, dst.parent / path.name)
                 compiler.append("-DPROBE_STOCK_PIPELINE=1")
                 expected_stdout = b"stock fork execve cut tr sort pipeline\n"
             stubs = [write_stub(root, "/usr/lib/libSystem.B.dylib", [
@@ -2938,6 +2966,13 @@ def main():
              "-fixup_chains", "-e", "_main", "-o", str(image), *objects, *stubs],
             check=True, timeout=30,
         )
+        if link_only:
+            with image.open("rb") as stream:
+                header = stream.read(16)
+            magic, cpu, _, filetype = struct.unpack("<4I", header)
+            if (magic, cpu, filetype) != (0xfeedfacf, 0x0100000c, 2):
+                raise AssertionError(f"{test_source.name} did not link as an ARM64 Mach-O executable")
+            return
         if args.multiprocess_ipc:
             helper_src = Path(__file__).resolve().parent / "guest" / "multiprocess_helper.m"
             helper_obj = root / "helper.o"
