@@ -1,6 +1,6 @@
 {
   "verified_date": "2026-12-30",
-  "source_revision": "62d74ece18e03d9c78c4229823c3eb272ab6cc47",
+  "source_revision": "447d8eb9145032e8fd4cc3d43b7a240dbe331804",
   "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 Dynarmic JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
@@ -444,7 +444,9 @@
           "id": "D5",
           "label": "Execute ordered image initializers in scoped guest programs",
           "status": "verified",
+          "note": "The separate stock dlopen probe loads a signed ARM64 dylib, runs its constructor, resolves and calls an export, and closes it. Compiled-guest builds with a digest provider exercise F_ADDFILESIGS_RETURN on two Clang/LLD libraries. A changed page is rejected and the earlier verified mapping remains immutable. These checks cover page integrity only.",
           "tests": [
+            "darwin-file-mmap",
             "dynarmic-arm64-jit",
             "macho-run-compiled-dylib",
             "macho-run-compiled-wait-startup",
@@ -878,7 +880,7 @@
           "id": "G1",
           "label": "Implement a guest graphics API translation path",
           "status": "verified",
-          "note": "Guest Metal driver plugin (MacOSArmMetal.bundle subclassing stock _MTLDevice <MTLDevice, MTLDeviceSPI>) is discovered automatically by unmodified stock macOS 27 Metal.framework MTLCreateSystemDefaultDevice() via IOKit IOAccelerator + libsystem_sandbox _gpu_bundle_find_trusted. Both MSL source translation (src/msl_translator.cpp) and zero-dependency Apple MTLB .metallib + LLVM/AIR bitcode binary shader decoding/translation (src/air_metallib.cpp, [device newLibraryWithFile:/URL:/Data:]) compile real compute/vertex/fragment shaders into both HLSL SM 5.0 (DXBC) and portable compute IR, driving MTLBuffer, zero-copy IOSurface-backed MTLTexture, Blit, Compute, and 3D depth-tested Render passes (verified in host-gpu-translation and macho-run-stock-metal).",
+          "note": "Stock macOS 27 Metal.framework discovers the guest MacOSArmMetal.bundle through IOKit. The runtime translates MSL source and supported LLVM/AIR bitcode in MTLB archives into HLSL and portable instructions. The stock compute and shader probes cover geometry, refraction, per-lane interpolation, packed and padded float vectors, and nonzero device buffer offsets. The Windows GPU suite also compiles the new HLSL kernels directly with D3D11.",
           "tests": [
             "host-gpu-translation",
             "darwin-iokit"
@@ -889,7 +891,7 @@
           "id": "G2",
           "label": "Connect the architecture-neutral GPU handoff",
           "status": "verified",
-          "note": "Architecture-neutral HostGpuDevice (include/macosarm/host_gpu.hpp, src/host_gpu.cpp) connects guest IOAccelerator IOConnectCallMethod RPCs to unified GuestAddressSpace buffers, zero-copy IOSurface-backed textures, portable software compute/rasterizer reference execution, and a dynamic hardware Direct3D 11 + DXBC backend (src/host_gpu_d3d11.cpp, verified live on NVIDIA GeForce RTX 4060 with automatic software fallback on non-Windows/headless hosts) plus HostFramebuffer presentation (verified in host-gpu-translation, darwin-iokit, macho-run-stock-iokit-skylight, and macho-run-stock-metal).",
+          "note": "HostGpuDevice connects IOAccelerator requests to guest buffers, IOSurface textures, a software renderer and an optional D3D11 backend tested on an RTX 4060. Aliased compute bindings use shared software storage. Blits support padded buffer rows and overlapping 2D texture regions at mip level and slice zero. The separate Ubuntu stock Metal probe verified upload, texture copy, readback sentinels, depth-tested rendering and a nonblank 128×128 RGBA framebuffer.",
           "tests": [
             "host-gpu-translation",
             "darwin-iokit"
