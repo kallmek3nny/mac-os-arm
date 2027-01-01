@@ -1,90 +1,4 @@
-#include <stddef.h>
-#include <stdint.h>
-
-// SDK-free Objective-C signatures keep CGRect, floating point and integer
-// returns in the ARM64 registers expected by the stock frameworks.
-typedef signed char BOOL;
-typedef struct { double x, y; } CGPoint;
-typedef struct { double width, height; } CGSize;
-typedef struct { CGPoint origin; CGSize size; } CGRect;
-
-@interface NSObject
-+ (id)alloc;
-+ (id)new;
-@end
-@interface NSString : NSObject
-+ (id)stringWithUTF8String:(const char *)s;
-- (const char *)UTF8String;
-@end
-@interface NSApplication : NSObject
-+ (id)sharedApplication;
-- (BOOL)setActivationPolicy:(long)policy;
-- (void)stop:(id)sender;
-- (void)run;
-@end
-@interface NSView : NSObject
-- (id)initWithFrame:(CGRect)frame;
-- (CGRect)bounds;
-- (void)setWantsLayer:(BOOL)value;
-- (void)setNeedsDisplay:(BOOL)value;
-- (void)addSubview:(id)view;
-@end
-@interface NSWindow : NSObject
-- (id)initWithContentRect:(CGRect)frame styleMask:(unsigned long)style backing:(unsigned long)backing defer:(BOOL)defer;
-- (NSView *)contentView;
-- (void)setTitle:(id)title;
-- (void)makeKeyAndOrderFront:(id)sender;
-- (BOOL)makeFirstResponder:(id)responder;
-- (void)display;
-- (void)displayIfNeeded;
-@end
-@interface NSButton : NSView
-- (void)setTitle:(id)title;
-- (void)setFont:(id)font;
-- (void)setTarget:(id)target;
-- (void)setAction:(SEL)action;
-@end
-@interface NSTextField : NSView
-- (void)setFont:(id)font;
-- (void)setEditable:(BOOL)value;
-- (void)setSelectable:(BOOL)value;
-- (void)setStringValue:(id)string;
-- (NSString *)stringValue;
-@end
-@interface NSEvent : NSObject
-- (unsigned short)keyCode;
-- (unsigned long)modifierFlags;
-- (NSString *)characters;
-- (double)scrollingDeltaY;
-@end
-@interface NSGraphicsContext : NSObject
-+ (id)currentContext;
-- (void *)CGContext;
-@end
-@interface CATransaction : NSObject
-+ (void)flush;
-@end
-
-
-typedef void *IMP;
-extern Class objc_getClass(const char *);
-extern Class objc_allocateClassPair(Class, const char *, unsigned long);
-extern void objc_registerClassPair(Class);
-extern signed char class_addMethod(Class, SEL, IMP, const char *);
-extern SEL sel_registerName(const char *);
-extern void *objc_autoreleasePoolPush(void);
-extern void objc_autoreleasePoolPop(void *);
-
-extern void *CGDataProviderCreateWithFilename(const char *);
-extern void CGDataProviderRelease(void *);
-extern void *CGFontCreateWithDataProvider(void *);
-extern void CGFontRelease(void *);
-extern void *CTFontCreateWithGraphicsFont(void *, double, const void *, void *);
-extern void CGContextSetRGBFillColor(void *, double, double, double, double);
-extern void CGContextFillRect(void *, CGRect);
-
-extern int puts(const char *);
-extern int fflush(void *);
+#include "appkit_probe.h"
 
 static NSApplication *g_app;
 static NSWindow *g_win;
@@ -99,21 +13,6 @@ static unsigned short g_keycodes[16];
 static unsigned long g_modifiers[16];
 static int g_scroll_events = 0;
 static double g_scroll_dy_sum = 0.0;
-
-static id make_str(const char *s) {
-    return [NSString stringWithUTF8String:s];
-}
-
-static id load_font(const char *path, double size) {
-    void *prov = CGDataProviderCreateWithFilename(path);
-    if (!prov) return 0;
-    void *cgf = CGFontCreateWithDataProvider(prov);
-    CGDataProviderRelease(prov);
-    if (!cgf) return 0;
-    void *ctf = CTFontCreateWithGraphicsFont(cgf, size, 0, 0);
-    CGFontRelease(cgf);
-    return (id)ctf;
-}
 
 static void banner_draw_rect(NSView *self, SEL _cmd, CGRect dirty) {
     (void)_cmd;

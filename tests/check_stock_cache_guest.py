@@ -171,7 +171,7 @@ def check_bitmap(data):
 LINK_PROBES = (
     "arm-extensions", "registered-ports", "port-namespace", "mach-host-task-stats", "mach-vm-shmem-remap",
     "fork-exec", "spawn", "dlopen", "jsc-jit", "coreaudio", "audio-security", "coremidi", "metal-compute", "metal-shaders",
-    "metal", "appkit-metal", "posix-sem-proc-info", "procargs-cpu-fdinfo", "unmodified-appkit",
+    "metal", "appkit-metal", "posix-sem-proc-info", "procargs-cpu-fdinfo", "unmodified-appkit", "multiwindow-appkit",
 )
 
 
@@ -199,7 +199,7 @@ def main(argv=None, *, link_only=False):
     modes.add_argument("--frameworks", type=Path, metavar="SYSROOT", help="Exercise CommonCrypto, zlib, LZFSE, libxml2, Accelerate, Swift, CFRunLoop, ImageIO, QuartzCore and AppKit")
     modes.add_argument("--nswindow", type=Path, metavar="SYSROOT", help="Create stock AppKit NSWindow + controls and present framebuffer over Mach bootstrap IPC")
     modes.add_argument("--unmodified-appkit", type=Path, metavar="SYSROOT", help="Launch unmodified stock AppKit [NSApp run] via SkyLight WindowServer + CARenderServer with live click & PNG")
-    modes.add_argument("--multiwindow-appkit", type=Path, metavar="SYSROOT", help="Launch unmodified multi-window AppKit with 2 NSWindows, NSMenu Cmd+key shortcuts, and NSTimer inside [NSApp run]")
+    modes.add_argument("--multiwindow-appkit", type=Path, metavar="SYSROOT", help="Check stock AppKit cross-window drags, pasteboard, menu shortcuts and the event loop in two NSWindows")
     modes.add_argument("--appkit-controls", type=Path, metavar="SYSROOT", help="Exercise unmodified AppKit NSSlider drag, NSButton checkbox, NSScrollView+NSTextView, NSTableView, and live NSWindow resize")
     modes.add_argument("--appkit-metal", type=Path, metavar="SYSROOT", help="Render 3D Metal GPU triangle to IOSurface and composite zero-copy inside unmodified AppKit NSWindow")
     modes.add_argument("--webkit", type=Path, metavar="SYSROOT", help="Launch unmodified stock macOS 27 WebKit WebView inside AppKit NSWindow with loopback HTTP, HTML5/CSS3/SVG/Canvas2D, live DOM click, XHR and ICU Intl")
@@ -293,7 +293,7 @@ def main(argv=None, *, link_only=False):
             parser.error("--check-links takes --clang and --linker without runtime inputs")
         for probe in LINK_PROBES:
             command = ["--clang", str(args.clang), "--linker", str(args.linker), "--" + probe]
-            if probe in ("appkit-metal", "fork-exec", "spawn", "unmodified-appkit"):
+            if probe in ("appkit-metal", "fork-exec", "spawn", "unmodified-appkit", "multiwindow-appkit"):
                 command.append(".")  # required positional sysroot is never accessed in this mode
             main(command, link_only=True)
         print(f"Linked {len(LINK_PROBES)} ARM64 probes, the POSIX semaphore helper and the Metal driver without Apple binaries")
@@ -1014,8 +1014,9 @@ def main(argv=None, *, link_only=False):
                     "_OBJC_CLASS_$_NSScrollView", "_OBJC_CLASS_$_NSTextView",
                     "_OBJC_CLASS_$_NSTableView", "_OBJC_CLASS_$_NSTableColumn"]),
             ]
-        elif args.multiwindow_appkit:
-            test_source = Path(__file__).resolve().parent / "guest" / "multiwindow_appkit_probe.m"
+        elif args.multiwindow_appkit or args.unmodified_appkit:
+            probe = "multiwindow_appkit_probe.m" if args.multiwindow_appkit else "unmodified_appkit_probe.m"
+            test_source = Path(__file__).resolve().parent / "guest" / probe
             compiler.extend(["-fno-objc-exceptions"])
             appkit_res = root / "System" / "Library" / "Frameworks" / "AppKit.framework" / "Versions" / "C" / "Resources"
             appkit_res.mkdir(parents=True, exist_ok=True)
@@ -1034,52 +1035,17 @@ def main(argv=None, *, link_only=False):
                 fonts_dir = root / "System" / "Library" / "Fonts"
                 fonts_dir.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
-                bold_candidate = coretext_font.with_name("arialbd.ttf")
-                shutil.copyfile(bold_candidate if bold_candidate.is_file() else coretext_font, fonts_dir / "Arial-Bold.ttf")
+                if args.multiwindow_appkit:
+                    bold = coretext_font.with_name("arialbd.ttf")
+                    shutil.copyfile(bold if bold.is_file() else coretext_font, fonts_dir / "Arial-Bold.ttf")
             stubs = [
-                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_snprintf"]),
-                write_stub(root, "/usr/lib/libobjc.A.dylib", [
-                    "_objc_getClass", "_objc_allocateClassPair", "_objc_registerClassPair", "_class_addMethod",
-                    "_sel_registerName", "_objc_msgSend",
-                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
-                write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
-                    "_CGDataProviderCreateWithFilename", "_CGDataProviderRelease",
-                    "_CGFontCreateWithDataProvider", "_CGFontRelease",
-                    "_CGContextSetRGBFillColor", "_CGContextFillRect"]),
-                write_stub(root, "/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText", [
-                    "_CTFontCreateWithGraphicsFont"]),
-                write_stub(root, "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore", [
-                    "_OBJC_CLASS_$_CATransaction"]),
-                write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", ["_NSApp"]),
-            ]
-        elif args.unmodified_appkit:
-            test_source = Path(__file__).resolve().parent / "guest" / "unmodified_appkit_probe.m"
-            compiler.extend(["-fno-objc-exceptions"])
-            appkit_res = root / "System" / "Library" / "Frameworks" / "AppKit.framework" / "Versions" / "C" / "Resources"
-            appkit_res.mkdir(parents=True, exist_ok=True)
-            (appkit_res / "Info.plist").write_text(
-                '<?xml version="1.0" encoding="UTF-8"?>\n'
-                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-                '<plist version="1.0"><dict>\n'
-                '<key>CFBundleIdentifier</key><string>com.apple.AppKit</string>\n'
-                '<key>CFBundleName</key><string>AppKit</string>\n'
-                '<key>CFBundleExecutable</key><string>AppKit</string>\n'
-                '<key>CFBundlePackageType</key><string>FMWK</string>\n'
-                '</dict></plist>\n',
-                encoding="utf-8",
-            )
-            if coretext_font is not None:
-                fonts_dir = root / "System" / "Library" / "Fonts"
-                fonts_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
-            stubs = [
-                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_fflush"]),
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_fflush", "_snprintf"]),
                 write_stub(root, "/usr/lib/libobjc.A.dylib", [
                     "_objc_getClass", "_objc_allocateClassPair", "_objc_registerClassPair", "_class_addMethod",
                     "_sel_registerName", "_objc_msgSend", "_objc_alloc", "_objc_opt_new",
                     "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
                 write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
-                    "_OBJC_CLASS_$_NSString"]),
+                    "_OBJC_CLASS_$_NSString", "_OBJC_CLASS_$_NSTimer"]),
                 write_stub(root, "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics", [
                     "_CGDataProviderCreateWithFilename", "_CGDataProviderRelease",
                     "_CGFontCreateWithDataProvider", "_CGFontRelease",
@@ -1090,7 +1056,8 @@ def main(argv=None, *, link_only=False):
                     "_OBJC_CLASS_$_CATransaction"]),
                 write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", [
                     "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow", "_OBJC_CLASS_$_NSButton",
-                    "_OBJC_CLASS_$_NSTextField", "_OBJC_CLASS_$_NSGraphicsContext"]),
+                    "_OBJC_CLASS_$_NSTextField", "_OBJC_CLASS_$_NSGraphicsContext", "_OBJC_CLASS_$_NSMenu",
+                    "_OBJC_CLASS_$_NSMenuItem", "_OBJC_CLASS_$_NSEvent", "_OBJC_CLASS_$_NSPasteboard"]),
             ]
         elif args.webkit:
             test_source = Path(__file__).resolve().parent / "guest" / "webkit_probe.m"
@@ -3258,6 +3225,8 @@ def main(argv=None, *, link_only=False):
                     "--inject-cmd-key", "c",       # Genuine NSMenu Edit -> Copy (Cmd+C) -> NSPasteboard -> com.apple.pasteboard.1!
                     "--inject-click", "220,353",   # Click inside Window A's NSTextField to focus it!
                     "--inject-cmd-key", "v",       # Genuine NSMenu Edit -> Paste (Cmd+V) <- NSPasteboard <- com.apple.pasteboard.1!
+                    "--inject-drag", "160,260,600,260",        # A banner across B, then the reverse with the right button.
+                    "--inject-right-drag", "600,260,160,260",
                     "--inject-cmd-key", "1",       # Genuine NSMenu Cmd+1 shortcut via HIToolbox UCKeyTranslate!
                     "--inject-close",              # Genuine NSMenu Cmd+Q shortcut -> menuQuit: -> exits [NSApp run]!
                 ])

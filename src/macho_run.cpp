@@ -6351,7 +6351,8 @@ int usage() {
     std::cerr << "usage: macho-run [--budget <instructions>] [--wait-budget-ms <milliseconds>] [--trace-syscalls] [--trace-oslog] "
                  "[--sysroot <directory>] [--shared-cache <cache-file>] [--native-dyld] [--writable-files] "
                  "[--allow-network] [--host-bootstrap] [--host-windowserver] [--host-gpu] [--save-png <file>] [--save-wav <file>] [--play-audio] [--present] [--present-ms <ms>] "
-                 "[--inject-click X,Y]... [--inject-drag X1,Y1,X2,Y2]... [--inject-text ASCII]... [--inject-cmd-key CHAR]... [--inject-scroll X,Y,DY]... [--inject-close] [--env NAME=VALUE]... [--] <arm64-mach-o> [guest-args...]\n";
+                 "[--inject-click X,Y]... [--inject-right-click X,Y]... [--inject-drag X1,Y1,X2,Y2]... [--inject-right-drag X1,Y1,X2,Y2]... "
+                 "[--inject-text ASCII]... [--inject-cmd-key CHAR]... [--inject-scroll X,Y,DY]... [--inject-close] [--env NAME=VALUE]... [--] <arm64-mach-o> [guest-args...]\n";
     return 2;
 }
 
@@ -6444,26 +6445,31 @@ int run_cli(int argc, char** argv) {
             play_audio = true;
             host_bootstrap = true;
             index += 1;
-        } else if (option == "--inject-click" || option == "--inject-drag") {
+        } else if (option == "--inject-click" || option == "--inject-drag" ||
+                   option == "--inject-right-click" || option == "--inject-right-drag") {
             if (index + 1 >= argc) return usage();
-            const bool drag = option == "--inject-drag";
+            const bool drag = option.ends_with("-drag");
+            const auto button = option.starts_with("--inject-right-") ? 1U : 0U;
             std::array<std::int32_t, 4> points{};
             if (drag) {
                 if (!parse_event_fields(argv[index + 1], points)) {
-                    std::cerr << "error: --inject-drag requires X1,Y1,X2,Y2\n";
+                    std::cerr << "error: " << option << " requires X1,Y1,X2,Y2\n";
                     return 2;
                 }
             } else {
                 std::array<std::int32_t, 2> point{};
                 if (!parse_event_fields(argv[index + 1], point)) {
-                    std::cerr << "error: --inject-click requires X,Y\n";
+                    std::cerr << "error: " << option << " requires X,Y\n";
                     return 2;
                 }
                 points = {point[0], point[1], point[0], point[1]};
             }
             const auto [x1, y1, x2, y2] = points;
-            injected_events.push_back({macosarm::HostInputEvent::kMouseDown, x1, y1, 0U, 0U, 0U});
+            injected_events.push_back({macosarm::HostInputEvent::kMouseDown, x1, y1, button, 0U, 0U});
             if (drag) {
+                // Mark each scripted sample with NX_NONCOALSESCEDMASK.
+                // AppKit also has its own application-level coalescing policy.
+                constexpr std::uint32_t noncoalesced = 0x100U;
                 // Widen before subtracting so opposite int32 endpoints work.
                 for (int step = 1; step <= 4; ++step) {
                     const auto interpolate = [step](std::int32_t from, std::int32_t to) {
@@ -6471,10 +6477,10 @@ int run_cli(int argc, char** argv) {
                         return static_cast<std::int32_t>(from + distance * step / 4);
                     };
                     injected_events.push_back({macosarm::HostInputEvent::kMouseMove,
-                                               interpolate(x1, x2), interpolate(y1, y2), 0U, 0U, 0U});
+                                               interpolate(x1, x2), interpolate(y1, y2), button, noncoalesced, 0U});
                 }
             }
-            injected_events.push_back({macosarm::HostInputEvent::kMouseUp, x2, y2, 0U, 0U, 0U});
+            injected_events.push_back({macosarm::HostInputEvent::kMouseUp, x2, y2, button, 0U, 0U});
             host_bootstrap = true;
             index += 2;
         } else if (option == "--inject-text" || option == "--inject-cmd-key") {

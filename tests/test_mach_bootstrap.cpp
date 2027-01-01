@@ -854,9 +854,21 @@ void test_skylight_carenderserver_and_workloop_sync() {
 
     // Left starts in window 100; right starts in 101 while left is held.
     // Releases stay with their original responders even after crossing the desktop.
-    const auto mouse = [&](HostInputEvent input, int type, int target, int hit, int mask, int button, float x) {
+    std::array<std::uint32_t, 2> numbers{};
+    const auto mouse = [&](HostInputEvent input, int type, int target, int hit, int mask, int button, float x,
+                           std::int32_t dx = 0) {
         const auto data = next_event(input);
-        return matches(data, 20, 0x00014037U, type) && matches(data, 72, 0x00014033U, target) &&
+        const auto number = be32(data, 116);
+        if (input.kind == HostInputEvent::kMouseDown) {
+            if (!number || number > INT16_MAX || number == numbers[1 - button]) return false;
+            numbers[button] = number;
+        }
+        if (number != numbers[button]) return false;
+        if (input.kind == HostInputEvent::kMouseUp) numbers[button] = 0;
+        return matches(data, 20, 0x00014037U, type) && matches(data, 64, 0x0001403bU, static_cast<std::int32_t>(input.modifiers)) &&
+               matches(data, 72, 0x00014033U, target) &&
+               matches(data, 112, 0x00014000U, static_cast<std::int32_t>(number)) &&
+               matches(data, 144, 0x00014004U, dx) && matches(data, 152, 0x00014005U, 0) &&
                matches(data, 128, 0x00014002U, type == 1 || type == 3 || type == 6 || type == 7 ? 255 : 0) &&
                matches(data, 136, 0x00014003U, button) && matches(data, 184, 0x0001405bU, hit) &&
                matches(data, 192, 0x0001405cU, hit) && matches(data, 200, 0x0001406cU, mask) &&
@@ -864,15 +876,19 @@ void test_skylight_carenderserver_and_workloop_sync() {
     };
     using Input = HostInputEvent;
     expect(mouse({Input::kMouseDown, 160, 220}, 1, 100, 100, 1, 0, 100), "left press in window A");
-    expect(mouse({Input::kMouseMove, 600, 220}, 6, 100, 101, 1, 0, 540), "left drag over B still belongs to A");
+    expect(mouse({Input::kMouseMove, 600, 220, 0, 0x100}, 6, 100, 101, 1, 0, 540, 440), "left drag over B still belongs to A");
     const auto wheel = next_event({Input::kScroll, 600, 220, 1});
     expect(matches(wheel, 72, 0x00014033U, 101), "wheel hit testing stays independent of drag capture");
     expect(mouse({Input::kMouseDown, 600, 220, 1}, 3, 101, 101, 3, 1, 160), "right press captures B separately");
-    expect(mouse({Input::kMouseMove, 160, 220}, 7, 101, 100, 3, 1, -280), "right drag over A still belongs to B");
+    expect(mouse({Input::kMouseMove, 160, 220, 1, 0x100}, 7, 101, 100, 3, 1, -280, -440), "right drag over A still belongs to B");
     expect(mouse({Input::kMouseUp, 160, 220, 1}, 4, 101, 100, 1, 1, -280), "right release preserves left capture");
-    expect(mouse({Input::kMouseMove, -10, 220}, 6, 100, 0, 1, 0, -70), "left drag continues outside all windows");
+    expect(mouse({Input::kMouseMove, -10, 220}, 6, 100, 0, 1, 0, -70, -170), "left drag continues outside all windows");
     expect(mouse({Input::kMouseUp, 600, 220}, 2, 100, 101, 0, 0, 540), "left release stays with A");
     expect(mouse({Input::kMouseMove, 600, 220}, 5, 101, 101, 0, 0, 160), "free movement returns to B");
+    (void)next_event({Input::kMouseMove, INT32_MIN, INT32_MAX});
+    const auto extreme = next_event({Input::kMouseMove, INT32_MAX, INT32_MIN});
+    expect(matches(extreme, 144, 0x00014004U, INT32_MAX) && matches(extreme, 152, 0x00014005U, INT32_MIN),
+           "signed motion deltas saturate before encoding");
 
     // 8. Verify EVFILT_WORKLOOP NOTE_WL_SYNC_WAIT / NOTE_WL_SYNC_WAKE (pre-wake + live block/wake).
     f.ctx.workqueue().open = true;

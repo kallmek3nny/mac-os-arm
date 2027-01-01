@@ -276,6 +276,11 @@ void send_simple_reply(
     return out;
 }
 
+struct MouseMotion {
+    std::uint32_t number{};
+    std::int32_t dx{}, dy{};
+};
+
 // Encode a macOS 27 SkyLight TokenizedCoding v2 SLSEventRecord (byte-for-byte
 // verified against stock CoreGraphics CGEventCreateData / SkyLight _CGSDecodeEventRecord).
 [[nodiscard]] std::vector<std::byte> encode_sls_mouse_event(
@@ -285,6 +290,7 @@ void send_simple_reply(
     std::uint32_t window_id,
     std::uint32_t under_pointer,
     std::uint32_t buttons,
+    MouseMotion motion,
     std::uint64_t timestamp_ns,
     std::uint32_t modifiers) {
     std::vector<std::byte> out;
@@ -311,14 +317,14 @@ void send_simple_reply(
     tok_u32(0x0001406aU, 0U);
     tok_u32(0x0001406bU, 0U);
     tok_u32(0x00014007U, 0U);
-    tok_u32(0x00014000U, 0U);
+    tok_u32(0x00014000U, motion.number); // kCGMouseEventNumber
     tok_u32(0x00014001U, 1U); // clickState = 1
     const bool pressed = event_type == 1 || event_type == 3 || event_type == 6 || event_type == 7;
     const bool right = event_type == 3 || event_type == 4 || event_type == 7;
     tok_u32(0x00014002U, pressed ? 0xffU : 0U); // pressure
     tok_u32(0x00014003U, right ? 1U : 0U); // buttonNumber
-    tok_u32(0x00014004U, 0U);
-    tok_u32(0x00014005U, 0U);
+    tok_u32(0x00014004U, static_cast<std::uint32_t>(motion.dx));
+    tok_u32(0x00014005U, static_cast<std::uint32_t>(motion.dy));
     tok_u32(0x00014006U, 0U);
     tok_u32(0x00014059U, 0U);
     tok_u32(0x0001405aU, 0U);
@@ -722,6 +728,11 @@ struct WindowServerState {
     // Keep captures across independent snarf requests. Each button owns its
     // original target until its own mouse-up, even over a different window.
     std::array<std::uint32_t, 2> mouse_capture{};
+    // IOLLEvent.h pairs each mouse-up with its original button-down number.
+    std::array<std::uint32_t, 2> mouse_numbers{};
+    std::uint32_t next_mouse_number{1};
+    std::int32_t pointer_x{}, pointer_y{};
+    bool have_pointer{};
     unsigned drag_button{};
     bool app_activated{false};
     std::deque<std::vector<std::byte>> pending_datagrams;
@@ -845,11 +856,27 @@ struct WindowServerState {
                 const auto button = move ? drag_button : (ev.button_or_key == 1U ? 1U : 0U);
                 const auto capture = down ? 0U : mouse_capture[button];
                 const auto pointer = resolve_pointer(ev.x, ev.y, capture);
+                MouseMotion motion{};
+                if (move && have_pointer) {
+                    const auto delta = [](std::int32_t now, std::int32_t last) {
+                        return static_cast<std::int32_t>(std::clamp<std::int64_t>(
+                            static_cast<std::int64_t>(now) - last, INT32_MIN, INT32_MAX));
+                    };
+                    motion.dx = delta(ev.x, pointer_x);
+                    motion.dy = delta(ev.y, pointer_y);
+                }
+                pointer_x = ev.x;
+                pointer_y = ev.y;
+                have_pointer = true;
                 std::uint32_t et = 5; // NX_MOUSEMOVED
                 if (down) {
                     et = button ? 3 : 1;
                     if (multi && pointer.hit) raise_window(pointer.hit);
                     mouse_capture[button] = pointer.target;
+                    do {
+                        mouse_numbers[button] = next_mouse_number;
+                        next_mouse_number = next_mouse_number == INT16_MAX ? 1U : next_mouse_number + 1U;
+                    } while (mouse_numbers[button] == mouse_numbers[1U - button]);
                     drag_button = button;
                 } else if (ev.kind == HostInputEvent::kMouseUp) {
                     et = button ? 4 : 2;
@@ -858,11 +885,13 @@ struct WindowServerState {
                 } else if (capture) {
                     et = button ? 7 : 6;
                 }
+                motion.number = mouse_numbers[button];
+                if (ev.kind == HostInputEvent::kMouseUp) mouse_numbers[button] = 0;
                 const auto buttons = (mouse_capture[0] ? 1U : 0U) | (mouse_capture[1] ? 2U : 0U);
                 // SLSEventRecord.windowLocation (token 0x39) uses top-left window coordinates;
                 // NSEvent flips it to Cocoa bottom-left via (windowHeight - windowLocation.y).
                 pending_datagrams.push_back(encode_sls_mouse_event(et, pointer.sx, pointer.sy, pointer.lx, pointer.ly,
-                                                                    pointer.target, pointer.hit, buttons, ts, ev.modifiers));
+                                                                    pointer.target, pointer.hit, buttons, motion, ts, ev.modifiers));
                 queued_any = true;
             } else if (ev.kind == HostInputEvent::kScroll) {
                 const auto pointer = resolve_pointer(ev.x, ev.y, 0);
