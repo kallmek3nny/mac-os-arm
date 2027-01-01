@@ -1,6 +1,6 @@
 {
   "verified_date": "2027-01-01",
-  "source_revision": "6b629bdd8a14ccaf0eb10e838ad77f5c356fdd63",
+  "source_revision": "249563c95011099b8485f99a0f26439815127760",
   "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 Dynarmic JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
@@ -697,9 +697,10 @@
           "id": "B10",
           "label": "Connect guest Mach IPC to required host services",
           "status": "verified",
-          "note": "Mach IPC covers exceptions, cooperative waits, guarded ports, port sets, mach_msg2, VM operations and host services. AudioToolbox checks interleaved PCM16, PCM24, PCM32 and Float32 capture. Stock CoreAudio restarts and replaces an IOProc. A native check runs 520 restarts and verifies that replacing a guest page invalidates the HAL mapping. CoreMIDI tests cover complete ring records, wraparound, retry and stale ports. Stock MIDI 1.0 and 2.0 loopback also checks unique ID collisions, disposal and reuse.",
+          "note": "Mach IPC covers exceptions, cooperative waits, guarded ports, port sets, mach_msg2, VM operations and host services. AudioToolbox checks interleaved PCM16, PCM24, PCM32 and Float32 capture. Stock CoreAudio restarts and replaces an IOProc. A native check runs 520 restarts and verifies that replacing a guest page invalidates the HAL mapping. CoreMIDI tests cover complete ring records, wraparound, retry and stale ports. Stock MIDI 1.0 and 2.0 loopback also checks unique ID collisions, disposal and reuse. Pasteboard tests cover item and UUID selection, updated text aliases and explicit formats across processes. A child launched through stock Foundation reads two text items in reverse order and replaces them with one reply for its parent.",
           "tests": [
             "host-audio-output",
+            "host-file-meta-and-pasteboard",
             "posix-shm-and-midi",
             "cooperative-clock-waits",
             "cooperative-semaphore-waits",
