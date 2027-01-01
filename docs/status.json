@@ -1,6 +1,6 @@
 {
-  "verified_date": "2026-12-31",
-  "source_revision": "3233ba6abc09259c333b62a5b66c5c079a586ef5",
+  "verified_date": "2027-01-01",
+  "source_revision": "211522b2391498b3a1b6ffb9502e39ab12f1b944",
   "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 Dynarmic JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
@@ -816,7 +816,7 @@
           "id": "A1",
           "label": "Run a self-contained, independently compiled ARM64 CLI unchanged",
           "status": "verified",
-          "note": "Compiled-guest builds cross-link 19 ARM64 probes, the POSIX semaphore helper and the Metal driver with Clang, LLD and generated stubs without Apple binaries. These link checks are separate from the CTest execution totals.",
+          "note": "Compiled-guest builds cross-link 20 ARM64 probes, the POSIX semaphore helper and the Metal driver with Clang, LLD and generated stubs without Apple binaries. These link checks are separate from the CTest execution totals.",
           "tests": [
             "macho-run-compiled-args",
             "macho-run-compiled-echo",
@@ -919,7 +919,7 @@
           "id": "G3",
           "label": "Present guest windows through the required display services",
           "status": "verified",
-          "note": "SkyLight delivers mouse, keyboard and scroll events over Mach IPC. Native tests decode the out-of-line event data to check signed scrolling, drag and release across windows, independent button masks, local positions and the window under the pointer. The translated CLI fixture checks malformed input and full-range coordinates. Separate stock AppKit probes exercise window focus, copy and paste, menu shortcuts, slider tracking, scroll and resize.",
+          "note": "SkyLight delivers mouse, keyboard and scroll events over Mach IPC. Native tests cover button masks, signed scrolling, local coordinates and the window under the pointer. The local stock AppKit probe requests uncoalesced motion and verifies four samples in each of two opposing cross-window drags. It checks the receiving view, window, button, event number, deltas and release coordinates, plus menu shortcuts, pasteboard contents and composited colors. Default AppKit coalescing can merge queued movements.",
           "tests": [
             "mach-bootstrap-services",
             "darwin-iokit",
