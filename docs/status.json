@@ -1,6 +1,6 @@
 {
   "verified_date": "2027-01-01",
-  "source_revision": "211522b2391498b3a1b6ffb9502e39ab12f1b944",
+  "source_revision": "c3b4b89d63aaf07a7b8ff1249f32426f20592798",
   "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 Dynarmic JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
@@ -919,7 +919,7 @@
           "id": "G3",
           "label": "Present guest windows through the required display services",
           "status": "verified",
-          "note": "SkyLight delivers mouse, keyboard and scroll events over Mach IPC. Native tests cover button masks, signed scrolling, local coordinates and the window under the pointer. The local stock AppKit probe requests uncoalesced motion and verifies four samples in each of two opposing cross-window drags. It checks the receiving view, window, button, event number, deltas and release coordinates, plus menu shortcuts, pasteboard contents and composited colors. Default AppKit coalescing can merge queued movements.",
+          "note": "The display maps native client coordinates to the guest framebuffer, including negative positions during drags. Capture loss releases each held button once. Scripted guest coordinates pass through unchanged. Native tests decode SkyLight button masks, scroll values and local coordinates. The stock AppKit probe requests uncoalesced input and checks both cross-window drags, event numbers, deltas, releases, menu shortcuts and pasteboard contents. Default AppKit coalescing can merge queued movements.",
           "tests": [
             "mach-bootstrap-services",
             "darwin-iokit",
