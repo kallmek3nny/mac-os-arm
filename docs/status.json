@@ -1,6 +1,6 @@
 {
   "verified_date": "2027-01-01",
-  "source_revision": "c3b4b89d63aaf07a7b8ff1249f32426f20592798",
+  "source_revision": "6b629bdd8a14ccaf0eb10e838ad77f5c356fdd63",
   "platform": "Windows x86_64 core (GCC 16.1) and Ubuntu x86_64 Dynarmic JIT (GCC 15.2), Release; guest Clang/LLD 21.1.8",
   "core_test_count": 109,
   "ci_url": "https://github.com/kallmek3nny/mac-os-arm/actions/workflows/ci.yml",
@@ -816,7 +816,7 @@
           "id": "A1",
           "label": "Run a self-contained, independently compiled ARM64 CLI unchanged",
           "status": "verified",
-          "note": "Compiled-guest builds cross-link 20 ARM64 probes, the POSIX semaphore helper and the Metal driver with Clang, LLD and generated stubs without Apple binaries. These link checks are separate from the CTest execution totals.",
+          "note": "Compiled-guest builds cross-link 21 ARM64 probes, the POSIX semaphore helper and the Metal driver with Clang, LLD and generated stubs without Apple binaries. These link checks are separate from the CTest execution totals.",
           "tests": [
             "macho-run-compiled-args",
             "macho-run-compiled-echo",
@@ -931,7 +931,7 @@
           "id": "G4",
           "label": "Demonstrate an unmodified graphical application end to end",
           "status": "verified",
-          "note": "The AppKit window probe renders a custom NSView and a stock NSButton, then checks the banner color after a click. In a separate AppKit and Metal run, three key events advance a CAMetalLayer through four frames. The guest checks each completion and the position of the red vertex in every drawable. The harness verifies the final orientation and three vertex colors in the composited window before accepting exit 43.",
+          "note": "The stock controls probe exercises slider tracking, a checkbox, multiline editing, scrolling and table selection. After resizing the window to 560×420, it verifies a matched press and release in a new view beyond the original right edge and checks that the view turns green in the composited PNG. Separate AppKit and Metal checks cover button redraw and a rotating triangle over four CAMetalLayer frames.",
           "tests": [
             "mach-bootstrap-services",
             "dynarmic-arm64-jit",
@@ -939,7 +939,7 @@
             "host-gpu-translation",
             "host-audio-output"
           ],
-          "source": "tests/guest/unmodified_appkit_probe.m"
+          "source": "tests/guest/appkit_controls_probe.m"
         }
       ]
     }
