@@ -1,208 +1,238 @@
-#include <stddef.h>
-#include <stdint.h>
+#include "appkit_probe.h"
 
-typedef void *id;
-typedef void *SEL;
-typedef void *Class;
-typedef void *IMP;
-typedef struct { double x, y; } CGPoint;
-typedef struct { double width, height; } CGSize;
-typedef struct { CGPoint origin; CGSize size; } CGRect;
-
-extern Class objc_getClass(const char *);
-extern Class objc_allocateClassPair(Class, const char *, unsigned long);
-extern void objc_registerClassPair(Class);
-extern signed char class_addMethod(Class, SEL, IMP, const char *);
-extern SEL sel_registerName(const char *);
-extern id objc_msgSend(id, SEL, ...);
-extern void *objc_autoreleasePoolPush(void);
-extern void objc_autoreleasePoolPop(void *);
-
-extern int puts(const char *);
 extern int snprintf(char *, size_t, const char *, ...);
 extern char *strstr(const char *, const char *);
 
-static id g_app = 0, g_win = 0, g_slider = 0, g_check = 0;
-static id g_tv = 0, g_tv_scroll = 0, g_table = 0, g_tbl_scroll = 0;
-static int g_slider_actions = 0;
-static double g_slider_val = 0.0;
-static int g_check_actions = 0;
-static long g_check_state = 0;
-static int g_resize_count = 0;
-static CGSize g_last_size = {0.0, 0.0};
-static int g_table_rows_queried = 0;
-static long g_selected_row = -1;
+@interface NSSlider : NSView
+- (void)setMinValue:(double)value;
+- (void)setMaxValue:(double)value;
+- (void)setDoubleValue:(double)value;
+- (double)doubleValue;
+- (void)setContinuous:(BOOL)continuous;
+- (void)setTarget:(id)target;
+- (void)setAction:(SEL)action;
+@end
+@interface NSScrollView : NSView
+- (void)setHasVerticalScroller:(BOOL)value;
+- (void)setBorderType:(unsigned long)type;
+- (void)setDocumentView:(NSView *)view;
+- (NSView *)contentView;
+@end
+@interface NSTextView : NSView
+- (void)setEditable:(BOOL)editable;
+- (void)setRichText:(BOOL)rich;
+- (void)setString:(NSString *)text;
+- (NSString *)string;
+@end
+@interface NSTableColumn : NSObject
+- (id)initWithIdentifier:(NSString *)identifier;
+- (void)setWidth:(double)width;
+@end
+@interface NSTableView : NSView
+- (void)addTableColumn:(NSTableColumn *)column;
+- (void)setRowHeight:(double)height;
+- (void)setDataSource:(id)source;
+- (void)setDelegate:(id)delegate;
+- (long)selectedRow;
+@end
 
-static id make_str(const char *s) {
-    return ((id (*)(id, SEL, const char *))objc_msgSend)(
-        (id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), s);
+static NSApplication *app;
+static NSWindow *window;
+static NSTableView *table;
+static int slider_actions, check_actions, row_queries, resize_count;
+static double slider_value;
+static long check_state, selected_row = -1;
+static CGSize last_size;
+
+// The old window ends at x=480. After the resize, the client pixel (516,60)
+// is at (516,360) in Cocoa and in the center of a newly installed view.
+static NSView *marker;
+static int downs, ups, invalid, quits;
+static long press_number;
+
+static void draw_marker(NSView *view, SEL action, CGRect dirty) {
+    (void)action; (void)dirty;
+    void *cg = [[NSGraphicsContext currentContext] CGContext];
+    if (!cg) return;
+    if (ups == 1 && !invalid) CGContextSetRGBFillColor(cg, 0.14, 0.72, 0.36, 1.0);
+    else CGContextSetRGBFillColor(cg, 0.85, 0.16, 0.16, 1.0);
+    CGContextFillRect(cg, [view bounds]);
 }
 
-static void on_slider(id self, SEL _cmd, id sender) {
-    (void)self; (void)_cmd;
-    ++g_slider_actions;
-    g_slider_val = ((double (*)(id, SEL))objc_msgSend)(sender, sel_registerName("doubleValue"));
+static void marker_event(NSView *view, SEL action, NSEvent *event) {
+    const CGPoint point = [event locationInWindow];
+    if (view != marker || [event window] != window || [event buttonNumber] != 0 ||
+        point.x != 516 || point.y != 360 || !resize_count) invalid = 1;
+    if (action == sel_registerName("mouseDown:")) {
+        press_number = [event eventNumber];
+        if (++downs != 1 || [event type] != 1 || press_number <= 0) invalid = 1;
+    } else {
+        if (++ups != 1 || downs != 1 || [event type] != 2 || [event eventNumber] != press_number) invalid = 1;
+        [view setNeedsDisplay:1];
+        [window displayIfNeeded];
+        [CATransaction flush];
+    }
 }
 
-static void on_check(id self, SEL _cmd, id sender) {
-    (void)self; (void)_cmd;
-    ++g_check_actions;
-    g_check_state = ((long (*)(id, SEL))objc_msgSend)(sender, sel_registerName("state"));
+static void on_slider(id self, SEL action, NSSlider *sender) {
+    (void)self; (void)action;
+    ++slider_actions;
+    slider_value = [sender doubleValue];
 }
 
-static void on_win_resize(id self, SEL _cmd, id notif) {
-    (void)self; (void)_cmd; (void)notif;
-    ++g_resize_count;
-    CGRect fr = ((CGRect (*)(id, SEL))objc_msgSend)(g_win, sel_registerName("frame"));
-    g_last_size = fr.size;
+static void on_check(id self, SEL action, NSButton *sender) {
+    (void)self; (void)action;
+    ++check_actions;
+    check_state = [sender state];
 }
 
-static void on_table_sel(id self, SEL _cmd, id notif) {
-    (void)self; (void)_cmd; (void)notif;
-    g_selected_row = ((long (*)(id, SEL))objc_msgSend)(g_table, sel_registerName("selectedRow"));
+static void on_resize(id self, SEL action, id notification) {
+    (void)self; (void)action; (void)notification;
+    ++resize_count;
+    last_size = [window frame].size;
 }
 
-static long ds_num_rows(id self, SEL _cmd, id tv) {
-    (void)self; (void)_cmd; (void)tv;
-    ++g_table_rows_queried;
+static void on_selection(id self, SEL action, id notification) {
+    (void)self; (void)action; (void)notification;
+    selected_row = [table selectedRow];
+}
+
+static long number_of_rows(id self, SEL action, id sender) {
+    (void)self; (void)action; (void)sender;
+    ++row_queries;
     return 12;
 }
 
-static id ds_obj_val(id self, SEL _cmd, id tv, id col, long row) {
-    (void)self; (void)_cmd; (void)tv; (void)col;
-    char buf[32];
-    snprintf(buf, sizeof(buf), "Row %ld", row);
-    return make_str(buf);
+static id row_value(id self, SEL action, id sender, id column, long row) {
+    (void)self; (void)action; (void)sender; (void)column;
+    char text[32];
+    snprintf(text, sizeof(text), "Row %ld", row);
+    return make_str(text);
 }
 
-static void on_menu_quit(id self, SEL _cmd, id sender) {
-    (void)self; (void)_cmd; (void)sender;
-    CGRect nf = {{40.0, 40.0}, {560.0, 420.0}};
-    ((void (*)(id, SEL, CGRect, signed char))objc_msgSend)(g_win, sel_registerName("setFrame:display:"), nf, 1);
-    ((void (*)(id, SEL, id))objc_msgSend)(g_app, sel_registerName("stop:"), 0);
+static void on_menu(id self, SEL action, id sender) {
+    (void)self; (void)sender;
+    if (action == sel_registerName("menuQuit:")) {
+        ++quits;
+        [app stop:0];
+        return;
+    }
+    if (marker) invalid = 1;
+    [window setFrame:(CGRect){{40, 40}, {560, 420}} display:1];
+    marker = [[objc_getClass("ControlsMarker") alloc] initWithFrame:(CGRect){{488, 340}, {56, 40}}];
+    [marker setWantsLayer:1];
+    [[window contentView] addSubview:marker];
+    [window display];
+    [CATransaction flush];
+}
+
+static void make_menu(id delegate) {
+    NSMenu *bar = [NSMenu new];
+    NSMenuItem *item = [NSMenuItem new];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:make_str("Controls")];
+    const struct { const char *title, *action, *key; } items[] = {
+        {"Resize", "menuResize:", "r"}, {"Quit", "menuQuit:", "q"},
+    };
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); ++i) {
+        NSMenuItem *entry = [[NSMenuItem alloc] initWithTitle:make_str(items[i].title)
+                                                       action:sel_registerName(items[i].action)
+                                                keyEquivalent:make_str(items[i].key)];
+        [entry setTarget:delegate];
+        [menu addItem:entry];
+    }
+    [item setSubmenu:menu];
+    [bar addItem:item];
+    [app setMainMenu:bar];
 }
 
 int main(void) {
     void *pool = objc_autoreleasePoolPush();
-    g_app = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
-    if (!g_app) return 1;
-    ((signed char (*)(id, SEL, long))objc_msgSend)(g_app, sel_registerName("setActivationPolicy:"), 0L);
+    app = [NSApplication sharedApplication];
+    if (!app) return 1;
+    [app setActivationPolicy:0];
 
-    Class ctlCls = objc_allocateClassPair(objc_getClass("NSObject"), "ControlsProbeDelegate", 0);
-    class_addMethod(ctlCls, sel_registerName("sliderChanged:"), (IMP)on_slider, "v@:@");
-    class_addMethod(ctlCls, sel_registerName("checkToggled:"), (IMP)on_check, "v@:@");
-    class_addMethod(ctlCls, sel_registerName("windowDidResize:"), (IMP)on_win_resize, "v@:@");
-    class_addMethod(ctlCls, sel_registerName("tableViewSelectionDidChange:"), (IMP)on_table_sel, "v@:@");
-    class_addMethod(ctlCls, sel_registerName("numberOfRowsInTableView:"), (IMP)ds_num_rows, "q@:@");
-    class_addMethod(ctlCls, sel_registerName("tableView:objectValueForTableColumn:row:"), (IMP)ds_obj_val, "@@:@@q");
-    class_addMethod(ctlCls, sel_registerName("menuQuit:"), (IMP)on_menu_quit, "v@:@");
-    objc_registerClassPair(ctlCls);
-    id del = ((id (*)(id, SEL))objc_msgSend)((id)ctlCls, sel_registerName("new"));
+    Class view = objc_allocateClassPair(objc_getClass("NSView"), "ControlsMarker", 0);
+    if (!view || !class_addMethod(view, sel_registerName("drawRect:"), (IMP)draw_marker,
+                                  "v@:{CGRect={CGPoint=dd}{CGSize=dd}}") ||
+        !class_addMethod(view, sel_registerName("mouseDown:"), (IMP)marker_event, "v@:@") ||
+        !class_addMethod(view, sel_registerName("mouseUp:"), (IMP)marker_event, "v@:@")) return 3;
+    objc_registerClassPair(view);
+    Class cls = objc_allocateClassPair(objc_getClass("NSObject"), "ControlsProbeDelegate", 0);
+    const struct { const char *name; IMP implementation; const char *types; } methods[] = {
+        {"sliderChanged:", (IMP)on_slider, "v@:@"}, {"checkToggled:", (IMP)on_check, "v@:@"},
+        {"windowDidResize:", (IMP)on_resize, "v@:@"}, {"tableViewSelectionDidChange:", (IMP)on_selection, "v@:@"},
+        {"numberOfRowsInTableView:", (IMP)number_of_rows, "q@:@"},
+        {"tableView:objectValueForTableColumn:row:", (IMP)row_value, "@@:@@q"},
+        {"menuResize:", (IMP)on_menu, "v@:@"}, {"menuQuit:", (IMP)on_menu, "v@:@"},
+    };
+    for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); ++i) {
+        if (!cls || !class_addMethod(cls, sel_registerName(methods[i].name), methods[i].implementation,
+                                     methods[i].types)) return 4;
+    }
+    objc_registerClassPair(cls);
+    id delegate = [cls new];
+    make_menu(delegate);
 
-    // Main menu with genuine Cmd+Q -> menuQuit:
-    id mainMenu = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSMenu"), sel_registerName("new"));
-    id appItem = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSMenuItem"), sel_registerName("new"));
-    id appMenu = ((id (*)(id, SEL, id))objc_msgSend)(
-        ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSMenu"), sel_registerName("alloc")),
-        sel_registerName("initWithTitle:"), make_str("Controls"));
-    id qItem = ((id (*)(id, SEL, id, SEL, id))objc_msgSend)(
-        ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSMenuItem"), sel_registerName("alloc")),
-        sel_registerName("initWithTitle:action:keyEquivalent:"), make_str("Quit"), sel_registerName("menuQuit:"), make_str("q"));
-    ((void (*)(id, SEL, id))objc_msgSend)(qItem, sel_registerName("setTarget:"), del);
-    ((void (*)(id, SEL, id))objc_msgSend)(appMenu, sel_registerName("addItem:"), qItem);
-    ((void (*)(id, SEL, id))objc_msgSend)(appItem, sel_registerName("setSubmenu:"), appMenu);
-    ((void (*)(id, SEL, id))objc_msgSend)(mainMenu, sel_registerName("addItem:"), appItem);
-    ((void (*)(id, SEL, id))objc_msgSend)(g_app, sel_registerName("setMainMenu:"), mainMenu);
+    window = [[NSWindow alloc] initWithContentRect:(CGRect){{40, 40}, {480, 332}} styleMask:15 backing:2 defer:0];
+    if (!window) return 2;
+    [window setTitle:make_str("Controls Probe")];
+    [window setDelegate:delegate];
+    NSView *content = [window contentView];
 
-    // Resizable 480x360 window (content 480x332 + 28px titlebar)
-    CGRect wrect = {{40.0, 40.0}, {480.0, 332.0}};
-    g_win = ((id (*)(id, SEL, CGRect, unsigned long, unsigned long, signed char))objc_msgSend)(
-        ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSWindow"), sel_registerName("alloc")),
-        sel_registerName("initWithContentRect:styleMask:backing:defer:"), wrect, 15UL, 2UL, 0);
-    if (!g_win) return 2;
-    ((void (*)(id, SEL, id))objc_msgSend)(g_win, sel_registerName("setTitle:"), make_str("Controls Probe"));
-    ((void (*)(id, SEL, id))objc_msgSend)(g_win, sel_registerName("setDelegate:"), del);
-    id cv = ((id (*)(id, SEL))objc_msgSend)(g_win, sel_registerName("contentView"));
+    NSSlider *slider = [[NSSlider alloc] initWithFrame:(CGRect){{20, 290}, {240, 24}}];
+    [slider setMinValue:0];
+    [slider setMaxValue:100];
+    [slider setDoubleValue:20];
+    [slider setContinuous:1];
+    [slider setTarget:delegate];
+    [slider setAction:sel_registerName("sliderChanged:")];
+    [content addSubview:slider];
 
-    // 1. NSSlider (dragged from ~20% to ~85% in NSEventTrackingRunLoopMode)
-    CGRect srect = {{20.0, 290.0}, {240.0, 24.0}};
-    g_slider = ((id (*)(id, SEL, CGRect))objc_msgSend)(
-        ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSSlider"), sel_registerName("alloc")),
-        sel_registerName("initWithFrame:"), srect);
-    ((void (*)(id, SEL, double))objc_msgSend)(g_slider, sel_registerName("setMinValue:"), 0.0);
-    ((void (*)(id, SEL, double))objc_msgSend)(g_slider, sel_registerName("setMaxValue:"), 100.0);
-    ((void (*)(id, SEL, double))objc_msgSend)(g_slider, sel_registerName("setDoubleValue:"), 20.0);
-    ((void (*)(id, SEL, signed char))objc_msgSend)(g_slider, sel_registerName("setContinuous:"), 1);
-    ((void (*)(id, SEL, id))objc_msgSend)(g_slider, sel_registerName("setTarget:"), del);
-    ((void (*)(id, SEL, SEL))objc_msgSend)(g_slider, sel_registerName("setAction:"), sel_registerName("sliderChanged:"));
-    ((void (*)(id, SEL, id))objc_msgSend)(cv, sel_registerName("addSubview:"), g_slider);
+    NSButton *check = [[NSButton alloc] initWithFrame:(CGRect){{280, 290}, {170, 24}}];
+    [check setButtonType:3]; // NSButtonTypeSwitch
+    [check setTitle:make_str("Enable Option")];
+    id font = load_font("/System/Library/Fonts/Arial.ttf", 13);
+    if (font) [check setFont:font];
+    [check setState:0];
+    [check setTarget:delegate];
+    [check setAction:sel_registerName("checkToggled:")];
+    [content addSubview:check];
 
-    // 2. NSButton checkbox (NSButtonTypeSwitch = 3)
-    CGRect crect = {{280.0, 290.0}, {170.0, 24.0}};
-    g_check = ((id (*)(id, SEL, CGRect))objc_msgSend)(
-        ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSButton"), sel_registerName("alloc")),
-        sel_registerName("initWithFrame:"), crect);
-    ((void (*)(id, SEL, unsigned long))objc_msgSend)(g_check, sel_registerName("setButtonType:"), 3UL);
-    ((void (*)(id, SEL, id))objc_msgSend)(g_check, sel_registerName("setTitle:"), make_str("Enable Option"));
-    ((void (*)(id, SEL, long))objc_msgSend)(g_check, sel_registerName("setState:"), 0L);
-    ((void (*)(id, SEL, id))objc_msgSend)(g_check, sel_registerName("setTarget:"), del);
-    ((void (*)(id, SEL, SEL))objc_msgSend)(g_check, sel_registerName("setAction:"), sel_registerName("checkToggled:"));
-    ((void (*)(id, SEL, id))objc_msgSend)(cv, sel_registerName("addSubview:"), g_check);
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:(CGRect){{20, 150}, {440, 120}}];
+    [scroll setHasVerticalScroller:1];
+    [scroll setBorderType:2];
+    NSTextView *text = [[NSTextView alloc] initWithFrame:(CGRect){{0, 0}, {420, 400}}];
+    [text setEditable:1];
+    [text setRichText:0];
+    [text setString:make_str("A\nB\nC\nD\nE\nF\nG\nH\nI\nJ\nK\nL\nM\nN\nO\nP\n")];
+    [scroll setDocumentView:text];
+    [content addSubview:scroll];
 
-    // 3. NSScrollView + multi-line NSTextView
-    CGRect tvScrollRect = {{20.0, 150.0}, {440.0, 120.0}};
-    g_tv_scroll = ((id (*)(id, SEL, CGRect))objc_msgSend)(
-        ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSScrollView"), sel_registerName("alloc")),
-        sel_registerName("initWithFrame:"), tvScrollRect);
-    ((void (*)(id, SEL, signed char))objc_msgSend)(g_tv_scroll, sel_registerName("setHasVerticalScroller:"), 1);
-    ((void (*)(id, SEL, unsigned long))objc_msgSend)(g_tv_scroll, sel_registerName("setBorderType:"), 2UL);
-    CGRect tvRect = {{0.0, 0.0}, {420.0, 400.0}};
-    g_tv = ((id (*)(id, SEL, CGRect))objc_msgSend)(
-        ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSTextView"), sel_registerName("alloc")),
-        sel_registerName("initWithFrame:"), tvRect);
-    ((void (*)(id, SEL, signed char))objc_msgSend)(g_tv, sel_registerName("setEditable:"), 1);
-    ((void (*)(id, SEL, signed char))objc_msgSend)(g_tv, sel_registerName("setRichText:"), 0);
-    ((void (*)(id, SEL, id))objc_msgSend)(g_tv, sel_registerName("setString:"),
-        make_str("A\nB\nC\nD\nE\nF\nG\nH\nI\nJ\nK\nL\nM\nN\nO\nP\n"));
-    ((void (*)(id, SEL, id))objc_msgSend)(g_tv_scroll, sel_registerName("setDocumentView:"), g_tv);
-    ((void (*)(id, SEL, id))objc_msgSend)(cv, sel_registerName("addSubview:"), g_tv_scroll);
+    const CGRect rect = {{20, 16}, {440, 120}};
+    NSScrollView *rows = [[NSScrollView alloc] initWithFrame:rect];
+    [rows setHasVerticalScroller:1];
+    table = [[NSTableView alloc] initWithFrame:rect];
+    NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:make_str("col0")];
+    [column setWidth:400];
+    [table addTableColumn:column];
+    [table setRowHeight:22];
+    [table setDataSource:delegate];
+    [table setDelegate:delegate];
+    [rows setDocumentView:table];
+    [content addSubview:rows];
 
-    // 4. NSScrollView + NSTableView with live DataSource & Delegate
-    CGRect tblScrollRect = {{20.0, 16.0}, {440.0, 120.0}};
-    g_tbl_scroll = ((id (*)(id, SEL, CGRect))objc_msgSend)(
-        ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSScrollView"), sel_registerName("alloc")),
-        sel_registerName("initWithFrame:"), tblScrollRect);
-    ((void (*)(id, SEL, signed char))objc_msgSend)(g_tbl_scroll, sel_registerName("setHasVerticalScroller:"), 1);
-    g_table = ((id (*)(id, SEL, CGRect))objc_msgSend)(
-        ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSTableView"), sel_registerName("alloc")),
-        sel_registerName("initWithFrame:"), tblScrollRect);
-    id col = ((id (*)(id, SEL, id))objc_msgSend)(
-        ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSTableColumn"), sel_registerName("alloc")),
-        sel_registerName("initWithIdentifier:"), make_str("col0"));
-    ((void (*)(id, SEL, double))objc_msgSend)(col, sel_registerName("setWidth:"), 400.0);
-    ((void (*)(id, SEL, id))objc_msgSend)(g_table, sel_registerName("addTableColumn:"), col);
-    ((void (*)(id, SEL, double))objc_msgSend)(g_table, sel_registerName("setRowHeight:"), 22.0);
-    ((void (*)(id, SEL, id))objc_msgSend)(g_table, sel_registerName("setDataSource:"), del);
-    ((void (*)(id, SEL, id))objc_msgSend)(g_table, sel_registerName("setDelegate:"), del);
-    ((void (*)(id, SEL, id))objc_msgSend)(g_tbl_scroll, sel_registerName("setDocumentView:"), g_table);
-    ((void (*)(id, SEL, id))objc_msgSend)(cv, sel_registerName("addSubview:"), g_tbl_scroll);
+    [window makeKeyAndOrderFront:0];
+    [app activateIgnoringOtherApps:1];
+    [app run];
 
-    ((void (*)(id, SEL, id))objc_msgSend)(g_win, sel_registerName("makeKeyAndOrderFront:"), 0);
-    ((void (*)(id, SEL, signed char))objc_msgSend)(g_app, sel_registerName("activateIgnoringOtherApps:"), 1);
-    ((void (*)(id, SEL))objc_msgSend)(g_app, sel_registerName("run"));
-
-    // Verify every interactive control outcome!
-    if (g_slider_actions < 2 || g_slider_val < 75.0) return 10;
-    if (g_check_actions < 1 || g_check_state != 1L) return 11;
-    id tvStr = ((id (*)(id, SEL))objc_msgSend)(g_tv, sel_registerName("string"));
-    const char *tvC = tvStr ? ((const char *(*)(id, SEL))objc_msgSend)(tvStr, sel_registerName("UTF8String")) : 0;
-    if (!tvC || !strstr(tvC, "hi\nok")) return 12;
-    id clip = ((id (*)(id, SEL))objc_msgSend)(g_tv_scroll, sel_registerName("contentView"));
-    CGRect clipBounds = ((CGRect (*)(id, SEL))objc_msgSend)(clip, sel_registerName("bounds"));
-    if (clipBounds.origin.y < 10.0) return 13;
-    if (g_table_rows_queried < 1 || g_selected_row < 0) return 14;
-    if (g_resize_count < 1 || g_last_size.width < 559.0 || g_last_size.height < 419.0) return 15;
-
+    if (slider_actions < 2 || !(slider_value >= 75 && slider_value <= 100)) return 10;
+    if (check_actions != 1 || check_state != 1) return 11;
+    const char *value = [[text string] UTF8String];
+    if (!value || !strstr(value, "hi\nok")) return 12;
+    if (!([[scroll contentView] bounds].origin.y >= 10)) return 13;
+    if (!row_queries || selected_row < 0 || selected_row >= 12) return 14;
+    if (!resize_count || last_size.width != 560 || last_size.height != 420) return 15;
+    if (!marker || downs != 1 || ups != 1 || invalid || quits != 1) return 16;
     objc_autoreleasePoolPop(pool);
-    return puts("stock appkit controls") < 0 ? 16 : 43;
+    return puts("stock appkit controls") < 0 ? 17 : 43;
 }

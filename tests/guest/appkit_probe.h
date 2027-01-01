@@ -39,11 +39,17 @@ typedef struct { CGPoint origin; CGSize size; } CGRect;
 - (NSView *)contentView;
 - (void)setTitle:(id)title;
 - (void)makeKeyAndOrderFront:(id)sender;
+- (void)setDelegate:(id)delegate;
+- (CGRect)frame;
+- (void)setFrame:(CGRect)frame display:(BOOL)display;
 - (BOOL)makeFirstResponder:(id)responder;
 - (void)display;
 - (void)displayIfNeeded;
 @end
 @interface NSButton : NSView
+- (void)setButtonType:(unsigned long)type;
+- (void)setState:(long)state;
+- (long)state;
 - (void)setTitle:(id)title;
 - (void)setFont:(id)font;
 - (void)setTarget:(id)target;

@@ -166,12 +166,25 @@ def check_bitmap(data):
         raise AssertionError("no antialiased pixels on the oval boundary")
 
 
+def check_resized_controls(image):
+    if image.size != (560, 420) or image.mode != "RGBA":
+        raise AssertionError(f"unexpected resized AppKit controls PNG size/mode: {image.size}, {image.mode}")
+    # The new view occupies x=[488,544), y=[40,80) in the top-down framebuffer.
+    # Check the click location, two inset corners and the adjacent background.
+    for point, inside in (((516, 60), True), ((492, 44), True), ((539, 75), True), ((478, 60), False)):
+        r, g, b, a = image.getpixel(point)
+        green = r < 70 and g > 150 and 60 < b < 150 and a == 255
+        if green != inside:
+            raise AssertionError(f"unexpected post-resize view color at {point}: {(r, g, b, a)}")
+
+
 # These modes can be compiled and linked without the stock cache, sysroot or
 # framework resources. Keep link checks separate from translated execution.
 LINK_PROBES = (
     "arm-extensions", "registered-ports", "port-namespace", "mach-host-task-stats", "mach-vm-shmem-remap",
     "fork-exec", "spawn", "dlopen", "jsc-jit", "coreaudio", "audio-security", "coremidi", "metal-compute", "metal-shaders",
     "metal", "appkit-metal", "posix-sem-proc-info", "procargs-cpu-fdinfo", "unmodified-appkit", "multiwindow-appkit",
+    "appkit-controls",
 )
 
 
@@ -293,7 +306,7 @@ def main(argv=None, *, link_only=False):
             parser.error("--check-links takes --clang and --linker without runtime inputs")
         for probe in LINK_PROBES:
             command = ["--clang", str(args.clang), "--linker", str(args.linker), "--" + probe]
-            if probe in ("appkit-metal", "fork-exec", "spawn", "unmodified-appkit", "multiwindow-appkit"):
+            if probe in ("appkit-metal", "fork-exec", "spawn", "unmodified-appkit", "multiwindow-appkit", "appkit-controls"):
                 command.append(".")  # required positional sysroot is never accessed in this mode
             main(command, link_only=True)
         print(f"Linked {len(LINK_PROBES)} ARM64 probes, the POSIX semaphore helper and the Metal driver without Apple binaries")
@@ -992,30 +1005,11 @@ def main(argv=None, *, link_only=False):
                     "_CGDataProviderCreateWithData", "_CGFontCreateWithDataProvider"]),
                 write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", ["_NSApp"]),
             ]
-        elif args.appkit_controls:
-            test_source = Path(__file__).resolve().parent / "guest" / "appkit_controls_probe.m"
-            compiler.extend(["-fno-objc-exceptions"])
-            if coretext_font is not None:
-                fonts_dir = root / "System" / "Library" / "Fonts"
-                fonts_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(coretext_font, fonts_dir / "Arial.ttf")
-            stubs = [
-                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_snprintf", "_strstr"]),
-                write_stub(root, "/usr/lib/libobjc.A.dylib", [
-                    "_objc_getClass", "_objc_allocateClassPair", "_objc_registerClassPair", "_class_addMethod",
-                    "_sel_registerName", "_objc_msgSend",
-                    "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"]),
-                write_stub(root, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", [
-                    "_OBJC_CLASS_$_NSObject", "_OBJC_CLASS_$_NSString"]),
-                write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", [
-                    "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow",
-                    "_OBJC_CLASS_$_NSMenu", "_OBJC_CLASS_$_NSMenuItem",
-                    "_OBJC_CLASS_$_NSSlider", "_OBJC_CLASS_$_NSButton",
-                    "_OBJC_CLASS_$_NSScrollView", "_OBJC_CLASS_$_NSTextView",
-                    "_OBJC_CLASS_$_NSTableView", "_OBJC_CLASS_$_NSTableColumn"]),
-            ]
-        elif args.multiwindow_appkit or args.unmodified_appkit:
-            probe = "multiwindow_appkit_probe.m" if args.multiwindow_appkit else "unmodified_appkit_probe.m"
+        elif args.multiwindow_appkit or args.unmodified_appkit or args.appkit_controls:
+            if args.appkit_controls:
+                probe = "appkit_controls_probe.m"
+            else:
+                probe = "multiwindow_appkit_probe.m" if args.multiwindow_appkit else "unmodified_appkit_probe.m"
             test_source = Path(__file__).resolve().parent / "guest" / probe
             compiler.extend(["-fno-objc-exceptions"])
             appkit_res = root / "System" / "Library" / "Frameworks" / "AppKit.framework" / "Versions" / "C" / "Resources"
@@ -1039,7 +1033,7 @@ def main(argv=None, *, link_only=False):
                     bold = coretext_font.with_name("arialbd.ttf")
                     shutil.copyfile(bold if bold.is_file() else coretext_font, fonts_dir / "Arial-Bold.ttf")
             stubs = [
-                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_fflush", "_snprintf"]),
+                write_stub(root, "/usr/lib/libSystem.B.dylib", ["_puts", "_fflush", "_snprintf", "_strstr"]),
                 write_stub(root, "/usr/lib/libobjc.A.dylib", [
                     "_objc_getClass", "_objc_allocateClassPair", "_objc_registerClassPair", "_class_addMethod",
                     "_sel_registerName", "_objc_msgSend", "_objc_alloc", "_objc_opt_new",
@@ -1057,7 +1051,9 @@ def main(argv=None, *, link_only=False):
                 write_stub(root, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", [
                     "_OBJC_CLASS_$_NSApplication", "_OBJC_CLASS_$_NSWindow", "_OBJC_CLASS_$_NSButton",
                     "_OBJC_CLASS_$_NSTextField", "_OBJC_CLASS_$_NSGraphicsContext", "_OBJC_CLASS_$_NSMenu",
-                    "_OBJC_CLASS_$_NSMenuItem", "_OBJC_CLASS_$_NSEvent", "_OBJC_CLASS_$_NSPasteboard"]),
+                    "_OBJC_CLASS_$_NSMenuItem", "_OBJC_CLASS_$_NSEvent", "_OBJC_CLASS_$_NSPasteboard",
+                    "_OBJC_CLASS_$_NSSlider", "_OBJC_CLASS_$_NSScrollView", "_OBJC_CLASS_$_NSTextView",
+                    "_OBJC_CLASS_$_NSTableView", "_OBJC_CLASS_$_NSTableColumn"]),
             ]
         elif args.webkit:
             test_source = Path(__file__).resolve().parent / "guest" / "webkit_probe.m"
@@ -3209,7 +3205,9 @@ def main(argv=None, *, link_only=False):
                     "--inject-text", "hi\nok",         # Multi-line keyboard input with newline!
                     "--inject-scroll", "100,140,-5",   # Scroll NSScrollView contentView!
                     "--inject-click", "100,295",       # Select row in NSTableView!
-                    "--inject-close",                  # Cmd+Q -> live NSWindow resize + clean exit!
+                    "--inject-cmd-key", "r",          # Resize to 560x420 and add a view beyond the old right edge.
+                    "--inject-click", "516,60",       # Click that view using the new window height.
+                    "--inject-close",
                 ])
             multiwin_png = None
             if args.multiwindow_appkit:
@@ -3283,12 +3281,12 @@ def main(argv=None, *, link_only=False):
         if args.appkit_controls and result.returncode == 43:
             if not controls_png.is_file() or controls_png.stat().st_size == 0:
                 raise AssertionError("AppKit controls guest did not present resized PNG via CARenderServer")
+            with Image.open(controls_png, formats=["PNG"]) as img:
+                img.verify()
+            with Image.open(controls_png, formats=["PNG"]) as img:
+                check_resized_controls(img)
             if args.save_png:
                 shutil.copyfile(controls_png, args.save_png)
-            with Image.open(controls_png, formats=["PNG"]) as img:
-                if img.size != (560, 420) or img.mode != "RGBA":
-                    raise AssertionError(f"unexpected resized AppKit controls PNG size/mode: {img.size}, {img.mode}")
-                img.verify()
         if args.multiwindow_appkit and result.returncode == 43:
             if not multiwin_png.is_file() or multiwin_png.stat().st_size == 0:
                 raise AssertionError("Multi-window AppKit guest did not present desktop PNG via CARenderServer")

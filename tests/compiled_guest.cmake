@@ -153,16 +153,18 @@ set(probe_link_stamp "${guest_directory}/stock-probes.linked")
 add_custom_command(
     OUTPUT "${probe_link_stamp}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${guest_directory}"
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_appkit_controls.py"
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_stock_cache_guest.py"
         --check-links --clang "${MACOSARM_GUEST_CLANG}" --linker "${MACOSARM_GUEST_LINKER}"
     COMMAND "${CMAKE_COMMAND}" -E touch "${probe_link_stamp}"
-    DEPENDS tests/check_stock_cache_guest.py
+    DEPENDS tests/check_stock_cache_guest.py tests/test_appkit_controls.py
         tests/guest/arm_extensions_probe.m tests/guest/registered_ports_probe.c tests/guest/port_namespace_probe.c
         tests/guest/mach_host_task_stats_probe.c tests/guest/mach_vm_shmem_remap_probe.c
         tests/guest/fork_exec_probe.c tests/guest/spawn_probe.m tests/guest/dlopen_probe.c tests/guest/jsc_jit_probe.c
         tests/guest/posix_sem_proc_info_probe.c tests/guest/posix_sem_helper.c
         tests/guest/procargs_cpu_fdinfo_probe.c
         tests/guest/appkit_probe.h tests/guest/unmodified_appkit_probe.m tests/guest/multiwindow_appkit_probe.m
+        tests/guest/appkit_controls_probe.m
         tests/guest/coreaudio_probe.c tests/guest/audio_security_probe.m tests/guest/coremidi_probe.m
         tests/guest/macosarm_metal_plugin.m tests/guest/metal_geometry.inc tests/guest/metal_compute_probe.m
         tests/guest/metal_shaders_probe.m tests/guest/metal_probe.m tests/guest/appkit_metal_probe.m
