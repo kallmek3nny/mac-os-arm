@@ -30,7 +30,14 @@ public:
     HostDisplaySession(const HostDisplaySession&) = delete;
     HostDisplaySession& operator=(const HostDisplaySession&) = delete;
 
+    // Scripted input is already expressed in guest framebuffer coordinates.
     void inject_event(HostInputEvent event);
+    // Convert top-left client coordinates to the current framebuffer. Out-of-
+    // bounds positions are retained during a drag. Returns false for ignored
+    // events, such as a button-up after capture has already been cancelled.
+    [[nodiscard]] bool inject_client_pointer(HostInputEvent event, std::uint32_t client_width,
+                                             std::uint32_t client_height);
+    void cancel_client_pointer();
     void present(HostFramebuffer framebuffer);
     [[nodiscard]] HostInputEvent poll_event(std::uint32_t timeout_ms);
     void hold_open(std::uint32_t duration_ms);

@@ -144,6 +144,46 @@ void test_xpc_codec() {
     }
 }
 
+void test_client_pointer() {
+    using Event = HostInputEvent;
+    HostDisplaySession display(false);
+    const auto pointer = [&](Event event, unsigned width = 20, unsigned height = 6) {
+        return display.inject_client_pointer(event, width, height);
+    };
+    const auto take = [&](unsigned kind, int x, int y, unsigned value = 0, unsigned modifiers = 0) {
+        const auto event = display.poll_event(0);
+        return event.kind == kind && event.x == x && event.y == y &&
+               event.button_or_key == value && event.modifiers == modifiers;
+    };
+    expect(!pointer({Event::kMouseDown, 2, 3}), "ignore input before the first guest frame");
+    display.present({10, 12, 40, "test", std::vector<std::uint8_t>(480)});
+    expect(!pointer({Event::kMouseDown, 1, 1}, 0, 6) && !pointer({Event::kMouseDown, 1, 1, 2}) &&
+           !pointer({Event::kKeyDown}) && !pointer({Event::kMouseUp}) && take(Event::kNone, 0, 0),
+           "empty clients, unsupported buttons, non-pointer and orphan release leave the queue empty");
+    expect(pointer({Event::kMouseDown, 19, 5, 0, 0x20000}) && !pointer({Event::kMouseDown, 19, 5}) &&
+           pointer({Event::kMouseMove, -1, 6}) && pointer({Event::kMouseDown, 8, 3, 1}) &&
+           pointer({Event::kScroll, -3, 1, static_cast<unsigned>(-5), 8}), "two buttons and a wheel event");
+    expect(take(Event::kMouseDown, 9, 10, 0, 0x20000) && take(Event::kMouseMove, -1, 12) &&
+           take(Event::kMouseDown, 4, 6, 1) && take(Event::kScroll, -2, 2, static_cast<unsigned>(-5), 8),
+           "map axes independently, preserve wheel delta and keep out-of-bounds motion");
+    display.cancel_client_pointer();
+    display.cancel_client_pointer();
+    expect(take(Event::kMouseUp, -2, 2, 0, 8) && take(Event::kMouseUp, -2, 2, 1, 8) &&
+           !pointer({Event::kMouseUp, 3, 4, 1}) && take(Event::kNone, 0, 0), "cancel releases each held button once");
+
+    expect(pointer({Event::kMouseDown, 4, 5, 1}), "start drag before guest resize");
+    display.present({20, 6, 80, "resized", std::vector<std::uint8_t>(480)});
+    expect(pointer({Event::kMouseMove, 15, 5}) && pointer({Event::kMouseUp, 0, 0, 1}, 0, 0) &&
+           take(Event::kMouseDown, 2, 10, 1) && take(Event::kMouseMove, 15, 5) && take(Event::kMouseUp, 15, 5, 1),
+           "new frames change the transform and a minimized release uses the last valid position");
+    display.inject_event({Event::kMouseDown, 100, 50});
+    display.cancel_client_pointer();
+    expect(take(Event::kMouseDown, 100, 50) && take(Event::kNone, 0, 0), "scripted guest input bypasses client capture");
+    expect(pointer({Event::kMouseMove, INT32_MIN, INT32_MAX}, 1, 1) && take(Event::kMouseMove, INT32_MIN, INT32_MAX) &&
+           pointer({Event::kMouseMove, INT32_MIN, INT32_MAX}, UINT32_MAX, UINT32_MAX) && take(Event::kMouseMove, -11, 2),
+           "wide arithmetic, saturation and floor conversion at integer limits");
+}
+
 void test_host_bootstrap_and_display() {
     Fixture f;
     expect(f.ctx.bootstrap_port() == 0U, "standalone MachContext defaults to null bootstrap port");
@@ -889,6 +929,30 @@ void test_skylight_carenderserver_and_workloop_sync() {
     const auto extreme = next_event({Input::kMouseMove, INT32_MAX, INT32_MIN});
     expect(matches(extreme, 144, 0x00014004U, INT32_MAX) && matches(extreme, 152, 0x00014005U, INT32_MIN),
            "signed motion deltas saturate before encoding");
+
+    // Map a stretched desktop, then lose host capture outside both windows.
+    // SkyLight must release each original target and clear its button mask.
+    if (presented.size() == 2) {
+        HostDisplaySession display(false);
+        const auto client_width = presented.back().width * 2U;
+        const auto client_height = presented.back().height * 3U;
+        display.present(std::move(presented.back()));
+        const auto send = [&](Input event) {
+            return display.inject_client_pointer(event, client_width, client_height);
+        };
+        expect(send({Input::kMouseDown, 320, 660}) && send({Input::kMouseDown, 1200, 660, 1}) &&
+               send({Input::kMouseMove, -20, 660}), "press both buttons and drag off the scaled client");
+        display.cancel_client_pointer();
+        expect(mouse(display.poll_event(0), 1, 100, 100, 1, 0, 100), "scaled left press reaches A");
+        expect(mouse(display.poll_event(0), 3, 101, 101, 3, 1, 160), "scaled right press reaches B");
+        expect(mouse(display.poll_event(0), 7, 101, 0, 3, 1, -450, -610), "scaled motion stays with B");
+        expect(mouse(display.poll_event(0), 2, 100, 0, 2, 0, -70), "cancel releases A while B is held");
+        expect(mouse(display.poll_event(0), 4, 101, 0, 0, 1, -450), "cancel releases B and clears capture");
+        expect(!send({Input::kMouseUp, 320, 660}) && !send({Input::kMouseUp, 1200, 660, 1}) &&
+               display.poll_event(0).kind == Input::kNone, "late physical releases produce no events");
+        expect(send({Input::kMouseMove, 320, 660}) && mouse(display.poll_event(0), 5, 100, 100, 0, 0, 100, 170),
+               "free movement hit-tests again after host capture loss");
+    }
 
     // 8. Verify EVFILT_WORKLOOP NOTE_WL_SYNC_WAIT / NOTE_WL_SYNC_WAKE (pre-wake + live block/wake).
     f.ctx.workqueue().open = true;
@@ -1724,6 +1788,7 @@ void test_guest_bootstrap_checkin_and_register() {
 
 int main() {
     test_us_keyboard();
+    test_client_pointer();
     test_xpc_codec();
     test_host_bootstrap_and_display();
     test_exception_port_and_guard_context();

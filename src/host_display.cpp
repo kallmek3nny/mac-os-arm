@@ -80,12 +80,66 @@ void append_png_chunk(
     return z;
 }
 
+// The Win32 presenter stretches the entire guest framebuffer into the client
+// rectangle. Keep the inverse transform and button lifetime testable headlessly.
+struct DisplayInput {
+    std::deque<HostInputEvent> events;
+    std::uint32_t held{};
+    std::int32_t last_x{}, last_y{};
+    std::uint32_t last_modifiers{};
+
+    static std::int32_t scale(std::int32_t position, std::uint32_t extent, std::uint32_t client) noexcept {
+        const auto product = static_cast<std::int64_t>(position) * extent;
+        // Floor negative fractions as well: one pixel left of the client
+        // must remain outside after downscaling.
+        const auto value = product / client - (product % client < 0 ? 1 : 0);
+        return static_cast<std::int32_t>(std::clamp<std::int64_t>(value, INT32_MIN, INT32_MAX));
+    }
+
+    bool pointer(HostInputEvent ev, std::uint32_t client_width, std::uint32_t client_height,
+                 std::uint32_t width, std::uint32_t height) {
+        const bool down = ev.kind == HostInputEvent::kMouseDown;
+        const bool up = ev.kind == HostInputEvent::kMouseUp;
+        if (!down && !up && ev.kind != HostInputEvent::kMouseMove && ev.kind != HostInputEvent::kScroll) return false;
+        std::uint32_t bit = 0;
+        if (down || up) {
+            if (ev.button_or_key > 1U) return false;
+            bit = 1U << ev.button_or_key;
+            const bool pressed = (held & bit) != 0;
+            if ((down && pressed) || (up && !pressed)) return false;
+        }
+        if (client_width && client_height && width && height) {
+            ev.x = scale(ev.x, width, client_width);
+            ev.y = scale(ev.y, height, client_height);
+        } else {
+            if (!up) return false;
+            ev.x = last_x;
+            ev.y = last_y;
+        }
+        events.push_back(ev);
+        last_x = ev.x;
+        last_y = ev.y;
+        last_modifiers = ev.modifiers;
+        if (down) held |= bit;
+        if (up) held &= ~bit;
+        return true;
+    }
+
+    void cancel() {
+        for (unsigned button = 0; button < 2; ++button) {
+            if (!(held & (1U << button))) continue;
+            events.push_back({HostInputEvent::kMouseUp, last_x, last_y, button, last_modifiers, 0});
+            held &= ~(1U << button);
+        }
+    }
+};
+
 #ifdef _WIN32
 struct Win32PresentState {
     std::uint32_t width{};
     std::uint32_t height{};
     std::vector<std::uint8_t> bgra;
-    std::deque<HostInputEvent>* events{};
+    DisplayInput* input{};
     bool closed{};
 };
 
@@ -171,57 +225,78 @@ LRESULT CALLBACK present_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
     case WM_RBUTTONDOWN:
     case WM_RBUTTONUP:
     case WM_MOUSEMOVE:
-        if (state && state->events) {
-            const auto x = static_cast<std::int16_t>(LOWORD(lparam));
-            const auto y = static_cast<std::int16_t>(HIWORD(lparam));
-            const std::uint32_t kind = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) ? HostInputEvent::kMouseDown
-                : ((msg == WM_LBUTTONUP || msg == WM_RBUTTONUP) ? HostInputEvent::kMouseUp : HostInputEvent::kMouseMove);
-            const std::uint32_t btn = (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? 1U : 0U;
-            state->events->push_back({kind, x, y, btn, win32_modifiers(), 0U});
-        }
-        return 0;
     case WM_MOUSEWHEEL:
-        if (state && state->events) {
+        if (state && state->input) {
+            auto& input = *state->input;
             POINT pt{static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
-            ScreenToClient(hwnd, &pt);
-            const std::int32_t delta = static_cast<std::int32_t>(GET_WHEEL_DELTA_WPARAM(wparam)) / 40;
-            state->events->push_back({
-                HostInputEvent::kScroll, pt.x, pt.y,
-                static_cast<std::uint32_t>(delta != 0 ? delta : (GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? 1 : -1)),
-                win32_modifiers(), 0U});
+            HostInputEvent ev{};
+            if (msg == WM_MOUSEWHEEL) {
+                const int wheel = GET_WHEEL_DELTA_WPARAM(wparam);
+                if (!wheel || !ScreenToClient(hwnd, &pt)) return 0;
+                ev.kind = HostInputEvent::kScroll;
+                ev.button_or_key = static_cast<std::uint32_t>(wheel / 40 != 0 ? wheel / 40 : (wheel > 0 ? 1 : -1));
+            } else {
+                ev.kind = msg == WM_MOUSEMOVE ? HostInputEvent::kMouseMove :
+                    (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ? HostInputEvent::kMouseDown : HostInputEvent::kMouseUp);
+                ev.button_or_key = msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ? 1U : 0U;
+            }
+            ev.x = pt.x;
+            ev.y = pt.y;
+            ev.modifiers = win32_modifiers();
+            RECT client{};
+            if (!GetClientRect(hwnd, &client) || client.right <= 0 || client.bottom <= 0) client = {};
+            const auto previous = input.held;
+            if (!input.pointer(ev, client.right, client.bottom, state->width, state->height)) return 0;
+            if (!previous && input.held) {
+                SetCapture(hwnd);
+                if (GetCapture() != hwnd) input.cancel();
+            } else if (previous && !input.held && GetCapture() == hwnd) {
+                ReleaseCapture();
+            }
         }
         return 0;
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+    case WM_KILLFOCUS:
+        if (state && state->input && state->input->held) {
+            state->input->cancel();
+            if (msg != WM_CAPTURECHANGED && GetCapture() == hwnd) ReleaseCapture();
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     case WM_KEYDOWN:
-        if (state && state->events) {
+        if (state && state->input) {
             const std::uint32_t keycode = win32_vk_to_macos_keycode(wparam);
             const std::uint32_t ch = (wparam == VK_ESCAPE) ? 0x1bU :
                                      (wparam == VK_RETURN) ? '\r' :
                                      (wparam == VK_BACK) ? 0x7fU :
                                      (wparam == VK_TAB) ? '\t' : 0U;
-            state->events->push_back({HostInputEvent::kKeyDown, 0, 0, keycode, win32_modifiers(), ch});
+            state->input->events.push_back({HostInputEvent::kKeyDown, 0, 0, keycode, win32_modifiers(), ch});
         }
         return 0;
     case WM_KEYUP:
-        if (state && state->events) {
-            state->events->push_back({HostInputEvent::kKeyUp, 0, 0, win32_vk_to_macos_keycode(wparam), win32_modifiers(), 0U});
+        if (state && state->input) {
+            state->input->events.push_back({HostInputEvent::kKeyUp, 0, 0, win32_vk_to_macos_keycode(wparam), win32_modifiers(), 0U});
         }
         return 0;
     case WM_CHAR:
-        if (state && state->events && !state->events->empty() &&
-            state->events->back().kind == HostInputEvent::kKeyDown && state->events->back().char_code == 0U) {
-            state->events->back().char_code = static_cast<std::uint32_t>(wparam);
+        if (state && state->input && !state->input->events.empty() &&
+            state->input->events.back().kind == HostInputEvent::kKeyDown && state->input->events.back().char_code == 0U) {
+            state->input->events.back().char_code = static_cast<std::uint32_t>(wparam);
         }
         return 0;
     case WM_TIMER:
         DestroyWindow(hwnd);
         return 0;
     case WM_CLOSE:
-        if (state && state->events) {
-            state->events->push_back({HostInputEvent::kClose, 0, 0, 0U, 0U, 0U});
+        if (state && state->input) {
+            state->input->cancel();
+            if (GetCapture() == hwnd) ReleaseCapture();
+            state->input->events.push_back({HostInputEvent::kClose, 0, 0, 0U, 0U, 0U});
         }
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        if (state && state->input) state->input->cancel();
         if (state) state->closed = true;
         PostQuitMessage(0);
         return 0;
@@ -293,7 +368,7 @@ struct HostDisplaySession::Impl {
     bool open_native_window{};
     std::optional<HostFramebuffer> last_fb;
     std::uint32_t frames{};
-    std::deque<HostInputEvent> events;
+    DisplayInput input;
 #ifdef _WIN32
     HWND hwnd{};
     Win32PresentState win_state{};
@@ -310,7 +385,7 @@ struct HostDisplaySession::Impl {
     void pump_native(std::uint32_t wait_ms) {
 #ifdef _WIN32
         if (!hwnd || !IsWindow(hwnd)) return;
-        if (wait_ms > 0U && events.empty()) {
+        if (wait_ms > 0U && input.events.empty()) {
             (void)MsgWaitForMultipleObjects(0, nullptr, FALSE, wait_ms, QS_ALLINPUT);
         }
         MSG msg{};
@@ -332,7 +407,20 @@ HostDisplaySession::HostDisplaySession(bool open_native_window)
 HostDisplaySession::~HostDisplaySession() = default;
 
 void HostDisplaySession::inject_event(HostInputEvent event) {
-    impl_->events.push_back(event);
+    impl_->input.events.push_back(event);
+}
+
+bool HostDisplaySession::inject_client_pointer(HostInputEvent event, std::uint32_t client_width,
+                                              std::uint32_t client_height) {
+    const auto& fb = impl_->last_fb;
+    return fb && impl_->input.pointer(event, client_width, client_height, fb->width, fb->height);
+}
+
+void HostDisplaySession::cancel_client_pointer() {
+    impl_->input.cancel();
+#ifdef _WIN32
+    if (impl_->hwnd && GetCapture() == impl_->hwnd) ReleaseCapture();
+#endif
 }
 
 void HostDisplaySession::present(HostFramebuffer framebuffer) {
@@ -343,7 +431,7 @@ void HostDisplaySession::present(HostFramebuffer framebuffer) {
     const auto& fb = *impl_->last_fb;
     impl_->win_state.width = fb.width;
     impl_->win_state.height = fb.height;
-    impl_->win_state.events = &impl_->events;
+    impl_->win_state.input = &impl_->input;
     rgba_to_bgra(fb, impl_->win_state.bgra);
 
     if (!impl_->hwnd || !IsWindow(impl_->hwnd)) {
@@ -387,12 +475,12 @@ void HostDisplaySession::present(HostFramebuffer framebuffer) {
 
 HostInputEvent HostDisplaySession::poll_event(std::uint32_t timeout_ms) {
     impl_->pump_native(0U);
-    if (impl_->events.empty() && timeout_ms > 0U) {
+    if (impl_->input.events.empty() && timeout_ms > 0U) {
         impl_->pump_native(timeout_ms);
     }
-    if (impl_->events.empty()) return {};
-    const auto ev = impl_->events.front();
-    impl_->events.pop_front();
+    if (impl_->input.events.empty()) return {};
+    const auto ev = impl_->input.events.front();
+    impl_->input.events.pop_front();
     return ev;
 }
 
