@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -467,7 +468,7 @@ void test_shared_multiprocess_pasteboard() {
     MachContext child;
     install_host_bootstrap(parent);
     install_host_bootstrap(child);
-    install_host_pasteboard(parent, pboard_store);
+    const auto sync_parent = install_host_pasteboard(parent, pboard_store);
     install_host_pasteboard(child, pboard_store);
 
     const auto p_port = parent.lookup_host_service("com.apple.pasteboard.1");
@@ -508,34 +509,137 @@ void test_shared_multiprocess_pasteboard() {
         return v;
     };
 
-    XpcDictionary entry{};
-    entry.entries.push_back({"flavorName", xstr("public.utf8-plain-text")});
-    entry.entries.push_back({"identifier", xi64(1)});
-    XpcValue data_val{XpcValue::Kind::data};
-    data_val.data_value = to_bytes("SHARED_CLIPBOARD_43");
-    entry.entries.push_back({"data", std::move(data_val)});
+    const auto xu64 = [](std::uint64_t n) {
+        XpcValue v{XpcValue::Kind::uint64};
+        v.uint64_value = n;
+        return v;
+    };
+    const auto request = [&](const char* operation) {
+        XpcDictionary req{};
+        req.entries.push_back({"com.apple.pboard.message", xstr(operation)});
+        req.entries.push_back({"com.apple.pboard.pboardName", xstr("Apple CFPasteboard general")});
+        return req;
+    };
+    const auto initial = send_xpc(parent, *p_port, request("com.apple.pboard.begin-generation"));
+    expect(initial && initial->get_uint64("com.apple.pboard.generation") == 2U,
+           "parent begins a new generation before publishing items");
+    std::uint64_t generation = 2U;
+    const auto write = [&](const char* flavor, XpcValue id, std::string_view text, const XpcValue* uuid = nullptr,
+                           bool publishes_type = false) {
+        XpcValue entry{XpcValue::Kind::dictionary};
+        entry.dict_value = std::make_shared<XpcDictionary>();
+        entry.dict_value->entries.push_back({"flavorName", xstr(flavor)});
+        entry.dict_value->entries.push_back({"identifier", std::move(id)});
+        if (uuid) entry.dict_value->entries.push_back({"uuid", *uuid});
+        XpcValue data{XpcValue::Kind::data};
+        data.data_value = to_bytes(text);
+        entry.dict_value->entries.push_back({"data", std::move(data)});
+        XpcValue array{XpcValue::Kind::array};
+        array.array_value.push_back(std::move(entry));
+        auto reg = request("com.apple.pboard.register-entries");
+        reg.entries.push_back({"com.apple.pboard.generation", xu64(generation)});
+        reg.entries.push_back({"com.apple.pboard.entry-array", std::move(array)});
+        const auto rep = send_xpc(parent, *p_port, reg);
+        expect(rep && rep->get_int64("com.apple.pboard.error") == 0, "parent register-entries succeeded");
+        if (publishes_type) ++generation;
+        expect(rep && rep->get_uint64("com.apple.pboard.generation") == generation,
+               "pasteboard generation reflects the published types");
+    };
+    const auto read = [&](const char* flavor, XpcValue id) -> std::optional<std::string> {
+        auto req = request("com.apple.pboard.request-data");
+        req.entries.push_back({"flavorName", xstr(flavor)});
+        req.entries.push_back({"com.apple.pboard.itemIdentifier", std::move(id)});
+        const auto rep = send_xpc(child, *c_port, req);
+        const auto data = rep ? rep->get_data("data") : std::nullopt;
+        expect(rep && rep->get_int64("com.apple.pboard.error") == (data ? 0 : -1), "child request-data status");
+        if (!data) return std::nullopt;
+        return from_bytes(*data);
+    };
 
-    XpcValue entry_v{XpcValue::Kind::dictionary};
-    entry_v.dict_value = std::make_shared<XpcDictionary>(std::move(entry));
-    XpcValue arr_v{XpcValue::Kind::array};
-    arr_v.array_value.push_back(std::move(entry_v));
+    constexpr auto utf8 = "public.utf8-plain-text";
+    constexpr auto legacy = "NSStringPboardType";
+    write(utf8, xi64(1), "SHARED_CLIPBOARD_43");
+    expect(read(utf8, xi64(1)) == "SHARED_CLIPBOARD_43", "child pasteboard reads parent's clipboard entry");
+    expect(read(legacy, xi64(1)) == "SHARED_CLIPBOARD_43", "child reads the legacy text alias");
+    write(utf8, xi64(1), "updated");
+    expect(read(legacy, xi64(1)) == "updated", "replacing text refreshes its generated alias");
+    write(legacy, xu64(2), "second");
+    expect(read(utf8, xu64(2)) == "second", "unsigned item lookup selects the second text item");
+    expect(!read(utf8, xi64(3)) && !read(utf8, xu64(3)), "a missing item never falls back to another item");
+    write(legacy, xi64(2), "revised");
+    expect(read(utf8, xi64(2)) == "revised", "signed and unsigned encodings of item two share an alias");
+    write(legacy, xi64(1), "explicit");
+    write(utf8, xu64(1), "latest");
+    expect(read(utf8, xi64(1)) == "latest" && read(legacy, xi64(1)) == "explicit",
+           "explicitly registered flavors take precedence over generated aliases");
+    const auto refresh = send_xpc(child, *c_port, request("com.apple.pboard.refresh-cache"));
+    const auto* items = refresh ? refresh->find("com.apple.pboard.entry-array") : nullptr;
+    expect(items && items->array_value.size() == 4, "two items have two representations each after updates");
+    write(utf8, xu64(UINT64_MAX), "high");
+    expect(read(legacy, xu64(UINT64_MAX)) == "high" && !read(legacy, xi64(-1)),
+           "negative identifiers do not wrap to the largest unsigned item");
+    XpcValue uuid{XpcValue::Kind::uuid};
+    uuid.data_value.assign(16, std::byte{0x42});
+    write(utf8, xi64(4), "uuid-selected", &uuid);
+    auto by_uuid = request("com.apple.pboard.request-data");
+    by_uuid.entries.push_back({"flavorName", xstr(utf8)});
+    by_uuid.entries.push_back({"com.apple.pboard.entry-uuid", uuid});
+    const auto selected = send_xpc(child, *c_port, by_uuid);
+    const auto bytes = selected ? selected->get_data("data") : std::nullopt;
+    expect(bytes && from_bytes(*bytes) == "uuid-selected", "exact entry UUID wins over a previous flavor match");
+    const auto begin = send_xpc(parent, *p_port, request("com.apple.pboard.begin-generation"));
+    ++generation;
+    expect(begin && begin->get_uint64("com.apple.pboard.generation") == generation,
+           "clearing the pasteboard starts a new generation");
+    expect(begin && !read(utf8, xi64(1)) && !read(legacy, xu64(2)), "a new generation clears items and aliases");
+    write(utf8, xi64(1), "new");
+    expect(read(legacy, xi64(1)) == "new", "prior explicit flavors do not leak into the next generation");
+    constexpr auto dynamic_text = "dyn.ah62d4rv4gu8y6y4xsv3gw5xhnbvg82pwqvnhw6df";
+    write(dynamic_text, xi64(1), "other");
+    expect(read(utf8, xi64(1)) == "new", "a dynamic text import preserves explicit UTF-8 data");
+    write(dynamic_text, xi64(7), "converted", nullptr, true);
+    expect(read(utf8, xu64(7)) == "converted" && read(dynamic_text, xi64(7)) == "converted",
+           "publish public UTF-8 alongside the dynamic text type used by stock AppKit");
+    write("dyn.unrelated", xi64(9), "opaque");
+    expect(!read(utf8, xi64(9)), "unrecognized dynamic types do not publish text");
 
-    XpcDictionary reg{};
-    reg.entries.push_back({"com.apple.pboard.message", xstr("com.apple.pboard.register-entries")});
-    reg.entries.push_back({"com.apple.pboard.pboardName", xstr("Apple CFPasteboard general")});
-    reg.entries.push_back({"com.apple.pboard.entry-array", std::move(arr_v)});
-    const auto reg_rep = send_xpc(parent, *p_port, reg);
-    expect(reg_rep && reg_rep->get_int64("com.apple.pboard.error") == 0, "parent register-entries succeeded");
-
-    XpcDictionary req_data{};
-    req_data.entries.push_back({"com.apple.pboard.message", xstr("com.apple.pboard.request-data")});
-    req_data.entries.push_back({"com.apple.pboard.pboardName", xstr("Apple CFPasteboard general")});
-    req_data.entries.push_back({"flavorName", xstr("public.utf8-plain-text")});
-    req_data.entries.push_back({"com.apple.pboard.itemIdentifier", xi64(1)});
-    const auto child_rep = send_xpc(child, *c_port, req_data);
-    const auto child_data = child_rep ? child_rep->get_data("data") : std::nullopt;
-    expect(child_data && from_bytes(*child_data) == "SHARED_CLIPBOARD_43",
-           "child pasteboard reads parent's clipboard entry");
+    // Register a receive right in the parent's port namespace. The child runs
+    // synchronously and its writes must only wake the parent when it resumes.
+    const auto peer = parent.allocate_reply_port();
+    const auto notify = parent.allocate_reply_port();
+    expect(peer && notify, "parent pasteboard connection ports");
+    if (!peer || !notify) return;
+    std::vector<std::byte> connect(52);
+    write_u32_le(connect, 24, 2);
+    write_u32_le(connect, 28, *peer);
+    connect[38] = std::byte{16}; // MOVE_RECEIVE
+    write_u32_le(connect, 40, *notify);
+    connect[50] = std::byte{20}; // MAKE_SEND
+    MachContext::HostMachRequest handshake{};
+    handshake.destination_port = *p_port;
+    handshake.message_id = kXpcMessageIdW00t;
+    handshake.complex = true;
+    handshake.bytes = connect;
+    expect(parent.dispatch_host_service(handshake) == kMachMsgSuccess, "connect parent for invalidations");
+    const auto observed = send_xpc(parent, *peer, request("com.apple.pboard.refresh-cache"));
+    expect(observed && observed->get_uint64("com.apple.pboard.generation") == generation, "parent observes current board");
+    sync_parent(parent);
+    expect(!parent.peek_message(*notify), "unchanged boards produce no notification");
+    const auto replaced = send_xpc(child, *c_port, request("com.apple.pboard.begin-generation"));
+    expect(replaced && replaced->get_uint64("com.apple.pboard.generation") == generation + 1U,
+           "child takes ownership in a fresh generation");
+    sync_parent(child);
+    expect(!parent.peek_message(*notify), "another process cannot drain the parent's pending notification");
+    sync_parent(parent);
+    const auto* notification = parent.peek_message(*notify);
+    const auto decoded = notification ? parse_xpc_mach_message(*notification, false) : std::nullopt;
+    expect(decoded && decoded->get_string("com.apple.pboard.message") == "com.apple.pboard.invalidate-cache" &&
+           decoded->get_string("com.apple.pboard.pboardName") == "Apple CFPasteboard general" &&
+           decoded->get_uint64("com.apple.pboard.generation") == generation + 1U,
+           "resuming parent receives its own invalidation with the child's new generation");
+    if (notification) (void)parent.pop_message(*notify);
+    sync_parent(parent);
+    expect(!parent.peek_message(*notify), "resuming twice never repeats an invalidation");
 }
 
 } // namespace

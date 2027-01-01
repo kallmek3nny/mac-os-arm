@@ -144,7 +144,10 @@ struct HostPasteboardStore;
 
 [[nodiscard]] std::shared_ptr<HostPasteboardStore> create_host_pasteboard_store();
 
-void install_host_pasteboard(
+// Call the returned function on this process's context when it resumes after
+// running a synchronous child. Mach port names belong to the receiving process.
+using HostPasteboardSync = std::function<void(MachContext&)>;
+HostPasteboardSync install_host_pasteboard(
     MachContext& context,
     std::shared_ptr<HostPasteboardStore> shared_store = {});
 

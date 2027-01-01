@@ -554,17 +554,25 @@ void append_xpc_value(
 // create, begin-generation, register-entries, get-counts, refresh-cache,
 // request-data, has-entries, and barrier/flush/release acknowledgements.
 struct HostPasteboardStore {
+    struct Entry {
+        XpcValue value;
+        bool mirrored{}; // Internal provenance only; never part of the guest XPC dictionary.
+    };
     struct Board {
+        std::string name;
         std::vector<std::byte> uuid;
         std::uint64_t generation{1U};
         std::uint64_t change{0U};
         std::uint32_t owner_pid{0U};
-        std::vector<XpcValue> entries;
+        std::vector<Entry> entries;
     };
     std::mutex mutex;
     std::unordered_map<std::string, Board> boards;
     std::uint32_t next_board_id{1U};
-    std::unordered_map<std::uint32_t, std::uint32_t> client_notify_ports;
+    struct Client {
+        std::uint32_t notify_port{};
+        std::unordered_map<std::string, std::uint64_t> seen_changes;
+    };
 
     Board& get_or_create(std::string_view name, const XpcValue* req_uuid = nullptr) {
         if (req_uuid && req_uuid->kind == XpcValue::Kind::uuid && !req_uuid->data_value.empty()) {
@@ -578,6 +586,7 @@ struct HostPasteboardStore {
         auto it = boards.find(key);
         if (it != boards.end()) return it->second;
         Board b{};
+        b.name = key;
         const std::uint32_t id = next_board_id++;
         b.uuid.resize(16U, std::byte{0});
         b.uuid[0] = std::byte{'P'}; b.uuid[1] = std::byte{'B'};
@@ -612,6 +621,20 @@ struct HostPasteboardStore {
         return x;
     }
 
+    // The XPC integer type can differ between registration and a later read.
+    // Compare numeric values without converting negative identifiers to unsigned.
+    static bool same_item(const XpcValue* a, const XpcValue* b) noexcept {
+        if (!a || !b) return false;
+        if (a->kind == b->kind) {
+            if (a->kind == XpcValue::Kind::int64) return a->int64_value == b->int64_value;
+            if (a->kind == XpcValue::Kind::uint64) return a->uint64_value == b->uint64_value;
+            return false;
+        }
+        if (a->kind == XpcValue::Kind::uint64) std::swap(a, b);
+        return a->kind == XpcValue::Kind::int64 && b->kind == XpcValue::Kind::uint64 &&
+               std::cmp_equal(a->int64_value, b->uint64_value);
+    }
+
     static bool same_entry(const XpcDictionary& a, const XpcDictionary& b) noexcept {
         if (const auto* ua = a.find("uuid"), *ub = b.find("uuid");
             ua && ub && ua->kind == XpcValue::Kind::uuid && ub->kind == XpcValue::Kind::uuid &&
@@ -620,17 +643,34 @@ struct HostPasteboardStore {
         }
         const auto fa = a.get_string("flavorName");
         const auto fb = b.get_string("flavorName");
-        if (!fa || !fb || *fa != *fb) return false;
-        const auto ia = a.get_int64("identifier");
-        const auto ib = b.get_int64("identifier");
-        if (ia && ib) return *ia == *ib;
-        const auto uia = a.get_uint64("identifier");
-        const auto uib = b.get_uint64("identifier");
-        return uia && uib && *uia == *uib;
+        return fa && fb && *fa == *fb && same_item(a.find("identifier"), b.find("identifier"));
+    }
+
+    static bool invalidate(MachContext& context, std::uint32_t port, const Board& board) {
+        if (!port || !context.is_receive_port(port)) return false;
+        XpcDictionary inv{};
+        XpcValue msg{XpcValue::Kind::string};
+        msg.string_value = "com.apple.pboard.invalidate-cache";
+        inv.entries.push_back({"com.apple.pboard.message", std::move(msg)});
+        XpcValue name{XpcValue::Kind::string};
+        name.string_value = board.name;
+        inv.entries.push_back({"com.apple.pboard.pboardName", std::move(name)});
+        inv.entries.push_back({"com.apple.pboard.uuid", make_uuid(board.uuid)});
+        inv.entries.push_back({"com.apple.pboard.generation", make_u64(board.generation)});
+        return context.enqueue_host_reply(port, build_xpc_mach_message(port, kXpcMessageIdRequest, inv), 1U);
+    }
+
+    void synchronize(MachContext& context, Client& client) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!client.notify_port) return;
+        for (auto& [name, seen] : client.seen_changes) {
+            const auto& board = boards.at(name);
+            if (seen != board.change && invalidate(context, client.notify_port, board)) seen = board.change;
+        }
     }
 
     std::uint32_t handle(MachContext& context, const HostMachRequest& req,
-                         const std::shared_ptr<HostPasteboardStore>& self) {
+                         const std::shared_ptr<HostPasteboardStore>& self, const std::shared_ptr<Client>& client) {
         std::lock_guard<std::mutex> lock(mutex);
         const std::uint32_t caller_pid = context.process_id();
         // Handle libxpc xpc_connection_create_mach_service "w00t" / "wINt" handshake:
@@ -640,12 +680,12 @@ struct HostPasteboardStore {
             if (req.complex && req.bytes.size() >= 40U && read_u32(req.bytes, 24) >= 1U) {
                 const std::uint32_t peer_server_port = read_u32(req.bytes, 28);
                 if (req.bytes.size() >= 52U && read_u32(req.bytes, 24) >= 2U) {
-                    client_notify_ports[caller_pid] = read_u32(req.bytes, 40);
+                    client->notify_port = read_u32(req.bytes, 40);
                 }
                 (void)context.adopt_host_service_port(
                     peer_server_port,
-                    [pboard = self](MachContext& ctx, const HostMachRequest& sub_req) {
-                        return pboard->handle(ctx, sub_req, pboard);
+                    [pboard = self, client](MachContext& ctx, const HostMachRequest& sub_req) {
+                        return pboard->handle(ctx, sub_req, pboard, client);
                     });
             }
             if (req.message_id == kXpcMessageIdW00t) return kMachMsgSuccess;
@@ -689,21 +729,26 @@ struct HostPasteboardStore {
             reply_dict.entries.push_back({"com.apple.pboard.error", make_i64(0)});
         } else if (msg == "com.apple.pboard.register-entries") {
             if (board.owner_pid == 0U) board.owner_pid = caller_pid;
-            auto upsert_entry = [&](const XpcValue& item) {
-                if (item.kind != XpcValue::Kind::dictionary || !item.dict_value) return;
+            bool aliases_changed = false;
+            bool imported_dynamic_text = false;
+            constexpr std::string_view dynamic_text = "dyn.ah62d4rv4gu8y6y4xsv3gw5xhnbvg82pwqvnhw6df";
+            const auto upsert_entry = [&](XpcValue item, bool mirrored) {
                 for (auto& existing : board.entries) {
-                    if (existing.dict_value && same_entry(*existing.dict_value, *item.dict_value)) {
-                        existing = item;
-                        return;
-                    }
+                    if (!same_entry(*existing.value.dict_value, *item.dict_value)) continue;
+                    // Re-registration updates our generated copy, but the owner
+                    // can supply independent data for each flavor of an item.
+                    if (mirrored && !existing.mirrored) return false;
+                    existing = {std::move(item), mirrored};
+                    return true;
                 }
-                board.entries.push_back(item);
+                board.entries.push_back({std::move(item), mirrored});
+                return true;
             };
             if (const auto* arr = dict->find("com.apple.pboard.entry-array");
                 arr != nullptr && arr->kind == XpcValue::Kind::array) {
                 for (const auto& item : arr->array_value) {
                     if (item.kind != XpcValue::Kind::dictionary || !item.dict_value) continue;
-                    upsert_entry(item);
+                    upsert_entry(item, false);
                     // On minimal sysroots without a LaunchServices UTI database, AppKit maps
                     // NSStringPboardType to its dynamic UTI instead of public.utf8-plain-text.
                     // Mirror string pasteboard flavors between NSStringPboardType and
@@ -711,10 +756,9 @@ struct HostPasteboardStore {
                     // unmodified Cmd+C / Cmd+V works across AppKit controls.
                     const auto flavor = item.dict_value->get_string("flavorName");
                     std::string_view alias;
-                    if (flavor && (*flavor == "NSStringPboardType" ||
-                                   *flavor == "dyn.ah62d4rv4gu8y6y4xsv3gw5xhnbvg82pwqvnhw6df")) {
+                    if (flavor == "NSStringPboardType" || flavor == dynamic_text) {
                         alias = "public.utf8-plain-text";
-                    } else if (flavor && *flavor == "public.utf8-plain-text") {
+                    } else if (flavor == "public.utf8-plain-text") {
                         alias = "NSStringPboardType";
                     }
                     if (!alias.empty()) {
@@ -730,43 +774,26 @@ struct HostPasteboardStore {
                         }
                         XpcValue alias_val{XpcValue::Kind::dictionary};
                         alias_val.dict_value = std::move(cloned);
-                        bool has_alias = false;
-                        for (const auto& existing : board.entries) {
-                            if (existing.dict_value && same_entry(*existing.dict_value, *alias_val.dict_value)) {
-                                has_alias = true;
-                                break;
-                            }
-                        }
-                        if (!has_alias) {
-                            board.entries.push_back(std::move(alias_val));
-                            ++board.generation;
-                            const auto notify_it = client_notify_ports.find(caller_pid);
-                            const std::uint32_t client_notify_port =
-                                notify_it != client_notify_ports.end() ? notify_it->second : 0U;
-                            if (client_notify_port != 0U && context.is_receive_port(client_notify_port)) {
-                                XpcDictionary inv{};
-                                XpcValue m{XpcValue::Kind::string};
-                                m.string_value = "com.apple.pboard.invalidate-cache";
-                                inv.entries.push_back({"com.apple.pboard.message", std::move(m)});
-                                XpcValue pn{XpcValue::Kind::string};
-                                pn.string_value = pboard_name.empty() ? std::string("Apple CFPasteboard general") : std::string(pboard_name);
-                                inv.entries.push_back({"com.apple.pboard.pboardName", std::move(pn)});
-                                inv.entries.push_back({"com.apple.pboard.uuid", make_uuid(board.uuid)});
-                                inv.entries.push_back({"com.apple.pboard.generation", make_u64(board.generation)});
-                                auto push_msg = build_xpc_mach_message(client_notify_port, 0x10000000U, inv);
-                                (void)context.enqueue_host_reply(client_notify_port, std::move(push_msg), 1U);
-                            }
+                        if (upsert_entry(std::move(alias_val), true)) {
+                            aliases_changed = true;
+                            if (flavor == dynamic_text) imported_dynamic_text = true;
                         }
                     }
                 }
             }
+            // HIServices keeps the same generation while adding items. Only
+            // the minimal-sysroot dynamic UTI conversion publishes a new one:
+            // AppKit needs to reload the public type missing from its cache.
+            if (imported_dynamic_text) ++board.generation;
             ++board.change;
+            if (aliases_changed) invalidate(context, client->notify_port, board);
             reply_dict.entries.push_back({"com.apple.pboard.generation", make_u64(board.generation)});
             reply_dict.entries.push_back({"com.apple.pboard.change", make_u64(board.change)});
             reply_dict.entries.push_back({"com.apple.pboard.error", make_i64(0)});
         } else if (msg == "com.apple.pboard.refresh-cache") {
             XpcValue arr{XpcValue::Kind::array};
-            arr.array_value = board.entries;
+            arr.array_value.reserve(board.entries.size());
+            for (const auto& entry : board.entries) arr.array_value.push_back(entry.value);
             reply_dict.entries.push_back({"com.apple.pboard.generation", make_u64(board.generation)});
             reply_dict.entries.push_back({"com.apple.pboard.change", make_u64(board.change)});
             reply_dict.entries.push_back({"com.apple.pboard.entry-array", std::move(arr)});
@@ -774,26 +801,23 @@ struct HostPasteboardStore {
         } else if (msg == "com.apple.pboard.request-data") {
             const XpcValue* req_uuid = dict->find("com.apple.pboard.entry-uuid");
             const auto req_flavor = dict->get_string("flavorName");
-            const auto req_item_id = dict->get_int64("com.apple.pboard.itemIdentifier");
+            const auto* req_item_id = dict->find("com.apple.pboard.itemIdentifier");
             const XpcDictionary* matched = nullptr;
             for (const auto& existing : board.entries) {
-                if (!existing.dict_value) continue;
+                const auto& entry = *existing.value.dict_value;
+                // When both forms are supplied, a matching entry UUID takes
+                // precedence over an earlier item with the same flavor.
                 if (req_uuid && req_uuid->kind == XpcValue::Kind::uuid) {
-                    const auto* eu = existing.dict_value->find("uuid");
+                    const auto* eu = entry.find("uuid");
                     if (eu && eu->kind == XpcValue::Kind::uuid && eu->data_value == req_uuid->data_value) {
-                        matched = existing.dict_value.get();
+                        matched = &entry;
                         break;
                     }
                 }
-                if (req_flavor) {
-                    const auto ef = existing.dict_value->get_string("flavorName");
-                    if (ef && *ef == *req_flavor) {
-                        const auto eid = existing.dict_value->get_int64("identifier");
-                        if (!req_item_id || !eid || *eid == *req_item_id) {
-                            matched = existing.dict_value.get();
-                            break;
-                        }
-                    }
+                if (!matched && req_flavor && entry.get_string("flavorName") == req_flavor &&
+                    (!req_item_id || same_item(req_item_id, entry.find("identifier")))) {
+                    matched = &entry;
+                    if (!req_uuid) break;
                 }
             }
             if (matched) {
@@ -818,6 +842,7 @@ struct HostPasteboardStore {
             reply_dict.entries.push_back({"com.apple.pboard.error", make_i64(0)});
         }
 
+        client->seen_changes[board.name] = board.change;
         if (req.reply_port != 0U) {
             auto reply = build_xpc_mach_message(req.reply_port, kXpcMessageIdReply, reply_dict);
             (void)context.enqueue_host_reply(req.reply_port, std::move(reply), 1U);
@@ -830,15 +855,19 @@ std::shared_ptr<HostPasteboardStore> create_host_pasteboard_store() {
     return std::make_shared<HostPasteboardStore>();
 }
 
-void install_host_pasteboard(
+HostPasteboardSync install_host_pasteboard(
     MachContext& context,
     std::shared_ptr<HostPasteboardStore> shared_store) {
     auto pboard_state = shared_store ? std::move(shared_store) : create_host_pasteboard_store();
+    auto client = std::make_shared<HostPasteboardStore::Client>();
     (void)context.register_host_service(
         "com.apple.pasteboard.1",
-        [pboard = std::move(pboard_state)](MachContext& ctx, const HostMachRequest& req) {
-            return pboard->handle(ctx, req, pboard);
+        [pboard_state, client](MachContext& ctx, const HostMachRequest& req) {
+            return pboard_state->handle(ctx, req, pboard_state, client);
         });
+    return [pboard_state, client, pid = context.process_id()](MachContext& ctx) {
+        if (ctx.process_id() == pid) pboard_state->synchronize(ctx, *client);
+    };
 }
 
 const XpcValue* XpcDictionary::find(std::string_view key) const noexcept {

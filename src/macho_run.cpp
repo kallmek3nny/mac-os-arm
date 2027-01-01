@@ -1309,7 +1309,7 @@ struct SpawnEnvironment {
     std::uint32_t spawn_depth{};
     const macosarm::PointerAuthenticator* parent_auth{};
     // The running image owns this context throughout the synchronous call.
-    std::reference_wrapper<const macosarm::MachContext> process;
+    std::reference_wrapper<macosarm::MachContext> process;
     std::function<void(macosarm::MachContext&, ConsoleHost&)> install_child_daemons{};
 };
 
@@ -1361,6 +1361,7 @@ class ConsoleHost final : public macosarm::DarwinHostServices {
     std::shared_ptr<macosarm::SysvIpcRegistry> sysv_ipc_registry_;
     std::shared_ptr<macosarm::HostFileMetaStore> file_meta_store_;
     std::shared_ptr<macosarm::HostFSEventsBus> fsevents_bus_;
+    macosarm::HostPasteboardSync sync_pasteboard_;
     std::uint32_t process_id_{1U};
     std::map<std::int32_t, GuestDescriptor> descriptors_;
     [[nodiscard]] std::uint32_t prepare_spawn_files(const ConsoleHost& parent, const HostSpawnRequest& request);
@@ -2614,6 +2615,7 @@ public:
     [[nodiscard]] const std::shared_ptr<macosarm::PosixShmRegistry>& shm_registry() const noexcept { return shm_registry_; }
     [[nodiscard]] const std::shared_ptr<macosarm::HostFileMetaStore>& file_meta_store() const noexcept { return file_meta_store_; }
     void set_fsevents_bus(std::shared_ptr<macosarm::HostFSEventsBus> bus) noexcept { fsevents_bus_ = std::move(bus); }
+    void set_pasteboard_sync(macosarm::HostPasteboardSync sync) { sync_pasteboard_ = std::move(sync); }
     void notify_vnode_key(std::string_view key, std::uint32_t notes) {
         if (file_meta_store_ && !key.empty() && notes != 0U) {
             file_meta_store_->record_vnode_event(key, notes);
@@ -6040,7 +6042,7 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     child_mach.set_parent_process_id(process_id_);
     (void)child_mach.set_umask(spawn_env_->process.get().umask());
     child_mach.set_process_priority(spawn_env_->process.get().process_priority());
-    child_env.process = std::cref(child_mach);
+    child_env.process = std::ref(child_mach);
     const std::uint32_t child_pid = child_mach.process_id();
     apply_spawn_attributes(child_mach, request);
     child_host.set_process_id(child_pid);
@@ -6096,6 +6098,7 @@ macosarm::DarwinHostServices::HostSpawnResult ConsoleHost::spawn_process(const H
     child_host.set_spawn_environment(child_env);
 
     const auto child_res = macosarm::run_macho_session(image.bytes, *child_backend, child_host, child_cfg);
+    if (sync_pasteboard_) sync_pasteboard_(spawn_env_->process.get());
     children_.push_back(child_host.describe_exit(child_mach, child_res ? child_res.process : macosarm::ProcessResult{}));
     return {child_pid, 0};
 }
@@ -6125,7 +6128,7 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
     ++child_env.spawn_depth;
     macosarm::MachContext child_mach;
     child_mach.copy_fork_state_from(parent_mach);
-    child_env.process = std::cref(child_mach);
+    child_env.process = std::ref(child_mach);
     child_host.set_spawn_environment(child_env);
     for (const auto& [addr, att] : child_mach.sysv_shm_attachments()) {
         static_cast<void>(addr);
@@ -6153,6 +6156,7 @@ macosarm::DarwinHostServices::HostForkResult ConsoleHost::fork_process(
     const auto child_proc = child_threads.run_with_workloops(
         child_state, *child_backend, child_host, spawn_env_->trace_sink);
 
+    if (sync_pasteboard_) sync_pasteboard_(spawn_env_->process.get());
     children_.push_back(child_host.describe_exit(child_mach, child_proc));
     return {child_pid, 0};
 }
@@ -6250,7 +6254,7 @@ macosarm::DarwinHostServices::HostExecResult ConsoleHost::exec_image(const HostS
     SpawnEnvironment next_env = *spawn_env_;
     ++next_env.spawn_depth;
     next_env.parent_auth = exec_auth ? &*exec_auth : nullptr;
-    next_env.process = std::cref(exec_mach);
+    next_env.process = std::ref(exec_mach);
     exec_host.set_spawn_environment(next_env);
 
     // Like XNU p_reparentallchildren, carry unreaped children into the new
@@ -6717,7 +6721,7 @@ int run_cli(int argc, char** argv) {
 
         attach_system_daemons = [&](macosarm::MachContext& ctx, ConsoleHost& target_host) {
             macosarm::install_host_bootstrap(ctx);
-            macosarm::install_host_pasteboard(ctx, pasteboard_store);
+            target_host.set_pasteboard_sync(macosarm::install_host_pasteboard(ctx, pasteboard_store));
             macosarm::install_host_keychain(ctx, keychain_store);
             macosarm::install_host_dnssd(ctx, target_host.dns_config());
             (void)macosarm::install_host_audio_service(ctx, *audio_session);
@@ -6790,7 +6794,7 @@ int run_cli(int argc, char** argv) {
 
     host.set_spawn_environment(SpawnEnvironment{
         native_dyld, arm64e_cache, budget, &cache_views, config.trace_sink, 0,
-        authenticator ? &*authenticator : nullptr, std::cref(*host_mach_context), attach_system_daemons});
+        authenticator ? &*authenticator : nullptr, std::ref(*host_mach_context), attach_system_daemons});
 
     const auto result = macosarm::run_macho_session(input.bytes, *backend, host, config);
     if (!result) {

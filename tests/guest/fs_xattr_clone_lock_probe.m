@@ -327,6 +327,14 @@ int main(void) {
         return fail("parent PasteboardPutItemFlavor failed");
     }
     CFRelease(pclip);
+    // Use a nonconsecutive identifier to distinguish item IDs from 1-based
+    // positions. The helper must be able to fetch both values by identifier.
+    static const char second[] = "SECOND_CLIP";
+    CFDataRef second_clip = CFDataCreate(NULL, (const uint8_t *)second, sizeof(second) - 1);
+    if (!second_clip || PasteboardPutItemFlavor(pb, (PasteboardItemID)7, flavor, second_clip, 0U) != 0) {
+        return fail("parent second PasteboardPutItemFlavor failed");
+    }
+    CFRelease(second_clip);
 
     NSPipe *pipe = [NSPipe pipe];
     NSTask *task = [[NSTask alloc] init];
@@ -359,8 +367,8 @@ int main(void) {
 
     (void)PasteboardSynchronize(pb);
     size_t count = 0;
-    if (PasteboardGetItemCount(pb, &count) != 0 || count < 1U) {
-        return fail("parent PasteboardGetItemCount after child < 1");
+    if (PasteboardGetItemCount(pb, &count) != 0 || count != 1U) {
+        return fail("child replacement must leave exactly one pasteboard item");
     }
     PasteboardItemID item_id = NULL;
     if (PasteboardGetItemIdentifier(pb, 1, &item_id) != 0) {

@@ -117,11 +117,22 @@ int main(int argc, char **argv) {
     if (PasteboardCreate(pb_name, &pb) != 0 || !pb) return fail("helper PasteboardCreate failed");
     (void)PasteboardSynchronize(pb);
     size_t count = 0;
-    if (PasteboardGetItemCount(pb, &count) != 0 || count < 1U) {
-        return fail("helper PasteboardGetItemCount < 1");
+    if (PasteboardGetItemCount(pb, &count) != 0 || count != 2U) {
+        return fail("helper expected two distinct pasteboard items");
     }
+    // Read the second item first. Both items advertise the same text type.
+    PasteboardItemID second_id = NULL;
+    CFDataRef second_clip = NULL;
+    if (PasteboardGetItemIdentifier(pb, 2, &second_id) != 0 ||
+        PasteboardCopyItemFlavorData(pb, second_id, flavor, &second_clip) != 0 || !second_clip) {
+        return fail("helper second clipboard read failed");
+    }
+    if (CFDataGetLength(second_clip) != 11 || memcmp(CFDataGetBytePtr(second_clip), "SECOND_CLIP", 11U) != 0) {
+        return fail("helper second clipboard content mismatch");
+    }
+    CFRelease(second_clip);
     PasteboardItemID item_id = NULL;
-    if (PasteboardGetItemIdentifier(pb, 1, &item_id) != 0) {
+    if (PasteboardGetItemIdentifier(pb, 1, &item_id) != 0 || item_id == second_id) {
         return fail("helper PasteboardGetItemIdentifier failed");
     }
     CFDataRef got_clip = NULL;
